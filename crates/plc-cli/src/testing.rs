@@ -17,7 +17,7 @@ pub fn test_command(dir: &Path) -> Outcome {
     }
 }
 
-/// Runs every scenario file in name order. The flag is true when all passed.
+/// Runs every scenario file in path order. The flag is true when all passed.
 fn run_tests(dir: &Path, checked: &Checked) -> (Outcome, bool) {
     let outcome = Outcome::ok();
     let files = match scenario::files(dir) {
@@ -64,7 +64,10 @@ fn run_tests(dir: &Path, checked: &Checked) -> (Outcome, bool) {
         outcome = outcome.text(line);
     }
     if files.is_empty() {
-        let message = format!("no tests: there is no {}/tests/*.toml", dir.display());
+        let message = format!(
+            "no tests: there is no .toml file under {}/tests",
+            dir.display()
+        );
         return (outcome.fail(message), false);
     }
     outcome = outcome.text(format!("{} passed, {failed} failed", files.len() - failed));

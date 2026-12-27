@@ -27,7 +27,7 @@ pub enum Command {
     Check { dir: PathBuf },
     /// Check, then write build/program.plcb
     Build { dir: PathBuf },
-    /// Run tests/*.toml in simulated time
+    /// Run the .toml files under tests/ in simulated time
     Test { dir: PathBuf },
     /// Build, test, then send the program to the PLC
     Deploy {

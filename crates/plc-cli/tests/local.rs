@@ -144,7 +144,11 @@ fn test_runs_the_files_in_name_order() {
 fn test_shows_what_failed_and_runs_the_other_files() {
     let project = Folder::tested();
     project.write("tests/a.toml", FAILING);
-    project.write("tests/b.toml", "name = \"x\"\n[[step]]\nrun_ms = -1\n");
+    project.write(
+        "tests/b.toml",
+        "name = \"x\"\n[[step]]\nrun_ms = -1\n\
+         expect = { \"Count\" = 0 }\n",
+    );
     let run = plcctl(&["test", project.arg()]);
     assert_eq!(run.code, 1);
     let expected = "FAIL  tests/a.toml: wrong on purpose (5 ms)\n      \

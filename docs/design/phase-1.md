@@ -227,7 +227,7 @@ With `--opcua-port PORT`, on `127.0.0.1` only, read-only, updated every 50 ms. N
 
 ## Test files
 
-`tests/*.toml` in a project, run by `plcctl test` against the project's own compiled program in simulated time:
+Every `.toml` file under `tests/` of a project, run by `plcctl test` against the project's own compiled program in simulated time. The extension may be in any case. Files in subfolders and linked folders run too, all in path order. A `.toml` entry or a subfolder that can't be read is a failure.
 
 ```toml
 name = "A part is counted once"
@@ -245,6 +245,7 @@ expect = { "SortedParts" = 1 }
 A step sets inputs, runs, then checks. Keys are addresses or variable names. `set` accepts inputs only. REAL values compare with `tolerance` (default 0.001). Inputs keep their value until they are set again.
 
 - `name` and at least one `[[step]]` are required. A step has `set`, `run_ms`, `expect` (at least one of them) and `tolerance`, which counts for that step only and is 0 or more.
+- At least one step of a file has `expect`: a file that checks nothing is an error. An empty `set` or `expect` table is an error too.
 - A key that starts with `%` is an address; any other key is a variable name, without regard to case. The same input or target twice in one table is an error.
 - Values: `true` or `false` for BOOL, a whole number of 32 bits for INT and `%IW`, `%QW`, `%ENC`, a finite number for REAL (also a whole one).
 - `run_ms` is a whole number from 0 to 3600000. The step takes `run_ms` divided by the scan period, rounded up, and at least one scan. Simulated time counts whole scans.
@@ -257,7 +258,7 @@ A step sets inputs, runs, then checks. Keys are addresses or variable names. `se
 |---|---|---|
 | `plcctl check DIR` | loads the project and compiles | 0 ok, 1 errors in the project |
 | `plcctl build DIR` | check, then writes `build/program.plcb` | same |
-| `plcctl test DIR` | runs `tests/*.toml` | 0 all passed, 1 failure or no tests |
+| `plcctl test DIR` | runs the scenario files | 0 all passed, 1 failure or no tests |
 | `plcctl deploy DIR` | build, test, then `PUT /api/program` | 1 when the PLC refuses |
 | `plcctl status`, `vars`, `set NAME VALUE`, `io`, `start`, `stop`, `reset`, `force`, `unforce`, `events`, `trace` | the HTTP API | 1 on an error from the PLC |
 
@@ -273,7 +274,7 @@ plcctl trace [--csv | --rearm]
 
 - A value that is wrong without asking the PLC (a bad address, or `force IW0 true`) is exit code 2. A value that doesn't fit the type the PLC reports, or an unknown variable, is exit code 1.
 - BOOL values are `true`, `false`, `1` or `0`.
-- `test` with no `tests/*.toml` fails. So does `deploy`, unless `--skip-tests` is given.
+- `test` without a scenario file fails. So does `deploy`, unless `--skip-tests` is given.
 - `deploy` compiles once: the bytes it tests are the bytes it writes to `build/program.plcb` and sends.
 
 ### Problems

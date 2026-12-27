@@ -8,7 +8,7 @@ A project has `machine.toml`, `main.st`, `tags.toml` and `tests/*.toml`; see `ex
 
 ```bash
 plcctl check DIR     # errors with file, line and code
-plcctl test DIR      # runs tests/*.toml in simulated time
+plcctl test DIR      # runs the .toml files under tests/ in simulated time
 plcctl build DIR     # writes build/program.plcb
 plc-runtime --project DIR --fieldbus sim --no-rt
 plcctl deploy DIR    # test, then an online change of the running PLC
