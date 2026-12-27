@@ -180,6 +180,7 @@ export function createPlc({ hostile = false, fieldbus = "sim", start = "RUN" } =
       name,
       state: plcState,
       fault,
+      outputs_off: [...actual.dq, ...actual.aq].every((value) => value === 0),
       cycle,
       period_us: PERIOD_US,
       fieldbus,

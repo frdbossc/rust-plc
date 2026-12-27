@@ -53,11 +53,15 @@ It runs in simulated time against your own compiled program. When a check fails,
 ## What you get
 
 - **Checked programs.** The compiler reports mistakes with file and line. The runtime checks the compiled program completely before it runs it.
-- **Clear states.** `STOP`, `RUN` and `FAULT`. Outputs are off in STOP and FAULT, also when they are forced.
+- **Clear states.** `STOP`, `RUN` and `FAULT`. In STOP and FAULT the PLC turns all outputs off, also when they are forced. The status tells whether the device has confirmed it.
 - **Online change.** A new program takes over between two scans and keeps all values. If the list of variables changed, the PLC refuses it.
 - **A web page for any project:** variables, inputs and outputs with forcing, tags, hardware, trace and events.
 - **The same functions everywhere:** `plcctl` with `--json`, an HTTP API, and MCP for AI agents. OPC UA shows values, read-only.
 - **Real-time scan** that doesn't allocate memory or wait for locks, with SCHED_FIFO, a fixed CPU core and locked memory on Linux.
+
+## If the PLC itself fails
+
+After a crash, SIGKILL or a power failure, nothing here can turn an output off any more. Turn on the communication watchdog of every device with outputs.
 
 ## Not there yet
 

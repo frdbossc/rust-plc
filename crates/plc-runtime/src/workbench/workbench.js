@@ -431,6 +431,7 @@ function main() {
         ["State", (s) => s.state],
         ["Fault", (s) => (s.fault ? `${s.fault.code}: ${s.fault.message}` : "None")],
         ["Fieldbus", (s) => s.fieldbus],
+        ["Outputs confirmed off", (s) => (s.outputs_off ? "Yes" : "No")],
         ["Forced points", (s) => s.active_forces],
         ["Uptime", (s) => formatDuration(s.uptime_s)],
         ["Cycle", (s) => s.cycle],
@@ -642,7 +643,7 @@ function main() {
         noForces,
         forceItems,
         el("div", { class: "row" }, unforceAll),
-        el("p", { class: "note" }, "In STOP and FAULT all outputs are off, also forced ones.")),
+        el("p", { class: "note" }, "In STOP and FAULT the PLC turns all outputs off, also forced ones.")),
     );
 
     function forceText(kind, value) {
