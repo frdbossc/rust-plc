@@ -24,6 +24,7 @@
 
 mod lexer;
 mod parser;
+pub mod v2;
 
 use std::fmt;
 

@@ -27,3 +27,4 @@ Emergency stop and guarding stay in hardwired or certified safety devices, never
 5. HTTP, MCP and OPC UA hold no logic. It belongs in `plc_runtime::service`.
 6. Tests write only to their own temporary folder, use a free port, and wait with a deadline instead of a fixed sleep.
 7. Delete what you replace.
+8. A test that proves a rule of [docs/language.md](docs/language.md) has its number in a comment right above `#[test]`, such as `// R-6.3.3`. Take the rule out of `docs/rules-pending.txt` in the same change; `cargo xtask rules` checks both.

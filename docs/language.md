@@ -398,7 +398,7 @@ A number without a type name, such as `5` or `0.1`, is **untyped**. It takes its
 - **R-6.2.2** So `-32768` is one untyped number that fits INT, and `100 * 1000` is 100000 in a DINT.
 - **R-6.2.3** An untyped integer result must lie between -9223372036854775808 and 18446744073709551615 (E0404), and an untyped real result must be finite (E0404). Dividing an untyped number by an untyped zero is E0410, also `1.0 / 0.0`.
 - **R-6.2.4** An untyped integer next to an operand of an integer or bit string type gets that type. It must fit (E0404): with `i : INT`, `i + 1` is INT, and `i + 40000` and `i > 40000` are refused. The message suggests `DINT#40000`.
-- **R-6.2.5** An untyped number next to a REAL or LREAL gets that type, rounded to the nearest value. Above the range it is refused (E0404).
+- **R-6.2.5** An untyped number next to a REAL or LREAL gets that type, rounded to the nearest value. Above the range it is refused (E0404). An untyped real has the precision of LREAL before that; `REAL#0.1` is rounded only once.
 - **R-6.2.6** An untyped real next to an operand of an integer type makes both REAL when that type converts to REAL by itself, and otherwise LREAL: `i * 0.5` is REAL for an INT and LREAL for a DINT. LINT and ULINT are refused (E0401).
 - **R-6.2.7** In an assignment, a start value, a parameter, a CASE label or a FOR limit, an untyped number gets the type that is needed there, by R-6.2.4 and R-6.2.5. An untyped real for an integer is refused (E0401).
 - **R-6.2.8** Where no type is given, as in `ABS(-5)` or `LIMIT(0, 5, 9)`, an untyped integer is DINT, or LINT or ULINT when it doesn't fit DINT, in this order. An untyped real is LREAL. For `SHL`, `SHR`, `ROL` and `ROR` it is refused (E0401).

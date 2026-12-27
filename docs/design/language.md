@@ -49,7 +49,7 @@ pub struct Output { pub artifact: Option<Artifact>, pub diagnostics: Vec<Diagnos
 pub fn compile(files: &[SourceFile], limits: &Limits) -> Output;    // artifact is None when there is an error
 
 pub struct Diagnostic {
-    pub code: &'static str, pub severity: Severity,
+    pub code: &'static str,                                        // severity() follows from the first letter
     pub file: String, pub line: u32, pub column: u32, pub span: Range<u32>,
     pub message: String, pub help: Option<String>,
 }
@@ -68,18 +68,20 @@ pub enum TokenKind { Blank, LineEnd, Comment, Word, Number, Time, Text, Address,
 
 pub struct Node<T> { pub value: T, pub first: u32, pub last: u32 }       // token numbers
 pub enum Expr {
-    Literal(Literal), Name(Name), Member(Box<Node<Expr>>, Name), Bit(Box<Node<Expr>>, u8),
-    Index(Box<Node<Expr>>, Vec<Node<Expr>>), Address(Address), EnumValue(Name, Name),
-    Unary(UnaryOp, Box<Node<Expr>>), Binary(BinaryOp, Box<Node<Expr>>, Box<Node<Expr>>),
+    Literal(Literal), Address(Address), EnumValue(Name, Name),
+    Variable { name: Name, steps: Vec<Node<Step>> },                    // Step: Member(Name), Bit(u8), Index(Vec<Node<Expr>>)
+    Unary(UnaryOp, Box<Node<Expr>>),
+    Chain { first: Box<Node<Expr>>, rest: Vec<(BinaryOp, Node<Expr>)> },   // one priority, from left to right
     Brackets(Box<Node<Expr>>), Call(Call), Bad,
 }
 pub enum Stmt { Assign, Call, If, Case, For, While, Repeat, Exit, Continue, Return, Empty, Bad }  // each with its parts
 ```
 
 - The tokens together are exactly the text of the file. Nothing is thrown away, so the formatter can write everything back. A comment belongs to the tree node whose token range is around it.
+- A chain such as `a + b - c`, and the steps of `a.b[1].c`, are lists and not trees. A file of 1 MiB can hold one expression with 500,000 operands, and as a tree, walking or dropping it would overflow the stack. The checked tree keeps this form.
 - The parser is written by hand, with one function per rule of the grammar and one level counter for R-12.1.1. Its recursion is therefore limited.
 - After an error, the parser puts a `Bad` node in the tree and skips to the next `;`, or to a word that ends or starts a statement, section or part. The checker gives no errors about `Bad` nodes, and about names whose declaration is `Bad`.
-- `Mode.Auto` is parsed as `Member`. Only the checker knows whether `Mode` is a variable or a type.
+- `Mode.Auto` is parsed as a variable with a member. Only the checker knows whether `Mode` is a variable or a type.
 - `parse` is a pure function. A language server keeps `Parsed` for each file by the hash of its text and parses only what changed. `check` always runs over the whole project; for 10,000 statements that takes milliseconds.
 
 ### Checker
@@ -88,7 +90,7 @@ It works in this order, and collects all errors:
 
 1. Names of all POUs, types and global variables.
 2. Types and constants, each calculated when first needed, with a mark for "busy" to find circles.
-3. Variables of each POU, their start values as bytes.
+3. Variables of each POU and their start values. A repetition stays one entry with a count, so `[1000000(0)]` costs nothing.
 4. Statements of each POU.
 5. The call graph: recursion, depth, the order of the functions, instances that are never called.
 
@@ -97,7 +99,7 @@ The result has no names and no untyped numbers left:
 ```rust
 pub struct Checked { pub types: TypeTable, pub globals: Vec<Variable>, pub pous: Vec<Pou>, pub order: Vec<PouId> }
 pub struct TExpr { pub ty: TypeId, pub kind: TExprKind, pub at: Pos }     // Pos: file, line
-pub enum TExprKind { Const(Value), Load(Place), Convert(Conversion, Box<TExpr>), Op(TypedOp, Vec<TExpr>), And(..), Or(..), Call(..), Bit(..) }
+pub enum TExprKind { Const(Value), Load(Place), Convert(Conversion, Box<TExpr>), Op(TypedOp, Vec<TExpr>), Chain(..), And(..), Or(..), Call(..), Bit(..) }
 pub struct Place { pub base: Base, pub steps: Vec<Step> }
 pub enum Base { Variable(VarId), Io(Address), Member(VarId), InOut(VarId) }
 pub enum Step { Field(MemberId), Index(Vec<TExpr>) }
@@ -149,7 +151,7 @@ One `Box<[u8]>`. Its size is in the `.plcb` file, and it is allocated once, befo
 - **Alignment.** A value of 1, 2, 4 or 8 bytes starts at a multiple of its size. A structure, block or array element has the alignment of its largest member, and its size is rounded up to that. Members stay in the order of declaration. BOOL is one byte, 0 or 1. Alignment is only for speed; no rule depends on it.
 - **STRING[n]** takes `n + 1` bytes: the length, then the characters. What comes after the length isn't defined and never shown.
 - **Enumerations** are an INT.
-- **Instances** are structures. A block inside a block lies inside its memory. The standard blocks have a fixed layout in `plc-vm::blocks`, with their hidden members (last `CLK`, last program time) at the end or in gaps.
+- **Instances** are structures. A block inside a block lies inside its memory. The standard blocks have a fixed layout in `plc-vm::blocks`, with their hidden members (last `CLK`, last program time) at the end or in gaps. A hidden member has a name that starts with `$`, so it can't meet a name of a program.
 - **Retained variables** don't lie together, because a block can hold some (R-3.5.2). The symbols mark them. The code that saves them makes a list of byte ranges once.
 - **References** for `VAR_IN_OUT` aren't in this memory. They are in a second table, `refs: Box<[u32]>`, which only `REF_SET` can write. Each has a fixed length that the verifier knows. A POU has its own references. Because of R-2.4.7 a POU is active only once at a time, so that is enough, also for blocks.
 - The limit of R-12.2.1 counts all areas from byte 192.
@@ -207,7 +209,7 @@ Each task gets its own memory for work when tasks come (PLAN 2.12). How tasks sh
 | 18 | `INDEX k` | A(n), I → A(m) | one dimension; F0001 |
 | 19 | `REF_GET r` | → A(length of r) | |
 | 1A | `REF_SET r` | A(n) → | |
-| 1B | `DROP` | x → | |
+| 1B | `DROP` | x → | x is B, I, F or D |
 | 20 | `LOAD t a` | → x | |
 | 21 | `LOAD_THIS t o` | → x | in the current instance |
 | 22 | `LOAD_AT t` | A(n) → x | |
@@ -276,7 +278,8 @@ In memory an instruction is `enum Op`, exactly 8 bytes; a compile-time check gua
 
 ```rust
 pub struct IndexTable { pub low: i32, pub count: u32, pub stride: u32 }
-pub struct CaseTable { pub ranges: Vec<(i64, i64, u32)>, pub other: u32, pub unsigned: bool }  // sorted; low, high, target
+pub struct CaseTable { pub unsigned: bool, pub ranges: Box<[CaseRange]>, pub other: u32 }   // sorted
+pub struct CaseRange { pub low: i64, pub high: i64, pub to: u32 }
 ```
 
 `INDEX` checks `low <= index < low + count` in 64 bits with sign, and adds `(index - low) * stride`. An index is never ULINT (R-4.5.3), so this is enough.
@@ -309,8 +312,10 @@ REF_GET 0;  CALL_FB 0
 
 | Module | Job |
 |---|---|
-| `op` | `Op`, its codes, stack effect and cost |
+| `op` | `Op`, its codes, stack effect, jumps, fixed places and steps, as data for the compiler, the verifier and the VM |
+| `memory` | the areas, the limits, and which addresses exist (R-10.4.1) |
 | `program` | `Program`, `Function`, tables |
+| `lines` | `Lines` |
 | `verify` | section 6 |
 | `machine` | `Machine`: memory, stack, `scan` |
 | `num`, `text` | conversions and string functions, each tested alone |
@@ -322,7 +327,7 @@ REF_GET 0;  CALL_FB 0
 
 ```rust
 pub struct Program {
-    pub id: u32,                        // CRC-32 of the .plcb file
+    pub id: u32,                        // CRC-32 of the .plcb file, not a part of it; 0 before encode
     pub steps_per_scan: u32,
     pub memory_len: u32, pub data_end: u32,
     pub code: Box<[Op]>, pub functions: Box<[Function]>,
@@ -338,6 +343,7 @@ impl Machine {
     pub fn new(program: Arc<Program>) -> Machine;            // allocates everything, touches every page
     pub fn scan(&mut self, dt_ns: u64, io: &mut IoBytes) -> Result<(), VmFault>;
     pub fn data(&self) -> &[u8];                             // from byte 0 to data_end
+    pub fn now_ns(&self) -> i64;                             // to save, with set_now_ns to restore
     pub fn write(&mut self, offset: u32, value: &[u8]) -> bool;   // false: outside the data
     pub fn take_over(&mut self, old: &Machine, plan: &CopyPlan);
 }
@@ -406,7 +412,7 @@ Symbols are checked too: every place lies in the data area or is an address of a
 |---|---|
 | `COPY`, `ZERO` | 1 + length / 64 |
 | `STR_FIND x y` | 8 + x * y / 64 |
-| other string instructions | 8 + the sum of the maximum lengths / 16 |
+| other string instructions, except `STR_LEN` | 8 + the sum of the maximum lengths / 16 |
 | text to number and back | 64 |
 | SQRT | 2 |
 | other functions of `libm` | 16 |
@@ -528,7 +534,8 @@ impl Symbols {
 }
 ```
 
-- The PROGRAM is a structure at address 0, so the places of its members are full addresses. Inside other structures, `Byte` counts from the start of the structure.
+- The PROGRAM is a structure at address 0 with size 0, so the places of its members are full addresses.
+- `retain` stands only where RETAIN was declared. It holds for everything inside, without a flag there. Inside other structures, `Byte` counts from the start of the structure.
 - Paths are those of R-3.6.1 to R-3.6.4. Hidden members have no path. They are only there for copying.
 - The table has one entry for each declaration, not for each element. An array of 100,000 elements costs one entry.
 
