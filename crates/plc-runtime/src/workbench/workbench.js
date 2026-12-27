@@ -55,11 +55,11 @@ function formatCrc(crc) {
 }
 
 /** Which header commands the state allows. */
-function commandsFor(state, online) {
+function commandsFor(state, online, recovery) {
   return {
-    start: online && state === "STOP",
-    stop: online && state === "RUN",
-    reset: online && state === "FAULT",
+    start: Boolean(online && state === "STOP"),
+    stop: Boolean(online && (state === "RUN" || state === "STARTING" || (state === "FAULT" && recovery))),
+    reset: Boolean(online && state === "FAULT"),
   };
 }
 
@@ -314,6 +314,35 @@ function analyzeDiffImpact(ops, tags) {
   return { added, removed, outputsTouched: [...outputs], safetyTouched: [...safety] };
 }
 
+/** Infers TIA block kind (OB, FB, FC, DB) from explicit kind or block name. */
+function inferBlockKind(block) {
+  if (block && ["OB", "FB", "FC", "DB"].includes(String(block.kind || "").toUpperCase())) {
+    return String(block.kind).toUpperCase();
+  }
+  const m = String((block && block.name) || "").match(/\[(OB|FB|FC|DB)\d*\]/i);
+  return m ? m[1].toUpperCase() : "FC";
+}
+
+/** Parses VAR ... END_VAR variable declarations from a Data Block (DB). */
+function parseDbDeclarations(code) {
+  const decls = [];
+  const lines = String(code || "").split(/\r?\n/);
+  let inVar = false;
+  for (const raw of lines) {
+    const cmtIdx = raw.indexOf("//");
+    const codeOnly = (cmtIdx >= 0 ? raw.slice(0, cmtIdx) : raw).trim();
+    const comment = cmtIdx >= 0 ? raw.slice(cmtIdx + 2).trim() : "";
+    if (!inVar && /^VAR$/i.test(codeOnly)) { inVar = true; continue; }
+    if (inVar && /^END_VAR$/i.test(codeOnly)) { inVar = false; continue; }
+    if (!inVar || !codeOnly) continue;
+    const m = codeOnly.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::=\s*([^;]+))?;?$/);
+    if (m) {
+      decls.push({ name: m[1], type: m[2].toUpperCase(), initial: m[3] ? m[3].trim() : "", comment });
+    }
+  }
+  return decls;
+}
+
 // ---------------------------------------------------------------- IDE application
 
 function main() {
@@ -327,17 +356,25 @@ function main() {
       blocks: [
         {
           id: "b-fc1",
+          kind: "FC",
           name: "Safety_Interlocks [FC1]",
           code: [
             "// External safety relay status check",
-            "VAR",
-            "    SafetyOk : BOOL;",
-            "END_VAR",
-            "",
             "SafetyOk := %IX0.0;",
             "IF NOT SafetyOk THEN",
             "    %QX0.0 := FALSE;",
             "END_IF;",
+          ].join("\n"),
+        },
+        {
+          id: "b-db1",
+          kind: "DB",
+          name: "Safety_Data [DB1]",
+          code: [
+            "// Safety interlock data block",
+            "VAR",
+            "    SafetyOk : BOOL; // External safety relay OK",
+            "END_VAR",
           ].join("\n"),
         },
       ],
@@ -349,20 +386,28 @@ function main() {
       blocks: [
         {
           id: "b-ob1",
+          kind: "OB",
           name: "Main [OB1]",
           code: [
             "// Main cyclic program logic",
-            "VAR",
-            "    Running : BOOL;",
-            "    Counter : INT;",
-            "END_VAR",
-            "",
             "IF SafetyOk THEN",
             "    Running := TRUE;",
             "    Counter := Counter + 1;",
             "ELSE",
             "    Running := FALSE;",
             "END_IF;",
+          ].join("\n"),
+        },
+        {
+          id: "b-db2",
+          kind: "DB",
+          name: "Process_Data [DB2]",
+          code: [
+            "// Main process state data block",
+            "VAR",
+            "    Running : BOOL; // Cycle active",
+            "    Counter : INT;  // Scan cycle counter",
+            "END_VAR",
           ].join("\n"),
         },
       ],
@@ -374,6 +419,7 @@ function main() {
       blocks: [
         {
           id: "b-fb1",
+          kind: "FB",
           name: "Output_Control [FB1]",
           code: [
             "// Energize process outputs when Running",
@@ -388,14 +434,19 @@ function main() {
 
   function loadProgramTree() {
     try {
-      const parsed = JSON.parse(stored("plc_program_tree_v1"));
-      if (Array.isArray(parsed) && parsed.length) return parsed;
+      const parsed = JSON.parse(stored("plc_program_tree_v2"));
+      if (Array.isArray(parsed) && parsed.length) {
+        for (const f of parsed) {
+          for (const b of f.blocks || []) b.kind = inferBlockKind(b);
+        }
+        return parsed;
+      }
     } catch { /* fallback to default */ }
     return JSON.parse(JSON.stringify(DEFAULT_FOLDERS));
   }
 
   function saveProgramTree() {
-    store("plc_program_tree_v1", JSON.stringify(state.programFolders));
+    store("plc_program_tree_v2", JSON.stringify(state.programFolders));
   }
 
   function findBlock(blockId) {
@@ -406,6 +457,115 @@ function main() {
     }
     const f0 = state.programFolders[0];
     return f0 && f0.blocks[0] ? { folder: f0, block: f0.blocks[0] } : null;
+  }
+
+  const DEFAULT_HMI_SCREENS = [
+    {
+      id: "scr-main",
+      name: "Main_Overview",
+      widgets: [
+        { id: "w-hdr1", type: "label", label: "System Status & Controls", bind: "", action: "", x: 1, y: 1, w: 12, h: 1, min: 0, max: 100, unit: "", confirm: false },
+        { id: "w-l1", type: "light", label: "Safety OK", bind: "%IX0.0", action: "", x: 1, y: 2, w: 3, h: 2, min: 0, max: 100, unit: "", confirm: false },
+        { id: "w-l2", type: "light", label: "Process Output Q0.0", bind: "%QX0.0", action: "", x: 4, y: 2, w: 3, h: 2, min: 0, max: 100, unit: "", confirm: false },
+        { id: "w-d1", type: "display", label: "Analog Input 0", bind: "%IW0", action: "", x: 7, y: 2, w: 3, h: 2, min: 0, max: 32767, unit: "cnt", confirm: false },
+        { id: "w-d2", type: "display", label: "Encoder 0", bind: "%ENC0", action: "", x: 10, y: 2, w: 3, h: 2, min: 0, max: 10000, unit: "pls", confirm: false },
+        { id: "w-b1", type: "button", label: "Start CPU", bind: "", action: "cmd:start", x: 1, y: 4, w: 3, h: 2, min: 0, max: 100, unit: "", confirm: false },
+        { id: "w-b2", type: "button", label: "Stop CPU", bind: "", action: "cmd:stop", x: 4, y: 4, w: 3, h: 2, min: 0, max: 100, unit: "", confirm: true },
+        { id: "w-g1", type: "gauge", label: "Analog Channel 0", bind: "%IW0", action: "", x: 7, y: 4, w: 6, h: 2, min: 0, max: 32767, unit: "", confirm: false },
+        { id: "w-a1", type: "alarms", label: "Recent Alarms & Events", bind: "", action: "", x: 1, y: 6, w: 12, h: 3, min: 0, max: 100, unit: "", confirm: false },
+      ],
+    },
+    {
+      id: "scr-manual",
+      name: "Manual_Control",
+      widgets: [
+        { id: "w-mh1", type: "label", label: "Manual Jog & Setpoints", bind: "", action: "", x: 1, y: 1, w: 12, h: 1, min: 0, max: 100, unit: "", confirm: false },
+        { id: "w-mt1", type: "toggle", label: "Force Output %QX0.0", bind: "%QX0.0", action: "toggle", x: 1, y: 2, w: 4, h: 2, min: 0, max: 100, unit: "", confirm: false },
+        { id: "w-mi1", type: "input", label: "Setpoint Variable", bind: "Setpoint", action: "", x: 5, y: 2, w: 4, h: 2, min: 0, max: 1000, unit: "", confirm: false },
+        { id: "w-mb1", type: "button", label: "Reset Fault", bind: "", action: "cmd:reset", x: 9, y: 2, w: 4, h: 2, min: 0, max: 100, unit: "", confirm: false },
+      ],
+    },
+  ];
+
+  const HMI_TOOLBOX = [
+    { type: "light", title: "Pilot Light", desc: "BOOL indicator lamp", w: 3, h: 2, bind: "%IX0.0", action: "" },
+    { type: "button", title: "Push Button", desc: "Write value or CPU cmd", w: 3, h: 2, bind: "", action: "cmd:start" },
+    { type: "toggle", title: "Toggle Switch", desc: "Toggle BOOL var or I/O", w: 4, h: 2, bind: "%QX0.0", action: "toggle" },
+    { type: "display", title: "Numeric Display", desc: "Live readout with unit", w: 3, h: 2, bind: "%IW0", action: "" },
+    { type: "input", title: "Setpoint Input", desc: "Write INT/REAL to PLC", w: 4, h: 2, bind: "Setpoint", action: "" },
+    { type: "gauge", title: "Bar Gauge", desc: "Analog progress bar", w: 6, h: 2, bind: "%IW0", action: "" },
+    { type: "alarms", title: "Alarm List", desc: "Live diagnostics feed", w: 12, h: 3, bind: "", action: "" },
+    { type: "label", title: "Section Header", desc: "Static title divider", w: 12, h: 1, bind: "", action: "" },
+  ];
+
+  function loadHmiScreens() {
+    try {
+      const parsed = JSON.parse(stored("plc_hmi_screens_v1"));
+      if (Array.isArray(parsed) && parsed.length) return parsed;
+    } catch { /* fallback */ }
+    return JSON.parse(JSON.stringify(DEFAULT_HMI_SCREENS));
+  }
+
+  function saveHmiScreens() {
+    store("plc_hmi_screens_v1", JSON.stringify(state.hmiScreens));
+  }
+
+  const DEFAULT_ALARM_CONFIG = {
+    classes: [
+      { id: "error", name: "Errors", severity: "FAULT", ack_required: true },
+      { id: "warning", name: "Warnings", severity: "WARN", ack_required: false },
+      { id: "info", name: "Operator info", severity: "INFO", ack_required: false },
+    ],
+    alarms: [
+      {
+        id: 1001,
+        kind: "discrete",
+        class: "error",
+        trigger: "%IX0.7",
+        when: true,
+        operator: "==",
+        limit: 0,
+        deadband: 0,
+        area: "Safety",
+        text: "Emergency stop circuit open \u2014 check safety relay K1 and reset",
+      },
+      {
+        id: 1002,
+        kind: "discrete",
+        class: "warning",
+        trigger: "%IX0.6",
+        when: true,
+        operator: "==",
+        limit: 0,
+        deadband: 0,
+        area: "Drives",
+        text: "Drive thermal warning active \u2014 check cabinet cooling fan",
+      },
+      {
+        id: 2001,
+        kind: "analog",
+        class: "warning",
+        trigger: "%IW0",
+        when: true,
+        operator: ">",
+        limit: 25000,
+        deadband: 500,
+        area: "Analog",
+        text: "Analog input %IW0 exceeded high warning limit (25000)",
+      },
+    ],
+  };
+
+  function loadAlarmConfig() {
+    try {
+      const parsed = JSON.parse(stored("plc_alarms_v1"));
+      if (parsed && Array.isArray(parsed.classes) && Array.isArray(parsed.alarms)) return parsed;
+    } catch { /* fallback */ }
+    return JSON.parse(JSON.stringify(DEFAULT_ALARM_CONFIG));
+  }
+
+  function saveAlarmConfig() {
+    store("plc_alarms_v1", JSON.stringify(state.alarmConfig));
   }
 
   const state = {
@@ -445,13 +605,32 @@ function main() {
     onlineBaselineSource: "",
     onlineBaselineCrc: null,
     activeBlockId: "b-ob1",
-    stViewMode: "edit", // "edit" | "monitor" | "ladder" | "compare" | "linked"
+    stViewMode: "edit", // "edit" | "ladder" | "compare" | "db-data" | "linked"
+    stLiveMonitor: false,
     stErrorLine: null,
     stStatus: { kind: "", text: "" },
     watchTables: loadWatchTables(),
     activeWatchIdx: 0,
     tagsDraft: null,
     tagsDirty: false,
+    hmiScreens: loadHmiScreens(),
+    activeHmiIdx: 0,
+    selectedWidgetId: null,
+    hmiMode: "design", // "design" | "live"
+    hmiPropsCollapsed: false,
+    hmiSideCollapsed: false,
+    kioskOpen: false,
+    kioskUpdater: null,
+    rightCollapsed: false,
+    rightTab: "online", // "online" | "context" | "settings"
+    hasContextCard: false,
+    contextTitle: "Catalog",
+    addModalKind: "FC",
+    alarmConfig: loadAlarmConfig(),
+    alarmTab: "active", // "active" | "discrete" | "analog" | "classes"
+    alarmRuntime: new Map(), // id -> { active, acked, sinceMs, sinceCycle, lastVal }
+    activeAlarms: [],
+    runtimeAlarmsMode: null, // null (unprobed) | true (GET /api/alarms exists) | false (fallback)
   };
 
   function captureOnlineBaseline(crc) {
@@ -469,19 +648,23 @@ function main() {
     const plcCrc = state.status && state.status.program ? state.status.program.crc : null;
     const remoteChanged = state.onlineBaselineCrc !== null && plcCrc !== null && plcCrc !== state.onlineBaselineCrc;
     const btn = $("btnSync");
+    const treeDot = $("treeSyncDot");
     if (!btn) return;
     if (remoteChanged) {
-      setClass(btn, "tb-btn sync-diff");
+      setClass(btn, "sync-link is-diff");
       setText($("syncDot"), "\u25d0");
-      setText($("syncLabel"), "PLC changed");
+      setText($("syncLabel"), "PLC changed \u2014 Compare");
+      if (treeDot) { setClass(treeDot, "tree-sync diff"); setText(treeDot, "\u25d0"); }
     } else if (localChanged) {
-      setClass(btn, "tb-btn sync-diff");
+      setClass(btn, "sync-link is-diff");
       setText($("syncDot"), "\u25d0");
-      setText($("syncLabel"), "Offline differs");
+      setText($("syncLabel"), "Code differs \u2014 Compare");
+      if (treeDot) { setClass(treeDot, "tree-sync diff"); setText(treeDot, "\u25d0"); }
     } else {
-      setClass(btn, "tb-btn sync-ok");
+      setClass(btn, "sync-link");
       setText($("syncDot"), "\u25cf");
-      setText($("syncLabel"), "In sync");
+      setText($("syncLabel"), "Code in sync");
+      if (treeDot) { setClass(treeDot, "tree-sync ok"); setText(treeDot, "\u25cf"); }
     }
   }
 
@@ -670,17 +853,33 @@ function main() {
       if (state.drawerOpen && state.drawerTab === "events" && !data.events) {
         data.events = await request("GET", "/api/events");
       }
-      if (state.simOpen && !data.io) {
+      const needSimIo = status.fieldbus === "sim" && !state.rightCollapsed && state.rightTab === "online";
+      if (needSimIo && !data.io) {
         data.io = await request("GET", "/api/io");
+      }
+      if (status.alarms_enabled && !data.alarms) {
+        data.alarms = await request("GET", "/api/alarms");
+        state.runtimeAlarmsMode = true;
+      } else {
+        state.runtimeAlarmsMode = false;
+        if (!data.variables) data.variables = await request("GET", "/api/variables");
+        if (!data.io) data.io = await request("GET", "/api/io");
+      }
+      if (state.kioskOpen) {
+        if (!data.variables) data.variables = await request("GET", "/api/variables");
+        if (!data.io) data.io = await request("GET", "/api/io");
+        if (!data.events) data.events = await request("GET", "/api/events");
       }
       if (current()) {
         if (data.events) state.lastEvents = data.events;
         if (data.variables) state.lastVariables = data.variables;
         if (data.tags) state.lastTags = data.tags;
         if (data.io) state.lastIo = data.io;
+        refreshPlcAlarms(data);
         if (view && state.monitor) view.update(data);
+        if (state.kioskOpen && state.kioskUpdater) state.kioskUpdater.update(data);
         if (state.drawerOpen && state.drawerTab === "events") renderDrawer();
-        if (state.simOpen && data.io) syncSimPanel(data.io);
+        if (status.fieldbus === "sim" && data.io) syncSimPanel(data.io);
         showPollError("");
       }
     } catch (e) {
@@ -700,24 +899,51 @@ function main() {
     setText($("pollError"), text ? "Could not read from the PLC: " + text : "");
   }
 
+  function syncConnectionUi() {
+    const connected = Boolean(state.online && state.pollEnabled);
+    document.body.classList.toggle("is-connected", connected);
+    document.body.classList.toggle("offline", state.online === false);
+    document.body.classList.toggle("paused-online", !state.pollEnabled);
+    $("btnOnline").classList.toggle("is-online", state.pollEnabled);
+    setText($("onlineLabel"), state.pollEnabled ? "Go offline" : "Go online");
+    setText($("connStatus"), !state.pollEnabled ? "Offline \u2014 Local editing" : state.online ? "Online \u2014 Live PLC" : "Connecting...");
+    if (!state.pollEnabled) {
+      setText($("stateBadge"), "PLC: Offline");
+      setClass($("stateBadge"), "state state-offline");
+      setText($("tpStateTitle"), "OFFLINE");
+      setClass($("tpStateTitle"), "cpu-state-big");
+      setText($("tpStateHint"), "Workstation is offline. Click 'Go online' in the top bar to monitor or control the CPU.");
+      setClass($("ledRun"), "led");
+      setClass($("ledFault"), "led");
+      setClass($("ledForce"), "led");
+      $("outputsBadge").hidden = true;
+      $("outputsWarnBanner").hidden = true;
+      $("offlineBanner").hidden = true;
+      setText($("sbLink"), "Offline (local session)");
+    }
+  }
+
   function setOnline(online) {
     if (online) state.lastOk = new Date();
     if (online === state.online) return;
     state.online = online;
-    document.body.classList.toggle("offline", !online);
-    $("offlineBanner").hidden = online;
+    syncConnectionUi();
+    $("offlineBanner").hidden = Boolean(online || !state.pollEnabled);
     setText(
       $("offlineBanner"),
-      online
+      online || !state.pollEnabled
         ? ""
-        : "No connection to the PLC. " +
-            (state.lastOk ? `Values are from ${state.lastOk.toLocaleTimeString()}. ` : "") +
-            "Trying again.",
+        : "Lost connection to PLC at " + location.host + ". " +
+            (state.lastOk ? `Last update at ${state.lastOk.toLocaleTimeString()}. ` : "") +
+            "Retrying automatically...",
     );
-    setText($("sbLink"), online ? "Online: " + location.host : "Offline: " + location.host);
-    if (!online) {
-      setText($("stateBadge"), "\u2715 No connection");
-      setClass($("stateBadge"), "state state-offline");
+    setText($("sbLink"), online ? "Connected: " + location.host : "Disconnected: " + location.host);
+    if (!online && state.pollEnabled) {
+      setText($("stateBadge"), "PLC: No connection");
+      setClass($("stateBadge"), "state state-fault");
+      setText($("tpStateTitle"), "NO CONNECTION");
+      setClass($("tpStateTitle"), "cpu-state-big is-fault");
+      setText($("tpStateHint"), "Cannot reach PLC runtime over HTTP. Verify the runtime is running.");
       $("outputsBadge").hidden = true;
       $("outputsWarnBanner").hidden = true;
       showCommands();
@@ -726,18 +952,27 @@ function main() {
 
   function showStatus(status) {
     state.status = status;
+    syncConnectionUi();
     setText($("projectName"), status.name);
     setAttr($("projectName"), "title", status.name);
+    setText($("treeDeviceName"), status.name || "PLC_1");
+    setText($("kioskPlcName"), status.name || "PLC_1");
     const title = `${status.name} \u2013 PLC Workbench`;
     if (document.title !== title) document.title = title;
 
-    const symbols = { RUN: "\u25b6", STOP: "\u25a0", FAULT: "\u25b2", STARTING: "\u25cc" };
-    setText($("stateBadge"), `${symbols[status.state] || "?"} ${status.state}`);
-    setClass($("stateBadge"), "state state-" + String(status.state).toLowerCase());
+    const symbols = { RUN: "\u25cf", STOP: "\u25a0", FAULT: "\u25b2", STARTING: "\u25cc" };
+    const badgeTxt = `CPU: ${symbols[status.state] || ""} ${status.state}`;
+    const badgeCls = "state state-" + String(status.state).toLowerCase();
+    if (state.pollEnabled) {
+      setText($("stateBadge"), badgeTxt);
+      setClass($("stateBadge"), badgeCls);
+    }
+    setText($("kioskState"), badgeTxt);
+    setClass($("kioskState"), badgeCls);
 
     const isStoppedOrFault = status.state === "STOP" || status.state === "FAULT";
-    $("outputsBadge").hidden = !(isStoppedOrFault && status.outputs_off);
-    $("outputsWarnBanner").hidden = !(isStoppedOrFault && !status.outputs_off);
+    $("outputsBadge").hidden = !(state.pollEnabled && isStoppedOrFault && status.outputs_off);
+    $("outputsWarnBanner").hidden = !(state.pollEnabled && isStoppedOrFault && !status.outputs_off);
     if (status.fault && !status.outputs_off) {
       setText($("outputsWarnText"), `FAULT ${status.fault.code}: ${status.fault.message}`);
     } else {
@@ -746,24 +981,54 @@ function main() {
 
     const forces = Number(status.active_forces) || 0;
     $("forceBanner").hidden = forces === 0;
-    setText($("forceText"), forces === 1 ? "1 point is forced." : `${forces} points are forced.`);
+    setText($("forceText"), forces === 1 ? "1 I/O point is forced on the PLC." : `${forces} I/O points are forced on the PLC.`);
 
-    setClass($("ledRun"), "led" + (status.state === "RUN" ? " on-ok" : ""));
-    setClass($("ledStop"), "led" + (status.state === "STOP" ? " on-warn" : ""));
-    setClass($("ledFault"), "led" + (status.state === "FAULT" ? " on-err" : ""));
-    setClass($("ledForce"), "led" + (forces > 0 ? " on-warn" : ""));
+    // Right-pane S7-1500 CPU Operator Panel
+    if (state.pollEnabled) {
+      setClass($("ledRun"), "led" + (status.state === "RUN" ? " on-ok" : status.state === "STOP" ? " on-warn" : ""));
+      setClass($("ledFault"), "led" + (status.state === "FAULT" ? " on-err" : ""));
+      setClass($("ledForce"), "led" + (forces > 0 ? " on-warn" : ""));
+      setText($("tpStateTitle"), status.state);
+      const stCls = status.state === "RUN" ? " is-run" : status.state === "STOP" ? " is-stop" : status.state === "FAULT" ? " is-fault" : "";
+      setClass($("tpStateTitle"), "cpu-state-big" + stCls);
+      const hints = {
+        RUN: "Cyclic scan active \u2014 physical outputs enabled.",
+        STOP: status.outputs_off
+          ? "Program halted \u2014 all outputs confirmed safe (OFF)."
+          : "Program halted \u2014 awaiting output-off confirmation.",
+        FAULT: status.fault
+          ? `Fault ${status.fault.code}: ${status.fault.message}. Click MRES to reset.`
+          : "Fault active \u2014 resolve cause and click MRES to reset to STOP.",
+        STARTING: "Starting fieldbus and bringing devices online...",
+      };
+      setText($("tpStateHint"), hints[status.state] || "Connected to PLC.");
+    }
 
-    $("btnSim").hidden = status.fieldbus !== "sim";
-    if (status.fieldbus !== "sim" && state.simOpen) toggleSimPanel(false);
+    // Right-pane Cycle Time & Scan Load
+    const period = Number(status.period_us) || 1000;
+    const avgExec = Number(status.timing && status.timing.avg_exec_us) || 0;
+    const maxExec = Number(status.timing && status.timing.max_exec_us) || 0;
+    const p99Jit = Number(status.timing && status.timing.p99_jitter_us) || 0;
+    const maxJit = Number(status.timing && status.timing.max_jitter_us) || 0;
+    const pct = Math.min(100, Math.max(0, (avgExec / period) * 100));
+    setText($("tpLoadLabel"), `${pct.toFixed(1)}% (${avgExec.toFixed(1)} / ${period} \u00b5s)`);
+    if ($("tpLoadFill")) $("tpLoadFill").style.width = Math.max(pct, 1.5).toFixed(1) + "%";
+    setText($("tpPeriod"), `${period} \u00b5s`);
+    setText($("tpExec"), `${avgExec.toFixed(1)} / ${Math.round(maxExec)} \u00b5s`);
+    setText($("tpJitter"), `${Math.round(p99Jit)} / ${Math.round(maxJit)} \u00b5s`);
+    setText($("tpOverruns"), String(status.timing.overruns));
+    setText($("tpCycle"), String(status.cycle));
+    setText($("tpUptime"), formatDuration(status.uptime_s));
 
+    // Docked PLCSIM card inside Online tools when fieldbus === "sim"
+    const isSim = status.fieldbus === "sim";
+    $("tpSimCard").hidden = !isSim;
+    if (isSim && !simBitButtons.length) buildSimPanel();
+
+    // Calm, non-flickering footer
     const crcText = formatCrc(status.program && status.program.crc);
-    setText(
-      $("onlineMeta"),
-      `${status.state} | Cycle ${status.cycle} | Scan ${status.period_us} \u00b5s (Exec ${formatValue("REAL", status.timing.avg_exec_us)} \u00b5s) | Forces ${forces}`,
-    );
-    setText($("sbCycle"), "Cycle " + status.cycle);
-    setText($("sbScan"), `Scan ${status.period_us} \u00b5s (p99 ${status.timing.p99_jitter_us} \u00b5s)`);
-    setText($("sbCrc"), `CRC ${crcText}`);
+    setText($("sbFieldbus"), `Fieldbus: ${status.fieldbus}`);
+    setText($("sbCrc"), `Program CRC: ${crcText}`);
     if (state.onlineBaselineCrc === null && status.program && status.program.crc !== undefined) {
       state.onlineBaselineCrc = status.program.crc;
     }
@@ -773,25 +1038,188 @@ function main() {
 
   function showCommands() {
     const current = state.status && state.status.state;
-    const allowed = commandsFor(current, Boolean(state.online && state.pollEnabled));
+    const recovery = state.status && state.status.recovery;
+    const allowed = commandsFor(current, Boolean(state.online && state.pollEnabled), recovery);
     for (const [name, id] of [["start", "cmdStart"], ["stop", "cmdStop"], ["reset", "cmdReset"]]) {
       setAttr($(id), "aria-disabled", !allowed[name]);
     }
   }
 
+  // ---------- right-hand TIA Task Cards sidepane
+
+  function syncRightPaneUi() {
+    const pane = $("rightPane");
+    if (!pane) return;
+    pane.classList.toggle("collapsed", state.rightCollapsed);
+    $("btnRightPane").classList.toggle("active-pane", !state.rightCollapsed && state.rightTab === "online");
+    const titles = { online: "Online tools", context: state.contextTitle, settings: "Options & search" };
+    setText($("taskPaneTitle"), titles[state.rightTab] || "Online tools");
+    $("tpOnline").hidden = state.rightTab !== "online";
+    $("tpContext").hidden = state.rightTab !== "context";
+    $("tpSettings").hidden = state.rightTab !== "settings";
+    $("railContext").hidden = !state.hasContextCard;
+    for (const [tab, id] of [["online", "railOnline"], ["context", "railContext"], ["settings", "railSettings"]]) {
+      const btn = $(id);
+      if (!btn) continue;
+      const act = !state.rightCollapsed && state.rightTab === tab;
+      btn.classList.toggle("active", act);
+      setAttr(btn, "aria-selected", act ? "true" : "false");
+    }
+  }
+
+  function openRightTab(tab) {
+    if (!state.rightCollapsed && state.rightTab === tab) {
+      state.rightCollapsed = true;
+    } else {
+      state.rightCollapsed = false;
+      state.rightTab = tab;
+    }
+    syncRightPaneUi();
+    if (!state.rightCollapsed && tab === "online") poll();
+  }
+
+  function clearContextTaskCard() {
+    state.hasContextCard = false;
+    $("tpContext").replaceChildren();
+    $("tpContext").classList.remove("tp-flush");
+    if (state.rightTab === "context") state.rightTab = "online";
+    syncRightPaneUi();
+  }
+
+  function setContextTaskCard(railLabel, paneTitle, contentNode, flush) {
+    state.hasContextCard = true;
+    state.contextTitle = paneTitle;
+    setText($("railContext"), railLabel);
+    $("tpContext").classList.toggle("tp-flush", Boolean(flush));
+    $("tpContext").replaceChildren(contentNode);
+    if (!state.rightCollapsed) state.rightTab = "context";
+    syncRightPaneUi();
+  }
+
   // ---------- tabs & navigation
 
   const pages = {
-    overview: { title: "Overview & health", short: "Overview", build: overviewPage },
-    program: { title: "Program [main.st]", short: "Program (ST)", build: programPage },
-    variables: { title: "Variables", short: "Variables", build: variablesPage },
-    watch: { title: "Watch tables", short: "Watch tables", build: watchPage },
-    io: { title: "I/O & force table", short: "I/O & Force", build: ioPage },
-    tags: { title: "PLC tags", short: "PLC Tags", build: tagsPage },
-    hardware: { title: "Device configuration", short: "Hardware", build: hardwarePage, flush: true },
-    trace: { title: "Trace (1 kHz)", short: "Trace 1 kHz", build: tracePage },
-    events: { title: "Diagnostics buffer", short: "Diagnostics", build: eventsPage },
+    overview: {
+      title: "Online & diagnostics",
+      short: "Online & diag",
+      desc: "Controller health, real-time scan performance, and active program diagnostics.",
+      build: overviewPage,
+    },
+    program: {
+      title: "Program blocks",
+      short: "Program",
+      desc: "Edit Structured Text (ST), monitor live values, view Ladder networks, or compare online vs. offline.",
+      build: programPage,
+    },
+    variables: {
+      title: "All live PLC variables",
+      short: "Live variables",
+      desc: "Inspect and modify every variable currently loaded in the running PLC program.",
+      build: variablesPage,
+    },
+    watch: {
+      title: "Watch tables",
+      short: "Watch table",
+      desc: "Pin custom combinations of variables and physical I/O points for live commissioning.",
+      build: watchPage,
+    },
+    io: {
+      title: "I/O & force table",
+      short: "I/O & Force",
+      desc: "Monitor physical input/output banks and apply or release commissioning forces.",
+      build: ioPage,
+    },
+    tags: {
+      title: "Default tag table",
+      short: "PLC tags",
+      desc: "Map symbolic names and safety flags to physical %IX / %QX / %IW / %QW addresses (tags.toml).",
+      build: tagsPage,
+    },
+    alarms: {
+      title: "PLC supervisions & alarms",
+      short: "PLC alarms",
+      desc: "Configure PLC-resident discrete & analog alarms, alarm classes, acknowledgment rules, and export alarms.toml.",
+      build: alarmsPage,
+    },
+    hardware: {
+      title: "Device configuration",
+      short: "Device config",
+      desc: "Configure controller scan cycle, fieldbus interface, and DIN-rail I/O modules (machine.toml).",
+      build: hardwarePage,
+      flush: true,
+    },
+    hmi: {
+      title: "HMI_1 \u2014 Screen Designer",
+      short: "HMI screen",
+      desc: "Design declarative operator screens bound to PLC tags and test them live or in full-screen Kiosk.",
+      build: hmiPage,
+      flush: true,
+    },
+    trace: {
+      title: "Traces (1 kHz)",
+      short: "Trace 1 kHz",
+      desc: "High-speed scan-by-scan oscilloscope capture for signals, execution time, and fault triggers.",
+      build: tracePage,
+    },
+    events: {
+      title: "Diagnostics buffer",
+      short: "Diagnostics",
+      desc: "Chronological controller event log of mode transitions, warnings, and faults.",
+      build: eventsPage,
+    },
   };
+
+  function tabLabelFor(id) {
+    if (id === "program") {
+      const found = findBlock(state.activeBlockId);
+      return found && found.block ? found.block.name : "Program";
+    }
+    if (id === "hmi") {
+      const scr = state.hmiScreens[state.activeHmiIdx];
+      return scr ? scr.name : "HMI screen";
+    }
+    if (id === "watch") {
+      const wt = state.watchTables[state.activeWatchIdx];
+      return wt ? wt.name : "Watch table";
+    }
+    return pages[id] ? pages[id].short : id;
+  }
+
+  function updateDocHeader() {
+    const meta = pages[state.page];
+    if (!meta) return;
+    if (state.page === "program") {
+      const found = findBlock(state.activeBlockId);
+      if (found && found.block) {
+        const kind = inferBlockKind(found.block);
+        const kindDesc = {
+          OB: "Organization block \u2014 top-level cyclic entry point executed every scan.",
+          FB: "Function block \u2014 stateful subsystem control logic.",
+          FC: "Function \u2014 reusable logic routine or safety interlock check.",
+          DB: "Data block \u2014 structured variables shared across program blocks.",
+        };
+        setText($("pageTitle"), `${found.folder.name} \u203a ${found.block.name}`);
+        setText($("pageDesc"), state.stViewMode === "compare" ? "Review line-by-line differences and safety impact before deploying to PLC." : (kindDesc[kind] || meta.desc));
+        return;
+      }
+    } else if (state.page === "hmi") {
+      const scr = state.hmiScreens[state.activeHmiIdx];
+      if (scr) {
+        setText($("pageTitle"), `HMI_1 \u203a Screens \u203a ${scr.name}`);
+        setText($("pageDesc"), meta.desc);
+        return;
+      }
+    } else if (state.page === "watch") {
+      const wt = state.watchTables[state.activeWatchIdx];
+      if (wt) {
+        setText($("pageTitle"), `Commissioning \u203a ${wt.name}`);
+        setText($("pageDesc"), meta.desc);
+        return;
+      }
+    }
+    setText($("pageTitle"), meta.title);
+    setText($("pageDesc"), meta.desc);
+  }
 
   function renderTabs() {
     const bar = $("tabBar");
@@ -799,6 +1227,7 @@ function main() {
     for (const id of state.openTabs) {
       const meta = pages[id];
       if (!meta) continue;
+      const lbl = tabLabelFor(id);
       const tab = el(
         "div",
         {
@@ -809,13 +1238,13 @@ function main() {
           onclick: () => openPage(id, false),
           onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") openPage(id, false); },
         },
-        el("span", null, meta.short),
+        el("span", null, lbl),
       );
       if (state.openTabs.length > 1) {
         tab.append(el("button", {
           type: "button",
           class: "tab-close",
-          "aria-label": "Close " + meta.short,
+          "aria-label": "Close " + lbl,
           onclick: (e) => {
             e.stopPropagation();
             state.openTabs = state.openTabs.filter((x) => x !== id);
@@ -842,7 +1271,7 @@ function main() {
           renderProgramTree();
         },
       },
-        el("span", null, folder.open ? "\u25be" : "\u25b8"),
+        el("span", { class: "tia-caret" }, folder.open ? "\u25be" : "\u25b8"),
         el("span", null, folder.name),
         el("span", { class: "pf-count" }, String(folder.blocks.length)),
       );
@@ -850,71 +1279,244 @@ function main() {
       if (folder.open) {
         const list = el("div", { class: "pf-list" });
         for (const blk of folder.blocks) {
+          const kind = inferBlockKind(blk);
+          const tagCls = "t-tag t-" + kind.toLowerCase();
           const isAct = state.page === "program" && state.activeBlockId === blk.id;
           list.append(el("button", {
             type: "button",
             class: "pf-block" + (isAct ? " active" : ""),
             onclick: () => {
+              const prevKind = inferBlockKind(findBlock(state.activeBlockId) && findBlock(state.activeBlockId).block);
               state.activeBlockId = blk.id;
-              if (state.stViewMode === "linked") state.stViewMode = "edit";
+              if (kind === "DB") {
+                if (state.page !== "program" || prevKind !== "DB" || !["db-data", "edit", "compare", "linked"].includes(state.stViewMode)) {
+                  state.stViewMode = "db-data";
+                }
+              } else {
+                if (state.stViewMode === "db-data" || state.stViewMode === "linked") state.stViewMode = "edit";
+              }
               if (state.page === "program") {
                 const root = $("page");
                 root.replaceChildren();
                 state.view = programPage(root);
+                updateDocHeader();
+                renderTabs();
                 renderProgramTree();
                 poll();
               } else {
                 openPage("program", false);
               }
             },
-          }, el("span", { class: "t-tag t-st" }, "ST"), el("span", { class: "pf-block-name" }, blk.name)));
+          }, el("span", { class: tagCls }, kind), el("span", { class: "pf-block-name" }, blk.name)));
         }
         host.append(list);
       }
     }
   }
 
-  function addProgramFolder() {
-    const num = String(state.programFolders.length + 1).padStart(2, "0");
-    const name = prompt("New folder name:", `${num}_Subsystem`);
-    if (!name || !name.trim()) return;
-    state.programFolders.push({ id: "f-" + Date.now(), name: name.trim(), open: true, blocks: [] });
-    saveProgramTree();
-    renderProgramTree();
-    if (state.page === "program") {
-      const root = $("page");
-      root.replaceChildren();
-      state.view = programPage(root);
+  let watchFolderOpen = true;
+  function renderWatchTree() {
+    const host = $("watchTreeHost");
+    if (!host) return;
+    host.replaceChildren();
+    const fBtn = el("button", {
+      type: "button",
+      class: "pf-head",
+      onclick: () => {
+        watchFolderOpen = !watchFolderOpen;
+        renderWatchTree();
+      },
+    },
+      el("span", { class: "tia-caret" }, watchFolderOpen ? "\u25be" : "\u25b8"),
+      el("span", null, "Watch tables"),
+      el("span", { class: "pf-count" }, String(state.watchTables.length)),
+    );
+    host.append(fBtn);
+    if (watchFolderOpen) {
+      const list = el("div", { class: "pf-list" });
+      list.append(el("button", {
+        type: "button",
+        class: "tia-add-row",
+        onclick: addWatchTable,
+      }, el("span", { class: "tia-plus", "aria-hidden": "true" }, "+"), el("span", null, "Add new watch table")));
+      state.watchTables.forEach((wt, idx) => {
+        const isAct = state.page === "watch" && state.activeWatchIdx === idx;
+        list.append(el("button", {
+          type: "button",
+          class: "pf-block" + (isAct ? " active" : ""),
+          onclick: () => {
+            state.activeWatchIdx = idx;
+            if (state.page === "watch") {
+              const root = $("page");
+              root.replaceChildren();
+              state.view = watchPage(root);
+              updateDocHeader();
+              renderTabs();
+              renderWatchTree();
+              poll();
+            } else {
+              openPage("watch", false);
+            }
+          },
+        }, el("span", { class: "t-tag t-st" }, "WT"), el("span", { class: "pf-block-name" }, wt.name)));
+      });
+      host.append(list);
     }
-    addLog(`Created folder '${name.trim()}'`);
   }
 
-  function addProgramBlock(targetFolderId) {
-    const folder = state.programFolders.find((f) => f.id === targetFolderId)
-      || (findBlock(state.activeBlockId) && findBlock(state.activeBlockId).folder)
-      || state.programFolders[0];
-    if (!folder) return;
-    const name = prompt(`New ST block in '${folder.name}':`, `Logic_${folder.blocks.length + 1} [FC${folder.blocks.length + 1}]`);
+  function addWatchTable() {
+    const name = prompt("New watch table name:", `Watch_table_${state.watchTables.length + 1}`);
     if (!name || !name.trim()) return;
+    state.watchTables.push({ name: name.trim(), items: [] });
+    state.activeWatchIdx = state.watchTables.length - 1;
+    saveWatchTables();
+    watchFolderOpen = true;
+    renderWatchTree();
+    if (state.page === "watch") {
+      const p = $("page");
+      p.replaceChildren();
+      state.view = watchPage(p);
+      poll();
+    } else {
+      openPage("watch", false);
+    }
+    addLog(`Created watch table '${name.trim()}'`);
+  }
+
+  function renderHmiTree() {
+    const host = $("hmiTreeHost");
+    if (!host) return;
+    host.replaceChildren();
+    state.hmiScreens.forEach((scr, idx) => {
+      const isAct = state.page === "hmi" && state.activeHmiIdx === idx;
+      host.append(el("button", {
+        type: "button",
+        class: "pf-block" + (isAct ? " active" : ""),
+        onclick: () => {
+          state.activeHmiIdx = idx;
+          state.selectedWidgetId = null;
+          if (state.page === "hmi") {
+            const root = $("page");
+            root.replaceChildren();
+            state.view = hmiPage(root);
+            updateDocHeader();
+            renderTabs();
+            renderHmiTree();
+            poll();
+          } else {
+            openPage("hmi", false);
+          }
+        },
+      }, el("span", { class: "t-tag t-hmi" }, "SC"), el("span", { class: "pf-block-name" }, scr.name)));
+    });
+  }
+
+  function addHmiScreen() {
+    const name = prompt("New HMI screen name:", `Screen_${state.hmiScreens.length + 1}`);
+    if (!name || !name.trim()) return;
+    state.hmiScreens.push({
+      id: "scr-" + Date.now(),
+      name: name.trim(),
+      widgets: [
+        { id: "w-" + Date.now(), type: "label", label: name.trim(), bind: "", action: "", x: 1, y: 1, w: 12, h: 1, min: 0, max: 100, unit: "", confirm: false },
+      ],
+    });
+    state.activeHmiIdx = state.hmiScreens.length - 1;
+    state.selectedWidgetId = null;
+    saveHmiScreens();
+    renderHmiTree();
+    if (state.page === "hmi") {
+      const root = $("page");
+      root.replaceChildren();
+      state.view = hmiPage(root);
+      poll();
+    } else {
+      openPage("hmi", false);
+    }
+    addLog(`Created HMI screen '${name.trim()}'`);
+  }
+
+  // ---------- TIA "Add new block" modal
+
+  function suggestNewBlockName(kind) {
+    if (kind === "DIR") {
+      const num = String(state.programFolders.length + 1).padStart(2, "0");
+      return `${num}_Subsystem`;
+    }
+    const count = state.programFolders.reduce((n, f) => n + f.blocks.filter((b) => inferBlockKind(b) === kind).length, 0) + 1;
+    const prefix = { OB: "MainCycle", FB: "Control", FC: "Logic", DB: "Data" }[kind] || "Logic";
+    return `${prefix}_${count} [${kind}${count}]`;
+  }
+
+  function syncAddBlockModalUi() {
+    const kind = state.addModalKind;
+    for (const card of document.querySelectorAll("#blkTypeGrid .blk-card")) {
+      card.classList.toggle("active", card.dataset.bkind === kind);
+    }
+    const isDir = kind === "DIR";
+    $("newBlkFolderLbl").hidden = isDir;
+    $("newBlkFolder").hidden = isDir;
+    $("newBlkName").value = suggestNewBlockName(kind);
+  }
+
+  function openAddBlockModal(defaultKind) {
+    state.addModalKind = defaultKind || "FC";
+    const sel = $("newBlkFolder");
+    sel.replaceChildren();
+    for (const f of state.programFolders) sel.append(el("option", { value: f.id }, f.name));
+    const found = findBlock(state.activeBlockId);
+    if (found && found.folder) sel.value = found.folder.id;
+    syncAddBlockModalUi();
+    $("addBlockModal").hidden = false;
+    $("newBlkName").focus();
+    $("newBlkName").select();
+  }
+
+  function closeAddBlockModal() {
+    $("addBlockModal").hidden = true;
+  }
+
+  function confirmAddBlockModal() {
+    const name = $("newBlkName").value.trim();
+    if (!name) return;
+    const kind = state.addModalKind;
+    if (kind === "DIR") {
+      state.programFolders.push({ id: "f-" + Date.now(), name, open: true, blocks: [] });
+      saveProgramTree();
+      renderProgramTree();
+      closeAddBlockModal();
+      addLog(`Created folder '${name}'`);
+      return;
+    }
+    const folder = state.programFolders.find((f) => f.id === $("newBlkFolder").value) || state.programFolders[0];
+    if (!folder) return;
     const blk = {
       id: "b-" + Date.now(),
-      name: name.trim(),
-      code: `// ${folder.name} / ${name.trim()}\nVAR\nEND_VAR\n\n`,
+      kind,
+      name,
+      code: kind === "DB"
+        ? `// ${folder.name} / ${name}\nVAR\n    Ready : BOOL;\n    Setpoint : INT;\nEND_VAR\n`
+        : `// ${folder.name} / ${name}\n`,
     };
     folder.open = true;
     folder.blocks.push(blk);
     state.activeBlockId = blk.id;
-    state.stViewMode = "edit";
+    state.stViewMode = kind === "DB" ? "db-data" : "edit";
+    state.stLiveMonitor = false;
     saveProgramTree();
+    closeAddBlockModal();
     renderProgramTree();
     if (state.page === "program") {
       const root = $("page");
       root.replaceChildren();
       state.view = programPage(root);
+      updateDocHeader();
+      renderTabs();
+      poll();
     } else {
       openPage("program", false);
     }
-    addLog(`Created block '${blk.name}' in '${folder.name}'`);
+    addLog(`Created ${kind} '${blk.name}' in '${folder.name}'`);
   }
 
   function openPage(id, focus) {
@@ -924,8 +1526,11 @@ function main() {
       history.replaceState(null, "", "#" + pageId);
     }
     if (pageId === state.page) {
+      updateDocHeader();
       renderTabs();
       renderProgramTree();
+      renderWatchTree();
+      renderHmiTree();
       return;
     }
     state.page = pageId;
@@ -934,7 +1539,8 @@ function main() {
       if (link.dataset.page === pageId) link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
     }
-    setText($("pageTitle"), pages[pageId].title);
+    clearContextTaskCard();
+    updateDocHeader();
     showPollError("");
     const root = $("page");
     root.classList.toggle("page-flush", Boolean(pages[pageId].flush));
@@ -943,6 +1549,8 @@ function main() {
     state.view = pages[pageId].build(root);
     renderTabs();
     renderProgramTree();
+    renderWatchTree();
+    renderHmiTree();
     $("paneTree").classList.add("mobile-hidden");
     if (focus) $("content").focus({ preventScroll: true });
     poll();
@@ -1172,30 +1780,56 @@ function main() {
       addLog(`Moved '${activeBlock.name}' -> '${dest.name}'`);
     });
 
+    const activeKind = inferBlockKind(activeBlock);
+    const isDb = activeKind === "DB";
+    if (isDb && !["db-data", "edit", "compare", "linked"].includes(state.stViewMode)) state.stViewMode = "db-data";
+    if (!isDb && state.stViewMode === "db-data") state.stViewMode = "edit";
+    if (state.stViewMode === "monitor") {
+      state.stViewMode = "edit";
+      state.stLiveMonitor = true;
+    }
+
+    const modeOptions = isDb
+      ? [["db-data", "Data table"], ["edit", "Declaration (ST)"], ["compare", "Compare"]]
+      : [["edit", "Code (ST)"], ["ladder", "Ladder (LAD)"], ["compare", "Compare"]];
+
     const modeSeg = el("div", { class: "seg" },
-      ...[["edit", "Edit"], ["monitor", "Online monitor"], ["ladder", "Ladder (LAD)"], ["compare", "Compare (Diff)"], ["linked", "Linked"]].map(([m, lbl]) =>
+      ...modeOptions.map(([m, lbl]) =>
         el("button", {
           type: "button",
           class: state.stViewMode === m ? "active" : "",
-          onclick: () => { state.stViewMode = m; remountProgram(); },
+          onclick: () => { state.stViewMode = m; updateDocHeader(); remountProgram(); },
         }, lbl),
       ),
     );
+
+    const showMonitorToggle = !isDb && (state.stViewMode === "edit" || state.stViewMode === "ladder");
+    const monBtn = showMonitorToggle
+      ? el("button", {
+          type: "button",
+          class: "sbtn" + (state.stLiveMonitor ? " sbtn-ok" : ""),
+          title: "Toggle live online value monitoring on code lines / ladder rungs (F8)",
+          onclick: () => {
+            state.stLiveMonitor = !state.stLiveMonitor;
+            remountProgram();
+          },
+        }, state.stLiveMonitor ? "\u25c9 Monitor ON" : "\u25cb Monitor")
+      : null;
 
     const crcLabel = el("span", { class: "mono" }, "\u2014");
     const pathLabel = state.stViewMode === "linked"
       ? "Linked output (all folders combined in scan order)"
       : (activeFolder && activeBlock ? `${activeFolder.name} / ${activeBlock.name}` : "No block selected");
 
+    setAttr(folderSel, "title", "Move block to another folder");
     root.append(
       fileInput,
       plcbInput,
       el("div", { class: "toolbar" },
-        el("button", { type: "button", class: "sbtn sbtn-primary", onclick: () => plcbInput.click(), title: "Deploy compiled .plcb bytecode via PUT /api/program" }, "Deploy .plcb"),
         modeSeg,
-        el("button", { type: "button", class: "sbtn", onclick: addProgramFolder }, "+ Folder"),
-        el("button", { type: "button", class: "sbtn", onclick: () => addProgramBlock(activeFolder && activeFolder.id) }, "+ Block"),
-        el("label", null, "Folder", folderSel),
+        monBtn,
+        el("span", { class: "tb-spacer" }),
+        folderSel,
         el("button", {
           type: "button",
           class: "sbtn",
@@ -1204,10 +1838,15 @@ function main() {
             const next = prompt("Rename block:", activeBlock.name);
             if (!next || !next.trim()) return;
             activeBlock.name = next.trim();
+            activeBlock.kind = inferBlockKind({ name: activeBlock.name });
             saveProgramTree();
+            updateDocHeader();
+            renderTabs();
             remountProgram();
           },
         }, "Rename"),
+        el("button", { type: "button", class: "sbtn", onclick: () => fileInput.click(), title: "Import .st source into this block" }, "Import"),
+        el("button", { type: "button", class: "sbtn", onclick: saveLocal, title: "Export block or linked .st source" }, "Export"),
         el("button", {
           type: "button",
           class: "sbtn sbtn-err",
@@ -1219,17 +1858,100 @@ function main() {
             const nextFound = findBlock("");
             state.activeBlockId = nextFound ? nextFound.block.id : "";
             saveProgramTree();
+            updateDocHeader();
+            renderTabs();
             remountProgram();
             addLog(`Deleted block '${activeBlock.name}'`);
           },
         }, "Delete"),
-        el("button", { type: "button", class: "sbtn", onclick: () => fileInput.click() }, "Load .st"),
-        el("button", { type: "button", class: "sbtn", onclick: saveLocal }, "Export .st"),
       ),
     );
 
-    // MODE 1: LINE-BY-LINE ONLINE MONITOR (ZERO JUMP)
-    if (state.stViewMode === "monitor") {
+    // MODE 0: DATA BLOCK (DB) LIVE DATA TABLE
+    if (isDb && state.stViewMode === "db-data") {
+      const decls = parseDbDeclarations(activeBlock ? activeBlock.code : "");
+      const view = table("Data block", ["Name", "Data type", "Online value", "Status", "Comment"]);
+      const syncDb = keyed(view.body);
+      const varPath = (name) => "/api/variables/" + encodeURIComponent(name);
+
+      root.append(
+        el("div", { class: "st-col-head" }, el("span", null, `${pathLabel} — Data Block`), el("span", { class: "mono" }, "PLC CRC: ", crcLabel)),
+        view.node,
+      );
+      if (!decls.length) {
+        root.append(el("p", { class: "note" }, "No VAR declarations in this Data Block yet. Switch to Declaration (Edit) to add variables."));
+      }
+      root.append(
+        el("p", { class: "note" }, "Variables declared here are merged when linking the project. Online values reflect matching live PLC variables."),
+        statusBanner,
+      );
+
+      return {
+        paths: () => ({ variables: "/api/variables" }),
+        update({ variables }) {
+          if (state.status) setText(crcLabel, formatCrc(state.status.program.crc));
+          const varMap = new Map((variables || []).map((v) => [v.name.toLowerCase(), v]));
+          syncDb(
+            decls,
+            (d) => d.name + ":" + d.type,
+            (d) => {
+              const valCell = el("td");
+              const stCell = el("td");
+              const node = el("tr", null,
+                el("td", { class: "name mono" }, d.name),
+                el("td", { class: "mono nowrap" }, d.type),
+                valCell,
+                stCell,
+                el("td", { class: "muted" }, d.comment || ""),
+              );
+              const row = { node, valCell, stCell, liveName: null, liveVal: null, ctrl: null };
+              return row;
+            },
+            (row, d) => {
+              const live = varMap.get(d.name.toLowerCase());
+              if (!live) {
+                row.liveName = null;
+                row.ctrl = null;
+                row.valCell.replaceChildren(el("span", { class: "pill mono" }, d.initial || "\u2014"));
+                row.stCell.replaceChildren(el("span", { class: "muted" }, "Offline only"));
+                return;
+              }
+              row.liveName = live.name;
+              row.liveVal = live.value;
+              row.stCell.replaceChildren(el("span", { class: "pill pill-ok" }, "Online"));
+              if (live.type === "BOOL") {
+                if (!row.ctrl || row.ctrl.tagName !== "BUTTON") {
+                  const btn = el("button", { type: "button", class: "toggle" });
+                  btn.addEventListener("click", () => send("PUT", varPath(row.liveName), { value: !row.liveVal }, `Set ${row.liveName} = ${!row.liveVal}`));
+                  row.ctrl = btn;
+                  row.valCell.replaceChildren(btn);
+                }
+                setText(row.ctrl, formatValue("BOOL", live.value));
+                setClass(row.ctrl, "toggle" + (live.value ? " is-on" : ""));
+              } else {
+                if (!row.ctrl || row.ctrl.tagName !== "INPUT") {
+                  const inp = el("input", { class: "value-input mono", title: "Enter writes to PLC", autocomplete: "off", spellcheck: "false" });
+                  inp.addEventListener("keydown", async (ev) => {
+                    if (ev.key === "Enter") {
+                      const parsed = parseValue(live.type, inp.value);
+                      if (!parsed.ok) { inp.setAttribute("aria-invalid", "true"); showError(`${live.name}: ${parsed.error}`); return; }
+                      inp.removeAttribute("aria-invalid");
+                      await send("PUT", varPath(live.name), { value: parsed.value }, `Set ${live.name} = ${parsed.value}`);
+                    }
+                  });
+                  row.ctrl = inp;
+                  row.valCell.replaceChildren(inp);
+                }
+                if (document.activeElement !== row.ctrl) row.ctrl.value = formatValue(live.type, live.value);
+              }
+            },
+          );
+        },
+      };
+    }
+
+    // MODE 1: LINE-BY-LINE ONLINE MONITOR (ZERO JUMP — ACTIVATED WHEN Monitor values IS ON)
+    if (!isDb && state.stViewMode === "edit" && state.stLiveMonitor) {
       const codeText = activeBlock ? activeBlock.code : "";
       const lines = codeText.split(/\r?\n/);
       const wrap = el("div", { class: "scl-wrap" },
@@ -1386,7 +2108,7 @@ function main() {
       };
     }
 
-    // MODE 3 & 4: EDIT (LINE-NUMBERED) OR LINKED PREVIEW
+    // MODE 3 & 4: FULL-WIDTH CLEAN LINE-NUMBERED EDITOR (ZERO SIDEBAR CLUTTER)
     const gutter = el("div", { class: "st-gutter" });
     const textarea = el("textarea", {
       class: "st-ta",
@@ -1421,41 +2143,18 @@ function main() {
     });
     textarea.addEventListener("scroll", () => { gutter.scrollTop = textarea.scrollTop; });
 
-    const monList = el("div", { class: "st-mon-list" });
-    const syncMon = keyed(monList);
-
     root.append(
-      el("div", { class: "st-grid" },
-        el("div", { class: "st-editor-wrap" },
-          el("div", { class: "st-col-head" }, el("span", null, pathLabel), el("span", { class: "mono" }, "PLC CRC: ", crcLabel)),
-          el("div", { class: "st-ed-body" }, gutter, textarea),
-        ),
-        el("div", null,
-          el("div", { class: "st-col-head" }, el("span", null, "Online values (live)")),
-          monList,
-        ),
+      el("div", { class: "st-editor-only" },
+        el("div", { class: "st-col-head" }, el("span", null, pathLabel), el("span", { class: "mono" }, "Active PLC CRC: ", crcLabel)),
+        el("div", { class: "st-ed-body" }, gutter, textarea),
       ),
       statusBanner,
     );
 
     return {
-      paths: () => ({ variables: "/api/variables" }),
-      update({ variables }) {
+      paths: () => ({}),
+      update() {
         if (state.status) setText(crcLabel, formatCrc(state.status.program.crc));
-        syncMon(
-          variables,
-          (v) => v.name,
-          (v) => {
-            const val = el("span", { class: "pill mono" }, "\u2014");
-            const node = el("div", { class: "st-mon-row" }, el("span", { class: "mono name" }, v.name), val);
-            return { node, val };
-          },
-          (row, v) => {
-            setText(row.val, formatValue(v.type, v.value));
-            const cls = v.type === "BOOL" ? (v.value ? "pill pill-ok mono" : "pill mono") : "pill mono";
-            setClass(row.val, cls);
-          },
-        );
       },
     };
   }
@@ -1501,17 +2200,7 @@ function main() {
         el("button", {
           type: "button",
           class: "sbtn",
-          onclick: () => {
-            const name = prompt("New watch table name:", `Watch_table_${state.watchTables.length + 1}`);
-            if (!name || !name.trim()) return;
-            state.watchTables.push({ name: name.trim(), items: [] });
-            state.activeWatchIdx = state.watchTables.length - 1;
-            saveWatchTables();
-            const p = $("page");
-            p.replaceChildren();
-            state.view = watchPage(p);
-            poll();
-          },
+          onclick: addWatchTable,
         }, "+ Table"),
         addIn,
         el("button", { type: "button", class: "sbtn sbtn-primary", onclick: addWatchItem }, "+ Watch"),
@@ -1934,6 +2623,564 @@ function main() {
     };
   }
 
+  // ---------- page: PLC Supervisions & Alarms (alarms.toml + ISA-18.2 Live Engine)
+
+  function serializeAlarmsToml(cfg) {
+    const esc = (s) => String(s || "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const out = ["# PLC-Resident Supervisions & Alarms (alarms.toml)"];
+    for (const c of cfg.classes || []) {
+      out.push(
+        "",
+        "[[classes]]",
+        `id = "${esc(c.id)}"`,
+        `name = "${esc(c.name)}"`,
+        `severity = "${esc(c.severity)}"`,
+        `ack_required = ${c.ack_required ? "true" : "false"}`,
+      );
+    }
+    for (const a of cfg.alarms || []) {
+      out.push(
+        "",
+        "[[alarms]]",
+        `id = ${Number(a.id) || 1000}`,
+        `kind = "${esc(a.kind || "discrete")}"`,
+        `class = "${esc(a.class || "error")}"`,
+        `trigger = "${esc(a.trigger)}"`,
+      );
+      if ((a.kind || "discrete") === "discrete") {
+        out.push(`when = ${a.when !== false ? "true" : "false"}`);
+      } else {
+        out.push(
+          `operator = "${esc(a.operator || ">")}"`,
+          `limit = ${Number(a.limit) || 0}`,
+          `deadband = ${Number(a.deadband) || 0}`,
+        );
+      }
+      out.push(
+        `area = "${esc(a.area || "General")}"`,
+        `text = "${esc(a.text)}"`,
+      );
+    }
+    return out.join("\n") + "\n";
+  }
+
+  function parseAlarmsToml(raw) {
+    const classes = [];
+    const alarms = [];
+    let cur = null;
+    const unq = (v) => {
+      const t = v.trim();
+      return t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\") : t;
+    };
+    for (const line of String(raw).split(/\r?\n/)) {
+      const t = line.split("#")[0].trim();
+      if (!t) continue;
+      if (t === "[[classes]]") {
+        cur = { _sec: "cls", id: "error", name: "Errors", severity: "FAULT", ack_required: true };
+        classes.push(cur);
+        continue;
+      }
+      if (t === "[[alarms]]") {
+        cur = { _sec: "alm", id: 1000 + alarms.length + 1, kind: "discrete", class: "error", trigger: "%IX0.0", when: true, operator: ">", limit: 0, deadband: 0, area: "General", text: "" };
+        alarms.push(cur);
+        continue;
+      }
+      if (t.startsWith("[")) { cur = null; continue; }
+      const eq = t.indexOf("=");
+      if (eq < 0 || !cur) continue;
+      const k = t.slice(0, eq).trim();
+      const v = t.slice(eq + 1).trim();
+      if (cur._sec === "cls") {
+        if (k === "id" || k === "name" || k === "severity") cur[k] = unq(v);
+        else if (k === "ack_required") cur.ack_required = v === "true";
+      } else if (cur._sec === "alm") {
+        if (["kind", "class", "trigger", "operator", "area", "text"].includes(k)) cur[k] = unq(v);
+        else if (k === "id") cur.id = parseInt(v, 10) || cur.id;
+        else if (k === "when") cur.when = v === "true";
+        else if (k === "limit" || k === "deadband") cur[k] = Number(v) || 0;
+      }
+    }
+    for (const x of classes) delete x._sec;
+    for (const x of alarms) delete x._sec;
+    return { classes: classes.length ? classes : DEFAULT_ALARM_CONFIG.classes, alarms };
+  }
+
+  function evalSingleAlarmCondition(alarm, prevActive, varMap, io) {
+    const res = resolveSymbolValue(alarm.trigger, varMap, io);
+    if (!res) return { triggered: false, liveText: "Not found" };
+    if ((alarm.kind || "discrete") === "discrete") {
+      const bit = Boolean(res.value);
+      return { triggered: bit === Boolean(alarm.when !== false), liveText: res.text };
+    }
+    const val = Number(res.value);
+    if (!Number.isFinite(val)) return { triggered: false, liveText: res.text };
+    const lim = Number(alarm.limit) || 0;
+    const db = Math.max(0, Number(alarm.deadband) || 0);
+    const op = alarm.operator || ">";
+    let triggered = false;
+    if (op === ">") triggered = prevActive ? val > lim - db : val > lim;
+    else if (op === ">=") triggered = prevActive ? val >= lim - db : val >= lim;
+    else if (op === "<") triggered = prevActive ? val < lim + db : val < lim;
+    else if (op === "<=") triggered = prevActive ? val <= lim + db : val <= lim;
+    return { triggered, liveText: res.text };
+  }
+
+  function refreshPlcAlarms(data) {
+    if (state.runtimeAlarmsMode && Array.isArray(data && data.alarms)) {
+      state.activeAlarms = data.alarms;
+    } else {
+      const variables = (data && data.variables) || state.lastVariables || [];
+      const io = (data && data.io) || state.lastIo;
+      const varMap = new Map(variables.map((v) => [v.name.toLowerCase(), v]));
+      const clsMap = new Map((state.alarmConfig.classes || []).map((c) => [c.id, c]));
+      const activeList = [];
+
+      for (const a of state.alarmConfig.alarms || []) {
+        const cls = clsMap.get(a.class) || { id: a.class, name: a.class, severity: "WARN", ack_required: false };
+        let rt = state.alarmRuntime.get(a.id);
+        if (!rt) {
+          rt = { active: false, acked: true, sinceMs: 0, sinceCycle: 0, liveText: "\u2014" };
+          state.alarmRuntime.set(a.id, rt);
+        }
+        const ev = evalSingleAlarmCondition(a, rt.active, varMap, io);
+        rt.liveText = ev.liveText;
+        if (ev.triggered && !rt.active) {
+          rt.active = true;
+          rt.acked = !cls.ack_required;
+          rt.sinceMs = Date.now();
+          rt.sinceCycle = state.status ? state.status.cycle : 0;
+        } else if (!ev.triggered && rt.active) {
+          rt.active = false;
+          if (!cls.ack_required) rt.acked = true;
+        }
+        if (rt.active || (cls.ack_required && !rt.acked)) {
+          const stateLabel = rt.active
+            ? (rt.acked ? (cls.ack_required ? "Active (Acked)" : "Active") : "Incoming (Unacked)")
+            : "Cleared (Unacked)";
+          activeList.push({
+            id: a.id,
+            stateLabel,
+            active: rt.active,
+            acked: rt.acked,
+            ackRequired: Boolean(cls.ack_required),
+            className: cls.name,
+            severity: cls.severity || "WARN",
+            area: a.area || "General",
+            trigger: a.trigger,
+            text: a.text,
+            sinceMs: rt.sinceMs || Date.now(),
+            sinceCycle: rt.sinceCycle,
+          });
+        }
+      }
+      activeList.sort((x, y) => eventRank(y.severity) - eventRank(x.severity) || y.sinceMs - x.sinceMs);
+      state.activeAlarms = activeList;
+    }
+
+    const badge = $("treeAlarmCount");
+    if (badge) {
+      const count = state.activeAlarms.length;
+      badge.hidden = count === 0;
+      setClass(badge, "al-badge");
+      setText(badge, String(count));
+    }
+  }
+
+  async function acknowledgePlcAlarm(id) {
+    if (state.runtimeAlarmsMode) {
+      await send("POST", `/api/alarms/${encodeURIComponent(id)}/ack`, {}, `Acknowledged PLC alarm ${id}`);
+      return;
+    }
+    const rt = state.alarmRuntime.get(id);
+    if (rt) rt.acked = true;
+    refreshPlcAlarms({});
+    addLog(`Acknowledged PLC alarm #${id}`);
+    if (state.page === "alarms" && state.view) state.view.update({});
+    if (state.kioskOpen && state.kioskUpdater) {
+      state.kioskUpdater.update({ variables: state.lastVariables, io: state.lastIo, events: state.lastEvents });
+    }
+  }
+
+  async function acknowledgeAllPlcAlarms() {
+    if (state.runtimeAlarmsMode) {
+      await send("POST", "/api/alarms/ack", {}, "Acknowledged all PLC alarms");
+      return;
+    }
+    for (const rt of state.alarmRuntime.values()) rt.acked = true;
+    refreshPlcAlarms({});
+    addLog("Acknowledged all PLC alarms");
+    if (state.page === "alarms" && state.view) state.view.update({});
+  }
+
+  function alarmsPage(root) {
+    const importInput = el("input", { type: "file", accept: ".toml,.txt", hidden: true });
+    function remountAlarms() {
+      const p = $("page");
+      p.replaceChildren();
+      state.view = alarmsPage(p);
+      poll();
+    }
+
+    importInput.addEventListener("change", async () => {
+      const f = importInput.files && importInput.files[0];
+      if (!f) return;
+      const parsed = parseAlarmsToml(await f.text());
+      if (parsed.alarms.length) {
+        state.alarmConfig = parsed;
+        state.alarmRuntime.clear();
+        saveAlarmConfig();
+        refreshPlcAlarms({});
+        remountAlarms();
+        addLog(`Imported ${parsed.alarms.length} PLC alarms from ${f.name}`);
+      } else {
+        showError(`No [[alarms]] entries found in ${f.name}`);
+      }
+      importInput.value = "";
+    });
+
+    function exportAlarmsToml() {
+      const href = "data:text/plain;charset=utf-8," + encodeURIComponent(serializeAlarmsToml(state.alarmConfig));
+      el("a", { href, download: "alarms.toml" }).click();
+      addLog(`Exported alarms.toml (${state.alarmConfig.alarms.length} alarms)`);
+    }
+
+    const tabs = [
+      ["active", `Active alarms (${state.activeAlarms.length})`],
+      ["discrete", "Discrete alarms"],
+      ["analog", "Analog supervisions"],
+      ["classes", "Alarm classes"],
+    ];
+    const seg = el("div", { class: "seg" },
+      ...tabs.map(([k, lbl]) => el("button", {
+        type: "button",
+        class: state.alarmTab === k ? "active" : "",
+        onclick: () => { state.alarmTab = k; remountAlarms(); },
+      }, lbl)),
+    );
+
+    const ackAllBtn = state.alarmTab === "active"
+      ? el("button", { type: "button", class: "sbtn sbtn-primary", onclick: acknowledgeAllPlcAlarms }, "Acknowledge all")
+      : null;
+
+    root.append(
+      importInput,
+      el("div", { class: "toolbar" },
+        seg,
+        ackAllBtn,
+        el("span", { class: "tb-spacer" }),
+        el("button", { type: "button", class: "sbtn", title: "Import alarms.toml", onclick: () => importInput.click() }, "Import"),
+        el("button", { type: "button", class: "sbtn", title: "Export alarms.toml", onclick: exportAlarmsToml }, "Export .toml"),
+      ),
+    );
+
+    // SUB-TAB 1: LIVE ACTIVE & LATCHED PLC ALARMS
+    if (state.alarmTab === "active") {
+      const activeBtnRef = seg.children[0];
+      const view = table("Active PLC alarms", ["ID", "State", "Class", "Area", "Trigger", "Time / Cycle", "Alarm text", "Action"]);
+      const emptyNote = el("p", { class: "note" }, "No active or unacknowledged PLC alarms. (Tip: toggle %IX0.7 or %IX0.6 or set %IW0 > 25000 in Online tools \u2192 PLCSIM to test live triggering & latching.)");
+      root.append(view.node, emptyNote);
+
+      function renderActive() {
+        setText(activeBtnRef, `Active alarms (${state.activeAlarms.length})`);
+        view.body.replaceChildren();
+        emptyNote.hidden = state.activeAlarms.length > 0;
+        for (const al of state.activeAlarms) {
+          const rank = eventRank(al.severity);
+          const clsPill = el("span", { class: "pill " + (rank === 2 ? "pill-err" : rank === 1 ? "pill-warn" : "pill-ok") }, al.className);
+          const stPill = el("span", { class: "pill " + (!al.acked ? "pill-warn" : al.active ? "pill-err" : "") }, al.stateLabel);
+          const ackCell = el("td");
+          if (!al.acked) {
+            ackCell.append(el("button", {
+              type: "button",
+              class: "sbtn sbtn-primary",
+              onclick: () => acknowledgePlcAlarm(al.id),
+            }, "Acknowledge"));
+          } else {
+            ackCell.append(el("span", { class: "muted" }, "Acked"));
+          }
+          view.body.append(el("tr", null,
+            el("td", { class: "mono name" }, String(al.id)),
+            el("td", null, stPill),
+            el("td", null, clsPill),
+            el("td", null, al.area),
+            el("td", { class: "mono" }, al.trigger),
+            el("td", { class: "mono nowrap" }, `${new Date(al.sinceMs).toTimeString().slice(0, 8)} (cyc ${al.sinceCycle})`),
+            el("td", { class: "name" }, al.text),
+            ackCell,
+          ));
+        }
+      }
+      renderActive();
+      return {
+        paths: () => ({ variables: "/api/variables", io: "/api/io" }),
+        update() { renderActive(); },
+      };
+    }
+
+    // SUB-TAB 2: DISCRETE ALARMS EDITOR
+    if (state.alarmTab === "discrete") {
+      const nextId = () => Math.max(1000, ...state.alarmConfig.alarms.map((a) => Number(a.id) || 0)) + 1;
+      const inId = el("input", { class: "in-sm mono", type: "number", value: String(nextId()), style: "width:74px;", placeholder: "ID" });
+      const inCls = el("select", { class: "in-sm" }, ...state.alarmConfig.classes.map((c) => el("option", { value: c.id }, c.name)));
+      const inTrig = el("input", { class: "in-sm mono", placeholder: "Trigger (%IX0.2 or Var)", style: "width:155px;" });
+      const inWhen = el("select", { class: "in-sm" },
+        el("option", { value: "true" }, "When = TRUE"),
+        el("option", { value: "false" }, "When = FALSE"),
+      );
+      const inArea = el("input", { class: "in-sm", placeholder: "Area (e.g. Safety)", style: "width:120px;" });
+      const inText = el("input", { class: "in-sm", placeholder: "Operator alarm text...", style: "flex:1; min-width:180px;" });
+
+      const addRow = el("div", { class: "tag-add-row" },
+        inId, inCls, inTrig, inWhen, inArea, inText,
+        el("button", {
+          type: "button",
+          class: "sbtn sbtn-primary",
+          onclick: () => {
+            if (!inTrig.value.trim() || !inText.value.trim()) { showError("Trigger and alarm text are required."); return; }
+            state.alarmConfig.alarms.push({
+              id: Number(inId.value) || nextId(),
+              kind: "discrete",
+              class: inCls.value,
+              trigger: inTrig.value.trim(),
+              when: inWhen.value === "true",
+              operator: "==",
+              limit: 0,
+              deadband: 0,
+              area: inArea.value.trim() || "General",
+              text: inText.value.trim(),
+            });
+            saveAlarmConfig();
+            refreshPlcAlarms({});
+            remountAlarms();
+            addLog(`Added discrete PLC alarm #${inId.value}`);
+          },
+        }, "+ Add alarm"),
+      );
+
+      const view = table("Discrete PLC alarms", ["ID", "Class", "Trigger", "Condition", "Area", "Alarm text", "Live signal", ""]);
+      const liveCells = [];
+      for (const a of state.alarmConfig.alarms.filter((x) => (x.kind || "discrete") === "discrete")) {
+        const clsSel = el("select", { class: "in-sm" }, ...state.alarmConfig.classes.map((c) => el("option", { value: c.id }, c.name)));
+        clsSel.value = a.class;
+        clsSel.addEventListener("change", () => { a.class = clsSel.value; saveAlarmConfig(); refreshPlcAlarms({}); });
+
+        const trigIn = el("input", { class: "in-sm mono", value: a.trigger, style: "width:120px;" });
+        trigIn.addEventListener("change", () => { a.trigger = trigIn.value.trim(); saveAlarmConfig(); refreshPlcAlarms({}); });
+
+        const whenSel = el("select", { class: "in-sm" }, el("option", { value: "true" }, "= TRUE"), el("option", { value: "false" }, "= FALSE"));
+        whenSel.value = a.when !== false ? "true" : "false";
+        whenSel.addEventListener("change", () => { a.when = whenSel.value === "true"; saveAlarmConfig(); refreshPlcAlarms({}); });
+
+        const areaIn = el("input", { class: "in-sm", value: a.area || "", style: "width:100px;" });
+        areaIn.addEventListener("change", () => { a.area = areaIn.value.trim(); saveAlarmConfig(); });
+
+        const txtIn = el("input", { class: "in-sm", value: a.text || "", style: "width:100%; min-width:200px;" });
+        txtIn.addEventListener("change", () => { a.text = txtIn.value; saveAlarmConfig(); refreshPlcAlarms({}); });
+
+        const livePill = el("span", { class: "pill mono" }, "\u2014");
+        liveCells.push([a, livePill]);
+
+        view.body.append(el("tr", null,
+          el("td", { class: "mono name" }, String(a.id)),
+          el("td", null, clsSel),
+          el("td", null, trigIn),
+          el("td", null, whenSel),
+          el("td", null, areaIn),
+          el("td", null, txtIn),
+          el("td", null, livePill),
+          el("td", null, el("button", {
+            type: "button",
+            class: "sbtn sbtn-err",
+            onclick: () => {
+              state.alarmConfig.alarms = state.alarmConfig.alarms.filter((x) => x.id !== a.id);
+              state.alarmRuntime.delete(a.id);
+              saveAlarmConfig();
+              refreshPlcAlarms({});
+              remountAlarms();
+            },
+          }, "Delete")),
+        ));
+      }
+      root.append(addRow, view.node);
+      return {
+        paths: () => ({ variables: "/api/variables", io: "/api/io" }),
+        update() {
+          for (const [a, pill] of liveCells) {
+            const rt = state.alarmRuntime.get(a.id);
+            setText(pill, rt ? rt.liveText : "\u2014");
+            setClass(pill, "pill mono" + (rt && rt.active ? " pill-err" : ""));
+          }
+        },
+      };
+    }
+
+    // SUB-TAB 3: ANALOG SUPERVISIONS EDITOR
+    if (state.alarmTab === "analog") {
+      const nextId = () => Math.max(2000, ...state.alarmConfig.alarms.map((a) => Number(a.id) || 0)) + 1;
+      const inId = el("input", { class: "in-sm mono", type: "number", value: String(nextId()), style: "width:74px;" });
+      const inCls = el("select", { class: "in-sm" }, ...state.alarmConfig.classes.map((c) => el("option", { value: c.id }, c.name)));
+      const inTrig = el("input", { class: "in-sm mono", placeholder: "Signal (%IW0 or Var)", style: "width:140px;" });
+      const inOp = el("select", { class: "in-sm mono" }, ...[">", ">=", "<", "<="].map((op) => el("option", { value: op }, op)));
+      const inLim = el("input", { class: "in-sm mono", type: "number", value: "25000", style: "width:88px;", placeholder: "Limit" });
+      const inDb = el("input", { class: "in-sm mono", type: "number", value: "500", style: "width:76px;", placeholder: "Deadband" });
+      const inArea = el("input", { class: "in-sm", placeholder: "Area", style: "width:100px;" });
+      const inText = el("input", { class: "in-sm", placeholder: "Operator alarm text...", style: "flex:1; min-width:160px;" });
+
+      const addRow = el("div", { class: "tag-add-row" },
+        inId, inCls, inTrig, inOp, inLim, inDb, inArea, inText,
+        el("button", {
+          type: "button",
+          class: "sbtn sbtn-primary",
+          onclick: () => {
+            if (!inTrig.value.trim() || !inText.value.trim()) { showError("Signal and alarm text are required."); return; }
+            state.alarmConfig.alarms.push({
+              id: Number(inId.value) || nextId(),
+              kind: "analog",
+              class: inCls.value,
+              trigger: inTrig.value.trim(),
+              when: true,
+              operator: inOp.value,
+              limit: Number(inLim.value) || 0,
+              deadband: Math.max(0, Number(inDb.value) || 0),
+              area: inArea.value.trim() || "Analog",
+              text: inText.value.trim(),
+            });
+            saveAlarmConfig();
+            refreshPlcAlarms({});
+            remountAlarms();
+            addLog(`Added analog supervision #${inId.value}`);
+          },
+        }, "+ Add supervision"),
+      );
+
+      const view = table("Analog PLC supervisions", ["ID", "Class", "Signal", "Op", "Limit", "Deadband", "Area", "Alarm text", "Live", ""]);
+      const liveCells = [];
+      for (const a of state.alarmConfig.alarms.filter((x) => x.kind === "analog")) {
+        const clsSel = el("select", { class: "in-sm" }, ...state.alarmConfig.classes.map((c) => el("option", { value: c.id }, c.name)));
+        clsSel.value = a.class;
+        clsSel.addEventListener("change", () => { a.class = clsSel.value; saveAlarmConfig(); refreshPlcAlarms({}); });
+
+        const trigIn = el("input", { class: "in-sm mono", value: a.trigger, style: "width:105px;" });
+        trigIn.addEventListener("change", () => { a.trigger = trigIn.value.trim(); saveAlarmConfig(); refreshPlcAlarms({}); });
+
+        const opSel = el("select", { class: "in-sm mono" }, ...[">", ">=", "<", "<="].map((op) => el("option", { value: op }, op)));
+        opSel.value = a.operator || ">";
+        opSel.addEventListener("change", () => { a.operator = opSel.value; saveAlarmConfig(); refreshPlcAlarms({}); });
+
+        const limIn = el("input", { class: "in-sm mono", type: "number", value: String(a.limit ?? 0), style: "width:82px;" });
+        limIn.addEventListener("change", () => { a.limit = Number(limIn.value) || 0; saveAlarmConfig(); refreshPlcAlarms({}); });
+
+        const dbIn = el("input", { class: "in-sm mono", type: "number", value: String(a.deadband ?? 0), style: "width:72px;" });
+        dbIn.addEventListener("change", () => { a.deadband = Math.max(0, Number(dbIn.value) || 0); saveAlarmConfig(); refreshPlcAlarms({}); });
+
+        const areaIn = el("input", { class: "in-sm", value: a.area || "", style: "width:92px;" });
+        areaIn.addEventListener("change", () => { a.area = areaIn.value.trim(); saveAlarmConfig(); });
+
+        const txtIn = el("input", { class: "in-sm", value: a.text || "", style: "width:100%; min-width:170px;" });
+        txtIn.addEventListener("change", () => { a.text = txtIn.value; saveAlarmConfig(); refreshPlcAlarms({}); });
+
+        const livePill = el("span", { class: "pill mono" }, "\u2014");
+        liveCells.push([a, livePill]);
+
+        view.body.append(el("tr", null,
+          el("td", { class: "mono name" }, String(a.id)),
+          el("td", null, clsSel),
+          el("td", null, trigIn),
+          el("td", null, opSel),
+          el("td", null, limIn),
+          el("td", null, dbIn),
+          el("td", null, areaIn),
+          el("td", null, txtIn),
+          el("td", null, livePill),
+          el("td", null, el("button", {
+            type: "button",
+            class: "sbtn sbtn-err",
+            onclick: () => {
+              state.alarmConfig.alarms = state.alarmConfig.alarms.filter((x) => x.id !== a.id);
+              state.alarmRuntime.delete(a.id);
+              saveAlarmConfig();
+              refreshPlcAlarms({});
+              remountAlarms();
+            },
+          }, "Delete")),
+        ));
+      }
+      root.append(addRow, view.node);
+      return {
+        paths: () => ({ variables: "/api/variables", io: "/api/io" }),
+        update() {
+          for (const [a, pill] of liveCells) {
+            const rt = state.alarmRuntime.get(a.id);
+            setText(pill, rt ? rt.liveText : "\u2014");
+            setClass(pill, "pill mono" + (rt && rt.active ? " pill-warn" : ""));
+          }
+        },
+      };
+    }
+
+    // SUB-TAB 4: ALARM CLASSES EDITOR
+    const inCid = el("input", { class: "in-sm mono", placeholder: "Class ID (e.g. safety)", style: "width:150px;" });
+    const inCname = el("input", { class: "in-sm", placeholder: "Display name (e.g. Safety Fault)", style: "width:200px;" });
+    const inCsev = el("select", { class: "in-sm" }, ...SEVERITIES.map((s) => el("option", { value: s }, s)));
+    const inCack = el("input", { type: "checkbox" });
+    inCack.checked = true;
+
+    const addClsRow = el("div", { class: "tag-add-row" },
+      inCid, inCname, inCsev,
+      el("label", { class: "hw-check" }, inCack, "Operator acknowledgment required"),
+      el("button", {
+        type: "button",
+        class: "sbtn sbtn-primary",
+        onclick: () => {
+          const id = inCid.value.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
+          if (!id || !inCname.value.trim()) { showError("Class ID and display name are required."); return; }
+          if (state.alarmConfig.classes.some((c) => c.id === id)) { showError(`Class '${id}' already exists.`); return; }
+          state.alarmConfig.classes.push({ id, name: inCname.value.trim(), severity: inCsev.value, ack_required: inCack.checked });
+          saveAlarmConfig();
+          remountAlarms();
+          addLog(`Added alarm class '${id}'`);
+        },
+      }, "+ Add class"),
+    );
+
+    const clsView = table("PLC alarm classes", ["Class ID", "Display name", "Severity", "Acknowledgment", ""]);
+    for (const c of state.alarmConfig.classes) {
+      const nameIn = el("input", { class: "in-sm", value: c.name });
+      nameIn.addEventListener("change", () => { c.name = nameIn.value.trim() || c.id; saveAlarmConfig(); refreshPlcAlarms({}); });
+
+      const sevSel = el("select", { class: "in-sm" }, ...SEVERITIES.map((s) => el("option", { value: s }, s)));
+      sevSel.value = c.severity || "WARN";
+      sevSel.addEventListener("change", () => { c.severity = sevSel.value; saveAlarmConfig(); refreshPlcAlarms({}); });
+
+      const ackChk = el("input", { type: "checkbox" });
+      ackChk.checked = Boolean(c.ack_required);
+      ackChk.addEventListener("change", () => { c.ack_required = ackChk.checked; saveAlarmConfig(); refreshPlcAlarms({}); });
+
+      clsView.body.append(el("tr", null,
+        el("td", { class: "mono name" }, c.id),
+        el("td", null, nameIn),
+        el("td", null, sevSel),
+        el("td", null, el("label", { class: "hw-check" }, ackChk, "Require Ack (latch until acknowledged)")),
+        el("td", null, state.alarmConfig.classes.length > 1
+          ? el("button", {
+              type: "button",
+              class: "sbtn sbtn-err",
+              onclick: () => {
+                state.alarmConfig.classes = state.alarmConfig.classes.filter((x) => x.id !== c.id);
+                saveAlarmConfig();
+                remountAlarms();
+              },
+            }, "Delete")
+          : el("span", { class: "muted" }, "Default")),
+      ));
+    }
+    root.append(addClsRow, clsView.node);
+    return {
+      paths: () => ({}),
+      update() {},
+    };
+  }
+
   // ---------- page: Device Configuration (3-Pane TIA Interactive Editor)
 
   const HW_CATALOG = [
@@ -2038,39 +3285,22 @@ function main() {
     const catSearch = el("input", {
       type: "search",
       class: "in-sm",
-      placeholder: "Filter modules...",
+      placeholder: "Filter modules (e.g. EL1008, Analog)...",
       value: state.hwCatFilter,
       "aria-label": "Filter hardware catalog",
     });
     const catList = el("div", { class: "cat-list" });
-    const sidePane = el("aside", { id: "hwSidePane", class: "hw-side-pane" + (state.hwSideCollapsed ? " collapsed" : "") });
-    const sideBtn = el("button", {
-      type: "button",
-      class: "icon-btn",
-      "aria-label": "Collapse or expand hardware catalog",
-      onclick: () => {
-        state.hwSideCollapsed = !state.hwSideCollapsed;
-        sidePane.classList.toggle("collapsed", state.hwSideCollapsed);
-        setText(sideBtn, state.hwSideCollapsed ? "\u00ab" : "\u00bb");
-      },
-    }, state.hwSideCollapsed ? "\u00ab" : "\u00bb");
-    sidePane.append(
-      el("div", { class: "hw-pane-head" }, el("span", { class: "hw-pane-title" }, "Hardware catalog"), sideBtn),
+    const catPane = el("div", { style: "display:flex; flex-direction:column; flex:1; min-height:0;" },
       el("div", { class: "hw-cat-search" }, catSearch),
       catList,
     );
+    setContextTaskCard("Catalog", "Hardware catalog", catPane, true);
 
     const splitH = el("div", { class: "split-h" });
-    const splitV = el("div", { class: "split-v" });
     bindDrag(splitH, (ev) => {
       if (state.hwPropsCollapsed) return;
       const rect = propsPane.parentElement.getBoundingClientRect();
       propsPane.style.height = Math.min(Math.max(rect.bottom - ev.clientY, 120), Math.max(220, rect.height - 160)) + "px";
-    });
-    bindDrag(splitV, (ev) => {
-      if (state.hwSideCollapsed) return;
-      const rect = sidePane.parentElement.getBoundingClientRect();
-      sidePane.style.width = Math.min(Math.max(rect.right - ev.clientX, 220), 420) + "px";
     });
 
     function markDirty() {
@@ -2112,8 +3342,9 @@ function main() {
           el("div", { class: "toolbar" },
             el("strong", null, "DIN-Rail Rack"),
             dirtyBadge,
+            el("span", { class: "tb-spacer" }),
+            el("button", { type: "button", class: "sbtn", onclick: () => fileInput.click() }, "Import machine.toml"),
             el("button", { type: "button", class: "sbtn sbtn-primary", onclick: exportMachineToml }, "Export machine.toml"),
-            el("button", { type: "button", class: "sbtn", onclick: () => fileInput.click() }, "Load machine.toml"),
             el("button", {
               type: "button",
               class: "sbtn",
@@ -2131,8 +3362,6 @@ function main() {
         splitH,
         propsPane,
       ),
-      splitV,
-      sidePane,
     );
 
     function renderCatalog() {
@@ -2324,6 +3553,447 @@ function main() {
           renderProps();
         }
       },
+    };
+  }
+
+  // ---------- page: HMI_1 Screen Designer & Operator Kiosk
+
+  async function triggerHmiWidget(w, curVal) {
+    if (w.confirm && !window.confirm(`Confirm HMI action: ${w.label}?`)) return;
+    if (w.action && w.action.startsWith("cmd:")) {
+      const cmd = w.action.slice(4);
+      await send("POST", "/api/command", { command: cmd }, `HMI: Sent ${cmd.toUpperCase()}`);
+      return;
+    }
+    const target = String(w.bind || "").trim();
+    if (!target) return;
+    const nextBool = w.action === "write_true" ? true : w.action === "write_false" ? false : !Boolean(curVal);
+    if (target.startsWith("%")) {
+      const addr = normAddress(target);
+      await send("PUT", "/api/forces/" + addr, { value: nextBool }, `HMI: Forced %${addr} = ${nextBool}`);
+    } else {
+      await send("PUT", "/api/variables/" + encodeURIComponent(target), { value: nextBool }, `HMI: Set ${target} = ${nextBool}`);
+    }
+  }
+
+  function buildHmiGrid(screen, opts) {
+    const interactive = Boolean(opts && opts.interactive);
+    const grid = el("div", { class: "hmi-grid" + (interactive ? "" : " is-design") });
+    const refs = [];
+
+    for (const w of screen.widgets || []) {
+      const col = Math.max(1, Math.min(12, Number(w.x) || 1));
+      const spanW = Math.max(1, Math.min(13 - col, Number(w.w) || 3));
+      const row = Math.max(1, Math.min(24, Number(w.y) || 1));
+      const spanH = Math.max(1, Math.min(8, Number(w.h) || 2));
+      const isSel = !interactive && opts && opts.selectedId === w.id;
+      const box = el("div", {
+        class: "hmi-widget" + (isSel ? " sel" : ""),
+        style: `grid-column: ${col} / span ${spanW}; grid-row: ${row} / span ${spanH};`,
+      });
+      if (!interactive && opts && opts.onSelect) {
+        box.addEventListener("click", (e) => {
+          e.stopPropagation();
+          opts.onSelect(w.id);
+        });
+      }
+
+      const ref = { w, box, curVal: null };
+      if (w.type === "label") {
+        box.append(el("div", { class: "hmi-sec-lbl" }, w.label || "Section"));
+      } else if (w.type === "light") {
+        const lamp = el("span", { class: "hmi-lamp" });
+        const txt = el("span", { class: "hmi-lamp-txt mono" }, "\u2014");
+        box.append(
+          el("div", { class: "hmi-w-title" }, w.label || "Indicator"),
+          el("div", { class: "hmi-light-row" }, lamp, txt),
+        );
+        if (!interactive) box.append(el("div", { class: "hmi-w-bind mono" }, w.bind || "(unbound)"));
+        ref.lamp = lamp;
+        ref.txt = txt;
+      } else if (w.type === "display") {
+        const val = el("div", { class: "hmi-val-big mono" }, "\u2014");
+        box.append(el("div", { class: "hmi-w-title" }, w.label || "Display"), val);
+        if (!interactive) box.append(el("div", { class: "hmi-w-bind mono" }, w.bind || "(unbound)"));
+        ref.val = val;
+      } else if (w.type === "gauge") {
+        const val = el("span", { class: "mono name" }, "\u2014");
+        const fill = el("div", { class: "hmi-gauge-fill" });
+        box.append(
+          el("div", { class: "impact-row" }, el("span", { class: "hmi-w-title" }, w.label || "Gauge"), val),
+          el("div", { class: "hmi-gauge-track" }, fill),
+        );
+        if (!interactive) box.append(el("div", { class: "hmi-w-bind mono" }, `${w.bind || "(unbound)"} [${w.min}..${w.max}]`));
+        ref.val = val;
+        ref.fill = fill;
+      } else if (w.type === "button" || w.type === "toggle") {
+        const extraCls = w.action === "cmd:stop" ? " is-stop" : w.action === "cmd:reset" ? " is-err" : "";
+        const btn = el("button", {
+          type: "button",
+          class: "hmi-btn-act" + extraCls,
+          onclick: (e) => {
+            if (!interactive) return;
+            e.stopPropagation();
+            triggerHmiWidget(w, ref.curVal);
+          },
+        }, w.label || "Button");
+        box.append(btn);
+        if (!interactive) box.append(el("div", { class: "hmi-w-bind mono" }, w.action || w.bind || "(no action)"));
+        ref.btn = btn;
+      } else if (w.type === "input") {
+        const inp = el("input", { class: "in-sm mono", placeholder: "Value...", disabled: !interactive, "aria-label": w.label || "Setpoint" });
+        const setBtn = el("button", {
+          type: "button",
+          class: "sbtn sbtn-primary",
+          disabled: !interactive,
+          onclick: async (e) => {
+            if (!interactive) return;
+            e.stopPropagation();
+            const target = String(w.bind || "").trim();
+            if (!target) return;
+            const num = Number(inp.value);
+            if (!Number.isFinite(num)) { showError(`${w.label}: enter a valid number.`); return; }
+            if (w.confirm && !window.confirm(`Write ${num} to ${target}?`)) return;
+            await send("PUT", "/api/variables/" + encodeURIComponent(target), { value: num }, `HMI: Set ${target} = ${num}`);
+          },
+        }, "Set");
+        box.append(
+          el("div", { class: "hmi-w-title" }, w.label || "Setpoint"),
+          el("div", { class: "hmi-in-row" }, inp, setBtn),
+        );
+        if (!interactive) box.append(el("div", { class: "hmi-w-bind mono" }, w.bind || "(unbound)"));
+        ref.inp = inp;
+      } else if (w.type === "alarms") {
+        const list = el("div", { class: "hmi-alarms-list" });
+        box.append(el("div", { class: "hmi-w-title" }, w.label || "Alarms"), list);
+        ref.list = list;
+      }
+
+      grid.append(box);
+      refs.push(ref);
+    }
+
+    return {
+      grid,
+      update({ variables, io, events }) {
+        const varMap = new Map((variables || []).map((v) => [v.name.toLowerCase(), v]));
+        for (const r of refs) {
+          const w = r.w;
+          if (w.type === "alarms" && r.list) {
+            r.list.replaceChildren();
+            if (state.activeAlarms.length) {
+              for (const al of state.activeAlarms.slice(0, 8)) {
+                const rank = eventRank(al.severity);
+                const row = el("div", { class: "hmi-alarm-row" },
+                  el("span", { class: "pill " + (rank === 2 ? "pill-err" : rank === 1 ? "pill-warn" : "pill-ok") }, al.className),
+                  el("span", { class: "mono muted" }, new Date(al.sinceMs).toTimeString().slice(0, 8)),
+                  el("span", { style: "flex:1;" }, `[${al.area || "PLC"}] ${al.text}`),
+                );
+                if (interactive && !al.acked) {
+                  row.append(el("button", {
+                    type: "button",
+                    class: "sbtn",
+                    onclick: (e) => { e.stopPropagation(); acknowledgePlcAlarm(al.id); },
+                  }, "Ack"));
+                }
+                r.list.append(row);
+              }
+            } else {
+              r.list.append(el("div", { class: "muted" }, "No active PLC alarms."));
+            }
+            continue;
+          }
+          if (!w.bind) continue;
+          const res = resolveSymbolValue(w.bind, varMap, io);
+          r.curVal = res ? res.value : null;
+          if (w.type === "light" && r.lamp) {
+            const on = Boolean(res && res.value);
+            setClass(r.lamp, "hmi-lamp" + (on ? " on" : ""));
+            setText(r.txt, res ? res.text : "\u2014");
+          } else if (w.type === "display" && r.val) {
+            const unit = w.unit ? " " + w.unit : "";
+            setText(r.val, res ? res.text + unit : "\u2014");
+          } else if (w.type === "gauge" && r.fill) {
+            const num = res ? Number(res.value) : 0;
+            const lo = Number(w.min) || 0;
+            const hi = Number(w.max) || 100;
+            const pct = hi > lo ? Math.max(0, Math.min(100, ((num - lo) / (hi - lo)) * 100)) : 0;
+            r.fill.style.width = pct.toFixed(1) + "%";
+            setText(r.val, res ? res.text + (w.unit ? " " + w.unit : "") : "\u2014");
+          } else if (w.type === "toggle" && r.btn) {
+            const on = Boolean(res && res.value);
+            setText(r.btn, `${w.label}: ${on ? "ON" : "OFF"}`);
+            setClass(r.btn, "hmi-btn-act" + (on ? " is-on" : ""));
+          } else if (w.type === "input" && r.inp && document.activeElement !== r.inp) {
+            if (res) r.inp.value = res.text;
+          }
+        }
+      },
+    };
+  }
+
+  function openHmiKiosk() {
+    if (state.activeHmiIdx >= state.hmiScreens.length) state.activeHmiIdx = 0;
+    state.kioskOpen = true;
+    $("hmiKiosk").hidden = false;
+    const nav = $("kioskNav");
+    nav.replaceChildren();
+    state.hmiScreens.forEach((scr, idx) => {
+      nav.append(el("button", {
+        type: "button",
+        class: "sbtn" + (idx === state.activeHmiIdx ? " sbtn-primary" : ""),
+        onclick: () => { state.activeHmiIdx = idx; openHmiKiosk(); },
+      }, scr.name));
+    });
+    const scr = state.hmiScreens[state.activeHmiIdx];
+    const built = buildHmiGrid(scr, { interactive: true });
+    $("kioskBody").replaceChildren(built.grid);
+    state.kioskUpdater = built;
+    if (state.lastVariables.length || state.lastIo) {
+      built.update({ variables: state.lastVariables, io: state.lastIo, events: state.lastEvents });
+    }
+    poll();
+  }
+
+  function closeHmiKiosk() {
+    state.kioskOpen = false;
+    state.kioskUpdater = null;
+    $("hmiKiosk").hidden = true;
+  }
+
+  function hmiPage(root) {
+    if (state.activeHmiIdx >= state.hmiScreens.length) state.activeHmiIdx = 0;
+    const screen = state.hmiScreens[state.activeHmiIdx];
+    if (state.selectedWidgetId && !screen.widgets.some((w) => w.id === state.selectedWidgetId)) {
+      state.selectedWidgetId = null;
+    }
+
+    const importInput = el("input", { type: "file", accept: ".json", hidden: true });
+    function remountHmi() {
+      const p = $("page");
+      p.replaceChildren();
+      state.view = hmiPage(p);
+      renderHmiTree();
+      poll();
+    }
+
+    importInput.addEventListener("change", async () => {
+      const f = importInput.files && importInput.files[0];
+      if (!f) return;
+      try {
+        const parsed = JSON.parse(await f.text());
+        if (Array.isArray(parsed)) {
+          state.hmiScreens = parsed;
+          state.activeHmiIdx = 0;
+        } else if (parsed && Array.isArray(parsed.widgets)) {
+          screen.widgets = parsed.widgets;
+          if (parsed.name) screen.name = String(parsed.name);
+        } else {
+          throw new Error("Expected screen JSON with a 'widgets' array.");
+        }
+        saveHmiScreens();
+        state.selectedWidgetId = null;
+        remountHmi();
+        addLog(`Imported HMI layout from ${f.name}`);
+      } catch (e) {
+        showError("HMI import failed: " + e.message);
+      }
+      importInput.value = "";
+    });
+
+    function exportScreenJson() {
+      const href = "data:text/plain;charset=utf-8," + encodeURIComponent(JSON.stringify(state.hmiScreens, null, 2) + "\n");
+      el("a", { href, download: "hmi_screens.json" }).click();
+      addLog("Exported hmi_screens.json");
+    }
+
+    const modeSeg = el("div", { class: "seg" },
+      ...[["design", "Design"], ["live", "Live Test"]].map(([m, lbl]) =>
+        el("button", {
+          type: "button",
+          class: state.hmiMode === m ? "active" : "",
+          onclick: () => { state.hmiMode = m; remountHmi(); },
+        }, lbl),
+      ),
+    );
+
+    const built = buildHmiGrid(screen, {
+      interactive: state.hmiMode === "live",
+      selectedId: state.selectedWidgetId,
+      onSelect: (id) => {
+        state.selectedWidgetId = id;
+        remountHmi();
+      },
+    });
+
+    const propsBody = el("div", { class: "hw-pane-body" });
+    const selWidget = screen.widgets.find((w) => w.id === state.selectedWidgetId);
+    if (!selWidget) {
+      propsBody.append(el("p", { class: "note" }, "Click any widget on the canvas in Design mode to edit its label, PLC variable/I/O binding, grid position, and behavior — or add widgets from the HMI Toolbox on the right."));
+    } else {
+      const form = el("div", { class: "hw-form" });
+      const addField = (label, inputNode) => { form.append(el("label", null, label), inputNode); };
+
+      const inLabel = el("input", { class: "in-sm", value: selWidget.label || "" });
+      inLabel.addEventListener("change", () => { selWidget.label = inLabel.value; saveHmiScreens(); remountHmi(); });
+      addField("Label", inLabel);
+
+      const inBind = el("input", { class: "in-sm mono", value: selWidget.bind || "", placeholder: "e.g. %IX0.0, %QX0.0, %IW0, Setpoint" });
+      inBind.addEventListener("change", () => { selWidget.bind = inBind.value.trim(); saveHmiScreens(); remountHmi(); });
+      addField("PLC Binding", inBind);
+
+      if (selWidget.type === "button" || selWidget.type === "toggle") {
+        const selAct = el("select", { class: "in-sm" },
+          el("option", { value: "toggle" }, "Toggle bound variable / I/O"),
+          el("option", { value: "write_true" }, "Write TRUE to binding"),
+          el("option", { value: "write_false" }, "Write FALSE to binding"),
+          el("option", { value: "cmd:start" }, "PLC Command: Start CPU"),
+          el("option", { value: "cmd:stop" }, "PLC Command: Stop CPU"),
+          el("option", { value: "cmd:reset" }, "PLC Command: Reset Fault"),
+        );
+        selAct.value = selWidget.action || "toggle";
+        selAct.addEventListener("change", () => { selWidget.action = selAct.value; saveHmiScreens(); remountHmi(); });
+        addField("Action", selAct);
+      }
+
+      const posRow = el("div", { class: "inline-actions" });
+      for (const [key, lbl, minV, maxV] of [["x", "Col", 1, 12], ["y", "Row", 1, 24], ["w", "W", 1, 12], ["h", "H", 1, 8]]) {
+        const inp = el("input", { class: "in-sm mono", type: "number", min: String(minV), max: String(maxV), value: String(selWidget[key] || minV), style: "width:54px;" });
+        inp.addEventListener("change", () => { selWidget[key] = Math.max(minV, Math.min(maxV, Number(inp.value) || minV)); saveHmiScreens(); remountHmi(); });
+        posRow.append(el("span", { class: "muted" }, lbl), inp);
+      }
+      addField("Grid (12-col)", posRow);
+
+      if (selWidget.type === "gauge" || selWidget.type === "display") {
+        const rngRow = el("div", { class: "inline-actions" });
+        const inMin = el("input", { class: "in-sm mono", type: "number", value: String(selWidget.min ?? 0), style: "width:70px;" });
+        const inMax = el("input", { class: "in-sm mono", type: "number", value: String(selWidget.max ?? 100), style: "width:70px;" });
+        const inUnit = el("input", { class: "in-sm", value: selWidget.unit || "", placeholder: "Unit", style: "width:70px;" });
+        inMin.addEventListener("change", () => { selWidget.min = Number(inMin.value) || 0; saveHmiScreens(); remountHmi(); });
+        inMax.addEventListener("change", () => { selWidget.max = Number(inMax.value) || 100; saveHmiScreens(); remountHmi(); });
+        inUnit.addEventListener("change", () => { selWidget.unit = inUnit.value; saveHmiScreens(); remountHmi(); });
+        rngRow.append(el("span", { class: "muted" }, "Min"), inMin, el("span", { class: "muted" }, "Max"), inMax, el("span", { class: "muted" }, "Unit"), inUnit);
+        addField("Range / Unit", rngRow);
+      }
+
+      const chkConfirm = el("input", { type: "checkbox" });
+      chkConfirm.checked = Boolean(selWidget.confirm);
+      chkConfirm.addEventListener("change", () => { selWidget.confirm = chkConfirm.checked; saveHmiScreens(); });
+      addField("Safety confirm", el("label", { class: "hw-check" }, chkConfirm, "Prompt operator before writing"));
+
+      propsBody.append(
+        form,
+        el("div", { class: "hw-actions" },
+          el("button", {
+            type: "button",
+            class: "sbtn sbtn-err",
+            onclick: () => {
+              screen.widgets = screen.widgets.filter((x) => x.id !== selWidget.id);
+              state.selectedWidgetId = null;
+              saveHmiScreens();
+              remountHmi();
+            },
+          }, "Delete widget"),
+        ),
+      );
+    }
+
+    const propsPane = el("section", { class: "hw-props-pane" + (state.hmiPropsCollapsed ? " collapsed" : "") },
+      el("div", { class: "hw-pane-head" },
+        el("span", { class: "hw-pane-tab" }, selWidget ? `Properties — ${selWidget.label || selWidget.type}` : "Properties"),
+        el("button", {
+          type: "button",
+          class: "icon-btn",
+          title: "Collapse/Expand Properties",
+          onclick: () => { state.hmiPropsCollapsed = !state.hmiPropsCollapsed; remountHmi(); },
+        }, state.hmiPropsCollapsed ? "\u25b2" : "\u25bc"),
+      ),
+      propsBody,
+    );
+
+    const catList = el("div", { class: "cat-list" });
+    for (const item of HMI_TOOLBOX) {
+      catList.append(el("div", { class: "cat-item" },
+        el("div", null, el("div", { class: "name" }, item.title), el("div", { class: "cat-meta" }, item.desc)),
+        el("button", {
+          type: "button",
+          class: "sbtn",
+          onclick: () => {
+            const maxRow = screen.widgets.reduce((m, w) => Math.max(m, (Number(w.y) || 1) + (Number(w.h) || 1)), 1);
+            const nw = {
+              id: "w-" + Date.now(),
+              type: item.type,
+              label: item.title,
+              bind: item.bind,
+              action: item.action,
+              x: 1,
+              y: Math.min(20, maxRow),
+              w: item.w,
+              h: item.h,
+              min: 0,
+              max: 100,
+              unit: "",
+              confirm: false,
+            };
+            screen.widgets.push(nw);
+            state.selectedWidgetId = nw.id;
+            state.hmiMode = "design";
+            saveHmiScreens();
+            remountHmi();
+            addLog(`Added ${item.title} to ${screen.name}`);
+          },
+        }, "+ Add"),
+      ));
+    }
+
+    setContextTaskCard("Toolbox", "HMI toolbox", catList, true);
+
+    const center = el("div", { class: "hw-center" },
+      el("div", { class: "hw-canvas" },
+        importInput,
+        el("div", { class: "toolbar" },
+          modeSeg,
+          el("button", { type: "button", class: "sbtn sbtn-primary", onclick: openHmiKiosk }, "Launch Operator Kiosk"),
+          el("span", { class: "tb-spacer" }),
+          el("button", {
+            type: "button",
+            class: "sbtn",
+            onclick: () => {
+              const next = prompt("Rename HMI screen:", screen.name);
+              if (!next || !next.trim()) return;
+              screen.name = next.trim();
+              saveHmiScreens();
+              updateDocHeader();
+              renderTabs();
+              remountHmi();
+            },
+          }, "Rename"),
+          el("button", { type: "button", class: "sbtn", onclick: () => importInput.click() }, "Import JSON"),
+          el("button", { type: "button", class: "sbtn", onclick: exportScreenJson }, "Export JSON"),
+          el("button", {
+            type: "button",
+            class: "sbtn sbtn-err",
+            onclick: () => {
+              if (state.hmiScreens.length <= 1) { showError("At least one HMI screen is required."); return; }
+              state.hmiScreens.splice(state.activeHmiIdx, 1);
+              state.activeHmiIdx = 0;
+              state.selectedWidgetId = null;
+              saveHmiScreens();
+              updateDocHeader();
+              renderTabs();
+              remountHmi();
+            },
+          }, "Delete"),
+        ),
+        built.grid,
+      ),
+      propsPane,
+    );
+
+    root.append(center);
+    return {
+      paths: () => ({ variables: "/api/variables", io: "/api/io", events: "/api/events" }),
+      update(data) { built.update(data); },
     };
   }
 
@@ -2657,19 +4327,9 @@ function main() {
   }
 
   function pushSimInputs() {
-    let di0 = 0;
-    for (let b = 0; b < 8; b++) if (state.simBits[b]) di0 |= (1 << b);
-    send("PUT", "/api/sim/inputs", { di: [di0], ai: [state.simAi0], encoders: [state.simEnc0] }, `Updated PLCSIM inputs (DI0=0x${di0.toString(16).toUpperCase()})`);
-  }
-
-  function toggleSimPanel(force) {
-    state.simOpen = force !== undefined ? force : !state.simOpen;
-    $("simPanel").hidden = !state.simOpen;
-    if (state.simOpen) {
-      if (!simBitButtons.length) buildSimPanel();
-      if (state.lastIo) syncSimPanel(state.lastIo);
-      poll();
-    }
+    const payload = { "%IW0": state.simAi0, "%ENC0": state.simEnc0 };
+    for (let b = 0; b < 8; b++) payload[`%IX0.${b}`] = Boolean(state.simBits[b]);
+    send("PUT", "/api/sim/inputs", payload, "Updated PLCSIM inputs");
   }
 
   // ---------- Ctrl+K Quick Jump Command Palette
@@ -2750,20 +4410,16 @@ function main() {
   }
   $("btnOnline").addEventListener("click", () => {
     state.pollEnabled = !state.pollEnabled;
-    $("btnOnline").classList.toggle("is-online", state.pollEnabled);
-    document.body.classList.toggle("paused-online", !state.pollEnabled);
+    syncConnectionUi();
     showCommands();
     if (state.pollEnabled) poll();
     else clearTimeout(state.timer);
   });
-  $("btnMonitor").addEventListener("click", () => {
-    state.monitor = !state.monitor;
-    $("btnMonitor").classList.toggle("is-monitor", state.monitor);
-    if (state.monitor) poll();
-  });
-  $("btnSync").addEventListener("click", () => {
+
+  function openCompareAndDeploy() {
     state.stViewMode = "compare";
     if (state.page === "program") {
+      updateDocHeader();
       const p = $("page");
       p.replaceChildren();
       state.view = programPage(p);
@@ -2771,22 +4427,73 @@ function main() {
     } else {
       openPage("program", true);
     }
+  }
+  $("btnSync").addEventListener("click", openCompareAndDeploy);
+  $("btnDownload").addEventListener("click", openCompareAndDeploy);
+
+  $("stateBadge").addEventListener("click", () => {
+    state.rightCollapsed = false;
+    state.rightTab = "online";
+    syncRightPaneUi();
+    poll();
   });
-  $("btnDownload").addEventListener("click", () => openPage("program", true));
-  $("btnSim").addEventListener("click", () => toggleSimPanel());
-  $("btnSimClose").addEventListener("click", () => toggleSimPanel(false));
+  $("btnRightPane").addEventListener("click", () => openRightTab("online"));
+  $("btnCollapseRight").addEventListener("click", () => {
+    state.rightCollapsed = true;
+    syncRightPaneUi();
+  });
+  $("railOnline").addEventListener("click", () => openRightTab("online"));
+  $("railContext").addEventListener("click", () => openRightTab("context"));
+  $("railSettings").addEventListener("click", () => openRightTab("settings"));
+
   $("btnPalette").addEventListener("click", openPalette);
   $("btnPaletteClose").addEventListener("click", closePalette);
   $("paletteInput").addEventListener("input", renderPalette);
   $("paletteBg").addEventListener("click", (e) => { if (e.target === $("paletteBg")) closePalette(); });
+
+  // TIA Add New Block modal bindings
+  $("btnAddBlockModal").addEventListener("click", () => openAddBlockModal("FC"));
+  $("btnAddBlockClose").addEventListener("click", closeAddBlockModal);
+  $("btnAddBlockCancel").addEventListener("click", closeAddBlockModal);
+  $("btnAddBlockCreate").addEventListener("click", confirmAddBlockModal);
+  $("addBlockModal").addEventListener("click", (e) => { if (e.target === $("addBlockModal")) closeAddBlockModal(); });
+  $("newBlkName").addEventListener("keydown", (e) => { if (e.key === "Enter") confirmAddBlockModal(); });
+  for (const card of document.querySelectorAll("#blkTypeGrid .blk-card")) {
+    card.addEventListener("click", () => {
+      state.addModalKind = card.dataset.bkind || "FC";
+      syncAddBlockModalUi();
+      $("newBlkName").focus();
+      $("newBlkName").select();
+    });
+  }
+
+  function bindTreeToggle(btnId, bodyId) {
+    const btn = $(btnId);
+    const body = $(bodyId);
+    if (!btn || !body) return;
+    btn.addEventListener("click", () => {
+      const open = body.hidden;
+      body.hidden = !open;
+      setAttr(btn, "aria-expanded", open ? "true" : "false");
+      const caret = btn.querySelector(".tia-caret");
+      if (caret) setText(caret, open ? "\u25be" : "\u25b8");
+    });
+  }
+  bindTreeToggle("btnDeviceToggle", "tiaDeviceChildren");
+  bindTreeToggle("btnSecProg", "secProgBody");
+  bindTreeToggle("btnSecTags", "secTagsBody");
+  bindTreeToggle("btnSecComm", "secCommBody");
+  bindTreeToggle("btnHmiToggle", "tiaHmiChildren");
+  bindTreeToggle("btnSecHmiScr", "secHmiScrBody");
 
   $("btnCollapseTree").addEventListener("click", () => {
     const collapsed = $("paneTree").classList.toggle("collapsed");
     setText($("btnCollapseTree"), collapsed ? "\u00bb" : "\u00ab");
   });
   $("btnTreeMobile").addEventListener("click", () => $("paneTree").classList.toggle("mobile-hidden"));
-  $("btnAddFolder").addEventListener("click", addProgramFolder);
-  $("btnAddBlock").addEventListener("click", () => addProgramBlock());
+  $("btnAddHmiScreen").addEventListener("click", addHmiScreen);
+  $("btnOpenKiosk").addEventListener("click", openHmiKiosk);
+  $("btnKioskExit").addEventListener("click", closeHmiKiosk);
 
   $("dTabEvents").addEventListener("click", () => {
     state.drawerTab = "events";
@@ -2808,10 +4515,21 @@ function main() {
 
   document.addEventListener("keydown", (e) => {
     if (e.ctrlKey && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); }
-    else if (e.ctrlKey && e.key.toLowerCase() === "d") { e.preventDefault(); openPage("program", true); }
+    else if (e.ctrlKey && e.key.toLowerCase() === "d") { e.preventDefault(); openCompareAndDeploy(); }
+    else if (e.key === "Escape" && state.kioskOpen) { closeHmiKiosk(); }
+    else if (e.key === "Escape" && !$("addBlockModal").hidden) { closeAddBlockModal(); }
     else if (e.key === "Escape" && !$("paletteBg").hidden) { closePalette(); }
     else if (e.key === "F7") { e.preventDefault(); $("btnOnline").click(); }
-    else if (e.key === "F8") { e.preventDefault(); $("btnMonitor").click(); }
+    else if (e.key === "F8") {
+      e.preventDefault();
+      if (state.page === "program") {
+        state.stLiveMonitor = !state.stLiveMonitor;
+        const p = $("page");
+        p.replaceChildren();
+        state.view = programPage(p);
+        poll();
+      }
+    }
     else if (e.key === "F5" && !e.shiftKey) { e.preventDefault(); $("cmdStart").click(); }
     else if (e.key === "F5" && e.shiftKey) { e.preventDefault(); $("cmdStop").click(); }
   });
@@ -2825,7 +4543,11 @@ function main() {
 
   addLog("Workbench IDE ready.");
   setTheme(stored("plc_theme"));
+  syncConnectionUi();
+  syncRightPaneUi();
   renderProgramTree();
+  renderWatchTree();
+  renderHmiTree();
   openPage(location.hash.slice(1) || "overview", false);
 }
 
@@ -2835,6 +4557,7 @@ if (typeof module !== "undefined" && module.exports) {
     commandsFor, matchesFilter, normAddress, pointAddress, bitOf, ioValue, eventRank,
     filterEvents, signalInfo, allSignalIds, signalValue, defaultSignals, laneRange, cyclePosition,
     linkProgramBlocks, extractLadderNetworks, diffLines, analyzeDiffImpact,
+    inferBlockKind, parseDbDeclarations,
   };
 }
 if (typeof document !== "undefined") main();
