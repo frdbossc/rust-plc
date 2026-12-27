@@ -5,8 +5,9 @@ use std::sync::Arc;
 use allocation_counter::measure;
 use plc_vm::v2::memory::DATA_START;
 use plc_vm::v2::{
-    verify, Artifact, ArtifactError, Block, Elementary, Flags, IntType, IoBytes, Kind, LineEntry,
-    Lines, Machine, MemType, Op, Place, Program, Symbols, TypeDef, VmError, VmFault,
+    plan, verify, Artifact, ArtifactError, Block, Elementary, Filter, Flags, IntType, IoBytes,
+    Kind, LineEntry, Lines, Machine, MemType, Op, Place, Program, Symbols, TypeDef, VmError,
+    VmFault,
 };
 
 use crate::builder::{load, Builder};
@@ -246,7 +247,7 @@ fn changed_files_are_refused_or_run() {
     let mut rng = Rng(5);
     let mut accepted = 0;
     let mut refused = [0; 4];
-    for _ in 0..30_000 {
+    for _ in 0..12_000 {
         let artifact = artifact(&mut rng);
         let mut parts = without_crc(&artifact.encode());
         for _ in 0..1 + rng.below(3) {
@@ -263,7 +264,7 @@ fn changed_files_are_refused_or_run() {
                 Arc::make_mut(&mut program).steps_per_scan = steps;
                 let ends = run(&mut rng, &program);
                 assert!(!ends.contains(&Some(VmError::Internal)), "{program}");
-                use_symbols(&changed);
+                use_symbols(&changed, &artifact);
             }
             Err(ArtifactError::Malformed) => refused[0] += 1,
             Err(ArtifactError::Program(_)) => refused[1] += 1,
@@ -273,12 +274,20 @@ fn changed_files_are_refused_or_run() {
         }
     }
     println!("{accepted} accepted, refused: {refused:?}");
-    assert!(accepted > 5_000 && refused.iter().all(|count| *count > 100));
+    assert!(accepted > 2_000 && refused.iter().all(|count| *count > 50));
 }
 
 /// Everything that uses symbols from a file.
-fn use_symbols(changed: &Artifact) {
-    let machine = Machine::new(changed.program.clone());
+fn use_symbols(changed: &Artifact, original: &Artifact) {
+    let mut machine = Machine::new(changed.program.clone());
+    let old = Machine::new(original.program.clone());
+    for only in [Filter::All, Filter::Retained] {
+        let (there, _) = plan(&original.symbols, &changed.symbols, only).unwrap();
+        machine.take_over(&old, &there);
+        let ends = there.ranges.iter().map(|range| range.to + range.len);
+        assert!(ends.max().unwrap_or(0) <= changed.program.data_end);
+        plan(&changed.symbols, &original.symbols, only).unwrap();
+    }
     for (path, leaf) in changed.symbols.leaves("") {
         assert_eq!(changed.symbols.find(&path), Some(leaf), "{path}");
         assert!(

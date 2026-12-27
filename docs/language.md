@@ -951,8 +951,8 @@ An online change puts a new program in the place of the running one, between two
 - **R-14.1.1** A variable of the old and one of the new program are the same when their paths are equal, ignoring case, and their types are equal, on every level of the path:
   - elementary types: the same type, after replacing other names (R-4.6.1)
   - STRING: the same maximum length
-  - structures and blocks: the same name of the type. The members are then compared one by one.
-  - arrays: the same number of dimensions. The elements are then compared one by one, by index.
+  - structures and blocks: the same name of the type. The members are then compared one by one. A structure and a block are never the same, also with the same name.
+  - arrays: the same number of dimensions, and elements of the same type. The elements are then compared one by one, by index.
   - enumerations: the same name of the type, and every value of the old one still exists with the same number
 - **R-14.1.2** The order of declarations, the file, the section and RETAIN don't matter. Moving a variable from the PROGRAM to `VAR_GLOBAL` changes its path.
 - **R-14.1.3** A variable with `AT` has no value of its own. It shows its address, before and after the change, also when the address in its declaration is another one. For outputs R-14.2.6 applies.

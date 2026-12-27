@@ -38,7 +38,7 @@ pub use lines::{LineEntry, Lines};
 pub use machine::Machine;
 pub use op::{Cmp, IntType, Math1, Math2, Math3, MemType, Op};
 pub use paths::Leaf;
-pub use plan::{CopyPlan, CopyRange};
+pub use plan::{plan, ChangeReport, CopyPlan, CopyRange, Filter, PlanTooLarge, Retyped};
 pub use program::{CaseRange, CaseTable, Function, IndexTable, IoBytes, Program};
 pub use symbols::{Elementary, Flags, Kind, Place, Symbol, Symbols, TypeDef, TypeId};
 pub use value::Value;

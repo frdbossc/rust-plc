@@ -8,6 +8,7 @@ pub const RETAIN: Flags = Flags {
     ..Flags::NONE
 };
 
+#[derive(Clone)]
 pub struct Names {
     types: Vec<TypeDef>,
     globals: Vec<Symbol>,
