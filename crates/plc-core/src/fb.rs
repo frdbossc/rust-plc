@@ -111,6 +111,16 @@ impl Ton {
         }
     }
 
+    /// A timer as it was stored: `et_ns`, `q`, and the input of the last call.
+    pub const fn from_parts(pt_ns: u64, et_ns: u64, q: bool, prev_in: bool) -> Self {
+        Self {
+            pt_ns,
+            et_ns,
+            q,
+            prev_in,
+        }
+    }
+
     #[inline]
     pub fn update(&mut self, input: bool, dt_ns: u64) -> bool {
         self.et_ns = if input && self.prev_in {
@@ -150,6 +160,16 @@ impl Tof {
         }
     }
 
+    /// A timer as it was stored: `et_ns`, `q`, and the input of the last call.
+    pub const fn from_parts(pt_ns: u64, et_ns: u64, q: bool, prev_in: bool) -> Self {
+        Self {
+            pt_ns,
+            et_ns,
+            q,
+            prev_in,
+        }
+    }
+
     #[inline]
     pub fn update(&mut self, input: bool, dt_ns: u64) -> bool {
         if input {
@@ -183,6 +203,16 @@ impl Tp {
             et_ns: 0,
             q: false,
             prev_in: false,
+        }
+    }
+
+    /// A timer as it was stored: `et_ns`, `q`, and the input of the last call.
+    pub const fn from_parts(pt_ns: u64, et_ns: u64, q: bool, prev_in: bool) -> Self {
+        Self {
+            pt_ns,
+            et_ns,
+            q,
+            prev_in,
         }
     }
 

@@ -15,10 +15,12 @@ pub mod fault;
 pub mod lines;
 pub mod machine;
 pub mod memory;
+pub mod num;
 pub mod op;
 pub mod plan;
 pub mod program;
 pub mod symbols;
+pub mod text;
 
 pub use artifact::{source_hash, Artifact};
 pub use blocks::{Block, BlockMember};
