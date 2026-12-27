@@ -222,29 +222,6 @@ impl<'a> Side<'a> {
     fn matters(&mut self, part: Part) -> bool {
         part.counts || self.retains(part.ty)
     }
-
-    /// As in a declaration.
-    fn type_name(&self, ty: TypeId) -> String {
-        match self.symbols.get(ty) {
-            Some(TypeDef::Elementary(elementary)) => elementary.name().to_string(),
-            Some(TypeDef::Text { max }) => format!("STRING[{max}]"),
-            Some(TypeDef::Array {
-                bounds, element, ..
-            }) => {
-                let bounds: Vec<_> = bounds
-                    .iter()
-                    .map(|(low, high)| format!("{low}..{high}"))
-                    .collect();
-                format!(
-                    "ARRAY[{}] OF {}",
-                    bounds.join(", "),
-                    self.type_name(*element)
-                )
-            }
-            Some(other) => other.declared_name().unwrap_or_default().to_string(),
-            None => String::new(),
-        }
-    }
 }
 
 /// Whether a global variable or one of the PROGRAM shows an input or output instead of having a
@@ -486,8 +463,8 @@ impl Planner<'_> {
         }
         let retyped = Retyped {
             path: at.path.clone(),
-            old: self.old.type_name(old.ty),
-            new: self.new.type_name(new.ty),
+            old: self.old.symbols.type_name(old.ty),
+            new: self.new.symbols.type_name(new.ty),
         };
         note(&mut self.report.retyped, &mut self.report.left_out, retyped);
         Ok(())

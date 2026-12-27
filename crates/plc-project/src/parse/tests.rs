@@ -565,3 +565,35 @@ fn deep_nesting_is_an_error() {
     let text = format!("{}a = 1", "a.".repeat(100_000));
     assert!(machine(&text).is_err());
 }
+
+#[test]
+fn limits_of_the_program() {
+    let limits = |lines: &str| machine(&format!("{}[limits]\n{lines}\n", plc("")));
+    let of = |memory_kib, steps_per_scan| Limits {
+        memory_kib,
+        steps_per_scan,
+    };
+    assert_eq!(machine(&plc("")).unwrap().limits, of(1_024, 1_000_000));
+    assert_eq!(limits("").unwrap().limits, of(1_024, 1_000_000));
+    let found = limits("memory_kib = 64\nsteps_per_scan = 1_000").unwrap();
+    assert_eq!(found.limits, of(64, 1_000));
+    let found = limits("memory_kib = 16384\nsteps_per_scan = 100_000_000").unwrap();
+    assert_eq!(found.limits, of(16_384, 100_000_000));
+
+    let error = limits("memory_kib = 63\nsteps_per_scan = 999").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "machine.toml:5: memory_kib is 63, it must be 64 to 16384\n\
+         machine.toml:6: steps_per_scan is 999, it must be 1000 to 100000000"
+    );
+    for lines in [
+        "memory_kib = 16385",
+        "steps_per_scan = 100000001",
+        "memory_kib = -1",
+        "memory_kib = 1.5",
+        "stack = 5",
+    ] {
+        let error = limits(lines).unwrap_err().to_string();
+        assert!(error.starts_with("machine.toml:5: "), "{error}");
+    }
+}

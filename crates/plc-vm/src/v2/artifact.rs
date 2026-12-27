@@ -425,7 +425,7 @@ const CRC_TABLE: [u32; 256] = {
 };
 
 /// CRC-32 as in zip and Ethernet.
-fn crc32(data: &[u8]) -> u32 {
+pub fn crc32(data: &[u8]) -> u32 {
     !data.iter().fold(u32::MAX, |crc, byte| {
         (crc >> 8) ^ CRC_TABLE[usize::from(crc as u8 ^ byte)]
     })

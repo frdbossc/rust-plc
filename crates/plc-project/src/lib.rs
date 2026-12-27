@@ -7,6 +7,7 @@ mod address;
 mod error;
 mod parse;
 pub mod rack;
+pub mod v2;
 
 use std::fs;
 use std::io;
@@ -38,7 +39,28 @@ pub struct Project {
 #[serde(deny_unknown_fields)]
 pub struct MachineConfig {
     pub plc: PlcConfig,
+    #[serde(default)]
+    pub limits: Limits,
     pub slots: Vec<RackSlot>,
+}
+
+/// What the program may use (section 12.2 of `docs/language.md`). The compiler of before phase 3
+/// doesn't look at it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// Variables, constants and temporary variables, in KiB.
+    pub memory_kib: u32,
+    pub steps_per_scan: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            memory_kib: 1_024,
+            steps_per_scan: 1_000_000,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

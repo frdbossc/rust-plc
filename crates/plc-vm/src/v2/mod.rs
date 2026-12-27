@@ -32,7 +32,7 @@ pub mod time;
 pub mod value;
 pub mod verify;
 
-pub use artifact::{source_hash, Artifact, ArtifactError};
+pub use artifact::{crc32, source_hash, Artifact, ArtifactError};
 pub use blocks::{Block, BlockMember};
 pub use check::SymbolError;
 pub use fault::{VmError, VmFault};

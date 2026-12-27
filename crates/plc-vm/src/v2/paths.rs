@@ -5,7 +5,7 @@
 //! a decoded file.
 
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::slice;
 
@@ -119,6 +119,26 @@ impl Symbols {
             Some(TypeDef::Structure { size, .. }) => *size,
             Some(TypeDef::Array { bounds, stride, .. }) => count(bounds).wrapping_mul(*stride),
             None => 0,
+        }
+    }
+
+    /// As in a declaration, such as `ARRAY[1..5] OF INT`.
+    pub fn type_name(&self, ty: TypeId) -> String {
+        match self.get(ty) {
+            Some(TypeDef::Elementary(elementary)) => elementary.name().to_string(),
+            Some(TypeDef::Text { max }) => format!("STRING[{max}]"),
+            Some(TypeDef::Array {
+                bounds, element, ..
+            }) => {
+                let bounds: Vec<_> = bounds
+                    .iter()
+                    .map(|(low, high)| format!("{low}..{high}"))
+                    .collect();
+                let element = self.type_name(*element);
+                format!("ARRAY[{}] OF {element}", bounds.join(", "))
+            }
+            Some(other) => other.declared_name().unwrap_or_default().to_string(),
+            None => String::new(),
         }
     }
 

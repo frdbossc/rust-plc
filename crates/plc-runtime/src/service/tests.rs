@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use plc_core::{PlcProgram, ScanContext};
-use plc_project::{AfterBusFault, PlcConfig};
+use plc_project::{AfterBusFault, Limits, PlcConfig};
 use plc_sim::SimulatedFieldbus;
 use serde_json::json;
 
@@ -26,6 +26,7 @@ fn without_scan() -> (Service, ScanSide) {
                 dc_sync0: false,
                 after_bus_fault: AfterBusFault::Stay,
             },
+            limits: Limits::default(),
             slots: Vec::new(),
         },
         tags: Vec::new(),
