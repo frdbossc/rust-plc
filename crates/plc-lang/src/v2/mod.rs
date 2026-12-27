@@ -4,10 +4,15 @@
 //! The result of step J1 is `compile(files: &[SourceFile], limits: &Limits) -> Output`.
 
 pub mod diag;
+pub mod lexer;
+pub mod literal;
+pub mod names;
+pub mod source;
 
 use plc_vm::v2::Artifact;
 
 pub use diag::{codes, Diagnostic, Severity};
+pub use source::{FileId, LineIndex, Problem, Span};
 
 /// One `.st` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
