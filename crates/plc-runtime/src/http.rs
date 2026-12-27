@@ -176,6 +176,7 @@ async fn finish(method: Method, uri: Uri, request: Request, next: Next) -> Respo
         .get(header::CONTENT_TYPE)
         .is_some_and(|t| t == "application/json");
     if (status.is_client_error() || status.is_server_error()) && !is_json {
+        let allow = response.headers_mut().remove(header::ALLOW); // of a 405
         let detail = to_bytes(response.into_body(), 4096)
             .await
             .unwrap_or_default();
@@ -188,6 +189,9 @@ async fn finish(method: Method, uri: Uri, request: Request, next: Next) -> Respo
             text => text.to_string(),
         };
         response = error(status, &detail);
+        if let Some(allow) = allow {
+            response.headers_mut().insert(header::ALLOW, allow);
+        }
     }
     response
         .headers_mut()

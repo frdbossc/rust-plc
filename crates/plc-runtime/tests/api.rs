@@ -367,7 +367,9 @@ fn every_error_is_json() {
     let plc = project.start();
     let text = plc.call("GET", "/api/nothing", b"").refused(404);
     assert!(text.contains("/api/nothing"), "{text}");
-    let text = plc.call("DELETE", "/api/status", b"").refused(405);
+    let answer = plc.call("DELETE", "/api/status", b"");
+    assert!(answer.headers.contains("allow: get"));
+    let text = answer.refused(405);
     assert!(text.contains("DELETE /api/status"), "{text}");
     plc.call("GET", "/mcp", b"").refused(405);
     plc.call("POST", "/api/forces/IX0.0", b"").refused(405);
