@@ -42,7 +42,7 @@ fn on() -> Image {
 
 /// A bus with its outputs on.
 fn running(device: &Device) -> Bus {
-    let mut bus = bus(device, 3, DEADLINE);
+    let mut bus = bus(device, 10, DEADLINE); // a busy PC may be late a few times
     bus.init().unwrap();
     bus.write_outputs(&on()).unwrap();
     device.wait(|o| (o.coils, o.register) == (4, 500));
@@ -125,9 +125,9 @@ fn a_slow_device_gets_all_zeros() {
     let mut bus = running(&device);
     let status = bus.status();
     device.answer_after(Duration::from_millis(250));
-    wait(|| !bus.is_operational());
-    bus.safe_stop();
     wait_until_confirmed(&device, &status);
+    bus.safe_stop(); // later than the confirmation, which stays
+    assert!(status.outputs_off());
     // Nothing that was still under way turns them on again.
     let before = device.outputs();
     thread::sleep(Duration::from_secs(1));
@@ -160,6 +160,13 @@ fn a_device_that_was_away_at_the_start_gets_zeros_when_it_comes() {
     assert!(problem.contains(&device.address.to_string()), "{problem}");
     device.connect();
     wait_until_confirmed(&device, &status);
+}
+
+#[test]
+fn a_device_that_is_slow_at_the_start_can_still_start() {
+    let device = Device::start();
+    device.answer_after(Duration::from_millis(300)); // an exchange waits 100 ms
+    assert_eq!(bus(&device, 3, DEADLINE).init(), Ok(()));
 }
 
 #[test]

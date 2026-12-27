@@ -26,6 +26,8 @@ pub struct Outputs {
     pub writes_on: u64,
     /// The connection of each write that got an exception.
     pub refused: Vec<u32>,
+    /// When the last output went off.
+    pub off_since: Option<Instant>,
 }
 
 impl Outputs {
@@ -189,6 +191,7 @@ fn act(request: &[u8], number: u32, shared: &Shared) -> Vec<u8> {
     if new != old {
         let text = format!("connection {number}: {old:?} -> {new:?}");
         outputs.log.push(text);
+        outputs.off_since = outputs.are_off().then(Instant::now);
     }
     request[..5].to_vec()
 }

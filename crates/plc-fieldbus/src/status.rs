@@ -20,11 +20,11 @@ impl BusStatus {
     /// True when the devices have confirmed that all outputs are off, and nothing was turned on
     /// since. False also when that isn't known.
     pub fn outputs_off(&self) -> bool {
-        self.0.outputs_off.load(Ordering::Acquire)
+        self.0.outputs_off.load(Ordering::SeqCst)
     }
 
     pub(crate) fn set_outputs_off(&self, off: bool) {
-        self.0.outputs_off.store(off, Ordering::Release);
+        self.0.outputs_off.store(off, Ordering::SeqCst);
     }
 
     /// Why the bus did not start. The text is for the user.

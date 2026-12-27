@@ -23,6 +23,7 @@ fn start(device: &Device) -> (Project, Plc) {
     );
     let mut options = project.options();
     options.bus.kind = None; // as in the project
+    options.bus.max_bus_errors = 10; // a busy PC may be late a few times
     let plc = Plc::start(options);
     (project, plc)
 }

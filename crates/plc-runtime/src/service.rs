@@ -126,8 +126,10 @@ pub struct Service {
     changes: Mutex<Line>,
     /// Only for stops, so these wait for nobody else.
     stops: Mutex<Line>,
-    /// Held while a change waits. Taken before `changes`.
     program: Mutex<Program>,
+    /// Held while an online change waits for the scan, so there is one at a time. Taken before
+    /// `program`, which must stay free for others.
+    changing_program: Mutex<()>,
     forces: Mutex<(Forces, TripleBufferWriter<Forces>)>,
     trace: Mutex<TripleBufferReader<Trace>>,
     trace_rearm: Arc<AtomicBool>,
@@ -225,6 +227,7 @@ impl Service {
                 artifact: setup.artifact,
                 writer: program_writer,
             }),
+            changing_program: Mutex::new(()),
             forces: Mutex::new((Forces::new(), force_writer)),
             trace: Mutex::new(trace_reader),
             trace_rearm,

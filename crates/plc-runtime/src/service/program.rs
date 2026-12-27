@@ -61,6 +61,7 @@ impl Service {
     /// and outputs stay as they are.
     pub fn change_program(&self, plcb: &[u8]) -> Result<()> {
         let new = Artifact::decode(plcb).map_err(|e| ServiceError::BadProgram(e.to_string()))?;
+        let one_at_a_time = lock(&self.changing_program);
         let mut program = lock(&self.program);
         self.check_scan()?;
         if !program.artifact.same_layout(&new) {
@@ -72,8 +73,10 @@ impl Service {
         let crc = new.program.crc32;
         program.writer.publish(new.program);
         program.artifact = new;
-        self.wait(|frame| frame.program_crc == crc)?;
+        // The names and places of the variables are the same in both, so others can go on.
         drop(program);
+        self.wait(|frame| frame.program_crc == crc)?;
+        drop(one_at_a_time);
         let text = format!(
             "Online change to program 0x{crc:08X}. A restart loads the one in the project folder"
         );

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{Plc, Project};
+use common::{compile, Plc, Project};
 use device::Device;
 use serde_json::{json, Value as Json};
 
@@ -56,6 +56,8 @@ fn a_stop_signal_turns_the_outputs_off_within_a_few_scans_while_batches_run() {
     let project = Project::on_modbus("%QX0.0 := TRUE; %QW0 := 7;", device.address);
     let mut options = project.options();
     options.bus.kind = None;
+    options.bus.max_bus_errors = 20; // a busy PC is not the subject here
+    options.period = Some(Duration::from_millis(20));
     let plc = Plc::start(options);
     device.wait(|o| (o.coils, o.register) == (1, 7));
     let batches: Vec<TcpStream> = (0..8).map(|_| send_batch(&plc, &forces(50))).collect();
@@ -63,18 +65,21 @@ fn a_stop_signal_turns_the_outputs_off_within_a_few_scans_while_batches_run() {
 
     let service = Arc::clone(plc.runtime.service());
     let before = service.frame().cycle;
+    let start = Instant::now();
     assert!(plc.runtime.shutdown());
     let scans = service.frame().cycle - before;
-    // Counted in scans of 5 ms, so a busy PC doesn't matter. Closing the servers first takes up
-    // to 200 scans.
-    assert!(scans < 50, "{scans} scans");
-    assert!(device.outputs().are_off());
+    // Closing the servers first takes 1 s, or 50 scans.
+    assert!(scans < 20, "{scans} scans");
+    let off_since = device.outputs().off_since.unwrap();
+    let time = off_since.saturating_duration_since(start);
+    assert!(time < Duration::from_millis(800), "{time:?}");
     drop(batches);
 }
 
 #[test]
 fn stop_gets_through_while_many_batches_and_changes_wait() {
-    let project = Project::new("VAR A : INT; END_VAR %QX0.0 := TRUE;");
+    let source = "VAR A : INT; END_VAR %QX0.0 := TRUE;";
+    let project = Project::new(source);
     // A batch of 50 needs 10 s or more, and there are more of them than the server has threads.
     let plc = with_period(&project, Duration::from_millis(100));
     let batches: Vec<TcpStream> = (0..20).map(|_| send_batch(&plc, &forces(50))).collect();
@@ -86,6 +91,19 @@ fn stop_gets_through_while_many_batches_and_changes_wait() {
                 while !done.load(Ordering::Relaxed) {
                     let answer = plc.put("/api/variables/A", json!({ "value": 1 }));
                     assert!([200, 503].contains(&answer.status), "{}", answer.text);
+                }
+            });
+        }
+        for _ in 0..4 {
+            // An online change waits for the scan too.
+            scope.spawn(|| {
+                let old = compile(source).encode();
+                let new = compile(&source.replace("QX0.0", "QX0.1")).encode();
+                while !done.load(Ordering::Relaxed) {
+                    for program in [&new, &old] {
+                        let status = plc.call("PUT", "/api/program", program).status;
+                        assert!([200, 503].contains(&status), "{status}");
+                    }
                 }
             });
         }

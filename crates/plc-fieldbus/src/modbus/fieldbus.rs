@@ -22,8 +22,9 @@ use plc_rt::{triple_buffer, ErrorLimit, TripleBufferReader, TripleBufferWriter};
 use super::{ModbusError, ModbusTcpClient, ModbusTcpConfig};
 use crate::status::BusStatus;
 
-/// The last zeros get more time than those in a scan, so a slow device can confirm them.
-const OFF_TIMEOUT: Duration = Duration::from_secs(1);
+/// Before and after the scan there is no hurry, so a slow device gets more time: for the first
+/// inputs, and to confirm the last zeros.
+const PATIENT_TIMEOUT: Duration = Duration::from_secs(1);
 const OFF_RETRY: Duration = Duration::from_millis(200);
 /// A device may still act on a request this long after its connection broke. Zeros only count
 /// when they come later.
@@ -123,7 +124,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
     for ModbusTcpFieldbus<DI, DO, AI, AO, AXES>
 {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
+        self.shared.stop.store(true, Ordering::SeqCst);
     }
 }
 
@@ -146,7 +147,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
             .send(reply)
             .map_err(|_| PlcError::InvalidState)?;
         // A connect and two requests, and time for a PC that is busy.
-        let limit = 3 * self.cfg.socket_timeout + Duration::from_secs(5);
+        let limit = 3 * PATIENT_TIMEOUT + Duration::from_secs(5);
         result
             .recv_timeout(limit)
             .unwrap_or(Err(PlcError::FieldbusNotInitialized))
@@ -185,7 +186,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
     /// Doesn't wait for the device. `BusStatus::outputs_off` tells when it has confirmed.
     fn safe_stop(&mut self) {
         self.outputs.publish(Outputs::OFF);
-        self.shared.stop.store(true, Ordering::Release);
+        self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.operational.store(false, Ordering::Release);
     }
 
@@ -227,7 +228,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize> Worker<
     }
 
     fn start(&mut self) -> StartResult {
-        let inputs = self.read();
+        let inputs = self.request(PATIENT_TIMEOUT, read_inputs);
         let problem = inputs.as_ref().err();
         let problem = problem.map(|e| format!("Modbus device {}: {e}", self.cfg.remote_addr));
         self.shared.status.set_start_problem(problem);
@@ -252,6 +253,14 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize> Worker<
             } else {
                 *self.outputs.read()
             };
+            if !outputs.are_off() {
+                self.shared.status.set_outputs_off(false);
+                // Whoever stops the bus and then finds the outputs off can rely on it: a stop
+                // that came before the line above is seen here, and nothing is turned on.
+                if self.shared.stop.load(Ordering::SeqCst) {
+                    return;
+                }
+            }
             match self.exchange(&outputs) {
                 Ok(inputs) => {
                     self.inputs.publish(inputs);
@@ -272,20 +281,13 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize> Worker<
 
     fn exchange(&mut self, outputs: &Outputs<DO, AO>) -> Result<Inputs<DI, AI>, ModbusError> {
         let start = Instant::now();
-        if !outputs.are_off() {
-            self.shared.status.set_outputs_off(false);
-        }
         let timeout = self.cfg.socket_timeout;
         self.request(timeout, |client, cfg| write_coils(client, cfg, outputs))?;
         self.request(timeout, |client, cfg| write_registers(client, cfg, outputs))?;
         if outputs.are_off() && self.nothing_is_late(start) {
             self.shared.status.set_outputs_off(true);
         }
-        self.read()
-    }
-
-    fn read(&mut self) -> Result<Inputs<DI, AI>, ModbusError> {
-        self.request(self.cfg.socket_timeout, read_inputs)
+        self.request(timeout, read_inputs)
     }
 
     /// Writes zeros over new connections until the device has confirmed them.
@@ -295,8 +297,10 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize> Worker<
         while !self.shared.status.has_given_up() {
             let start = Instant::now();
             // Always both: one of them may work.
-            let coils = self.request(OFF_TIMEOUT, |client, cfg| write_coils(client, cfg, &off));
-            let registers = self.request(OFF_TIMEOUT, |client, cfg| {
+            let coils = self.request(PATIENT_TIMEOUT, |client, cfg| {
+                write_coils(client, cfg, &off)
+            });
+            let registers = self.request(PATIENT_TIMEOUT, |client, cfg| {
                 write_registers(client, cfg, &off)
             });
             if coils.is_ok() && registers.is_ok() && self.nothing_is_late(start) {
@@ -325,6 +329,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize> Worker<
             Some(client) => client,
             None => ModbusTcpClient::connect(self.cfg.remote_addr, self.cfg.unit_id, timeout)?,
         };
+        client.timeout = timeout;
         let result = request(&mut client, &self.cfg);
         if !result.as_ref().is_err_and(ModbusError::breaks_connection) {
             self.client = Some(client);

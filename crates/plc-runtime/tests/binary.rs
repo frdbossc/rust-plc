@@ -178,6 +178,9 @@ fn started(command: &mut Command) -> (Child, BufReader<std::process::ChildStderr
     (child, stderr)
 }
 
+/// A busy PC may be late a few times.
+const PATIENT: [&str; 2] = ["--max-bus-errors", "20"];
+
 const ON: &str = "VAR RETAIN A : INT; END_VAR A := 1; %QX0.0 := TRUE; %QW0 := 7;";
 
 #[cfg(unix)]
@@ -186,7 +189,7 @@ fn each_stop_signal_is_a_normal_end_that_saves() {
     for name in ["TERM", "INT", "HUP", "QUIT"] {
         let device = Device::start();
         let project = Project::on_modbus(ON, device.address);
-        let (child, _stderr) = started(&mut on(&project, &[]));
+        let (child, _stderr) = started(&mut on(&project, &PATIENT));
         device.wait(|o| (o.coils, o.register) == (1, 7));
         signal(&child, name);
         let status = finish(child).status;
@@ -201,7 +204,7 @@ fn each_stop_signal_is_a_normal_end_that_saves() {
 fn an_end_without_the_device_is_bounded_and_exits_with_1() {
     let device = Device::start();
     let project = Project::on_modbus(ON, device.address);
-    let (child, mut stderr) = started(&mut on(&project, &[]));
+    let (child, mut stderr) = started(&mut on(&project, &PATIENT));
     device.wait(|o| (o.coils, o.register) == (1, 7));
     device.disconnect();
     signal(&child, "TERM");
@@ -216,7 +219,7 @@ fn an_end_without_the_device_is_bounded_and_exits_with_1() {
 fn only_one_plc_uses_a_project_or_a_device() {
     let device = Device::start();
     let project = Project::on_modbus(ON, device.address);
-    let (mut first, _stderr) = started(&mut on(&project, &[]));
+    let (mut first, _stderr) = started(&mut on(&project, &PATIENT));
     device.wait(|o| (o.coils, o.register) == (1, 7));
 
     let same_folder = format!("another plc-runtime runs {}", project.path().display());
@@ -234,7 +237,7 @@ fn only_one_plc_uses_a_project_or_a_device() {
     first.kill().unwrap();
     first.wait().unwrap();
     exits_with(
-        &mut on(&project, &["--duration-s", "1"]),
+        &mut on(&project, &["--duration-s", "1", "--max-bus-errors", "20"]),
         0,
         "starts in RUN",
     );
@@ -242,7 +245,7 @@ fn only_one_plc_uses_a_project_or_a_device() {
     other.write("main.st", b"// changed");
     exits_with(&mut on(&other, &[]), 2, "plcctl build");
     exits_with(
-        &mut on(&project, &["--duration-s", "1"]),
+        &mut on(&project, &["--duration-s", "1", "--max-bus-errors", "20"]),
         0,
         "starts in RUN",
     );
@@ -288,6 +291,8 @@ fn a_stderr_that_nobody_reads_holds_up_nothing() {
     let address = free_port();
     let mut command = runtime(&[
         "--no-rt",
+        "--max-bus-errors",
+        "20",
         "--period-us",
         "500",
         "--http",

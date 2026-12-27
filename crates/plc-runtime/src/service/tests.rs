@@ -123,3 +123,21 @@ fn encoder_errors_are_events_also_short_ones() {
         assert_eq!(messages(), expected, "only once");
     }
 }
+
+#[test]
+fn an_online_change_that_waits_holds_up_nobody_else() {
+    let (service, _scan) = without_scan();
+    let program = plc_lang::compile("VAR A : INT; END_VAR A := 2;").unwrap();
+    thread::scope(|scope| {
+        let change = scope.spawn(|| service.change_program(&program.encode()));
+        let mut longest = Duration::ZERO;
+        while !change.is_finished() {
+            let start = Instant::now();
+            service.status(); // needs the program, as saving after a stop does
+            longest = longest.max(start.elapsed());
+        }
+        assert!(longest < PATIENCE / 2, "{longest:?}");
+        let result = change.join().unwrap();
+        assert!(matches!(result, Err(ServiceError::NoAnswer(_))));
+    });
+}
