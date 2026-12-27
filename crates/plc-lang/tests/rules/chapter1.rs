@@ -301,6 +301,7 @@ fn underscores_in_numbers() {
     );
 }
 
+// R-1.4.4
 #[test]
 fn reals() {
     for (text, value) in [
@@ -315,8 +316,8 @@ fn reals() {
         assert_eq!(tokens(text), [(TokenKind::Number, text)]);
     }
     refused("E0102", &["1.", "1E3", "1e-3", "1.5E", "1.5E3.2", "1.5.2"]);
-    // `.5` is a point and a number. The parser refuses it with E0201.
-    assert_eq!(words(".5"), [".", "5"]);
+    // `.5` is a point and a number.
+    statements_refused("E0201", &["x := .5;"]);
     let message = &lexer_problems("1E3")[0].message;
     assert!(message.contains("1.0E3"), "{message}");
 }

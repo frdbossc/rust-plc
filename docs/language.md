@@ -101,7 +101,7 @@ A minus sign in front of a number is an operator, except straight after `#`. R-6
 
 - **R-2.1.1** All files with the extension `.st` (in any case) in the folder `src` of the project and its subfolders form one program. Other files are ignored.
 - **R-2.1.2** The order of files, and of parts inside a file, has no influence. Something may be used before it is declared, except a local variable, which stands above the code anyway.
-- **R-2.1.3** A file holds any number of `PROGRAM`, `FUNCTION_BLOCK`, `FUNCTION`, `TYPE` and `VAR_GLOBAL` parts. Statements or `VAR` outside a POU are refused (E0201). An empty file, or one with only comments, is fine.
+- **R-2.1.3** A file holds any number of `PROGRAM`, `FUNCTION_BLOCK`, `FUNCTION`, `TYPE` and `VAR_GLOBAL` parts. Statements outside a POU are refused (E0201), and so are sections other than `VAR_GLOBAL` (E0309, R-3.1.1). An empty file, or one with only comments, is fine.
 - **R-2.1.4** A project without `.st` files in `src` is refused (E0001). When there is a `main.st` next to `machine.toml`, the message says to move it into `src`.
 
 This replaces the single `main.st` of phase 1. The old text goes inside a PROGRAM:
@@ -192,7 +192,7 @@ END_TYPE
 
 - **R-3.3.1** Without a start value, a variable has the start value of its type. For the types of chapter 4 this is 0, 0.0, FALSE, `T#0s` or `''`, for an enumeration its first value in the list, and for a structure or array the start values of its members or elements. A type with its own start value gives that one.
 - **R-3.3.2** The value converts as in an assignment (chapter 5): `r : REAL := 5;` is fine, `i : INT := 5.0;` is refused (E0401).
-- **R-3.3.3** Arrays take a list: `[1, 2, 3]`. `n(v)` stands for `n` times `v`: `[1, 3(0), 2]` is `[1, 0, 0, 0, 2]`. `n` is a constant expression of 1 or more. With several dimensions the last index changes fastest: for `ARRAY[1..2, 1..3]` the list is `[1,1] [1,2] [1,3] [2,1] [2,2] [2,3]`.
+- **R-3.3.3** Arrays take a list: `[1, 2, 3]`. `n(v)` stands for `n` times `v`: `[1, 3(0), 2]` is `[1, 0, 0, 0, 2]`. `n` is an integer literal or the name of a constant, 1 or more. With several dimensions the last index changes fastest: for `ARRAY[1..2, 1..3]` the list is `[1,1] [1,2] [1,3] [2,1] [2,2] [2,3]`.
 - **R-3.3.4** A shorter list leaves the last elements at the start value of the element type. A longer list is refused (E0406).
 - **R-3.3.5** Structures take names: `(Run := TRUE, Actual := 2.0)`. Members that aren't named keep their own start value. An unknown name is E0412, the same name twice E0406.
 - **R-3.3.6** An instance takes the same form, only for its `VAR_INPUT`: `t : TON := (PT := T#5s);`. Another name is refused (E0412).

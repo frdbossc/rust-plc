@@ -4,3 +4,5 @@
 mod chapter1;
 mod chapter10;
 mod support;
+mod syntax;
+mod tree;

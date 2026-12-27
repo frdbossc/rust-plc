@@ -2,6 +2,11 @@
 
 use std::ops::Range;
 
+use super::{
+    codes, parse, Diagnostic, Parsed, Severity, SourceFile, MAX_ERRORS, MAX_FILES, MAX_FILE_BYTES,
+    MAX_SOURCE_BYTES,
+};
+
 /// Number of a file, in the order of the paths.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileId(pub u16);
@@ -86,4 +91,107 @@ pub struct Problem {
     pub span: Span,
     pub message: String,
     pub help: Option<String>,
+}
+
+/// The files of a project, by order of their paths, with what is needed to say where something
+/// is.
+pub struct Sources<'a> {
+    files: Vec<(&'a SourceFile, LineIndex)>,
+}
+
+impl<'a> Sources<'a> {
+    pub fn new(files: &'a [SourceFile]) -> Self {
+        let mut files: Vec<_> = files
+            .iter()
+            .map(|file| (file, LineIndex::new(&file.text)))
+            .collect();
+        files.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+        Self { files }
+    }
+
+    /// Reads every file. A file that is too large or isn't UTF-8 has an error and no parts.
+    pub fn parse(&self) -> Vec<Parsed> {
+        let mut left = MAX_SOURCE_BYTES;
+        let files = self.files.iter().enumerate();
+        files
+            .map(|(number, (file, _))| {
+                let id = FileId(number.min(usize::from(u16::MAX)) as u16);
+                let unreadable = |code, start: usize, message: String| {
+                    let start = start as u32;
+                    Parsed {
+                        file: id,
+                        tokens: Vec::new(),
+                        parts: Vec::new(),
+                        problems: vec![Problem {
+                            code,
+                            file: id,
+                            span: Span { start, end: start },
+                            message,
+                            help: None,
+                        }],
+                    }
+                };
+                let len = file.text.len();
+                let too_large = |message| unreadable(codes::SOURCE_TOO_LARGE, 0, message);
+                if number >= MAX_FILES {
+                    return too_large(format!("more than {MAX_FILES} source files"));
+                }
+                if len > MAX_FILE_BYTES {
+                    return too_large(format!(
+                        "this file has {len} bytes; {MAX_FILE_BYTES} is the limit. Split it"
+                    ));
+                }
+                let Some(rest) = left.checked_sub(len) else {
+                    return too_large(format!(
+                        "all source files together have more than {MAX_SOURCE_BYTES} bytes"
+                    ));
+                };
+                left = rest;
+                match std::str::from_utf8(&file.text) {
+                    Ok(text) => parse(id, text),
+                    Err(e) => unreadable(
+                        codes::NOT_UTF8,
+                        e.valid_up_to(),
+                        "this file is not UTF-8; save it with the encoding UTF-8".to_string(),
+                    ),
+                }
+            })
+            .collect()
+    }
+
+    /// The problems by file and place, at most [`MAX_ERRORS`] errors and as many warnings.
+    pub fn diagnostics(&self, mut problems: Vec<Problem>) -> Vec<Diagnostic> {
+        problems.sort_by(|a, b| (a.file, a.span, a.code).cmp(&(b.file, b.span, b.code)));
+        problems.dedup_by(|a, b| (a.file, a.span, a.code) == (b.file, b.span, b.code));
+        let (mut errors, mut warnings) = (0, 0);
+        let mut diagnostics = Vec::new();
+        for problem in problems {
+            // Without any file there is still something to report.
+            let (file, line, column) = match self.files.get(usize::from(problem.file.0)) {
+                Some((file, lines)) => {
+                    let (line, column) = lines.position(&file.text, problem.span.start);
+                    (file.path.clone(), line, column)
+                }
+                None => ("src".to_string(), 1, 1),
+            };
+            let diagnostic = Diagnostic {
+                code: problem.code,
+                file,
+                line,
+                column,
+                span: problem.span.start..problem.span.end,
+                message: problem.message,
+                help: problem.help,
+            };
+            let count = match diagnostic.severity() {
+                Severity::Error => &mut errors,
+                Severity::Warning => &mut warnings,
+            };
+            *count += 1;
+            if *count <= MAX_ERRORS {
+                diagnostics.push(diagnostic);
+            }
+        }
+        diagnostics
+    }
 }

@@ -29,8 +29,9 @@ Main choices:
 
 | Module | Job |
 |---|---|
-| `source` | files, `FileId`, `Span`, line and column of a position |
+| `source` | `Sources` with all files, `FileId`, `Span`, line and column of a position, `Problem` |
 | `lexer` | text to tokens, with blanks and comments (chapter 1) |
+| `literal` | values of numbers, times, strings and addresses |
 | `ast` | the syntax tree |
 | `parser` | tokens to syntax tree, goes on after an error |
 | `names` | the list of names of the project, keywords |
@@ -56,7 +57,7 @@ pub struct Diagnostic {
 
 // The steps, for the formatter and the language server
 pub fn parse(file: FileId, text: &str) -> Parsed;                   // depends on this file only
-pub struct Parsed { pub tokens: Vec<Token>, pub parts: Vec<ast::Part>, pub diagnostics: Vec<Diagnostic> }
+pub struct Parsed { pub file: FileId, pub tokens: Vec<Token>, pub parts: Vec<ast::Part>, pub problems: Vec<Problem> }
 pub fn check(files: &[&Parsed]) -> Checked;
 ```
 
@@ -64,9 +65,9 @@ pub fn check(files: &[&Parsed]) -> Checked;
 
 ```rust
 pub struct Token { pub kind: TokenKind, pub start: u32, pub len: u32 }   // text comes from the file
-pub enum TokenKind { Blank, LineEnd, Comment, Word, Number, Time, Text, Address, Symbol(Sym), Bad, End }
+pub enum TokenKind { Blank, LineEnd, Comment, Unknown, Word, Number, Time, Text, Address, Partial, Symbol(Sym), Bad, End }
 
-pub struct Node<T> { pub value: T, pub first: u32, pub last: u32 }       // token numbers
+pub struct Node<T> { pub value: T, pub span: Span }                      // bytes in the file
 pub enum Expr {
     Literal(Literal), Address(Address), EnumValue(Name, Name),
     Variable { name: Name, steps: Vec<Node<Step>> },                    // Step: Member(Name), Bit(u8), Index(Vec<Node<Expr>>)
@@ -77,11 +78,12 @@ pub enum Expr {
 pub enum Stmt { Assign, Call, If, Case, For, While, Repeat, Exit, Continue, Return, Empty, Bad }  // each with its parts
 ```
 
-- The tokens together are exactly the text of the file. Nothing is thrown away, so the formatter can write everything back. A comment belongs to the tree node whose token range is around it.
+- The tokens together are exactly the text of the file. Nothing is thrown away, so the formatter can write everything back. A comment belongs to the tree node whose span is around it.
 - A chain such as `a + b - c`, and the steps of `a.b[1].c`, are lists and not trees. A file of 1 MiB can hold one expression with 500,000 operands, and as a tree, walking or dropping it would overflow the stack. The checked tree keeps this form.
 - The parser is written by hand, with one function per rule of the grammar and one level counter for R-12.1.1. Its recursion is therefore limited.
 - After an error, the parser puts a `Bad` node in the tree and skips to the next `;`, or to a word that ends or starts a statement, section or part. The checker gives no errors about `Bad` nodes, and about names whose declaration is `Bad`.
 - `Mode.Auto` is parsed as a variable with a member. Only the checker knows whether `Mode` is a variable or a type.
+- A `Problem` is a `Diagnostic` that still has a `FileId` and a `Span` in place of path, line and column. `Sources::diagnostics` sorts them, looks up the lines and keeps the first 100.
 - `parse` is a pure function. A language server keeps `Parsed` for each file by the hash of its text and parses only what changed. `check` always runs over the whole project; for 10,000 statements that takes milliseconds.
 
 ### Checker
