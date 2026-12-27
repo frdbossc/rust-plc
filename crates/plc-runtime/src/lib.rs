@@ -12,5 +12,7 @@ pub mod program_spec;
 pub mod project_store;
 pub mod retentive;
 pub mod sequence_spec;
+pub mod st_compiler;
 pub mod supervisory;
 pub mod tags;
+pub mod vm_runner;

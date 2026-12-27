@@ -15,6 +15,7 @@ pub mod motion;
 pub mod program;
 pub mod sfc;
 pub mod types;
+pub mod vm;
 pub mod watchdog;
 
 pub use cia402::{control_word, decode_status_word, AxisController, DriveState};
@@ -31,4 +32,5 @@ pub use types::{
     scale_eng_to_raw, scale_raw_to_eng, AxisCommand, AxisFeedback, DigitalIo, DriveMode,
     EncoderCommand, EncoderInput, PlcError, ProcessImage,
 };
+pub use vm::{Op, Value, VmError, VmProgram, VmState};
 pub use watchdog::SoftwareWatchdog;
