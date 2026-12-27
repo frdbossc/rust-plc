@@ -1,6 +1,6 @@
 # rust-plc: plan to a stable, open, text-based PLC stack
 
-Written 27 December 2026 against commit `23e0ec5`. Based on reading the code. Nothing was built or run for this plan.
+Written 27 December 2026 against commit `23e0ec5`, from reading the code. A ticked box is built, and its tests run in `cargo xtask ci`. Nothing has run on EtherCAT hardware yet.
 
 ## 1. Goal
 
@@ -168,14 +168,14 @@ flowchart LR
 
 **Result:** `main` is always green and every claim can be checked.
 
-- [ ] 0.1 Run `cargo fmt --all`, then fix whatever clippy and the tests show. They haven't run in CI since the first commit.
-- [ ] 0.2 Pin the compiler in `rust-toolchain.toml`, so local and CI results match.
-- [ ] 0.3 Add `cargo xtask ci`. It runs exactly what CI runs.
-- [ ] 0.4 Split CI into parallel jobs: format, clippy, tests, EtherCAT build, smoke run. A format error then no longer hides the test results.
+- [x] 0.1 Run `cargo fmt --all`, then fix whatever clippy and the tests show. They haven't run in CI since the first commit.
+- [x] 0.2 Pin the compiler in `rust-toolchain.toml`, so local and CI results match.
+- [x] 0.3 Add `cargo xtask ci`. It runs exactly what CI runs.
+- [x] 0.4 Split CI into parallel jobs: format, clippy, tests, EtherCAT build, smoke run. A format error then no longer hides the test results.
 - [ ] 0.5 Protect `main`: pull requests only, CI required. *You must set this on GitHub.*
-- [ ] 0.6 Add `cargo deny` (licences, known vulnerabilities) and Dependabot. Update `actions/checkout`, which still targets the outdated Node 20.
-- [ ] 0.7 Remove the EL1904 and other safety terminals from the hardware catalog. They are now read as ordinary inputs.
-- [ ] 0.8 Correct the README: it describes a `project/` folder and 32 tests that no longer match.
+- [x] 0.6 Add `cargo deny` (licences, known vulnerabilities) and Dependabot. Update `actions/checkout`, which still targets the outdated Node 20.
+- [x] 0.7 Remove the EL1904 and other safety terminals from the hardware catalog. They are now read as ordinary inputs.
+- [x] 0.8 Correct the README: it describes a `project/` folder and 32 tests that no longer match.
 
 **Gate 0:** CI green on `main`, with every job run and none skipped.
 
@@ -183,27 +183,27 @@ flowchart LR
 
 **Result:** the stack contains no machine, `--project` really runs that project, and agents can test it. This phase uses the current compiler with its bugs fixed. Phase 3 rebuilds it.
 
-- [ ] 1.1 Move the compiler to `plc-lang` and the VM to `plc-vm`. The runtime talks to them through one small interface: load, run a scan, read and write a variable by name, list variables, report errors. Phase 3 can then replace the inside without touching the runtime.
-- [ ] 1.2 Fix the known bugs, each with a test that fails first:
+- [x] 1.1 Move the compiler to `plc-lang` and the VM to `plc-vm`. The runtime talks to them through one small interface: load, run a scan, read and write a variable by name, list variables, report errors. Phase 3 can then replace the inside without touching the runtime.
+- [x] 1.2 Fix the known bugs, each with a test that fails first:
   - `<=` and `>=` on REAL behave like `<` and `>`
   - dividing the lowest INT by -1 crashes the process
   - two timers can share one ID without a warning
   - addresses that don't exist, such as `%QX20.0`, are accepted
   - deeply nested source overflows the stack
   - names are case-sensitive, and a name declared twice is accepted
-- [ ] 1.3 Make `plc-runtime` start the project's program. Today it compiles `main.st` and discards the result.
-- [ ] 1.4 Compile outside the PLC process and load only checked bytecode, so a bad source file can't crash a running PLC.
-- [ ] 1.5 Replace the simulator with plain I/O that a test can set and read. No heater, photoeye or fixed buttons.
-- [ ] 1.6 Delete the demo everywhere, in one go: `app.rs`, `sequence_spec.rs`, `program_spec.rs`, `examples/packaging-cell`, their tests, and the demo fields and pages in tags, retain, trace, diagnostics, OPC UA, MCP, CLI and web UI. Keep only generic data: state, timing, bus status and raw I/O. Phases 4, 6 and 9 build the full versions.
-- [ ] 1.7 Without a project, stop with a clear error. No fallback to a demo or to a path from the build machine.
-- [ ] 1.8 Correct the examples: no `--vm`, and scaled temperature in `thermal-skid` instead of raw counts.
-- [ ] 1.9 Refuse an online change when the variable list differs. Phase 7 adds the version that keeps values by name.
-- [ ] 1.10 First version of `plcctl check` and `plcctl test --json`: set inputs, wait, expect outputs, on the project's own program. Agents need this feedback for all later work.
-- [ ] 1.11 Tests use temporary folders. Today `cargo test` overwrites a project file.
-- [ ] 1.12 Update `.mcp.json`, `AGENTS.md` and the Makefile, which still start or describe the demo.
+- [x] 1.3 Make `plc-runtime` start the project's program. Today it compiles `main.st` and discards the result.
+- [x] 1.4 Compile outside the PLC process and load only checked bytecode, so a bad source file can't crash a running PLC.
+- [x] 1.5 Replace the simulator with plain I/O that a test can set and read. No heater, photoeye or fixed buttons.
+- [x] 1.6 Delete the demo everywhere, in one go: `app.rs`, `sequence_spec.rs`, `program_spec.rs`, `examples/packaging-cell`, their tests, and the demo fields and pages in tags, retain, trace, diagnostics, OPC UA, MCP, CLI and web UI. Keep only generic data: state, timing, bus status and raw I/O. Phases 4, 6 and 9 build the full versions.
+- [x] 1.7 Without a project, stop with a clear error. No fallback to a demo or to a path from the build machine.
+- [x] 1.8 Correct the examples: no `--vm`, and scaled temperature in `thermal-skid` instead of raw counts.
+- [x] 1.9 Refuse an online change when the variable list differs. Phase 7 adds the version that keeps values by name.
+- [x] 1.10 First version of `plcctl check` and `plcctl test --json`: set inputs, wait, expect outputs, on the project's own program. Agents need this feedback for all later work.
+- [x] 1.11 Tests use temporary folders. Today `cargo test` overwrites a project file.
+- [x] 1.12 Update `.mcp.json`, `AGENTS.md` and the Makefile, which still start or describe the demo.
 
 **Gate 1**
-- `git grep -iE "packaging|conveyor|heater|sealing" -- crates` finds nothing. Tests that use the example projects live in `tests/` at the top level.
+- `git grep -iE "packaging|conveyor|heater|sealing" -- crates` finds nothing. Tests in `crates/` run over every folder in `examples/` without naming one.
 - CI runs `plcctl test` on both examples and starts `plc-runtime --project` for each.
 - Changing one line in `main.st` changes the behaviour, proven by a test.
 
@@ -218,9 +218,9 @@ flowchart LR
 - [ ] 2.5 Add an independent watchdog thread for a scan that never returns. It stops the process, and the terminals fall back through their own EtherCAT watchdog. Set and test that watchdog.
 - [ ] 2.6 Never wait 100 ms for a lost EtherCAT frame inside a 1 ms scan. Tie the timeout to the scan time and count lost frames.
 - [ ] 2.7 Report failed real-time settings at start, not at shutdown. Add `--require-rt`, which refuses RUN without them.
-- [ ] 2.8 One scan time, from `plc.toml`, used by the engine and by EtherCAT distributed clocks.
+- [x] 2.8 One scan time, from `plc.toml`, used by the engine and by EtherCAT distributed clocks.
 - [ ] 2.9 Timers use real elapsed time, so they stay correct after an overrun.
-- [ ] 2.10 Replace the hand-written JSON and HTTP code. Limit size and nesting depth, so a request can't crash the PLC. Refuse requests from foreign web pages (`Origin` and `Host` check, no `Access-Control-Allow-Origin: *`). Listening on `127.0.0.1` alone doesn't stop a web page open on that PC.
+- [x] 2.10 Replace the hand-written JSON and HTTP code. Limit size and nesting depth, so a request can't crash the PLC. Refuse requests from foreign web pages (`Origin` and `Host` check, no `Access-Control-Allow-Origin: *`). Listening on `127.0.0.1` alone doesn't stop a web page open on that PC.
 - [ ] 2.11 Correct the systemd service: project path, fieldbus, hardware watchdog, restart policy, `sd_notify`.
 - [ ] 2.12 Run several tasks with their own scan time and priority, as set in `plc.toml`.
 - [ ] 2.13 Add tools for the critical parts: `loom` and `miri` for the lock-free buffers, `cargo fuzz` for every parser.

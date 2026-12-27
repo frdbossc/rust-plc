@@ -9,10 +9,15 @@ use plc_core::{
 };
 
 use crate::clock::{monotonic_now_ns, sleep_until_ns};
+use crate::error_limit::ErrorLimit;
 use crate::hw_watchdog::HardwareWatchdog;
 use crate::jitter::{JitterSnapshot, JitterStats};
 use crate::trace::{TraceCapture, TraceRecorder, TraceSample};
 use crate::triple_buffer::{Reader as TripleBufferReader, Writer as TripleBufferWriter};
+
+/// The longest time a bus may need to stop. A bus that takes longer hangs, and the hardware
+/// watchdog then resets the PC.
+const BUS_STOP_LIMIT: Duration = Duration::from_secs(60);
 
 /// Policy when a scan cycle finishes past its next scheduled deadline.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -35,7 +40,7 @@ pub struct EngineConfig {
     pub trace_divider: u64,
     /// Behavior on cycle overrun.
     pub overrun_policy: OverrunPolicy,
-    /// This many bus errors in a row end the scan. `PlcError::CommunicationLost` does so at once.
+    /// This many scans in a row with a bus error end the scan. `PlcError::CommunicationLost` does so at once.
     pub max_consecutive_bus_errors: u32,
     /// This many overruns in a row end the scan. `None` means no limit.
     pub max_consecutive_overruns: Option<u32>,
@@ -79,10 +84,10 @@ pub struct CyclicEngine {
     cfg: EngineConfig,
 }
 
-/// Counts bus errors and says when there are too many.
+/// Counts the scans with a bus error and says when there are too many.
 struct BusErrors {
-    limit: u32,
-    consecutive: u32,
+    limit: ErrorLimit,
+    in_this_scan: bool,
     total: u64,
 }
 
@@ -92,12 +97,20 @@ impl BusErrors {
         let Err(error) = result else {
             return Ok(true);
         };
-        self.total = self.total.saturating_add(1);
-        self.consecutive = self.consecutive.saturating_add(1);
-        if error == PlcError::CommunicationLost || self.consecutive >= self.limit {
+        // A read and a write that fail in the same scan count as one.
+        let is_first = !std::mem::replace(&mut self.in_this_scan, true);
+        let too_many = is_first && self.limit.add();
+        self.total = self.total.saturating_add(u64::from(is_first));
+        if error == PlcError::CommunicationLost || too_many {
             return Err(error);
         }
         Ok(false)
+    }
+
+    fn end_of_scan(&mut self) {
+        if !std::mem::take(&mut self.in_this_scan) {
+            self.limit.clear();
+        }
     }
 }
 
@@ -107,7 +120,14 @@ impl CyclicEngine {
     }
 
     /// Runs until `stop` is set or the engine must end by itself. In both cases the outputs are
-    /// off and the bus is stopped when this returns.
+    /// off and the bus is stopped when this returns. A bus that can't reach its device may still
+    /// be busy with that in the background.
+    ///
+    /// The program runs from the first scan on that has read the inputs. Until then the outputs
+    /// are off.
+    ///
+    /// `open_watchdog` is called after the start of the bus, which may take long, and just before
+    /// the first scan.
     ///
     /// `make_frame` builds what other threads see of a scan. It runs in the scan, so it must not
     /// allocate or block.
@@ -121,12 +141,13 @@ impl CyclicEngine {
         P,
         T,
         M,
+        W,
     >(
         &self,
         fieldbus: &mut F,
         program: &mut P,
         stop: &AtomicBool,
-        mut hw_watchdog: HardwareWatchdog,
+        open_watchdog: W,
         mut channels: ScanChannels<T, DI, DO, AI, AO>,
         mut make_frame: M,
     ) -> EngineReport
@@ -135,6 +156,7 @@ impl CyclicEngine {
         P: PlcProgram<DI, DO, AI, AO, AXES>,
         T: Copy,
         M: FnMut(u64, &ProcessImage<DI, DO, AI, AO, AXES>, &P, &JitterSnapshot) -> T,
+        W: FnOnce() -> HardwareWatchdog,
     {
         let period_ns = u64::try_from(self.cfg.period.as_nanos().max(1)).unwrap_or(u64::MAX);
         let max_dc_steer_ns = (period_ns / 10).max(1_000) as i64;
@@ -153,17 +175,20 @@ impl CyclicEngine {
         let mut stats = JitterStats::new();
         let mut trace = TraceRecorder::new();
         let mut bus_errors = BusErrors {
-            limit: self.cfg.max_consecutive_bus_errors.max(1),
-            consecutive: 0,
+            limit: ErrorLimit::new(self.cfg.max_consecutive_bus_errors),
+            in_this_scan: false,
             total: 0,
         };
+        let mut hw_watchdog = HardwareWatchdog::disabled();
         let mut cycle: u64 = 0;
 
         // An error in here ends the scan; what follows makes everything safe.
-        let mut scan = || -> Result<(), PlcError> {
+        let scan = || -> Result<(), PlcError> {
             fieldbus.init()?;
             program.init();
+            hw_watchdog = open_watchdog();
 
+            let mut inputs_are_known = false;
             let mut watchdog = SoftwareWatchdog::new(watchdog_ns);
             let mut prev_overrun = false;
             let mut consecutive_overruns: u32 = 0;
@@ -184,7 +209,7 @@ impl CyclicEngine {
                     return Err(PlcError::WatchdogTimeout);
                 }
 
-                let read_ok = bus_errors.check(fieldbus.read_inputs(&mut image))?;
+                inputs_are_known |= bus_errors.check(fieldbus.read_inputs(&mut image))?;
 
                 let forces = channels.forces.read();
                 let mut forced = image;
@@ -197,9 +222,11 @@ impl CyclicEngine {
                     dt_secs,
                     overrun: prev_overrun,
                 };
-                program.step(&ctx, &mut forced);
+                if inputs_are_known {
+                    program.step(&ctx, &mut forced);
+                }
 
-                if program.outputs_enabled() {
+                if inputs_are_known && program.outputs_enabled() {
                     image.copy_outputs_from(&forced);
                     forces.apply_outputs(&mut forced);
                 } else {
@@ -207,10 +234,8 @@ impl CyclicEngine {
                     forced.clear_outputs();
                 }
 
-                let write_ok = bus_errors.check(fieldbus.write_outputs(&forced))?;
-                if read_ok && write_ok {
-                    bus_errors.consecutive = 0;
-                }
+                bus_errors.check(fieldbus.write_outputs(&forced))?;
+                bus_errors.end_of_scan();
 
                 let scan_end_ns = monotonic_now_ns();
                 let exec_ns = scan_end_ns.saturating_sub(scan_start_ns);
@@ -276,9 +301,11 @@ impl CyclicEngine {
 
         image.clear_outputs();
         let _ = fieldbus.write_outputs(&image);
-        fieldbus.safe_stop();
-        // After a watchdog trip the hardware watchdog stays armed, and resets the PC if set up.
-        if exit_error != Some(PlcError::WatchdogTimeout) {
+        if exit_error == Some(PlcError::WatchdogTimeout) {
+            // The hardware watchdog stays armed, and resets the PC if set up.
+            fieldbus.safe_stop();
+        } else {
+            hw_watchdog.keep_alive_during(BUS_STOP_LIMIT, || fieldbus.safe_stop());
             hw_watchdog.disarm_and_close();
         }
 

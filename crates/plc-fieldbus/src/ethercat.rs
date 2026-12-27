@@ -5,9 +5,12 @@
 //! Clocks (`DC SYNC0`) system-time alignment, and PI phase-lock steering.
 
 use plc_core::{ClockSyncOffset, EncoderCommand, EncoderInput, Fieldbus, PlcError, ProcessImage};
+use plc_rt::{ErrorLimit, RtConfig};
 
 use crate::config::{AnalogSlaveMapping, EncoderFormat, EncoderSlaveMapping, EtherCatConfig};
 use crate::dc_sync::DcClockPi;
+use crate::line_check::Terminal;
+use crate::status::{outputs_are_off, BusStatus};
 
 /// Zero-allocation unpack of Beckhoff `EL5101` (incremental ABZ / HSC) or `EL5001` (SSI) TxPDO bytes.
 #[inline]
@@ -114,17 +117,20 @@ mod live {
     use ethercrab::std::{ethercat_now, tx_rx_task_io_uring};
     use ethercrab::subdevice_group::{DcConfiguration, HasDc, NoDc, Op};
     use ethercrab::{
-        DcSync, MainDevice, MainDeviceConfig, PduStorage, RegisterAddress, SubDeviceGroup, Timeouts,
+        DcSync, MainDevice, MainDeviceConfig, PduStorage, RegisterAddress, SubDevice,
+        SubDeviceGroup, SubDeviceRef, Timeouts,
     };
     use futures_lite::future::block_on;
     use plc_core::{PlcError, ProcessImage};
-    use plc_rt::{apply_rt_settings, RtConfig};
+    use plc_rt::{apply_rt_settings, ErrorLimit, RtConfig};
 
     use crate::config::EtherCatConfig;
     use crate::dc_sync::DcClockPi;
+    use crate::line_check::{check_positions, check_process_data, FoundDevice, Terminal};
     use crate::pdo::{
         pack_cia402_rx_pdo, unpack_cia402_tx_pdo, CIA402_RX_PDO_LEN, CIA402_TX_PDO_LEN,
     };
+    use crate::status::BusStatus;
 
     pub const MAX_SUBDEVICES: usize = 32;
     pub const MAX_PDU_DATA: usize = PduStorage::element_size(1100);
@@ -142,8 +148,16 @@ mod live {
 
     pub fn bring_up(
         config: &EtherCatConfig,
+        terminals: &[Terminal],
+        tx_rx: RtConfig,
         dc_pi: &mut DcClockPi,
+        status: &BusStatus,
     ) -> Result<ActiveGroup, PlcError> {
+        let problem = |text: String| status.set_start_problem(Some(text));
+        let refused = |text: String| {
+            problem(text);
+            PlcError::InvalidConfig
+        };
         if STORAGE_CLAIMED.swap(true, Ordering::AcqRel) {
             // Reuse MAIN_DEVICE if already initialized in this process.
             if MAIN_DEVICE.get().is_none() {
@@ -155,16 +169,10 @@ mod live {
                 .map_err(|_| PlcError::InvalidState)?;
 
             let iface = config.interface.clone();
-            let tx_core = config.tx_rx_cpu_core;
             thread::Builder::new()
                 .name("ecat-io-uring".into())
                 .spawn(move || {
-                    let _ = apply_rt_settings(&RtConfig {
-                        cpu_core: tx_core,
-                        fifo_priority: Some(85),
-                        lock_memory: true,
-                        prefault_stack_bytes: 64 * 1024,
-                    });
+                    let _ = apply_rt_settings(&tx_rx);
                     let _ = tx_rx_task_io_uring(&iface, tx, rx);
                 })
                 .map_err(|_| PlcError::FieldbusFault)?;
@@ -195,7 +203,11 @@ mod live {
             let mut group = md
                 .init_single_group::<MAX_SUBDEVICES, MAX_PDI_LEN>(ethercat_now)
                 .await
-                .map_err(|_| PlcError::FieldbusNotInitialized)?;
+                .map_err(|e| {
+                    problem(format!("EtherCAT on {}: {e}", config.interface));
+                    PlcError::FieldbusNotInitialized
+                })?;
+            check_positions(terminals, group.len()).map_err(refused)?;
 
             // Verify topology and apply PRE-OP SDO / DC settings.
             for io_map in &config.io_slaves {
@@ -212,12 +224,6 @@ mod live {
                     if id.product_id != p {
                         return Err(PlcError::InvalidConfig);
                     }
-                }
-            }
-
-            for drv in &config.drives {
-                if usize::from(drv.position) >= group.len() {
-                    return Err(PlcError::InvalidConfig);
                 }
             }
 
@@ -242,57 +248,11 @@ mod live {
                 }
 
                 if drv.configure_standard_pdos {
-                    // Standard CiA 402 RxPDO (0x1600) & TxPDO (0x1A00) mapping via CoE SDO:
-                    sd.sdo_write(0x1C12, 0, 0u8)
-                        .await
-                        .map_err(|_| PlcError::FieldbusFault)?;
-                    sd.sdo_write(0x1600, 0, 0u8)
-                        .await
-                        .map_err(|_| PlcError::FieldbusFault)?;
-                    let rx_entries: [u32; 5] = [
-                        0x6040_0010, // Controlword u16
-                        0x6060_0008, // Mode of op i8
-                        0x607A_0020, // Target pos i32
-                        0x60FF_0020, // Target vel i32
-                        0x6071_0010, // Target torque i16
-                    ];
-                    for (idx, &entry) in rx_entries.iter().enumerate() {
-                        sd.sdo_write(0x1600, (idx + 1) as u8, entry)
-                            .await
-                            .map_err(|_| PlcError::FieldbusFault)?;
-                    }
-                    sd.sdo_write(0x1600, 0, rx_entries.len() as u8)
-                        .await
-                        .map_err(|_| PlcError::FieldbusFault)?;
-                    sd.sdo_write_array(0x1C12, &[0x1600u16])
-                        .await
-                        .map_err(|_| PlcError::FieldbusFault)?;
-
-                    sd.sdo_write(0x1C13, 0, 0u8)
-                        .await
-                        .map_err(|_| PlcError::FieldbusFault)?;
-                    sd.sdo_write(0x1A00, 0, 0u8)
-                        .await
-                        .map_err(|_| PlcError::FieldbusFault)?;
-                    let tx_entries: [u32; 6] = [
-                        0x6041_0010, // Statusword u16
-                        0x6061_0008, // Mode display i8
-                        0x6064_0020, // Actual pos i32
-                        0x606C_0020, // Actual vel i32
-                        0x6077_0010, // Actual torque i16
-                        0x603F_0010, // Error code u16
-                    ];
-                    for (idx, &entry) in tx_entries.iter().enumerate() {
-                        sd.sdo_write(0x1A00, (idx + 1) as u8, entry)
-                            .await
-                            .map_err(|_| PlcError::FieldbusFault)?;
-                    }
-                    sd.sdo_write(0x1A00, 0, tx_entries.len() as u8)
-                        .await
-                        .map_err(|_| PlcError::FieldbusFault)?;
-                    sd.sdo_write_array(0x1C13, &[0x1A00u16])
-                        .await
-                        .map_err(|_| PlcError::FieldbusFault)?;
+                    configure_drive(&sd).await.map_err(|e| {
+                        let slot = drv.position + 1;
+                        problem(format!("slot {slot}: cannot set up the drive: {e}"));
+                        PlcError::FieldbusFault
+                    })?;
                 }
 
                 if drv.use_dc_sync0 {
@@ -302,12 +262,24 @@ mod live {
 
             dc_pi.reset();
 
-            if config.uses_dc_sync0() {
-                let group = group
-                    .into_pre_op_pdi(md)
-                    .await
-                    .map_err(|_| PlcError::FieldbusFault)?;
+            // From here on the length of the process data is known.
+            let group = group
+                .into_pre_op_pdi(md)
+                .await
+                .map_err(|_| PlcError::FieldbusFault)?;
+            let found: Vec<FoundDevice> = group
+                .iter(md)
+                .map(|sd| FoundDevice {
+                    name: sd.name().to_string(),
+                    inputs: sd.inputs_raw().len(),
+                    outputs: sd.outputs_raw().len(),
+                })
+                .collect();
+            check_process_data(config, terminals, &found).map_err(refused)?;
+            // All devices are in PRE-OP, which has no outputs, and the first outputs are zeros.
+            status.set_outputs_off(true);
 
+            if config.uses_dc_sync0() {
                 // Dynamic DC clock alignment warmup (100 frames)
                 for _ in 0..100 {
                     let _ = group.tx_rx_sync_system_time(md).await;
@@ -378,7 +350,7 @@ mod live {
         active: &ActiveGroup,
         config: &EtherCatConfig,
         dc_pi: &mut DcClockPi,
-        consecutive_wkc_errors: &mut u32,
+        errors: &mut ErrorLimit,
         image: &mut ProcessImage<DI, DO, AI, AO, AXES>,
     ) -> Result<plc_core::ClockSyncOffset, PlcError> {
         let md = MAIN_DEVICE.get().ok_or(PlcError::FieldbusNotInitialized)?;
@@ -402,13 +374,14 @@ mod live {
         };
 
         if wkc == 0 || !all_op {
-            *consecutive_wkc_errors = consecutive_wkc_errors.saturating_add(1);
-            if *consecutive_wkc_errors > config.max_wkc_errors {
-                return Err(PlcError::CommunicationLost);
-            }
-            return Ok(sync_offset);
+            // The image keeps the last inputs.
+            return Err(if errors.add() {
+                PlcError::CommunicationLost
+            } else {
+                PlcError::FieldbusFault
+            });
         }
-        *consecutive_wkc_errors = 0;
+        errors.clear();
 
         // Unpack digital inputs & CiA 402 TxPDOs directly from PDI memory (zero heap allocation).
         for io_map in &config.io_slaves {
@@ -510,8 +483,9 @@ mod live {
         Ok(())
     }
 
-    pub fn shutdown_group(active: ActiveGroup) {
-        if let Some(md) = MAIN_DEVICE.get() {
+    /// True when all devices have confirmed SAFE-OP, in which their outputs are off.
+    pub fn shutdown_group(active: ActiveGroup) -> bool {
+        MAIN_DEVICE.get().is_some_and(|md| {
             block_on(async {
                 match active {
                     ActiveGroup::FreeRun(group) => {
@@ -519,26 +493,66 @@ mod live {
                             sd.outputs_raw_mut().fill(0);
                         }
                         let _ = group.tx_rx(md).await;
-                        if let Ok(g) = group.into_safe_op(md).await {
-                            if let Ok(g) = g.into_pre_op(md).await {
-                                let _ = g.into_init(md).await;
-                            }
+                        let Ok(group) = group.into_safe_op(md).await else {
+                            return false;
+                        };
+                        if let Ok(group) = group.into_pre_op(md).await {
+                            let _ = group.into_init(md).await;
                         }
+                        true
                     }
                     ActiveGroup::Dc(group) => {
                         for sd in group.iter(md) {
                             sd.outputs_raw_mut().fill(0);
                         }
                         let _ = group.tx_rx_dc(md).await;
-                        if let Ok(g) = group.into_safe_op(md).await {
-                            if let Ok(g) = g.into_pre_op(md).await {
-                                let _ = g.into_init(md).await;
-                            }
+                        let Ok(group) = group.into_safe_op(md).await else {
+                            return false;
+                        };
+                        if let Ok(group) = group.into_pre_op(md).await {
+                            let _ = group.into_init(md).await;
                         }
+                        true
                     }
                 }
-            });
+            })
+        })
+    }
+
+    /// The standard CiA 402 process data: RxPDO 0x1600 and TxPDO 0x1A00.
+    async fn configure_drive(
+        drive: &SubDeviceRef<'_, &mut SubDevice>,
+    ) -> Result<(), ethercrab::error::Error> {
+        drive.sdo_write(0x1C12, 0, 0u8).await?;
+        drive.sdo_write(0x1600, 0, 0u8).await?;
+        let rx_entries: [u32; 5] = [
+            0x6040_0010, // Controlword u16
+            0x6060_0008, // Mode of op i8
+            0x607A_0020, // Target pos i32
+            0x60FF_0020, // Target vel i32
+            0x6071_0010, // Target torque i16
+        ];
+        for (idx, &entry) in rx_entries.iter().enumerate() {
+            drive.sdo_write(0x1600, (idx + 1) as u8, entry).await?;
         }
+        drive.sdo_write(0x1600, 0, rx_entries.len() as u8).await?;
+        drive.sdo_write_array(0x1C12, &[0x1600u16]).await?;
+
+        drive.sdo_write(0x1C13, 0, 0u8).await?;
+        drive.sdo_write(0x1A00, 0, 0u8).await?;
+        let tx_entries: [u32; 6] = [
+            0x6041_0010, // Statusword u16
+            0x6061_0008, // Mode display i8
+            0x6064_0020, // Actual pos i32
+            0x606C_0020, // Actual vel i32
+            0x6077_0010, // Actual torque i16
+            0x603F_0010, // Error code u16
+        ];
+        for (idx, &entry) in tx_entries.iter().enumerate() {
+            drive.sdo_write(0x1A00, (idx + 1) as u8, entry).await?;
+        }
+        drive.sdo_write(0x1A00, 0, tx_entries.len() as u8).await?;
+        drive.sdo_write_array(0x1C13, &[0x1A00u16]).await
     }
 
     fn with_subdevice_inputs<F: FnOnce(&[u8])>(
@@ -596,8 +610,14 @@ mod live {
 
 pub struct EtherCatAdapter {
     config: EtherCatConfig,
+    #[cfg_attr(not(feature = "ethercat"), allow(dead_code))]
+    terminals: Vec<Terminal>,
+    scan_rt: RtConfig,
+    status: BusStatus,
     operational: bool,
-    consecutive_wkc_errors: u32,
+    /// The outputs for the next frame are zeros.
+    sends_zeros: bool,
+    errors: ErrorLimit,
     dc_pi: DcClockPi,
     last_sync_offset: ClockSyncOffset,
     #[cfg(all(feature = "ethercat", target_os = "linux"))]
@@ -605,12 +625,17 @@ pub struct EtherCatAdapter {
 }
 
 impl EtherCatAdapter {
-    pub fn new(config: EtherCatConfig) -> Self {
+    /// `terminals` are all devices of the rack. `scan_rt` is what the scan thread uses.
+    pub fn new(config: EtherCatConfig, terminals: Vec<Terminal>, scan_rt: RtConfig) -> Self {
         let period_ns = config.cycle_period_ns.max(100_000);
         Self {
+            errors: ErrorLimit::new(config.max_wkc_errors),
             config,
+            terminals,
+            scan_rt,
+            status: BusStatus::default(),
             operational: false,
-            consecutive_wkc_errors: 0,
+            sends_zeros: true,
             dc_pi: DcClockPi::new(period_ns, period_ns / 2),
             last_sync_offset: ClockSyncOffset { adjust_ns: 0 },
             #[cfg(all(feature = "ethercat", target_os = "linux"))]
@@ -622,8 +647,19 @@ impl EtherCatAdapter {
         &self.config
     }
 
-    pub fn consecutive_wkc_errors(&self) -> u32 {
-        self.consecutive_wkc_errors
+    pub fn status(&self) -> BusStatus {
+        self.status.clone()
+    }
+
+    /// For the thread that moves the frames: just above the scan, or no real time at all when the
+    /// scan has none.
+    pub fn tx_rx_settings(&self) -> RtConfig {
+        RtConfig {
+            cpu_core: self.config.tx_rx_cpu_core,
+            fifo_priority: self.scan_rt.fifo_priority.map(|p| (p + 5).min(99)),
+            lock_memory: self.scan_rt.lock_memory,
+            prefault_stack_bytes: 64 * 1024,
+        }
     }
 
     pub fn dc_phase_error_ns(&self) -> i64 {
@@ -639,10 +675,18 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
 
         #[cfg(all(feature = "ethercat", target_os = "linux"))]
         {
-            let group = live::bring_up(&self.config, &mut self.dc_pi)?;
+            self.status.set_start_problem(None);
+            let group = live::bring_up(
+                &self.config,
+                &self.terminals,
+                self.tx_rx_settings(),
+                &mut self.dc_pi,
+                &self.status,
+            )?;
             self.active_group = Some(group);
             self.operational = true;
-            self.consecutive_wkc_errors = 0;
+            self.sends_zeros = true;
+            self.errors.clear();
             Ok(())
         }
 
@@ -666,21 +710,24 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
                 .active_group
                 .as_ref()
                 .ok_or(PlcError::FieldbusNotInitialized)?;
+            // After an error the scan keeps its own time.
+            self.last_sync_offset = ClockSyncOffset { adjust_ns: 0 };
             self.last_sync_offset = live::exchange_and_unpack(
                 group,
                 &self.config,
                 &mut self.dc_pi,
-                &mut self.consecutive_wkc_errors,
+                &mut self.errors,
                 image,
             )?;
-            Ok(())
         }
 
         #[cfg(not(all(feature = "ethercat", target_os = "linux")))]
-        {
-            let _ = image;
-            Ok(())
+        let _ = image;
+
+        if self.sends_zeros {
+            self.status.set_outputs_off(true);
         }
+        Ok(())
     }
 
     fn write_outputs(
@@ -689,6 +736,10 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
     ) -> Result<(), PlcError> {
         if !self.operational {
             return Err(PlcError::FieldbusNotInitialized);
+        }
+        self.sends_zeros = outputs_are_off(image);
+        if !self.sends_zeros {
+            self.status.set_outputs_off(false);
         }
 
         #[cfg(all(feature = "ethercat", target_os = "linux"))]
@@ -701,10 +752,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
         }
 
         #[cfg(not(all(feature = "ethercat", target_os = "linux")))]
-        {
-            let _ = image;
-            Ok(())
-        }
+        Ok(())
     }
 
     fn clock_sync_offset(&self) -> ClockSyncOffset {
@@ -713,12 +761,14 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
 
     fn safe_stop(&mut self) {
         self.operational = false;
-        self.consecutive_wkc_errors = 0;
+        self.errors.clear();
         self.last_sync_offset = ClockSyncOffset { adjust_ns: 0 };
 
         #[cfg(all(feature = "ethercat", target_os = "linux"))]
         if let Some(group) = self.active_group.take() {
-            live::shutdown_group(group);
+            if live::shutdown_group(group) {
+                self.status.set_outputs_off(true);
+            }
         }
     }
 
@@ -811,5 +861,32 @@ mod tests {
         let ssi = unpack_encoder_input(&ssi_in, &map5001);
         assert_eq!(ssi.position, 88_888);
         assert!(ssi.error);
+    }
+
+    #[test]
+    fn the_frame_thread_is_real_time_only_when_the_scan_is() {
+        let settings = |scan_rt| {
+            let config = EtherCatConfig {
+                interface: "eth0".to_string(),
+                tx_rx_cpu_core: None,
+                cycle_period_ns: 1_000_000,
+                max_wkc_errors: 3,
+                io_slaves: Vec::new(),
+                analog_slaves: Vec::new(),
+                encoder_slaves: Vec::new(),
+                drives: Vec::new(),
+            };
+            EtherCatAdapter::new(config, Vec::new(), scan_rt).tx_rx_settings()
+        };
+        let real_time = settings(RtConfig::default());
+        assert_eq!(real_time.fifo_priority, Some(85));
+        assert!(real_time.lock_memory);
+        let without = settings(RtConfig {
+            fifo_priority: None,
+            lock_memory: false,
+            ..RtConfig::default()
+        });
+        assert_eq!(without.fifo_priority, None);
+        assert!(!without.lock_memory);
     }
 }

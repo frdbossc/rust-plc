@@ -60,6 +60,7 @@ fn a_panic_in_the_scan_stops_the_bus_and_leaves_the_service_up() {
         start: State::Run,
         bus: BusKind::Sim,
         sim: None,
+        bus_status: None,
         retain_path: PathBuf::new(),
     });
     let service = Arc::new(service);

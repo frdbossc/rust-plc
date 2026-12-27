@@ -1470,6 +1470,8 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
+ "hyper",
+ "hyper-util",
  "opcua-kit",
  "plc-core",
  "plc-fieldbus",

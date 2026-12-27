@@ -1,103 +1,55 @@
-//! The scan ends by itself when the fieldbus is lost. The PLC must stay reachable.
+//! The scan ends by itself when the fieldbus is lost. The PLC must stay reachable, and the outputs
+//! at the device must go off as soon as that is possible. The PLC never says that they are off
+//! before the device has confirmed it.
 
 mod common;
+#[path = "../../plc-fieldbus/tests/device/mod.rs"]
+mod device;
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
-use std::thread;
+use std::net::TcpListener;
+use std::time::Duration;
 
-use common::{Plc, Project, OFF};
-use plc_runtime::bus::BusKind;
-use serde_json::json;
+use common::{has_event, Plc, Project, OFF};
+use device::Device;
+use serde_json::{json, Value as Json};
 
-/// A Modbus device with all inputs on. It breaks the connection when `unplug` is dropped.
-struct Device {
-    address: SocketAddr,
-    /// The coils as they were written last.
-    coils: Arc<AtomicU8>,
-    unplug: Sender<()>,
-}
+/// The coils and the register that the program sets.
+const ON: (u8, u16) = (1, 1234);
 
-impl Device {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let coils = Arc::new(AtomicU8::new(0));
-        let (unplug, unplugged) = mpsc::channel();
-        let written = Arc::clone(&coils);
-        thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let _ = answer_requests(stream, &unplugged, &written);
-            // The listener closes here too, so a new connection fails.
-        });
-        Self {
-            address,
-            coils,
-            unplug,
-        }
-    }
-}
-
-fn answer_requests(
-    mut stream: TcpStream,
-    unplugged: &Receiver<()>,
-    coils: &AtomicU8,
-) -> std::io::Result<()> {
-    while unplugged.try_recv() != Err(mpsc::TryRecvError::Disconnected) {
-        let mut header = [0; 7];
-        stream.read_exact(&mut header)?;
-        let mut request = vec![0; usize::from(u16::from_be_bytes([header[4], header[5]])) - 1];
-        stream.read_exact(&mut request)?;
-        let answer = match request[0] {
-            0x02 => vec![0x02, 1, 0xFF],
-            0x04 => vec![0x04, 2, 0, 100],
-            0x0F => {
-                coils.store(request[6], Ordering::Release);
-                request[..5].to_vec()
-            }
-            0x10 => request[..5].to_vec(),
-            other => vec![other | 0x80, 1],
-        };
-        header[4..6].copy_from_slice(&(answer.len() as u16 + 1).to_be_bytes());
-        stream.write_all(&header)?;
-        stream.write_all(&answer)?;
-    }
-    Ok(())
-}
-
-fn modbus_project(address: SocketAddr) -> Project {
-    let project = Project::new("VAR RETAIN Seen : INT; END_VAR %QX0.0 := %IX0.7; Seen := %IW0;");
-    let machine = format!(
-        "[plc]\nname = \"P\"\nscan_period_us = 5000\nfieldbus = \"modbus\"\n\
-         [[rack.slots]]\nslot = 0\nmodule = \"CPU\"\n\
-         [[rack.slots]]\nslot = 1\nmodule = \"Modbus TCP\"\naddress_range = \"{address}\"\n"
+fn start(device: &Device) -> (Project, Plc) {
+    let project = Project::on_modbus(
+        "VAR RETAIN Seen : INT; END_VAR %QX0.0 := %IX0.7; %QW0 := 1234; Seen := %IW0;",
+        device.address,
     );
-    project.write("machine.toml", machine.as_bytes());
-    project
+    let mut options = project.options();
+    options.bus.kind = None; // as in the project
+    options.bus.max_bus_errors = 10; // a busy PC may be late a few times
+    let plc = Plc::start(options);
+    (project, plc)
+}
+
+fn wait_until_on(device: &Device) {
+    device.wait(|o| (o.coils, o.register) == ON);
+}
+
+/// The fault text, and what the status says about the outputs.
+fn fault(status: &Json) -> (String, bool) {
+    let text = status["fault"]["message"].as_str().unwrap().to_string();
+    (text, status["outputs_off"].as_bool().unwrap())
 }
 
 #[test]
 fn a_lost_bus_is_a_fault_and_the_api_stays_up() {
     let device = Device::start();
-    let project = modbus_project(device.address);
-    let mut options = project.options();
-    options.bus.kind = None; // as in the project
-    let plc = Plc::start(options);
+    let (project, plc) = start(&device);
     plc.put("/api/forces/QX0.1", json!({ "value": true })).ok();
     plc.wait_for("/api/io", |io| io["dq"][0] == 3 && io["ai"][0] == 100);
-    let start = std::time::Instant::now();
-    while device.coils.load(Ordering::Acquire) != 3 {
-        assert!(start.elapsed() < common::DEADLINE);
-        thread::yield_now();
-    }
+    device.wait(|o| o.coils == 3);
     assert_eq!(plc.get("/api/status")["fieldbus"], "modbus");
     plc.put("/api/sim/inputs", json!({ "%IX0.0": true }))
         .refused(409);
 
-    drop(device.unplug);
+    device.disconnect();
     let status = plc.wait_for("/api/status", |s| s["state"] == "FAULT");
     assert_eq!(status["fault"]["code"], 4);
     let io = plc.get("/api/io");
@@ -109,7 +61,7 @@ fn a_lost_bus_is_a_fault_and_the_api_stays_up() {
         assert!(text.contains("must be restarted"), "{text}");
     };
     plc.wait_for("/api/events", |e| {
-        common::has_event(e, "FAULT", "Restart plc-runtime")
+        has_event(e, "FAULT", "Restart plc-runtime")
     });
     restart(plc.command("reset"));
     restart(plc.command("start"));
@@ -130,8 +82,69 @@ fn a_lost_bus_is_a_fault_and_the_api_stays_up() {
     assert_eq!(last["fault_code"], 4);
     assert_eq!(last["dq"], json!(OFF));
 
+    device.connect();
+    device.wait(|o| o.are_off());
     assert!(!plc.runtime.shutdown(), "the end was not a normal one");
     assert!(project.path().join("retain.bin").exists());
+}
+
+#[test]
+fn the_outputs_go_off_when_a_lost_device_comes_back() {
+    let device = Device::start();
+    let (_project, plc) = start(&device);
+    wait_until_on(&device);
+    device.disconnect();
+    plc.wait_for("/api/status", |s| s["state"] == "FAULT");
+    // The device still has its outputs on, and nobody may say anything else.
+    let events = plc.wait_for("/api/events", |e| {
+        has_event(e, "FAULT", "Restart plc-runtime")
+    });
+    let not_confirmed = "not confirmed that its outputs are off";
+    let (text, off) = fault(&plc.get("/api/status"));
+    assert!(!off);
+    assert!(text.contains(not_confirmed), "{text}");
+    assert!(has_event(&events, "FAULT", not_confirmed));
+    assert!(!has_event(&events, "INFO", "confirmed"));
+    let outputs = device.outputs();
+    assert_eq!((outputs.coils, outputs.register), ON);
+
+    device.connect();
+    device.wait(|o| o.are_off());
+    let status = plc.wait_for("/api/status", |s| s["outputs_off"] == true);
+    let (text, _) = fault(&status);
+    assert!(!text.contains("not confirmed"), "{text}");
+    plc.wait_for("/api/events", |e| {
+        has_event(e, "INFO", "confirmed that its outputs are off")
+    });
+    assert!(!plc.runtime.shutdown());
+}
+
+#[test]
+fn a_device_that_answers_too_late_still_gets_its_outputs_off() {
+    let device = Device::start();
+    let (_project, plc) = start(&device);
+    wait_until_on(&device);
+    device.answer_after(Duration::from_millis(120)); // a scan's exchange waits 50 ms
+    plc.wait_for("/api/status", |s| s["state"] == "FAULT");
+    device.wait(|o| o.are_off());
+    plc.wait_for("/api/status", |s| s["outputs_off"] == true);
+    assert!(device.outputs().are_off());
+    assert!(!plc.runtime.shutdown());
+}
+
+#[test]
+fn outputs_that_another_plc_left_on_go_off_when_the_bus_does_not_start() {
+    let device = Device::start();
+    device.set(0xFF, 9);
+    device.disconnect();
+    let (_project, plc) = start(&device);
+    let status = plc.wait_for("/api/status", |s| s["state"] == "FAULT");
+    let (text, off) = fault(&status);
+    assert!(text.contains(&device.address.to_string()), "{text}");
+    assert!(!off);
+    device.connect();
+    device.wait(|o| o.are_off());
+    assert!(!plc.runtime.shutdown());
 }
 
 #[test]
@@ -141,9 +154,9 @@ fn a_bus_that_does_not_start_is_a_fault_too() {
         .unwrap()
         .local_addr()
         .unwrap();
-    let project = modbus_project(address);
+    let project = Project::on_modbus("%QX0.0 := TRUE;", address);
     let mut options = project.options();
-    options.bus.kind = Some(BusKind::Modbus);
+    options.bus.kind = None;
     let plc = Plc::start(options);
     let status = plc.wait_for("/api/status", |s| s["state"] == "FAULT");
     assert_eq!(status["fault"]["code"], 2);

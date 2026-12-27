@@ -9,7 +9,7 @@ use plc_runtime::service::Service;
 use serde_json::{json, Value as Json};
 
 fn ask(service: &Service, message: Json) -> Option<Json> {
-    mcp::handle(service, message.to_string().as_bytes())
+    mcp::handle(service, message.to_string().as_bytes(), || false)
 }
 
 fn error_code(answer: Option<Json>) -> Json {
@@ -81,7 +81,7 @@ fn the_protocol() {
     let unknown = json!({ "name": "plc_explode" });
     assert_eq!(error_code(request("tools/call", unknown)), -32602);
     assert_eq!(error_code(request("tools/call", json!({}))), -32602);
-    assert_eq!(error_code(mcp::handle(service, b"{")), -32700);
+    assert_eq!(error_code(mcp::handle(service, b"{", || false)), -32700);
     for wrong in [
         json!({ "id": 1, "method": "ping" }),
         json!({ "jsonrpc": "2.0", "id": 1 }),

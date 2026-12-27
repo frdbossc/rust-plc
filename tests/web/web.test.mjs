@@ -201,7 +201,7 @@ describe("mock against the contract", () => {
 
   test("status, variables, io, tags, hardware, events and trace have the contract's fields", async () => {
     const status = await get("/api/status");
-    assert.deepEqual(keys(status), ["active_forces", "cycle", "fault", "fieldbus", "name", "period_us", "program", "state", "timing", "uptime_s"]);
+    assert.deepEqual(keys(status), ["active_forces", "cycle", "fault", "fieldbus", "name", "outputs_off", "period_us", "program", "state", "timing", "uptime_s"]);
     assert.deepEqual(keys(status.program), ["crc", "layout_symbols", "ops"]);
     assert.deepEqual(keys(status.timing), ["avg_exec_us", "max_exec_us", "max_jitter_us", "overruns", "p99_jitter_us"]);
     for (const v of await get("/api/variables")) {

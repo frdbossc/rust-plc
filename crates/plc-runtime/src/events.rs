@@ -1,13 +1,12 @@
 //! The event log: the last events in memory, and each one as a line on stderr.
 
 use std::collections::VecDeque;
-use std::io::{self, Write};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::lock;
+use crate::{lock, log};
 
 const MAX_EVENTS: usize = 200;
 
@@ -34,14 +33,14 @@ pub struct Event {
 pub struct EventLog(Mutex<(u64, VecDeque<Event>)>);
 
 impl EventLog {
+    /// Never waits for stderr.
     pub fn push(&self, cycle: u64, severity: Severity, source: &'static str, message: String) {
         let label = match severity {
             Severity::Info => "INFO",
             Severity::Warn => "WARN",
             Severity::Fault => "FAULT",
         };
-        // Unlike `eprintln!`, this doesn't panic when nobody reads stderr any more.
-        let _ = writeln!(io::stderr(), "{label} {source}: {message}");
+        log::line(format!("{label} {source}: {message}"));
 
         let unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)

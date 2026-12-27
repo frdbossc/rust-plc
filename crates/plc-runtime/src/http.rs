@@ -1,15 +1,17 @@
 //! The HTTP API and the web page. Runs on its own thread, and only translates between HTTP and
 //! [`Service`].
 
+mod connections;
 mod guard;
 
 use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -18,13 +20,17 @@ use axum::Router;
 use serde::Deserialize;
 use serde_json::{json, Map, Value as Json};
 use tokio::sync::oneshot;
+use tokio::time::timeout;
 
+use self::connections::Lane;
 use crate::mcp;
 use crate::service::{Result, Service, ServiceError};
 
 const BODY_LIMIT: usize = 1024 * 1024;
-/// Threads for requests that wait for the scan.
-const WAITING_REQUESTS: usize = 16;
+/// For the body of a request to arrive.
+const BODY_TIMEOUT: Duration = Duration::from_secs(5);
+/// A command is much shorter than this. Longer bodies are not read to find out what they are.
+const SHORT_BODY: usize = 1024;
 
 /// Serves until it is dropped.
 pub struct HttpServer {
@@ -47,7 +53,7 @@ impl HttpServer {
         let address = listener.local_addr()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .max_blocking_threads(WAITING_REQUESTS)
+            .max_blocking_threads(connections::THREADS)
             .build()?;
         let (stop, stopped) = oneshot::channel();
         let thread = thread::Builder::new()
@@ -59,7 +65,7 @@ impl HttpServer {
                         return;
                     };
                     tokio::select! {
-                        _ = axum::serve(listener, router) => {}
+                        () = connections::serve(listener, router) => {}
                         _ = stopped => {}
                     }
                 });
@@ -162,9 +168,27 @@ fn router(service: Arc<Service>, host: &str) -> Router {
 fn protect(router: Router, host: &str) -> Router {
     let guard = Arc::new(guard::Guard::new(host));
     router
+        .layer(middleware::from_fn(receive))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(guard, guard::check))
         .layer(middleware::from_fn(finish))
+}
+
+/// Takes the whole body before anything else happens, and not for ever.
+async fn receive(request: Request, next: Next) -> Response {
+    connections::request_begins();
+    let (parts, body) = request.into_parts();
+    let whole = Bytes::from_request(Request::from_parts(parts.clone(), body), &());
+    match timeout(BODY_TIMEOUT, whole).await {
+        Ok(Ok(body)) => next.run(Request::from_parts(parts, body.into())).await,
+        Ok(Err(e)) => e.into_response(),
+        Err(_) => {
+            let mut response = error(StatusCode::REQUEST_TIMEOUT, "the body did not arrive");
+            let close = HeaderValue::from_static("close");
+            response.headers_mut().insert(header::CONNECTION, close);
+            response
+        }
+    }
 }
 
 /// Turns every error into `{"error": text}`, also those of axum itself.
@@ -216,14 +240,21 @@ async fn page(content_type: &'static str, content: &'static str) -> Response {
 /// Runs `work` where it may block. A panic in it becomes an error 500.
 async fn run<T: Send + 'static>(
     service: Arc<Service>,
+    lane: Lane,
     work: impl FnOnce(&Service) -> T + Send + 'static,
 ) -> std::result::Result<T, Response> {
-    tokio::task::spawn_blocking(move || work(&service))
-        .await
-        .map_err(|_| {
-            let text = "internal error in this request. The PLC goes on";
-            error(StatusCode::INTERNAL_SERVER_ERROR, text)
-        })
+    let place = connections::begin_work(lane).await.ok_or_else(|| {
+        let text = "the PLC has too many requests at the moment";
+        error(StatusCode::SERVICE_UNAVAILABLE, text)
+    })?;
+    let work = move || {
+        let _place = place; // also when nobody waits for the result any more
+        work(&service)
+    };
+    tokio::task::spawn_blocking(work).await.map_err(|_| {
+        let text = "internal error in this request. The PLC goes on";
+        error(StatusCode::INTERNAL_SERVER_ERROR, text)
+    })
 }
 
 async fn read<T: serde::Serialize>(
@@ -231,7 +262,7 @@ async fn read<T: serde::Serialize>(
     work: impl FnOnce(&Service) -> T + Send + 'static,
 ) -> Response {
     // Serialized on the other thread too, so this one stays free for other requests.
-    match run(service, |s| serde_json::to_string(&work(s))).await {
+    match run(service, Lane::Request, |s| serde_json::to_string(&work(s))).await {
         Ok(Ok(body)) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(response) => response,
@@ -243,7 +274,7 @@ async fn text(
     content_type: &'static str,
     work: impl FnOnce(&Service) -> String + Send + 'static,
 ) -> Response {
-    match run(service, work).await {
+    match run(service, Lane::Request, work).await {
         Ok(body) => ([(header::CONTENT_TYPE, content_type)], body).into_response(),
         Err(response) => response,
     }
@@ -253,7 +284,15 @@ async fn change(
     service: Arc<Service>,
     work: impl FnOnce(&Service) -> Result<()> + Send + 'static,
 ) -> Response {
-    match run(service, work).await {
+    change_in(Lane::Request, service, work).await
+}
+
+async fn change_in(
+    lane: Lane,
+    service: Arc<Service>,
+    work: impl FnOnce(&Service) -> Result<()> + Send + 'static,
+) -> Response {
+    match run(service, lane, work).await {
         Ok(Ok(())) => json_response(StatusCode::OK, &json!({})),
         Ok(Err(e)) => error(status_of(&e), e.text()),
         Err(response) => response,
@@ -304,15 +343,35 @@ async fn post_command(State(s): Shared, body: Bytes) -> Response {
     struct Command {
         command: String,
     }
-    change(s, move |s| s.command(&parse::<Command>(&body)?.command)).await
+    let is_stop = body.len() <= SHORT_BODY
+        && parse::<Command>(&body).is_ok_and(|body| body.command == "stop");
+    let lane = if is_stop { Lane::Stop } else { Lane::Request };
+    change_in(lane, s, move |s| {
+        s.command(&parse::<Command>(&body)?.command)
+    })
+    .await
 }
 
 async fn put_program(State(s): Shared, body: Bytes) -> Response {
     change(s, move |s| s.change_program(&body)).await
 }
 
+/// Sets the flag when the request is dropped, because its client has gone.
+struct GoneOnDrop(Arc<AtomicBool>);
+
+impl Drop for GoneOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 async fn post_mcp(State(s): Shared, body: Bytes) -> Response {
-    match run(s, move |s| mcp::handle(s, &body)).await {
+    let is_stop = body.len() <= SHORT_BODY && mcp::is_stop(&body);
+    let lane = if is_stop { Lane::Stop } else { Lane::Mcp };
+    let gone = Arc::new(AtomicBool::new(false));
+    let _guard = GoneOnDrop(Arc::clone(&gone));
+    let work = move |s: &Service| mcp::handle(s, &body, || gone.load(Ordering::Acquire));
+    match run(s, lane, work).await {
         Ok(Some(answer)) => json_response(StatusCode::OK, &answer),
         Ok(None) => (StatusCode::ACCEPTED, Body::empty()).into_response(),
         Err(response) => response,

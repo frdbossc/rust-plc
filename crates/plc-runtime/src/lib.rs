@@ -18,9 +18,11 @@ compile_error!("plc-runtime needs panic = \"unwind\"");
 pub mod args;
 pub mod bus;
 pub mod events;
+pub mod exclusive;
 pub mod fault;
 pub mod host;
 pub mod http;
+pub mod log;
 pub mod mcp;
 #[cfg(feature = "opcua")]
 pub mod opcua;

@@ -8,23 +8,24 @@ mod program;
 mod trace;
 mod views;
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use plc_fieldbus::{outputs_are_off, BusStatus};
 use plc_project::{MachineConfig, RackSlot, Tag};
 use plc_rt::{
     spsc_channel, triple_buffer, JitterSnapshot, ScanChannels, SpscProducer, TripleBufferReader,
     TripleBufferWriter,
 };
 use plc_sim::SimInputs;
-use plc_vm::{Artifact, VmProgram, VmState};
+use plc_vm::{Artifact, VmProgram, VmState, ENCODERS};
 
 use crate::bus::BusKind;
 use crate::events::{Event, EventLog, Severity};
 use crate::fault::Fault;
-use crate::host::{Answer, Command, Frame, ProgramHost, Request, State, REQUEST_QUEUE};
+use crate::host::{Answer, Command, Frame, ProgramHost, Request, Requests, State, REQUEST_QUEUE};
 use crate::retain::RetainFile;
 use crate::{lock, Forces, Image, Trace};
 
@@ -32,6 +33,10 @@ pub use views::{ForceView, IoView, SampleView, StatusView, TagView, TraceView, V
 
 /// Added to the time of a few scans, for a PC that is busy.
 const PATIENCE: Duration = Duration::from_secs(1);
+/// A loose cable can change the error flag of an encoder in each scan. The log gets one event in
+/// this time.
+const ENCODER_EVENT_INTERVAL: Duration = Duration::from_secs(1);
+const NOT_CONFIRMED: &str = "The device has not confirmed that its outputs are off";
 
 /// Why a request failed. The text is for the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +77,8 @@ pub struct Setup {
     pub start: State,
     pub bus: BusKind,
     pub sim: Option<SimInputs>,
+    /// `None` for the simulator.
+    pub bus_status: Option<BusStatus>,
     pub retain_path: std::path::PathBuf,
 }
 
@@ -85,11 +92,20 @@ struct Frames {
     reader: TripleBufferReader<Frame>,
     /// The fault that was logged last.
     logged: Option<Fault>,
+    encoders: EncoderLog,
 }
 
-struct Requests {
+/// What the log says about the encoders.
+struct EncoderLog {
+    changes: [u32; ENCODERS],
+    next: Instant,
+}
+
+/// A line of requests to the scan.
+struct Line {
     writer: SpscProducer<Request, REQUEST_QUEUE>,
     last_id: u32,
+    answer: fn(&Frame) -> Answer,
 }
 
 struct Program {
@@ -107,16 +123,25 @@ pub struct Service {
     events: EventLog,
     frames: Mutex<Frames>,
     /// Held while a request waits, so there is one at a time.
-    requests: Mutex<Requests>,
-    /// Held while a change waits. Taken before `requests`.
+    changes: Mutex<Line>,
+    /// Only for stops, so these wait for nobody else.
+    stops: Mutex<Line>,
     program: Mutex<Program>,
+    /// Held while an online change waits for the scan, so there is one at a time. Taken before
+    /// `program`, which must stay free for others.
+    changing_program: Mutex<()>,
     forces: Mutex<(Forces, TripleBufferWriter<Forces>)>,
     trace: Mutex<TripleBufferReader<Trace>>,
     trace_rearm: Arc<AtomicBool>,
     sim: Option<SimInputs>,
     retain: Mutex<RetainFile>,
+    bus_status: Option<BusStatus>,
     /// Set when the scan ended by itself.
     ended: OnceLock<Fault>,
+    /// Set when the scan is told to end.
+    stopping: AtomicBool,
+    /// The log doesn't say yet that the outputs are off after the end of the scan.
+    owes_confirmation: AtomicBool,
 }
 
 impl Service {
@@ -147,20 +172,24 @@ impl Service {
             state: setup.start,
             fault: None,
             answer: Answer::default(),
+            stop_answer: Answer::default(),
             program_crc: program.crc32,
             vars: vm.vars(),
             image: Image::new(),
+            encoder_error_changes: [0; ENCODERS],
             jitter: JitterSnapshot::default(),
         };
         let (frame_writer, frame_reader) = triple_buffer(first);
-        let (request_writer, request_reader) = spsc_channel();
+        let (change_writer, changes) = spsc_channel();
+        let (stop_writer, stops) = spsc_channel();
+        let requests = Requests { changes, stops };
         let (program_writer, program_reader) = triple_buffer(program);
         let (force_writer, force_reader) = triple_buffer(Forces::new());
         let (trace_writer, trace_reader) = triple_buffer(Trace::default());
         let trace_rearm = Arc::new(AtomicBool::new(false));
 
         let scan = ScanSide {
-            host: ProgramHost::new(program_reader, request_reader, vm, setup.start),
+            host: ProgramHost::new(program_reader, requests, vm, setup.start),
             channels: ScanChannels {
                 frames: frame_writer,
                 forces: force_reader,
@@ -179,21 +208,35 @@ impl Service {
             frames: Mutex::new(Frames {
                 reader: frame_reader,
                 logged: None,
+                encoders: EncoderLog {
+                    changes: [0; ENCODERS],
+                    next: Instant::now(),
+                },
             }),
-            requests: Mutex::new(Requests {
-                writer: request_writer,
+            changes: Mutex::new(Line {
+                writer: change_writer,
                 last_id: 0,
+                answer: |frame| frame.answer,
+            }),
+            stops: Mutex::new(Line {
+                writer: stop_writer,
+                last_id: 0,
+                answer: |frame| frame.stop_answer,
             }),
             program: Mutex::new(Program {
                 artifact: setup.artifact,
                 writer: program_writer,
             }),
+            changing_program: Mutex::new(()),
             forces: Mutex::new((Forces::new(), force_writer)),
             trace: Mutex::new(trace_reader),
             trace_rearm,
             sim: setup.sim,
             retain: Mutex::new(retain),
+            bus_status: setup.bus_status,
             ended: OnceLock::new(),
+            stopping: AtomicBool::new(false),
+            owes_confirmation: AtomicBool::new(false),
         };
         (service, scan)
     }
@@ -211,24 +254,63 @@ impl Service {
         &self.hardware
     }
 
-    /// The newest scan. Logs a fault when it is seen for the first time.
+    /// The newest scan. Logs a fault or an encoder error when it is seen for the first time.
     pub fn frame(&self) -> Frame {
-        let mut frames = lock(&self.frames);
+        let mut guard = lock(&self.frames);
+        let frames = &mut *guard;
         let mut frame = *frames.reader.read();
         if let Some(end) = self.ended.get() {
             // After a panic the last frame is from a scan that still ran.
             frame.state = State::Fault;
             frame.fault.get_or_insert(*end);
             frame.image.clear_outputs();
+        } else if self.is_stopping() && frame.state == State::Run {
+            frame.state = State::Stop;
         }
-        if frame.fault != frames.logged {
-            if let Some(fault) = frame.fault {
-                let text = format!("FAULT {}: {}", fault.cause.code(), fault.cause);
-                self.events.push(fault.cycle, Severity::Fault, "PLC", text);
-            }
-            frames.logged = frame.fault;
+        let new_fault = frame.fault.filter(|_| frame.fault != frames.logged);
+        frames.logged = frame.fault;
+        let encoder_events = frames.encoders.events(&frame);
+        drop(guard); // the log must not hold up others
+
+        if let Some(fault) = new_fault {
+            let text = format!("FAULT {}: {}", fault.cause.code(), self.describe(fault));
+            self.events.push(fault.cycle, Severity::Fault, "PLC", text);
+        }
+        for (severity, text) in encoder_events {
+            self.events.push(frame.cycle, severity, "Encoder", text);
         }
         frame
+    }
+
+    /// The cause of a fault, with what the bus knows about it.
+    fn describe(&self, fault: Fault) -> String {
+        let problem = self.bus_status.as_ref().and_then(BusStatus::start_problem);
+        match problem {
+            Some(problem) => format!("{}: {problem}", fault.cause),
+            None => fault.cause.to_string(),
+        }
+    }
+
+    /// True when the devices have confirmed that every output is off. False when one is on, or
+    /// when nobody knows.
+    pub fn outputs_off(&self) -> bool {
+        self.are_outputs_off(&self.frame())
+    }
+
+    fn are_outputs_off(&self, frame: &Frame) -> bool {
+        match &self.bus_status {
+            Some(status) => status.outputs_off(),
+            None => outputs_are_off(&frame.image),
+        }
+    }
+
+    /// Looks at what nobody may have asked for, so it gets into the events.
+    pub fn watch(&self) {
+        let off = self.outputs_off(); // reads a frame too
+        if off && self.owes_confirmation.swap(false, Ordering::AcqRel) {
+            let text = "The device has confirmed that its outputs are off";
+            self.log(Severity::Info, "PLC", text.to_string());
+        }
     }
 
     pub fn status(&self) -> StatusView {
@@ -250,8 +332,8 @@ impl Service {
                 )));
             }
         };
-        let frame = self.request(command)?;
-        if !frame.answer.accepted {
+        let (frame, accepted) = self.request(command)?;
+        if !accepted {
             return Err(ServiceError::Conflict(format!(
                 "cannot {name} while the PLC is in {}",
                 frame.state
@@ -278,11 +360,31 @@ impl Service {
     /// Called once by the scan thread when the scan ended by itself.
     pub fn scan_ended(&self, fault: Fault) {
         let _ = self.ended.set(fault);
-        self.log(
-            Severity::Fault,
-            "PLC",
-            "The scan has ended and the outputs are off. Restart plc-runtime to go on".to_string(),
-        );
+        let text = if self.outputs_off() {
+            "The scan has ended and the outputs are off. Restart plc-runtime to go on".to_string()
+        } else {
+            self.owes_confirmation.store(true, Ordering::Release);
+            format!("The scan has ended. {NOT_CONFIRMED}. Restart plc-runtime to go on")
+        };
+        self.log(Severity::Fault, "PLC", text);
+    }
+
+    /// Refuses every change from now on, also one that waits for the scan.
+    pub fn begin_stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    /// Called when the process ends without a confirmation.
+    pub fn give_up_outputs(&self) {
+        if let Some(status) = &self.bus_status {
+            status.give_up();
+        }
+        let text = format!("{NOT_CONFIRMED}. They may still be on");
+        self.log(Severity::Fault, "PLC", text);
     }
 
     pub fn has_ended(&self) -> bool {
@@ -292,6 +394,10 @@ impl Service {
     /// An error when no scan is left to do anything.
     fn check_scan(&self) -> Result<()> {
         match self.ended.get() {
+            None if self.is_stopping() => {
+                let text = "plc-runtime is stopping".to_string();
+                Err(ServiceError::Conflict(text))
+            }
             None => Ok(()),
             Some(fault) => Err(ServiceError::Conflict(format!(
                 "the scan has ended ({}). plc-runtime must be restarted",
@@ -300,17 +406,22 @@ impl Service {
         }
     }
 
-    /// Gives a command to the scan and waits for the answer.
-    fn request(&self, command: Command) -> Result<Frame> {
-        let mut requests = lock(&self.requests);
+    /// Gives a command to the scan and waits. The answer is whether it was accepted.
+    fn request(&self, command: Command) -> Result<(Frame, bool)> {
+        let mut line = lock(match command {
+            Command::Stop => &self.stops,
+            _ => &self.changes,
+        });
         self.check_scan()?;
-        requests.last_id = requests.last_id.wrapping_add(1);
-        let id = requests.last_id;
+        line.last_id = line.last_id.wrapping_add(1);
+        let id = line.last_id;
         // The queue is only full when the scan does not take requests.
-        if requests.writer.try_push(Request { id, command }).is_err() {
+        if line.writer.try_push(Request { id, command }).is_err() {
             return Err(no_answer());
         }
-        self.wait(|frame| frame.answer.id == id)
+        let answer = line.answer;
+        let frame = self.wait(|frame| answer(frame).id == id)?;
+        Ok((frame, answer(&frame).accepted))
     }
 
     /// Waits until a scan has run that started after this call.
@@ -324,7 +435,8 @@ impl Service {
         let deadline = Instant::now() + 3 * self.period + PATIENCE;
         let pause = (self.period / 4).clamp(Duration::from_micros(100), Duration::from_millis(5));
         loop {
-            let ended = self.has_ended(); // before the frame, so the last one is seen
+            // Before the frame, so the last one is seen.
+            let ended = self.has_ended() || self.is_stopping();
             let frame = self.frame();
             if done(&frame) {
                 return Ok(frame);
@@ -337,6 +449,38 @@ impl Service {
             }
             thread::sleep(pause);
         }
+    }
+}
+
+impl EncoderLog {
+    fn events(&mut self, frame: &Frame) -> Vec<(Severity, String)> {
+        let mut events = Vec::new();
+        let now = Instant::now();
+        if self.changes == frame.encoder_error_changes || now < self.next {
+            return events;
+        }
+        for (i, &changes) in frame.encoder_error_changes.iter().enumerate() {
+            let new = changes.wrapping_sub(self.changes[i]);
+            if new == 0 {
+                continue;
+            }
+            let has_error = frame.image.encoders_in[i].error;
+            // An even number: it came and went, or went and came.
+            events.push(match (has_error, new % 2 == 0) {
+                (true, _) => (Severity::Warn, format!("%ENC{i} reports an error")),
+                (false, true) => (
+                    Severity::Warn,
+                    format!("%ENC{i} reported an error for a short time"),
+                ),
+                (false, false) => (
+                    Severity::Info,
+                    format!("%ENC{i} no longer reports an error"),
+                ),
+            });
+        }
+        self.changes = frame.encoder_error_changes;
+        self.next = now + ENCODER_EVENT_INTERVAL;
+        events
     }
 }
 

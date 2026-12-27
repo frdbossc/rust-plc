@@ -8,6 +8,7 @@ use plc_core::{PlcError, PlcProgram, ScanContext};
 use plc_rt::{JitterSnapshot, SpscConsumer, TripleBufferReader};
 use plc_vm::{
     Value, VarImage, VarType, VmProgram, VmState, AI_CHANNELS, AQ_CHANNELS, DI_BYTES, DQ_BYTES,
+    ENCODERS,
 };
 
 use crate::fault::{Cause, Fault};
@@ -60,7 +61,13 @@ pub struct Request {
     pub command: Command,
 }
 
-/// What became of the last request.
+/// The two lines to the scan. A stop has its own, so it never waits behind other requests.
+pub struct Requests {
+    pub changes: SpscConsumer<Request, REQUEST_QUEUE>,
+    pub stops: SpscConsumer<Request, REQUEST_QUEUE>,
+}
+
+/// What became of the last request in a line.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Answer {
     /// 0 before the first request.
@@ -75,11 +82,15 @@ pub struct Frame {
     pub state: State,
     pub fault: Option<Fault>,
     pub answer: Answer,
+    pub stop_answer: Answer,
     /// `VmProgram::crc32` of the program that is in use.
     pub program_crc: u32,
     pub vars: VarImage,
     /// With forces applied.
     pub image: Image,
+    /// How often the error flag of each encoder changed. It may come and go between two frames
+    /// that somebody reads.
+    pub encoder_error_changes: [u32; ENCODERS],
     pub jitter: JitterSnapshot,
 }
 
@@ -87,19 +98,22 @@ pub struct ProgramHost {
     /// The scan runs the program where the buffer holds it, so nothing is ever copied here.
     programs: TripleBufferReader<VmProgram>,
     program_crc: u32,
-    requests: SpscConsumer<Request, REQUEST_QUEUE>,
+    requests: Requests,
     answer: Answer,
+    stop_answer: Answer,
     vm: VmState,
     state: State,
     fault: Option<Fault>,
     cycle: u64,
+    encoder_errors: [bool; ENCODERS],
+    encoder_error_changes: [u32; ENCODERS],
 }
 
 impl ProgramHost {
     /// `vm` holds the start values. `start` is STOP or RUN.
     pub fn new(
         mut programs: TripleBufferReader<VmProgram>,
-        requests: SpscConsumer<Request, REQUEST_QUEUE>,
+        requests: Requests,
         vm: VmState,
         start: State,
     ) -> Self {
@@ -108,10 +122,13 @@ impl ProgramHost {
             programs,
             requests,
             answer: Answer::default(),
+            stop_answer: Answer::default(),
             vm,
             state: start,
             fault: None,
             cycle: 0,
+            encoder_errors: [false; ENCODERS],
+            encoder_error_changes: [0; ENCODERS],
         }
     }
 
@@ -121,10 +138,19 @@ impl ProgramHost {
             state: self.state,
             fault: self.fault,
             answer: self.answer,
+            stop_answer: self.stop_answer,
             program_crc: self.program_crc,
             vars: self.vm.vars(),
             image: *image,
+            encoder_error_changes: self.encoder_error_changes,
             jitter: *jitter,
+        }
+    }
+
+    fn answer(&mut self, request: Request) -> Answer {
+        Answer {
+            id: request.id,
+            accepted: self.handle(request.command),
         }
     }
 
@@ -159,13 +185,21 @@ impl PlcProgram<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> for ProgramH
     fn step(&mut self, ctx: &ScanContext, image: &mut Image) {
         self.cycle = ctx.cycle;
         for _ in 0..REQUESTS_PER_SCAN {
-            let Some(request) = self.requests.try_pop() else {
+            let Some(request) = self.requests.changes.try_pop() else {
                 break;
             };
-            self.answer = Answer {
-                id: request.id,
-                accepted: self.handle(request.command),
-            };
+            self.answer = self.answer(request);
+        }
+        // Last, so a stop also undoes a start of the same scan.
+        if let Some(request) = self.requests.stops.try_pop() {
+            self.stop_answer = self.answer(request);
+        }
+
+        for (i, encoder) in image.encoders_in.iter().enumerate() {
+            if encoder.error != self.encoder_errors[i] {
+                self.encoder_errors[i] = encoder.error;
+                self.encoder_error_changes[i] = self.encoder_error_changes[i].wrapping_add(1);
+            }
         }
 
         let program = self.programs.read();
