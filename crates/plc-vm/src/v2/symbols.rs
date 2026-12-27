@@ -3,6 +3,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::memory::MAX_NAME;
 use super::op::operand_enum;
 use super::{IntType, MemType};
 
@@ -74,6 +75,15 @@ impl Elementary {
     }
 }
 
+/// Whether a program can declare something with this name (R-1.3.1, R-1.3.3). The words of the
+/// language aren't checked.
+pub(crate) fn is_name(name: &str) -> bool {
+    name.len() <= MAX_NAME
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.contains(|c| c != '_')
+}
+
 /// Position in [`Symbols::types`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TypeId(pub u32);
@@ -135,11 +145,18 @@ pub enum TypeDef {
     },
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Structure,
-    Block,
-    Program,
+operand_enum! {
+    Kind { Structure, Block, Program, }
+}
+
+impl TypeDef {
+    /// The name of an enumeration, structure or block.
+    pub fn declared_name(&self) -> Option<&str> {
+        match self {
+            Self::Enumeration { name, .. } | Self::Structure { name, .. } => Some(name),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]

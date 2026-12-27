@@ -329,9 +329,15 @@ REF_GET 0;  CALL_FB 0
 | `lines` | `Lines` |
 | `verify` | section 6 |
 | `machine` | `Machine`: memory, stack, `scan` |
+| `run` | the loop over the instructions |
+| `int` | integer arithmetic, for every `i64` |
+| `listing` | a program as text, one instruction on each line |
 | `num`, `text` | conversions and string functions, each tested alone |
 | `blocks` | layout and work of the standard blocks, on `plc_core::fb` |
-| `symbols` | types, symbols, paths |
+| `symbols` | types and symbols |
+| `check` | the check of symbols that come from a file |
+| `paths` | from a path to a place, all values in order, and from an address to an instance |
+| `value` | `Value`: one value of a variable, from and to bytes |
 | `plan` | `CopyPlan` for section 9 |
 | `artifact` | the `.plcb` file |
 | `fault` | `VmFault` |
@@ -381,7 +387,7 @@ pub struct VmFault { pub error: VmError, pub pc: u32, pub this: u32, pub value: 
 
 Little-endian. `PLCB`, version (2 bytes), source hash (32), then the parts of `Program`, `Symbols` and `Lines` in the order above, each list with its number of items (4 bytes) first, and a CRC-32 of everything before it at the end.
 
-`decode` first checks the magic, version and CRC. It checks each number of items against the bytes that are left before it allocates, so what it allocates is limited by the length of the file. Only the memory of the `Machine` is larger, with its own limit of 16 MiB. It checks everything in section 6 before it returns, and it never panics. The source hash is the SHA-256 of, for each file in order of path: the length of the path and the path, the length of the text and the text. Lengths have 8 bytes.
+`decode` first checks the magic, version and CRC. It checks each number of items against the bytes that are left before it allocates, so what it allocates is limited by the length of the file. Only the memory of the `Machine` is larger, with its own limit of 16 MiB. It checks everything in section 6 before it returns, and it never panics. Bytes that are left at the end are refused too, so a file has one form. The source hash is the SHA-256 of, for each file in order of path: the length of the path and the path, the length of the text and the text. Lengths have 8 bytes.
 
 ## 6. Verification
 
@@ -393,7 +399,7 @@ Little-endian. `PLCB`, version (2 bytes), source hash (32), then the parts of `P
 2. Every reference has a length from 1 to `memory_len`. So the start value 0 of a reference is a valid address.
 3. `count` and `stride` are 1 or more, and `count * stride` is at most `memory_len`, calculated in 64 bits. `low + count - 1` fits DINT.
 4. The ranges of a `CASE` are sorted and don't overlap.
-5. `data_end`, `image` and the areas fit in `memory_len`, and that is at most 16 MiB + 192.
+5. `192 <= data_end <= 192 + length of image <= memory_len <= 192 + 16 MiB`. The step limit and the number of instructions and entries are inside their limits, an instance isn't larger than the memory, and the names of the functions are names (R-1.3.1).
 
 **Code**, for each function, with the list of types on the stack, which starts empty:
 
@@ -402,7 +408,7 @@ Little-endian. `PLCB`, version (2 bytes), source hash (32), then the parts of `P
 8. `LOAD_AT`, `STORE_AT`, `COPY`, `ZERO`: the size is at most `n` of the address. String instructions: the maximum length plus 1 is at most `n`. `BLOCK`: the size of the block is at most `n`.
 9. `OFFSET o`: `o` is less than `n`. `INDEX`: `count * stride` is at most `n`, and the result has `m = n - (count - 1) * stride`. `REF_SET r`: the length of `r` is at most `n`.
 10. `CALL f` and `CALL_FB f`: `f` is lower than the number of this function. So there is no recursion. The depth of each function is one more than the highest of those it calls, and at most 32. `CALL` needs a function, `CALL_FB` a block with `this_size` at most `n`.
-11. A jump stays inside the function. A jump forward stores the types on the stack for its target; all ways to a target must have the same types. A jump back goes to an instruction where the stack was empty, and is only allowed when it is empty now. `AND_JUMP`, `OR_JUMP` and `CASE` only jump forward.
+11. A jump stays inside the function. A jump forward stores the types on the stack for its target; all ways to a target must have the same types. A jump back goes to an instruction where the stack was empty, and is only allowed when it is empty now. `AND_JUMP`, `OR_JUMP` and `CASE` only jump forward. Each `CASE` has its own table: with one table of 1,000,000 ranges for 300,000 of them, the check would take hours.
 12. After `RET`, `JUMP` and `CASE`, the next instruction must be the target of an earlier jump. So there is no code that can't be reached.
 13. At `RET` the stack is empty. The function doesn't run past its end.
 
@@ -412,7 +418,13 @@ Little-endian. `PLCB`, version (2 bytes), source hash (32), then the parts of `P
 
 The VM is safe Rust. It reads memory with `get`, and the stack with an index that is cut to 2047. When something is impossible after verification and still happens, the answer is F0005, not a panic. Tests change bytes of valid files and check that `decode` refuses them or that the program runs without F0005 and without a panic.
 
-Symbols are checked too: every place lies in the data area or is an address of an input or output, types only refer to types before them, and names are unique. The same function checks the symbols in the retain file.
+Symbols are checked too, by `Symbols::check`. The same function checks the symbols in the retain file:
+
+- Types only refer to types before them and are at most 32 deep. Every type has at least 1 byte, and at most 16 MiB.
+- Names are names, and unique without case. A name starts with `$` exactly when the member is hidden.
+- The PROGRAM is the last root, and nothing else is one.
+- Every variable lies in the data area, or is an elementary type at an address that exists. Only a BOOL there is a bit.
+- No two variables, members or elements share a byte. So there are never more values than bytes. Without this, 32 structures in each other, each with two members at the same place, would make a list of variables with 4 billion entries from a file of 2 KB.
 
 ## 7. Steps and scan time
 
@@ -431,14 +443,28 @@ Symbols are checked too: every place lies in the data area or is an address of a
 | `BLOCK` | 4 |
 
 - The cost only depends on the instruction, not on the data. The verifier calculates none of it.
-- The default of 1,000,000 steps takes about 3 ms. So with the default an endless loop ends in FAULT before the watchdog, which waits at least 20 ms. A project that allows many more steps can't count on that: 100,000,000 steps take about 0.3 s, and then the watchdog ends the scan.
+- The default of 1,000,000 steps takes about 2 ms. So with the default an endless loop ends in FAULT before the watchdog, which waits at least 20 ms. A project that allows many more steps can't count on that: 100,000,000 steps take about 0.2 s, and then the watchdog ends the scan.
 - Around the program, the scan has fixed work: 176 bytes of inputs and outputs, at most 16 requests, at most one online change (section 9) and at most one copy of the data for readers (section 10).
 
 ## 8. Speed
 
 **Target:** 10,000 statements in 500 microseconds on a normal PC, so 50 ns for a statement (gate 3).
 
-These numbers are estimates until step B5 measures them. A mix of assignments, IF and calls takes about 8 instructions for a statement. An instruction takes about 2 to 3 ns. That gives about 25 ns for a statement, half of the target.
+Measured in step B5 with `cargo bench -p plc-vm`, on a laptop with a Core Ultra 7 155H in a container, with other work on the PC. These are microseconds for 10,000 statements, the best and the median of 2,000 scans:
+
+| Program | Best | Median | Steps for a statement |
+|---|---|---|---|
+| `a := b + c;` with DINT | 68 | 81 | 4 |
+| `q := (a OR q) AND NOT b;` | 93 | 120 | 7 |
+| `r := a * 0.5 + b;` with REAL | 136 | 159 | 6 |
+| IF with ELSE | 49 | 55 | 3 |
+| `a[i] := a[i] + i;` in a FOR | 262 | 319 | 16 |
+| CASE with 100 labels | 253 | 278 | 4 |
+| calls of a block in an array, with a `TON` | 105 | 128 | 7 |
+| `s := CONCAT(t, 'abc');` | 123 | 157 | 21 |
+| a mix of these | 111 | 131 | 5 |
+
+So the mix takes about a quarter of the target, and a step 1.5 to 2.5 ns. The branches in these programs go the same way in each scan, which is easier for the processor than a real machine.
 
 | Choice | Effect |
 |---|---|
@@ -449,7 +475,7 @@ These numbers are estimates until step B5 measures them. A mix of assignments, I
 | `CASE` with a search in a sorted table | a sequence with 100 steps takes about 7 comparisons |
 | No copying of inputs of functions, except strings and structures | |
 
-`cargo bench` in `plc-vm` measures programs of 10,000 statements: assignments, REAL calculations, IF, FOR over an array, and block calls. When the target is missed, do this in order, and measure after each: give `LOAD` and `STORE` of BOOL, INT, DINT and REAL their own `Op`; join `LOAD, LOAD, op`; join `CMP, JUMP_F`. These change the instructions only. No design in this file depends on them.
+`cargo bench` in `plc-vm` measures programs of 10,000 statements: assignments, REAL calculations, IF, FOR over an array, and block calls. The target isn't missed, so none of this is built. If it is one day, do this in order, and measure after each: give `LOAD` and `STORE` of BOOL, INT, DINT and REAL their own `Op`; join `LOAD, LOAD, op`; join `CMP, JUMP_F`. These change the instructions only. No design in this file depends on them.
 
 ## 9. Online change
 
@@ -499,17 +525,20 @@ When the scan ends, everything that is left is dropped after the bus has stopped
 
 ```rust
 pub struct CopyPlan { pub ranges: Box<[CopyRange]> }                  // CopyRange { from: u32, to: u32, len: u32 }
-pub struct ChangeReport { pub kept: usize, pub new: Vec<String>, pub lost: Vec<String>, pub retyped: Vec<Retyped> }
+pub struct ChangeReport { pub kept: usize, pub new: Vec<String>, pub lost: Vec<String>, pub retyped: Vec<Retyped>, pub left_out: usize }
 pub fn plan(old: &Symbols, new: &Symbols, only: Filter) -> Result<(CopyPlan, ChangeReport), PlanTooLarge>;
 ```
 
 - It compares both trees of symbols from the top by R-14.1.1. Two parts with the same type and the same layout give one range, with gaps and hidden members. Otherwise it goes one level down.
 - Ranges that follow each other in both programs are joined. For an array of structures the ranges of one element are made once and repeated.
 - Inputs and outputs aren't in the plan. `scan` copies them from the process image.
-- The report names the highest level that is new or lost: `Main.pump`, not each member.
+- The report names the highest level that is new or lost: `Main.pump`, not each member. Elements of an array are together: `Main.a[6..7]`, `Main.m[1..4].Speed`. `kept` counts values. A list stops at 10,000 names, and `left_out` counts the others.
+- A variable with `AT` isn't in the plan, and not in the report as kept, new or lost, because it has no value of its own. When a variable gets or loses its `AT`, the one with a value is lost or new.
+- Hidden members are kept only when all members of that block are the same. A half timer would jump.
+- Elements whose type hasn't changed are copied together with the gaps between them, so a row is one range.
 - At most 16,384 ranges. Above that, the change is refused with 409 and the advice to restart.
 
-**Time in the scan** (estimated, measured in step B5)**.** The limits are the memory limit and the number of ranges. With the default of 1 MiB the copy takes at most about 0.3 ms, and for a normal project of 50 KB about 10 microseconds. A project that sets a higher limit gets a longer copy: about 0.2 ms for each MiB. That scan may be too long. It counts as an overrun and nothing else.
+**Time in the scan.** The limits are the memory limit and the number of ranges. Measured: 1 MiB in one range takes about 25 microseconds, and 16,384 ranges of 64 bytes about 55 microseconds. That is with both memories in the cache of the processor. A new program isn't, so expect some times more. When that makes a scan too long, it counts as an overrun and nothing else.
 
 ### Requests with an old address
 

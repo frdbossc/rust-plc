@@ -1,26 +1,21 @@
-//! The memory of a running program.
-//!
-//! Running it follows in step B1, with this signature:
-//!
-//! ```text
-//! pub fn scan(&mut self, dt_ns: u64, io: &mut IoBytes) -> Result<(), VmFault>
-//! ```
-//!
-//! It adds `dt_ns` to the program time, except in the first scan, takes over the inputs and
-//! outputs, runs the PROGRAM and gives the outputs back, also after a fault. It never allocates
-//! or panics.
+//! The memory of a running program, and one scan.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use core::hint::black_box;
 
-use super::memory::DATA_START;
-use super::{CopyPlan, Program};
+use super::memory::{DATA_START, MAX_CALLS, OUTPUTS_START, STACK_PLACES};
+use super::run::{run, Caller, Parts};
+use super::{CopyPlan, IoBytes, Program, VmFault};
 
 pub struct Machine {
     program: Arc<Program>,
     memory: Box<[u8]>,
+    /// The address of each reference. `REF_SET` writes them; 0 is fine before that.
+    refs: Box<[u32]>,
+    stack: Box<[u64; STACK_PLACES]>,
+    callers: [Caller; MAX_CALLS],
     /// The program time (R-9.1.1).
     now_ns: i64,
     /// Whether there was a scan. The first one adds nothing to the program time.
@@ -41,6 +36,9 @@ impl Machine {
             *byte = *value;
         }
         Self {
+            refs: vec![0; program.refs.len()].into_boxed_slice(),
+            stack: Box::new([0; STACK_PLACES]),
+            callers: [Caller::default(); MAX_CALLS],
             program,
             memory,
             now_ns: 0,
@@ -83,6 +81,39 @@ impl Machine {
     /// Goes on with a saved program time (R-3.5.4). For a machine that has not run yet.
     pub fn set_now_ns(&mut self, now_ns: i64) {
         self.now_ns = now_ns;
+    }
+
+    /// Runs the PROGRAM once. Adds `dt_ns` to the program time first, except in the first scan.
+    /// The outputs in `io` are those of the last scan; the program starts with the ones that it
+    /// can write itself. They are given back also after a fault.
+    ///
+    /// It doesn't allocate, lock or panic.
+    pub fn scan(&mut self, dt_ns: u64, io: &mut IoBytes) -> Result<(), VmFault> {
+        if self.started {
+            self.now_ns = self.now_ns.saturating_add_unsigned(dt_ns);
+        }
+        self.started = true;
+
+        let (inputs, rest) = self.memory.split_at_mut(OUTPUTS_START as usize);
+        inputs.copy_from_slice(&io.inputs);
+        let written = io.outputs.iter().zip(&self.program.written);
+        for (byte, (output, written)) in rest.iter_mut().zip(written) {
+            *byte = output & written;
+        }
+
+        let parts = Parts {
+            memory: &mut self.memory,
+            refs: &mut self.refs,
+            stack: &mut self.stack,
+            callers: &mut self.callers,
+        };
+        let result = run(&self.program, parts, self.now_ns);
+
+        let outputs = self.memory.iter().skip(OUTPUTS_START as usize);
+        for (output, byte) in io.outputs.iter_mut().zip(outputs) {
+            *output = *byte;
+        }
+        result
     }
 
     /// Continues where `old` stopped: takes the values in `plan` and the program time. Runs in

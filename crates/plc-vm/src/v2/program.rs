@@ -33,6 +33,14 @@ pub struct Program {
     pub written: [u8; OUTPUT_BYTES],
 }
 
+impl Program {
+    /// The POU with this instruction.
+    pub fn function_at(&self, pc: u32) -> Option<&Function> {
+        let after = self.functions.partition_point(|f| f.end <= pc);
+        self.functions.get(after)
+    }
+}
+
 /// A POU: the instructions from `start` up to but not including `end`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Function {
