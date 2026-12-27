@@ -1,11 +1,12 @@
-//! Simulated IO rack and CiA 402 servo drives for hardware-free testing.
+//! Simulated I/O and servo drives, for a PLC without hardware.
 //!
-//! Lets you exercise full cyclic PLC logic, motion state machines, PID loops,
-//! E-stop behavior, and drive fault injection on any Linux workstation before
-//! connecting physical EtherCAT IO and servo drives.
+//! Inputs keep the value they are set to. Nothing connects outputs to inputs; only the two
+//! drives react to their commands.
+
+#![forbid(unsafe_code)]
 
 pub mod drive;
 pub mod fieldbus;
 
 pub use drive::{SimDriveConfig, SimulatedDrive};
-pub use fieldbus::{SimControls, SimulatedFieldbus};
+pub use fieldbus::{InputImage, SimInputs, SimulatedFieldbus};

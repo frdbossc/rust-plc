@@ -1224,6 +1224,7 @@ name = "plc-sim"
 version = "0.1.0"
 dependencies = [
  "plc-core",
+ "plc-rt",
 ]
 
 [[package]]

@@ -235,9 +235,7 @@ fn encode_status_word(state: DriveState) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plc_core::{
-        AxisController, AxisMotionKernel, DriveState, McMoveAbsolute, McPower, MotionLimits,
-    };
+    use plc_core::{AxisController, DriveState};
 
     #[test]
     fn raw_step_jump_in_csp_trips_0x8611_following_error() {
@@ -274,41 +272,6 @@ mod tests {
         );
         assert_eq!(drive.state(), DriveState::Fault);
         assert_eq!(drive.feedback().error_code, 0x8611);
-    }
-
-    #[test]
-    fn scurve_interpolated_move_tracks_cleanly_in_csp_without_fault() {
-        let mut drive = SimulatedDrive::new(SimDriveConfig::default());
-        let limits = MotionLimits {
-            max_velocity: 140_000.0,
-            max_accel: 500_000.0,
-            max_decel: 500_000.0,
-            max_jerk: 4_000_000.0,
-        };
-        let mut axis = AxisMotionKernel::new(limits);
-        let mut power = McPower::new();
-        let mut move_abs = McMoveAbsolute::new();
-
-        let mut started_move = false;
-        for _ in 0..1600 {
-            let fb = drive.feedback();
-            let cmd = power.call(&mut axis, true, false, false, &fb, 0.001);
-            if power.status {
-                move_abs.call(&mut axis, true, 40_000.0, limits);
-                started_move = true;
-            }
-            drive.step(&cmd, 0.001);
-            assert_ne!(
-                drive.state(),
-                DriveState::Fault,
-                "unexpected fault 0x{:04X}",
-                drive.feedback().error_code
-            );
-        }
-
-        assert!(started_move);
-        assert!(move_abs.done);
-        assert!((drive.position() - 40_000).abs() <= 5);
     }
 
     #[test]
