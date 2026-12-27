@@ -170,8 +170,8 @@ impl Desk {
         }
     }
 
-    /// Reads from a copy that was made after this call, so everything that was written before is
-    /// in it. When nothing changes any more it is the last copy.
+    /// Reads from a copy that is newer than the newest frame, so everything that was written
+    /// before this call is in it. When nothing changes any more it is the last copy.
     fn read<R>(&self, scan: &dyn Scan, read: impl FnOnce(&Artifact, &Snapshot) -> R) -> Result<R> {
         if !scan.has_ended() {
             let seen = scan.now().turn;

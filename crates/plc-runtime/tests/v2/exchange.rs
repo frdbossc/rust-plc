@@ -301,7 +301,9 @@ fn a_thousand_changes_under_load_lose_and_repeat_no_scan() {
             while !done.load(Ordering::Relaxed) {
                 let (count, cycle) = plc.count();
                 assert_eq!(count - cycle as i64, offset);
-                assert!(count > last, "{count} after {last}");
+                // The same one twice is possible: somebody else asked for this copy, and it can be
+                // read just before its frame is out. Older than the last one never.
+                assert!(count >= last, "{count} after {last}");
                 last = count;
                 reads.fetch_add(1, Ordering::Relaxed);
             }
@@ -328,7 +330,12 @@ fn a_thousand_changes_under_load_lose_and_repeat_no_scan() {
         result.unwrap();
     });
     assert!(reads.load(Ordering::Relaxed) > 100);
+    let first = count;
     let (count, cycle) = plc.count();
+    assert!(
+        count >= first + 1_000,
+        "each change takes a scan of its own"
+    );
     assert_eq!(count - cycle as i64, offset);
     assert_eq!(plc.frame().state, State::Run);
     plc.end();
