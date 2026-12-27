@@ -148,6 +148,14 @@ impl Symbols {
         self.locate(path).map(|(_, leaf)| leaf)
     }
 
+    /// For a message about a path that doesn't exist: the one that somebody may have meant,
+    /// because there is no short form for a variable of the PROGRAM (R-3.6.1).
+    pub fn meant(&self, path: &str) -> Option<String> {
+        let program = self.roots.last()?;
+        let (found, _) = self.locate(&format!("{}.{path}", program.name))?;
+        Some(found)
+    }
+
     /// Also gives the path with the names as they are declared.
     fn locate(&self, path: &str) -> Option<(String, Leaf)> {
         let (name, mut rest) = split_name(path);

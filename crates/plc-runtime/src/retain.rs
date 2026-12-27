@@ -85,7 +85,7 @@ fn decode(bytes: &[u8]) -> Option<Vec<(String, Value)>> {
 }
 
 /// Writes through a temporary file, so there is always one complete file.
-fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
