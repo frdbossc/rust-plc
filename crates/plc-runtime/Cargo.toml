@@ -13,8 +13,9 @@ name = "plc-runtime"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["opcua"]
 ethercat = ["plc-fieldbus/ethercat"]
+opcua = ["dep:opcua-kit"]
 
 [dependencies]
 plc-core = { path = "../plc-core" }
@@ -22,3 +23,7 @@ plc-rt = { path = "../plc-rt" }
 plc-sim = { path = "../plc-sim" }
 plc-fieldbus = { path = "../plc-fieldbus" }
 plc-testing = { path = "../plc-testing" }
+opcua-kit = { version = "0.2.0", optional = true, default-features = false, features = ["server"] }
+
+[dev-dependencies]
+opcua-kit = { version = "0.2.0", default-features = false, features = ["discovery", "server"] }

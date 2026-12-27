@@ -18,6 +18,8 @@ use plc_rt::{
 use plc_runtime::app::{OperatorCmd, PackagingCellProgram, TelemetryFrame};
 use plc_runtime::http::spawn_http_server;
 use plc_runtime::mcp::run_stdio_loop;
+#[cfg(feature = "opcua")]
+use plc_runtime::opcua_server::spawn_opcua_server;
 use plc_runtime::program_spec::{parse_program_toml, CompiledProgram, DEFAULT_PROGRAM_TOML};
 use plc_runtime::project_store::{
     build_ethercat_config, build_modbus_config, load_machine_config, read_project_file,
@@ -133,6 +135,7 @@ struct CliArgs {
     headless: bool,
     mcp_stdio: bool,
     http_addr: Option<String>,
+    opcua_port: Option<u16>,
     retain_path: PathBuf,
     fieldbus: String,
     interface: Option<String>,
@@ -153,6 +156,7 @@ impl Default for CliArgs {
             headless: false,
             mcp_stdio: false,
             http_addr: None,
+            opcua_port: None,
             retain_path: PathBuf::from("plc_retain.bin"),
             fieldbus: "sim".into(),
             interface: None,
@@ -212,6 +216,12 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                     .next()
                     .ok_or("missing bind address for --http (e.g. 127.0.0.1:8080)")?;
                 cfg.http_addr = Some(v);
+            }
+            "--opcua-port" => {
+                let v = args
+                    .next()
+                    .ok_or("missing port for --opcua-port (e.g. 4840)")?;
+                cfg.opcua_port = Some(v.parse::<u16>().map_err(|_| "invalid --opcua-port")?);
             }
             "--retain-path" => {
                 let v = args.next().ok_or("missing value for --retain-path")?;
@@ -273,6 +283,7 @@ OPTIONS:
   --no-rt              Skip SCHED_FIFO and mlockall
   --no-mlock           Skip mlockall
   --http <HOST:PORT>   Serve Web HMI, 1 kHz Scope, IO Force API, Prometheus /metrics & /mcp
+  --opcua-port <PORT>  Serve OPC UA (opc.tcp://127.0.0.1:<PORT>) for HMIs & SCADA (e.g. 4840)
   --mcp-stdio          Run as a Model Context Protocol (MCP) stdio JSON-RPC 2.0 server
   --duration-s <N>     Stop automatically after N seconds (benchmark/CI mode)
   --headless           Non-interactive logging mode
@@ -572,6 +583,27 @@ fn main() {
         None
     };
 
+    #[cfg(feature = "opcua")]
+    let opcua_handle = if let Some(port) = args.opcua_port {
+        match spawn_opcua_server(port, Arc::clone(&plane), Arc::clone(&stop_flag)) {
+            Ok(h) => {
+                log_info!(
+                    args.mcp_stdio,
+                    "OPC UA Server listening on {} (25 live symbolic PLC tags)",
+                    h.endpoint_url
+                );
+                Some(h)
+            }
+            Err(e) => {
+                eprintln!("error: failed to start OPC UA server on port {port}: {e}");
+                stop_flag.store(true, Ordering::Release);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     if args.mcp_stdio {
         run_stdio_loop(Arc::clone(&plane), Arc::clone(&stop_flag));
     } else {
@@ -581,6 +613,10 @@ fn main() {
     stop_flag.store(true, Ordering::Release);
     if let Some(h) = http_handle {
         let _ = h.join();
+    }
+    #[cfg(feature = "opcua")]
+    if let Some(h) = opcua_handle {
+        h.join();
     }
 
     match rt_handle.join() {

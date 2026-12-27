@@ -6,6 +6,8 @@ pub mod events;
 pub mod http;
 pub mod json;
 pub mod mcp;
+#[cfg(feature = "opcua")]
+pub mod opcua_server;
 pub mod program_spec;
 pub mod project_store;
 pub mod retentive;
