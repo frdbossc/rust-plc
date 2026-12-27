@@ -585,8 +585,8 @@ fn cmd_download(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
         .first()
         .map(String::as_str)
         .unwrap_or("project/program.toml");
-    let source = fs::read_to_string(path)
-        .map_err(|e| format!("cannot read program file '{path}': {e}"))?;
+    let source =
+        fs::read_to_string(path).map_err(|e| format!("cannot read program file '{path}': {e}"))?;
     let payload = format!("{{\"program_toml\":\"{}\"}}", escape_json(&source));
     let (status, body) = http_request(&opts.host, "POST", "/api/plc/hot-reload", Some(&payload))?;
     if opts.json {

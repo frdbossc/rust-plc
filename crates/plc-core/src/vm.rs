@@ -58,12 +58,27 @@ pub enum Op {
     PushReal(f64),
 
     // Process Image I/O
-    LoadDi { byte: u8, bit: u8 },
-    LoadDq { byte: u8, bit: u8 },
-    StoreDq { byte: u8, bit: u8 },
-    LoadAi { ch: u8 },
-    StoreAq { ch: u8 },
-    LoadEncPos { ch: u8 },
+    LoadDi {
+        byte: u8,
+        bit: u8,
+    },
+    LoadDq {
+        byte: u8,
+        bit: u8,
+    },
+    StoreDq {
+        byte: u8,
+        bit: u8,
+    },
+    LoadAi {
+        ch: u8,
+    },
+    StoreAq {
+        ch: u8,
+    },
+    LoadEncPos {
+        ch: u8,
+    },
 
     // Retentive / Internal VM memory
     LoadBool(u8),
@@ -106,10 +121,20 @@ pub enum Op {
     JumpIfFalse(u16),
 
     // Native Rust Function Blocks (Hybrid architecture)
-    CallTon { id: u8, pt_ms: u32 },
-    CallTof { id: u8, pt_ms: u32 },
-    CallRTrig { id: u8 },
-    CallFTrig { id: u8 },
+    CallTon {
+        id: u8,
+        pt_ms: u32,
+    },
+    CallTof {
+        id: u8,
+        pt_ms: u32,
+    },
+    CallRTrig {
+        id: u8,
+    },
+    CallFTrig {
+        id: u8,
+    },
     CallPid {
         id: u8,
         kp: f32,
@@ -259,14 +284,15 @@ impl VmState {
         let budget = prog.max_steps_per_scan.max(1);
         let dt_secs = period_ns as f64 / 1_000_000_000.0;
 
-        let push = |stack: &mut [Value; MAX_VM_STACK], sp: &mut usize, v: Value| -> Result<(), VmError> {
-            if *sp >= MAX_VM_STACK {
-                return Err(VmError::StackOverflow);
-            }
-            stack[*sp] = v;
-            *sp += 1;
-            Ok(())
-        };
+        let push =
+            |stack: &mut [Value; MAX_VM_STACK], sp: &mut usize, v: Value| -> Result<(), VmError> {
+                if *sp >= MAX_VM_STACK {
+                    return Err(VmError::StackOverflow);
+                }
+                stack[*sp] = v;
+                *sp += 1;
+                Ok(())
+            };
         let pop = |stack: &[Value; MAX_VM_STACK], sp: &mut usize| -> Result<Value, VmError> {
             if *sp == 0 {
                 return Err(VmError::StackUnderflow);
@@ -292,10 +318,18 @@ impl VmState {
                 Op::PushReal(v) => push(&mut stack, &mut sp, Value::Real(v))?,
 
                 Op::LoadDi { byte, bit } => {
-                    push(&mut stack, &mut sp, Value::Bool(io.di.get(usize::from(byte), bit)))?;
+                    push(
+                        &mut stack,
+                        &mut sp,
+                        Value::Bool(io.di.get(usize::from(byte), bit)),
+                    )?;
                 }
                 Op::LoadDq { byte, bit } => {
-                    push(&mut stack, &mut sp, Value::Bool(io.dq.get(usize::from(byte), bit)))?;
+                    push(
+                        &mut stack,
+                        &mut sp,
+                        Value::Bool(io.dq.get(usize::from(byte), bit)),
+                    )?;
                 }
                 Op::StoreDq { byte, bit } => {
                     let b = as_bool(pop(&stack, &mut sp)?)?;
@@ -320,11 +354,15 @@ impl VmState {
                     push(&mut stack, &mut sp, Value::Int(v))?;
                 }
 
-                Op::LoadBool(i) => push(&mut stack, &mut sp, Value::Bool(self.bools[usize::from(i)]))?,
+                Op::LoadBool(i) => {
+                    push(&mut stack, &mut sp, Value::Bool(self.bools[usize::from(i)]))?
+                }
                 Op::StoreBool(i) => self.bools[usize::from(i)] = as_bool(pop(&stack, &mut sp)?)?,
                 Op::LoadInt(i) => push(&mut stack, &mut sp, Value::Int(self.ints[usize::from(i)]))?,
                 Op::StoreInt(i) => self.ints[usize::from(i)] = as_int(pop(&stack, &mut sp)?)?,
-                Op::LoadReal(i) => push(&mut stack, &mut sp, Value::Real(self.reals[usize::from(i)]))?,
+                Op::LoadReal(i) => {
+                    push(&mut stack, &mut sp, Value::Real(self.reals[usize::from(i)]))?
+                }
                 Op::StoreReal(i) => self.reals[usize::from(i)] = as_real(pop(&stack, &mut sp)?)?,
 
                 Op::Not => {
@@ -365,7 +403,11 @@ impl VmState {
                 Op::DivInt => {
                     let b = as_int(pop(&stack, &mut sp)?)?;
                     let a = as_int(pop(&stack, &mut sp)?)?;
-                    push(&mut stack, &mut sp, Value::Int(if b == 0 { 0 } else { a / b }))?;
+                    push(
+                        &mut stack,
+                        &mut sp,
+                        Value::Int(if b == 0 { 0 } else { a / b }),
+                    )?;
                 }
                 Op::AddReal => {
                     let b = as_real(pop(&stack, &mut sp)?)?;
@@ -385,7 +427,11 @@ impl VmState {
                 Op::DivReal => {
                     let b = as_real(pop(&stack, &mut sp)?)?;
                     let a = as_real(pop(&stack, &mut sp)?)?;
-                    push(&mut stack, &mut sp, Value::Real(if b == 0.0 { 0.0 } else { a / b }))?;
+                    push(
+                        &mut stack,
+                        &mut sp,
+                        Value::Real(if b == 0.0 { 0.0 } else { a / b }),
+                    )?;
                 }
                 Op::IntToReal => {
                     let a = as_int(pop(&stack, &mut sp)?)?;

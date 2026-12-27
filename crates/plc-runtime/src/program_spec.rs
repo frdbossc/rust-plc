@@ -133,7 +133,10 @@ pub fn parse_program_toml(raw: &str, revision: u32) -> Result<CompiledProgram, S
                 .parse::<f64>()
                 .map_err(|_| format!("line {}: invalid float for {field}", line_no + 1))?;
             if !n.is_finite() {
-                return Err(format!("line {}: non-finite value for {field}", line_no + 1));
+                return Err(format!(
+                    "line {}: non-finite value for {field}",
+                    line_no + 1
+                ));
             }
             Ok(n)
         };

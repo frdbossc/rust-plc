@@ -73,7 +73,9 @@ fn bumpless_hot_reload_and_upload_from_running_plc() {
             tel_tx,
             None,
             |cycle, io, prog, jit, forces| prog.build_telemetry(cycle, io, jit, forces),
-            |cycle, io, prog, jit_ns, exec_ns| prog.extract_trace_sample(cycle, io, jit_ns, exec_ns),
+            |cycle, io, prog, jit_ns, exec_ns| {
+                prog.extract_trace_sample(cycle, io, jit_ns, exec_ns)
+            },
         );
         program.active_program()
     });

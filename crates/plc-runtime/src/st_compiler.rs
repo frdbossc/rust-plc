@@ -44,22 +44,22 @@ enum Tok {
     IoAi(u8),
     IoAq(u8),
     IoEnc(u8),
-    Assign,   // :=
-    Colon,    // :
-    Semi,     // ;
-    Comma,    // ,
-    LParen,   // (
-    RParen,   // )
-    Plus,     // +
-    Minus,    // -
-    Star,     // *
-    Slash,    // /
-    Eq,       // =
-    Ne,       // <>
-    Lt,       // <
-    Le,       // <=
-    Gt,       // >
-    Ge,       // >=
+    Assign, // :=
+    Colon,  // :
+    Semi,   // ;
+    Comma,  // ,
+    LParen, // (
+    RParen, // )
+    Plus,   // +
+    Minus,  // -
+    Star,   // *
+    Slash,  // /
+    Eq,     // =
+    Ne,     // <>
+    Lt,     // <
+    Le,     // <=
+    Gt,     // >
+    Ge,     // >=
 }
 
 #[derive(Clone, Debug)]
@@ -85,9 +85,7 @@ fn tokenize(src: &str) -> Result<Vec<SpannedTok>, String> {
             if b == b'%' {
                 let start = i;
                 i += 1;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.')
-                {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.') {
                     i += 1;
                 }
                 let raw = &line[start..i];
@@ -359,7 +357,10 @@ impl Parser {
         match target {
             Tok::IoDq(byte, bit) => {
                 if rhs_ty != VarType::Bool {
-                    return Err(format!("line {}: %QX requires BOOL expression", self.line()));
+                    return Err(format!(
+                        "line {}: %QX requires BOOL expression",
+                        self.line()
+                    ));
                 }
                 self.emit(Op::StoreDq { byte, bit })?;
             }
@@ -619,7 +620,10 @@ impl Parser {
                 self.pos += 1;
                 Ok(v as u8)
             }
-            other => Err(format!("line {}: expected constant u8 ID, got {other:?}", self.line())),
+            other => Err(format!(
+                "line {}: expected constant u8 ID, got {other:?}",
+                self.line()
+            )),
         }
     }
 
@@ -629,7 +633,10 @@ impl Parser {
                 self.pos += 1;
                 Ok(v as u32)
             }
-            other => Err(format!("line {}: expected constant u32, got {other:?}", self.line())),
+            other => Err(format!(
+                "line {}: expected constant u32, got {other:?}",
+                self.line()
+            )),
         }
     }
 
@@ -643,7 +650,10 @@ impl Parser {
                 self.pos += 1;
                 Ok(v as f32)
             }
-            other => Err(format!("line {}: expected numeric constant, got {other:?}", self.line())),
+            other => Err(format!(
+                "line {}: expected numeric constant, got {other:?}",
+                self.line()
+            )),
         }
     }
 

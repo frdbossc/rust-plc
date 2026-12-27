@@ -25,8 +25,8 @@ use plc_runtime::project_store::{
     build_ethercat_config, build_modbus_config, load_machine_config, read_project_file,
     resolve_project_dir, set_project_dir,
 };
-use plc_runtime::st_compiler::compile_st;
 use plc_runtime::retentive::{load_verified, save_atomic, RetainData};
+use plc_runtime::st_compiler::compile_st;
 use plc_runtime::supervisory::{CellForceTable, SupervisoryPlane};
 use plc_sim::{SimControls, SimulatedFieldbus};
 
@@ -64,9 +64,7 @@ impl Fieldbus<8, 8, 8, 8, 2> for RuntimeFieldbus {
     fn clock_sync_offset(&self) -> ClockSyncOffset {
         match self {
             Self::Sim(f) => f.clock_sync_offset(),
-            Self::EtherCat(f) => {
-                <EtherCatAdapter as Fieldbus<8, 8, 8, 8, 2>>::clock_sync_offset(f)
-            }
+            Self::EtherCat(f) => <EtherCatAdapter as Fieldbus<8, 8, 8, 8, 2>>::clock_sync_offset(f),
             Self::ModbusTcp(f) => f.clock_sync_offset(),
         }
     }
@@ -511,7 +509,9 @@ fn main() {
             (fb, None, banner)
         }
         other => {
-            eprintln!("error: unsupported --fieldbus '{other}' (expected sim, ethercat, modbus, or auto)");
+            eprintln!(
+                "error: unsupported --fieldbus '{other}' (expected sim, ethercat, modbus, or auto)"
+            );
             std::process::exit(2);
         }
     };

@@ -19,15 +19,16 @@ use plc_core::PlcError;
 use plc_fieldbus::{ModbusTcpConfig, ModbusTcpFieldbus};
 use plc_rt::{spsc_channel, triple_buffer, CyclicEngine, EngineConfig, RtConfig};
 use plc_runtime::app::{MachineState, OperatorCmd, PackagingCellProgram, TelemetryFrame};
-use plc_runtime::project_store::{
-    build_ethercat_config, build_modbus_config, load_machine_config,
-};
+use plc_runtime::project_store::{build_ethercat_config, build_modbus_config, load_machine_config};
 use plc_runtime::retentive::RetainData;
 
 #[test]
 fn machine_toml_derives_valid_ethercat_and_modbus_configs() {
     let cfg = load_machine_config();
-    assert!(cfg.slots.len() >= 7, "expected at least 7 slots in machine.toml");
+    assert!(
+        cfg.slots.len() >= 7,
+        "expected at least 7 slots in machine.toml"
+    );
 
     let ecat = build_ethercat_config(&cfg, None, Some(1), 3);
     assert!(
@@ -51,7 +52,11 @@ fn machine_toml_derives_valid_ethercat_and_modbus_configs() {
 
 fn spawn_cable_unplug_modbus_server(
     kill_after_frames: usize,
-) -> (std::net::SocketAddr, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+) -> (
+    std::net::SocketAddr,
+    Arc<AtomicUsize>,
+    thread::JoinHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let addr = listener.local_addr().unwrap();
     let served = Arc::new(AtomicUsize::new(0));

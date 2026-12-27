@@ -4,9 +4,7 @@
 //! `io_uring` frame exchange, CoE SDO CiA 402 PDO configuration, Distributed
 //! Clocks (`DC SYNC0`) system-time alignment, and PI phase-lock steering.
 
-use plc_core::{
-    ClockSyncOffset, EncoderCommand, EncoderInput, Fieldbus, PlcError, ProcessImage,
-};
+use plc_core::{ClockSyncOffset, EncoderCommand, EncoderInput, Fieldbus, PlcError, ProcessImage};
 
 use crate::config::{AnalogSlaveMapping, EncoderFormat, EncoderSlaveMapping, EtherCatConfig};
 use crate::dc_sync::DcClockPi;

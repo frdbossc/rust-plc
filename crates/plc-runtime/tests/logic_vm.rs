@@ -68,7 +68,10 @@ fn conveyor_sorter_machine_runs_from_pure_st_with_ton_rtrig_and_encoder() {
     for c in 0..4 {
         vm.step(&make_ctx(c, 1_000_000), &mut io);
         assert!(io.dq.get(0, 0), "conveyor must run");
-        assert!(!io.dq.get(0, 1), "diverter must stay off before 5ms debounce");
+        assert!(
+            !io.dq.get(0, 1),
+            "diverter must stay off before 5ms debounce"
+        );
         assert_eq!(vm.state.ints[parts_slot], 0);
     }
 
@@ -123,7 +126,10 @@ fn thermal_skid_runs_native_pid_and_hot_reloads_bumplessly() {
         vm.step(&make_ctx(c, 1_000_000), &mut io);
     }
     assert_eq!(vm.state.ints[cycles_slot], 10);
-    assert!(io.aq[0] > 500, "native PID must drive analog output strongly");
+    assert!(
+        io.aq[0] > 500,
+        "native PID must drive analog output strongly"
+    );
     assert!(io.dq.get(0, 0));
 
     // Bumplessly hot-reload v2 logic (adds output %QX0.3 = TRUE while preserving Cycles!)

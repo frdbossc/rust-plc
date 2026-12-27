@@ -179,7 +179,10 @@ pub fn serialize_machine_toml(cfg: &MachineConfig) -> String {
     );
     out.push_str("[plc]\n");
     out.push_str(&format!("name = \"{}\"\n", escape_toml_str(&cfg.plc.name)));
-    out.push_str(&format!("model = \"{}\"\n", escape_toml_str(&cfg.plc.model)));
+    out.push_str(&format!(
+        "model = \"{}\"\n",
+        escape_toml_str(&cfg.plc.model)
+    ));
     out.push_str(&format!("scan_period_us = {}\n", cfg.plc.scan_period_us));
     out.push_str(&format!(
         "fieldbus = \"{}\"\n",
@@ -328,8 +331,12 @@ pub fn build_ethercat_config(
             });
             next_enc += 1;
         } else if mod_up.contains("EL3") || mod_up.contains("EL4") || role_lo.contains("analog") {
-            let has_ai = mod_up.contains("EL3") || role_lo.contains("analog input") || role_lo.contains("analog process");
-            let has_aq = mod_up.contains("EL4") || role_lo.contains("analog output") || role_lo.contains("analog process");
+            let has_ai = mod_up.contains("EL3")
+                || role_lo.contains("analog input")
+                || role_lo.contains("analog process");
+            let has_aq = mod_up.contains("EL4")
+                || role_lo.contains("analog output")
+                || role_lo.contains("analog process");
             let ai_ch = if has_ai { 4 } else { 0 };
             let aq_ch = if has_aq { 4 } else { 0 };
             analog_slaves.push(AnalogSlaveMapping {
@@ -645,7 +652,12 @@ pub fn validate_all_project_files() -> Result<String, String> {
         let _ = fs::read_to_string(&p).map_err(|e| format!("cannot read {name}: {e}"))?;
         file_count += 1;
     }
-    for &opt in &["main.st", "program.toml", "watch_table.toml", "preferences.json"] {
+    for &opt in &[
+        "main.st",
+        "program.toml",
+        "watch_table.toml",
+        "preferences.json",
+    ] {
         let p = dir.join(opt);
         if p.exists() {
             let content = fs::read_to_string(&p).map_err(|e| format!("cannot read {opt}: {e}"))?;

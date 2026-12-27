@@ -66,8 +66,12 @@ pub fn spawn_opcua_server(
     let v_forces = host
         .add_variable("PLC.ActiveForces", 0u32)
         .map_err(|e| e.to_string())?;
-    let v_di0 = host.add_variable("IO.DI0", 0u8).map_err(|e| e.to_string())?;
-    let v_dq0 = host.add_variable("IO.DQ0", 0u8).map_err(|e| e.to_string())?;
+    let v_di0 = host
+        .add_variable("IO.DI0", 0u8)
+        .map_err(|e| e.to_string())?;
+    let v_dq0 = host
+        .add_variable("IO.DQ0", 0u8)
+        .map_err(|e| e.to_string())?;
 
     let v_ax0_pos = host
         .add_variable("Axis0.Position", 0i32)

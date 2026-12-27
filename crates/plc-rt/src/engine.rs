@@ -364,7 +364,10 @@ mod tests {
         fn init(&mut self) -> Result<(), PlcError> {
             Ok(())
         }
-        fn read_inputs(&mut self, _image: &mut ProcessImage<1, 1, 1, 1, 1>) -> Result<(), PlcError> {
+        fn read_inputs(
+            &mut self,
+            _image: &mut ProcessImage<1, 1, 1, 1, 1>,
+        ) -> Result<(), PlcError> {
             let cur = self.cycle;
             self.cycle += 1;
             if let Some((_, err)) = self.fail_on_cycles.iter().find(|(c, _)| *c == cur) {
