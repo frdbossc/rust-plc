@@ -18,11 +18,13 @@ pub mod lines;
 mod listing;
 pub mod machine;
 pub mod memory;
+pub mod num;
 pub mod op;
 pub mod plan;
 pub mod program;
 mod run;
 pub mod symbols;
+pub mod text;
 pub mod verify;
 
 pub use artifact::{source_hash, Artifact};

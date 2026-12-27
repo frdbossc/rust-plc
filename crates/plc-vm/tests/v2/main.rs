@@ -3,6 +3,7 @@
 mod builder;
 mod integers;
 mod random;
+mod reals_and_texts;
 mod run;
 mod verify;
 

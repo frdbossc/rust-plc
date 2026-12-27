@@ -1,6 +1,6 @@
 //! Makes programs by hand.
 
-use plc_vm::v2::memory::{align_up, DATA_START, OUTPUT_BYTES};
+use plc_vm::v2::memory::{align_up, DATA_START, MAX_TEXT, OUTPUT_BYTES};
 use plc_vm::v2::{CaseRange, CaseTable, Function, IndexTable, MemType, Op, Program};
 
 /// While building, `to` of a jump is the number of a label. `build` puts the instruction there.
@@ -70,6 +70,15 @@ impl Builder {
         self.image.resize(at as usize, 0);
         self.image.extend_from_slice(start);
         DATA_START + at
+    }
+
+    /// A `STRING[max]` with this text.
+    pub fn text(&mut self, max: u8, start: &str) -> u32 {
+        assert!(max <= MAX_TEXT && start.len() <= usize::from(max));
+        let mut bytes = vec![start.len() as u8];
+        bytes.extend_from_slice(start.as_bytes());
+        bytes.resize(usize::from(max) + 1, 0);
+        self.var(&bytes)
     }
 
     pub fn number(&mut self, bits: u64) -> u32 {

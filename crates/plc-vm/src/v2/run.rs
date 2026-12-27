@@ -6,7 +6,12 @@
 
 use super::fault::{VmError, VmFault};
 use super::memory::{MAX_CALLS, STACK_PLACES};
-use super::{int, CaseTable, MemType, Op, Program};
+use super::num::{
+    cmp32, cmp64, f32_to_int, f64_to_int, math1_32, math1_64, math2_32, math2_64, math3_32,
+    math3_64, trunc32, trunc64,
+};
+use super::text::{self, Buffer, Text};
+use super::{blocks, int, CaseTable, MemType, Op, Program};
 
 /// What `RET` goes back to.
 #[derive(Copy, Clone, Default)]
@@ -52,6 +57,26 @@ impl Stack<'_> {
     #[inline(always)]
     fn pop_int(&mut self) -> i64 {
         self.pop() as i64
+    }
+
+    #[inline(always)]
+    fn push_f32(&mut self, value: f32) {
+        self.push(u64::from(value.to_bits()));
+    }
+
+    #[inline(always)]
+    fn pop_f32(&mut self) -> f32 {
+        f32::from_bits(self.pop() as u32)
+    }
+
+    #[inline(always)]
+    fn push_f64(&mut self, value: f64) {
+        self.push(value.to_bits());
+    }
+
+    #[inline(always)]
+    fn pop_f64(&mut self) -> f64 {
+        f64::from_bits(self.pop())
     }
 
     /// The addresses on the stack have 32 bits.
@@ -112,6 +137,123 @@ fn case(table: &CaseTable, value: i64) -> usize {
         Some(range) if !below(value, range.low) => range.to as usize,
         _ => table.other as usize,
     }
+}
+
+/// The string instructions that give a value. `None` for every other instruction.
+fn text_value(op: Op, stack: &mut Stack, memory: &[u8]) -> Option<()> {
+    let source = |stack: &mut Stack, max| {
+        let rest = memory.get(stack.pop_address() as usize..)?;
+        Some(Text::new(rest, max))
+    };
+    match op {
+        Op::StrCmp { cmp, a, b } => {
+            let b = source(stack, b)?;
+            let a = source(stack, a)?;
+            stack.push(u64::from(text::compare(cmp, a, b)));
+        }
+        Op::StrFind { a, b } => {
+            let b = source(stack, b)?;
+            let a = source(stack, a)?;
+            stack.push_int(text::find(a, b));
+        }
+        Op::StrLen { src } => {
+            let s = source(stack, src)?;
+            stack.push_int(text::len(s));
+        }
+        Op::StrToI { src, ty } => {
+            let s = source(stack, src)?;
+            stack.push_int(text::str_to_int(s, ty));
+        }
+        Op::StrToB { src } => {
+            let s = source(stack, src)?;
+            stack.push(u64::from(text::str_to_bool(s)));
+        }
+        Op::StrToF { src } => {
+            let s = source(stack, src)?;
+            stack.push_f32(text::str_to_f32(s));
+        }
+        Op::StrToD { src } => {
+            let s = source(stack, src)?;
+            stack.push_f64(text::str_to_f64(s));
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// The string instructions that write a string. `None` for every other instruction.
+fn text_target(op: Op, stack: &mut Stack, memory: &mut [u8]) -> Option<()> {
+    let target = stack.pop_address() as usize;
+    let mut out: Buffer = [0; _];
+    let source = |stack: &mut Stack, max| {
+        let rest = memory.get(stack.pop_address() as usize..)?;
+        Some(Text::new(rest, max))
+    };
+    let (dst, len) = match op {
+        Op::StrCopy { dst, src } => (dst, text::copy(source(stack, src)?, &mut out)),
+        Op::StrLeft { dst, src } => {
+            let l = stack.pop_int();
+            (dst, text::left(source(stack, src)?, l, &mut out))
+        }
+        Op::StrRight { dst, src } => {
+            let l = stack.pop_int();
+            (dst, text::right(source(stack, src)?, l, &mut out))
+        }
+        Op::StrMid { dst, src } => {
+            let (p, l) = (stack.pop_int(), stack.pop_int());
+            (dst, text::mid(source(stack, src)?, l, p, &mut out))
+        }
+        Op::StrDelete { dst, src } => {
+            let (p, l) = (stack.pop_int(), stack.pop_int());
+            (dst, text::delete(source(stack, src)?, l, p, &mut out))
+        }
+        Op::StrConcat { dst, a, b } => {
+            let b = source(stack, b)?;
+            (dst, text::concat(source(stack, a)?, b, &mut out))
+        }
+        Op::StrInsert { dst, a, b } => {
+            let p = stack.pop_int();
+            let b = source(stack, b)?;
+            (dst, text::insert(source(stack, a)?, b, p, &mut out))
+        }
+        Op::StrReplace { dst, a, b } => {
+            let (p, l) = (stack.pop_int(), stack.pop_int());
+            let b = source(stack, b)?;
+            (dst, text::replace(source(stack, a)?, b, l, p, &mut out))
+        }
+        Op::IToStr { dst, unsigned } => {
+            (dst, text::int_to_str(stack.pop_int(), unsigned, &mut out))
+        }
+        Op::BToStr { dst } => (dst, text::bool_to_str(stack.pop() != 0, &mut out)),
+        Op::FToStr { dst } => (dst, text::f32_to_str(stack.pop_f32(), &mut out)),
+        Op::DToStr { dst } => (dst, text::f64_to_str(stack.pop_f64(), &mut out)),
+        _ => return None,
+    };
+    text::store(memory.get_mut(target..)?, dst, out.get(..len)?);
+    Some(())
+}
+
+/// Everything about strings. It stands apart, so that its buffer and the copy of the length of
+/// the stack don't slow down the other instructions. Gives the new length.
+#[inline(never)]
+fn text_op(
+    op: Op,
+    places: &mut [u64; STACK_PLACES],
+    len: usize,
+    memory: &mut [u8],
+) -> Option<usize> {
+    let mut stack = Stack { places, len };
+    match op {
+        Op::StrCmp { .. }
+        | Op::StrFind { .. }
+        | Op::StrLen { .. }
+        | Op::StrToI { .. }
+        | Op::StrToB { .. }
+        | Op::StrToF { .. }
+        | Op::StrToD { .. } => text_value(op, &mut stack, memory)?,
+        _ => text_target(op, &mut stack, memory)?,
+    }
+    Some(stack.len)
 }
 
 /// Runs the PROGRAM once.
@@ -408,8 +550,104 @@ pub(super) fn run(program: &Program, parts: Parts<'_>, now_ns: i64) -> Result<()
             }
             Op::Now => stack.push_int(now_ns),
 
-            // Reals, texts and the standard blocks come with step B2.
-            _ => stop!(Internal, 0),
+            Op::Math1F { math } => {
+                take_steps!(op.steps() - 1);
+                let v = stack.pop_f32();
+                stack.push_f32(math1_32(math, v));
+            }
+            Op::Math1D { math } => {
+                take_steps!(op.steps() - 1);
+                let v = stack.pop_f64();
+                stack.push_f64(math1_64(math, v));
+            }
+            Op::Math2F { math } => {
+                take_steps!(op.steps() - 1);
+                let (b, a) = (stack.pop_f32(), stack.pop_f32());
+                stack.push_f32(math2_32(math, a, b));
+            }
+            Op::Math2D { math } => {
+                take_steps!(op.steps() - 1);
+                let (b, a) = (stack.pop_f64(), stack.pop_f64());
+                stack.push_f64(math2_64(math, a, b));
+            }
+            Op::Math3F { math } => {
+                let (c, b, a) = (stack.pop_f32(), stack.pop_f32(), stack.pop_f32());
+                stack.push_f32(math3_32(math, a, b, c));
+            }
+            Op::Math3D { math } => {
+                let (c, b, a) = (stack.pop_f64(), stack.pop_f64(), stack.pop_f64());
+                stack.push_f64(math3_64(math, a, b, c));
+            }
+            Op::CmpF { cmp } => {
+                let (b, a) = (stack.pop_f32(), stack.pop_f32());
+                stack.push(u64::from(cmp32(cmp, a, b)));
+            }
+            Op::CmpD { cmp } => {
+                let (b, a) = (stack.pop_f64(), stack.pop_f64());
+                stack.push(u64::from(cmp64(cmp, a, b)));
+            }
+
+            Op::IToF { unsigned } => {
+                let v = stack.pop();
+                stack.push_f32(if unsigned { v as f32 } else { v as i64 as f32 });
+            }
+            Op::IToD { unsigned } => {
+                let v = stack.pop();
+                stack.push_f64(if unsigned { v as f64 } else { v as i64 as f64 });
+            }
+            Op::FToD => {
+                let v = stack.pop_f32();
+                stack.push_f64(f64::from(v));
+            }
+            Op::DToF => {
+                let v = stack.pop_f64();
+                stack.push_f32(v as f32);
+            }
+            Op::FToI { ty } => {
+                let v = stack.pop_f32();
+                stack.push_int(f32_to_int(v, ty));
+            }
+            Op::DToI { ty } => {
+                let v = stack.pop_f64();
+                stack.push_int(f64_to_int(v, ty));
+            }
+            Op::FTrunc => {
+                let v = stack.pop_f32();
+                stack.push_int(trunc32(v));
+            }
+            Op::DTrunc => {
+                let v = stack.pop_f64();
+                stack.push_int(trunc64(v));
+            }
+
+            Op::RunBlock { block } => {
+                take_steps!(op.steps() - 1);
+                let instance = memory.get_mut(stack.pop_address() as usize..);
+                blocks::run(block, sure!(instance), now_ns);
+            }
+
+            Op::StrCopy { .. }
+            | Op::StrCmp { .. }
+            | Op::StrLen { .. }
+            | Op::StrFind { .. }
+            | Op::StrLeft { .. }
+            | Op::StrRight { .. }
+            | Op::StrMid { .. }
+            | Op::StrConcat { .. }
+            | Op::StrInsert { .. }
+            | Op::StrDelete { .. }
+            | Op::StrReplace { .. }
+            | Op::IToStr { .. }
+            | Op::BToStr { .. }
+            | Op::FToStr { .. }
+            | Op::DToStr { .. }
+            | Op::StrToI { .. }
+            | Op::StrToB { .. }
+            | Op::StrToF { .. }
+            | Op::StrToD { .. } => {
+                take_steps!(op.steps() - 1);
+                stack.len = sure!(text_op(op, stack.places, stack.len, memory));
+            }
         }
     }
 }

@@ -7,15 +7,10 @@ use std::sync::Arc;
 use allocation_counter::measure;
 use plc_vm::v2::memory::MAX_CALLS;
 use plc_vm::v2::op::{Flow, Give, Need, Reach, Slot, Take, OPS};
-use plc_vm::v2::{verify, IoBytes, Machine, MemType, Op, Program, VmError};
+use plc_vm::v2::{verify, IoBytes, Machine, Op, Program, VmError};
 
 use crate::builder::{Builder, WORK};
 use crate::Rng;
-
-/// The instructions that step B2 brings. The list goes away when the two are merged.
-fn is_from_b2(code: u8) -> bool {
-    matches!(code, 0x50..=0x57 | 0x60..=0x67 | 0x80..=0x92 | 0xA0)
-}
 
 /// What the generator believes to be on the stack. It is written without a look at the verifier.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -115,9 +110,7 @@ impl Generator<'_> {
         for _ in 0..2 + self.rng.below(40) {
             self.maybe_place();
             let info = self.rng.pick(OPS);
-            if !is_from_b2(info.code) {
-                self.instruction(info.code, info.len);
-            }
+            self.instruction(info.code, info.len);
             if self.stack.len() > 40 {
                 self.empty_the_stack();
             }
@@ -255,14 +248,12 @@ impl Generator<'_> {
 
     /// The instruction with random operands that are inside their limits.
     fn operands(&mut self, code: u8, len: usize) -> Op {
-        let end = |bytes: u32, ty: MemType| bytes.checked_sub(ty.size());
         loop {
             let mut bytes = vec![code; len];
             self.rng.fill(&mut bytes[1..]);
-            let small = self.rng.one_in(2);
-            for byte in &mut bytes[1..] {
-                *byte %= if small { 4 } else { 128 };
-            }
+            // Small numbers find an operand with few values. A maximum length may be large.
+            let end = *self.rng.pick(&[4, 128, 255]);
+            bytes[1..].iter_mut().for_each(|byte| *byte %= end);
             let Some(mut op) = Op::decode(&mut bytes.as_slice()) else {
                 continue;
             };
@@ -273,7 +264,7 @@ impl Generator<'_> {
                     *at = below(self.memory_len - ty.size() + 1);
                 }
                 Op::LoadThis { ty, offset } | Op::StoreThis { ty, offset } => {
-                    match end(self.this_size, *ty) {
+                    match self.this_size.checked_sub(ty.size()) {
                         Some(last) => *offset = below(last + 1),
                         None => return Op::Now,
                     }
@@ -303,6 +294,10 @@ impl Generator<'_> {
                 Op::BitGet { bit } | Op::BitSet { bit } => *bit %= 64,
                 Op::Mux { inputs } => *inputs = 1 + *inputs % 16,
                 _ => {}
+            }
+            // A string can have a maximum length of 0 here.
+            if !op.operands_ok() {
+                continue;
             }
             return op;
         }
@@ -506,10 +501,7 @@ fn valid_programs_run() {
         assert!(ends.get(&end).is_some_and(|count| *count > 100), "{end:?}");
     }
     assert_eq!(longest, 300);
-    let missing: Vec<_> = OPS
-        .iter()
-        .filter(|info| !is_from_b2(info.code) && !ran.contains(info.name))
-        .collect();
+    let missing: Vec<_> = OPS.iter().filter(|info| !ran.contains(info.name)).collect();
     assert!(missing.is_empty(), "never ran: {missing:?}");
 }
 
@@ -601,9 +593,6 @@ fn changed_programs_are_refused_or_run() {
         for _ in 0..1 + rng.below(3) {
             change(&mut rng, &mut program);
         }
-        if program.code.iter().any(|op| is_from_b2(op.code())) {
-            continue;
-        }
         let result = verify(&program);
         // A refused program never runs. If it did, it could end with F0005, but not panic.
         let has_areas = (192..1 << 20).contains(&program.memory_len) && program.data_end >= 192;
@@ -645,7 +634,7 @@ fn random_instructions_are_refused_or_run() {
         program.functions[0].end = code.len() as u32;
         program.code = code.into();
         program.steps_per_scan = 500;
-        if verify(&program).is_ok() && !program.code.iter().any(|op| is_from_b2(op.code())) {
+        if verify(&program).is_ok() {
             accepted += 1;
             let ends = run(&mut rng, &Arc::new(program.clone()));
             assert!(!ends.contains(&Some(VmError::Internal)), "{program}");
