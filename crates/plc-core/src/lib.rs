@@ -13,7 +13,6 @@ pub mod fieldbus;
 pub mod force;
 pub mod motion;
 pub mod program;
-pub mod sfc;
 pub mod types;
 pub mod watchdog;
 
@@ -26,7 +25,6 @@ pub use motion::{
     MotionLimits, SCurvePlanner,
 };
 pub use program::{PlcProgram, ScanContext};
-pub use sfc::{LogicMonitorSnapshot, SfcStepDef, TransitionCond, MAX_TRANSITION_CONDS};
 pub use types::{
     scale_eng_to_raw, scale_raw_to_eng, AxisCommand, AxisFeedback, DigitalIo, DriveMode,
     EncoderCommand, EncoderInput, PlcError, ProcessImage,

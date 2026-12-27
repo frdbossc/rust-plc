@@ -1,6 +1,6 @@
 //! Execution context and trait implemented by PLC user control programs.
 
-use crate::types::ProcessImage;
+use crate::types::{PlcError, ProcessImage};
 
 /// Per-cycle timing metadata supplied to the PLC program.
 #[derive(Copy, Clone, Debug, Default)]
@@ -32,8 +32,16 @@ pub trait PlcProgram<
     /// Executed strictly once per scan cycle after `read_inputs` and before `write_outputs`.
     fn step(&mut self, ctx: &ScanContext, io: &mut ProcessImage<DI, DO, AI, AO, AXES>);
 
-    /// Called when the runtime encounters a fieldbus or watchdog fault.
-    fn on_fault(&mut self, io: &mut ProcessImage<DI, DO, AI, AO, AXES>) {
-        io.clear_outputs();
+    /// Asked after each `step`. When false, all outputs are off in this scan, also forced ones.
+    fn outputs_enabled(&self) -> bool {
+        true
     }
+
+    /// Asked after each `step`. 0 means no fault. The trace triggers when it leaves 0.
+    fn fault_code(&self) -> u16 {
+        0
+    }
+
+    /// Called once when the engine ends by itself. The engine has turned the outputs off.
+    fn on_engine_fault(&mut self, _error: PlcError) {}
 }

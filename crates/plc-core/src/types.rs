@@ -215,6 +215,14 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
         }
     }
 
+    /// Takes over all outputs of `other`; the inputs stay.
+    pub fn copy_outputs_from(&mut self, other: &Self) {
+        self.dq = other.dq;
+        self.aq = other.aq;
+        self.axes_out = other.axes_out;
+        self.encoders_out = other.encoders_out;
+    }
+
     /// Clears all digital, analog, and drive outputs to a safe zero state.
     pub fn clear_outputs(&mut self) {
         self.dq.clear();
