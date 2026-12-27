@@ -150,6 +150,20 @@ fn all_arguments_go_before_the_inputs() {
     assert_eq!(plc.show_all(&all), "2 5 7 1");
 }
 
+// R-8.4.1
+#[test]
+fn an_instance_with_two_names() {
+    // `c` is `g`, so its old `R` counts, also when `CU` is written first.
+    let parts = "VAR_GLOBAL g : CTU := (PV := 5); n : INT; END_VAR
+        FUNCTION F VAR_IN_OUT c : CTU; pv : INT; END_VAR
+            c(CU := TRUE, R := FALSE, PV := 1); c(CU := FALSE, R := g.CU, PV := 2); n := g.CV;
+            c(PV := 7, R := pv = 7, CU := FALSE);
+        END_FUNCTION";
+    let mut plc = Plc::with(parts, "", "F(g, g.PV);");
+    plc.scan();
+    assert_eq!(plc.show_all(&["n", "g.CV", "g.R", "g.PV"]), "0 0 FALSE 7");
+}
+
 // R-8.4.2, R-8.4.3, R-8.4.4, R-8.4.5
 #[test]
 fn inputs_and_outputs_of_an_instance() {

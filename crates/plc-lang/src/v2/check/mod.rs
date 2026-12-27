@@ -374,6 +374,7 @@ impl<'a, 's> Checker<'a, 's> {
             span: pou.ast.name.span,
             block: pou.block,
             variables: variables(pou.variables),
+            calls: pou.calls.iter().map(|(i, _)| PouId(*i as u32)).collect(),
             body: pou.body,
         });
         let checked = Checked {

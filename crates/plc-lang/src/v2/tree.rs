@@ -36,6 +36,8 @@ pub struct Pou {
     pub block: Option<TypeId>,
     /// In the order of declaration. The result of a FUNCTION is the first.
     pub variables: Vec<Variable>,
+    /// The POUs that it calls, each once.
+    pub calls: Vec<PouId>,
     pub body: Vec<Statement>,
 }
 

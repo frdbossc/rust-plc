@@ -124,6 +124,7 @@ pub enum Step { Member(u32), Index(Vec<Expression>) }                           
 ### Emitter
 
 - One pass over the checked tree. A jump forward is filled in when its target is known.
+- Only POUs that the PROGRAM calls, directly or through others, get instructions and a work area. A block without an instance could be larger than the whole memory, which the verifier refuses.
 - The emitter leaves out code that can't be reached, for example after `RETURN`, because the verifier refuses it. It keeps one flag for this, with the same meaning as in point 12 of section 6. The end of a loop is left out too when nothing leads to it.
 - An expression is **plain** when it has no call of a user function and nothing that can fail: no variable index, and no integer division by something that isn't a constant.
 - `AND` and `OR` on BOOL use `AND_B` and `OR_B` when the right side is plain, because nobody can see the difference. Otherwise they use `AND_JUMP` and `OR_JUMP`.
@@ -485,6 +486,15 @@ Measured in step B5 with `cargo bench -p plc-vm`, on a laptop with a Core Ultra 
 
 So the mix takes about a quarter of the target, and a step 1.5 to 2.5 ns. The branches in these programs go the same way in each scan, which is easier for the processor than a real machine.
 
+Measured in step J1 with `cargo bench -p plc-lang`, on the same laptop: a program as people write it, from the compiler. It has DINT, INT, REAL and BOOL calculations, IF, CASE, FOR over an array, blocks with a timer in an array, bits, scaling and strings.
+
+| | Median |
+|---|---|
+| scan of 10,000 statements (54,000 instructions) | 165 microseconds |
+| reading and checking the text (9,000 lines, 280 KB) | 14 ms |
+| `compile`, all of it with the verifier | 17 ms |
+| writing the `.plcb` file and reading it back | 3 ms |
+
 | Choice | Effect |
 |---|---|
 | Instructions of 8 bytes, decoded at load | 80,000 instructions are 640 KB and are read in order |
@@ -688,7 +698,12 @@ fn a_product_wraps_in_the_type_of_its_operands() {
 - The step only finds a missing test, not a bad one. A review compares the test with the text of the rule.
 - Rule tests that compile and run are in `crates/plc-lang/tests/rules/`, one file for each chapter. A helper compiles a text, runs scans with given inputs and gives values by path. Rules about the runtime (R-3.5.1, R-9.1.3, R-11.1.1, chapter 14) are tested in `plc-runtime` or `plc-vm`, those about files in `plc-project` or `plc-cli`.
 - The results in language.md, in tables and examples, are in the tests exactly as they stand there.
-- Beside the rules: random text into the compiler, random valid programs through compiler and VM, changed `.plcb` files, no allocation in `scan` and in the takeover, and the same programs through other compilers (PLAN 3.13, 3.14).
+- **A second interpreter.** `crates/plc-lang/tests/compare/` makes random valid programs with every kind of statement, expression, call and type, and runs them in two ways: compiled in the VM, and by walking the checked tree with a simple interpreter that knows no addresses and uses nothing of the VM. Each statement runs alone in a scan. After each scan all variables, the outputs and the message of an error must be equal.
+  - A test counts what the interpreter did and compares it with lists that follow from the tables of the language: every operator with every type, every conversion, every function. Every instruction must occur too.
+  - Functions with a result change what the expression around them reads. Without them, the comparison missed mistakes in the order of evaluation that were put into the emitter on purpose.
+  - The checked tree is the same for both, so this doesn't test the checker. The rule tests do.
+  - `SEED=7` shows one program, `PROGRAMS=100000` makes the test longer.
+- Also beside the rules: random text into the compiler, changed `.plcb` files, no allocation in `scan` and in the takeover, and the same programs through other compilers (PLAN 3.13, 3.14).
 
 ## 12. Differences from the phase 1 contract
 

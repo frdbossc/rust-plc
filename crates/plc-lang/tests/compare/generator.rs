@@ -65,7 +65,7 @@ END_TYPE
 ";
 const COLORS: [&str; 4] = ["Red", "Green", "Blue", "Black"];
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Part {
     Text(String),
     Index(Vec<(i32, i32)>),
@@ -264,6 +264,12 @@ impl Gen<'_> {
                 }
                 let value = self.exact(&Ty::El(ty), d - 1);
                 format!("LIMIT({low}, {value}, {high})")
+            }
+            12..16 if d > 0 => {
+                let ty = *self.rng.pick(&[E::Int, E::Dint, E::Sint]);
+                let call = self.function(&Ty::El(ty), d - 1);
+                let call = call.unwrap_or(inside.to_string());
+                format!("LIMIT({low}, {call}, {high})")
             }
             _ if d > 0 => {
                 // One of the indexes that a function may change in between.
@@ -506,7 +512,7 @@ impl Gen<'_> {
             };
         }
         let d = d - 1;
-        if self.rng.chance(12) {
+        if self.rng.chance(20) {
             if let Some(call) = self.function(ty, d) {
                 return call;
             }
@@ -813,8 +819,17 @@ impl Gen<'_> {
             if is_named && self.rng.chance(20) {
                 continue;
             }
-            let value = match &ty {
-                Ty::El(e) => self.right(*e, d),
+            // Sometimes the old input of an instance, maybe of this one.
+            let input = Part::Text(format!(".{name}"));
+            let fits = |a: &Access| a.ty == ty && a.parts.last() == Some(&input);
+            let old = if is_block && self.rng.chance(30) {
+                self.accesses(fits)
+            } else {
+                None
+            };
+            let value = match (&ty, old) {
+                (_, Some(old)) => self.render(&old, d.min(1)),
+                (Ty::El(e), _) => self.right(*e, d),
                 _ => self.exact(&ty, d),
             };
             arguments.push((name, ":=", value));
@@ -855,7 +870,16 @@ impl Gen<'_> {
             if self.rng.chance(20) {
                 continue;
             }
-            if m.flags.output {
+            let input = Part::Text(format!(".{}", m.name));
+            let is_input = |a: &Access| a.ty == Ty::El(m.ty) && a.parts.last() == Some(&input);
+            let old = if m.flags.input && self.rng.chance(25) {
+                self.accesses(is_input)
+            } else {
+                None
+            };
+            if let Some(old) = old {
+                arguments.push(format!("{} := {}", m.name, self.render(&old, 1)));
+            } else if m.flags.output {
                 let fits =
                     |a: &Access| matches!(a.ty, Ty::El(to) if m.ty == to || converts(m.ty, to));
                 if let Some(access) = self.accesses(|a| a.write && fits(a)) {
@@ -900,6 +924,7 @@ impl Gen<'_> {
         let mut types: Vec<Ty> = E::ALL.iter().map(|e| Ty::El(*e)).collect();
         types.extend(larger_types());
         types.extend(larger_types());
+        types.extend([E::Real, E::Real, E::Lreal, E::Lreal].map(Ty::El));
         let ty = self.rng.pick(&types).clone();
         let Some(to) = self.accesses(|a| a.write && a.ty == ty) else {
             return ";".to_string();
@@ -1163,6 +1188,51 @@ impl Gen<'_> {
             .collect()
     }
 
+    /// Adds a FUNCTION with a result of type `i` that gives back its input and changes the
+    /// global variable of this type, some others and a timer. What is read too late, or written
+    /// too early, is different then.
+    fn change(&mut self, i: usize, types: &[Ty]) -> String {
+        let ty = self.name(&types[i]);
+        let mut text = format!(
+            "FUNCTION Change{i} : {ty}\nVAR_INPUT\n    in0 : {ty};\nEND_VAR\nVAR_OUTPUT\n    out0 : {ty};\nEND_VAR\n    out0 := g{i};\n    g{i} := in0;\n    Change{i} := in0;\n    gt(IN := NOT gt.IN, PT := gt.PT + T#1ms);\n"
+        );
+        // A string and a structure always, and two more.
+        let first = Ty::Text(5);
+        let texts = types.iter().position(|ty| *ty == first).unwrap_or(0);
+        let small = types.iter().position(|ty| *ty == Ty::Small).unwrap_or(0);
+        let mut others = vec![texts + self.rng.below(3), small];
+        others.extend((0..2).map(|_| self.rng.below(types.len())));
+        for other in others {
+            let value = match &types[other] {
+                Ty::El(E::Bool) => format!("NOT g{other}"),
+                Ty::El(E::Time) => format!("g{other} + T#1ms"),
+                Ty::El(e) if is_bits(*e) => format!("NOT g{other}"),
+                Ty::El(_) => format!("g{other} + 1"),
+                Ty::Text(_) => format!("CONCAT('+', g{other})"),
+                Ty::Color => format!("SEL(g{other} = Color#Red, Color#Red, Color#Blue)"),
+                Ty::Small => {
+                    text += &format!("    g{other}.a := g{other}.a + 1;\n");
+                    continue;
+                }
+                Ty::Big => {
+                    text += &format!("    g{other}.t := 'new'; g{other}.s.a := 77;\n");
+                    continue;
+                }
+                _ => continue,
+            };
+            text += &format!("    g{other} := {value};\n");
+        }
+        self.pous.push(Pou {
+            name: format!("Change{i}"),
+            is_block: false,
+            result: Some(types[i].clone()),
+            inputs: vec![("in0".to_string(), types[i].clone())],
+            in_outs: Vec::new(),
+            outputs: vec![("out0".to_string(), types[i].clone())],
+        });
+        text + "END_FUNCTION\n"
+    }
+
     /// Adds a FUNCTION or FUNCTION_BLOCK, which can call those before it.
     fn pou(&mut self, i: usize) -> String {
         let is_block = self.rng.chance(45);
@@ -1176,7 +1246,7 @@ impl Gen<'_> {
             inputs: self.parameters("in", 4),
             in_outs: {
                 let mut all = self.parameters("io", 2);
-                if self.rng.chance(20) {
+                if self.rng.chance(40) {
                     let mut blocks: Vec<_> = (0..i)
                         .filter(|i| self.pous[*i].is_block)
                         .map(Ty::Block)
@@ -1297,8 +1367,12 @@ pub fn program(rng: &mut Rng) -> Program {
     }
 
     let mut text = globals.text;
+    for i in 0..types.len() {
+        text += &g.change(i, &types);
+    }
+    let first = g.pous.len();
     let count = 3 + g.rng.below(4);
-    for i in 0..count {
+    for i in first..first + count {
         text += &g.pou(i);
     }
 

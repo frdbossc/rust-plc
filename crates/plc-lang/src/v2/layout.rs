@@ -133,7 +133,8 @@ pub struct Homes {
 }
 
 impl Homes {
-    pub fn new(checked: &Checked, layouts: &Layouts) -> Self {
+    /// `is_used` tells for each POU whether it needs a work area.
+    pub fn new(checked: &Checked, layouts: &Layouts, is_used: &[bool]) -> Self {
         let mut data = Bump::default();
         let mut keep = |variable: &Variable| match (variable.class, variable.at) {
             (Class::Constant, _) => Home::Constant,
@@ -144,8 +145,12 @@ impl Homes {
         let mut work = Bump::default();
         let mut refs = Vec::new();
         let mut pous = Vec::with_capacity(checked.pous.len());
-        for pou in &checked.pous {
+        for (pou, is_used) in checked.pous.iter().zip(is_used) {
             let mut homes = vec![Home::Constant; pou.variables.len()];
+            if !is_used {
+                pous.push(homes);
+                continue;
+            }
             // The inputs of a FUNCTION stand before what gets a start value in each call, so
             // that this is one piece.
             for inputs in [true, false] {

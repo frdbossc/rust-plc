@@ -17,8 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use generator::{program, Rng};
 use interpreter::{Interpreter, Stop, V};
-use plc_lang::v2::{analyze, compile, listing, Limits, SourceFile};
-use plc_vm::v2::{Artifact, IoBytes, Machine, Place, Value};
+use plc_lang::v2::lexer::tokenize;
+use plc_lang::v2::{analyze, compile, listing, FileId, Limits, SourceFile};
+use plc_vm::v2::{Artifact, IoBytes, Leaf, Machine, Place, Value};
 
 /// A scan time that isn't a whole number of milliseconds.
 const SCAN_NS: u64 = 3_700_001;
@@ -70,23 +71,26 @@ impl Pair<'_> {
     /// Runs one scan in both. Gives what is different.
     fn scan(&mut self, step: i16, inputs: [u8; 96]) -> Result<Option<Stop>, Vec<String>> {
         let symbols = &self.artifact.symbols;
-        let at = symbols.find("Main.Step").expect("Step");
-        let Place::Byte(at) = at.place else {
-            panic!("Step is no bit");
-        };
-        assert!(self.machine.write(at, &step.to_le_bytes()));
-        self.interpreter.set_main("Step", step.into());
+        if let Some(Leaf {
+            place: Place::Byte(at),
+            ..
+        }) = symbols.find("Main.Step")
+        {
+            assert!(self.machine.write(at, &step.to_le_bytes()));
+            self.interpreter.set_main("Step", step.into());
+        }
         self.io.inputs = inputs;
         self.interpreter.inputs = inputs;
-        // Outputs that the program can't write are off.
         let expected = self.interpreter.scan();
+        if expected == Err(Stop::TooLong) {
+            return Ok(expected.err());
+        }
         let result = self.machine.scan(SCAN_NS, &mut self.io);
         self.interpreter.now += i128::from(SCAN_NS);
         let result = result
             .map_err(|fault| fault.message(&self.artifact.program, symbols, &self.artifact.lines));
         let mut different = Vec::new();
         match (&expected, &result) {
-            (Err(Stop::TooLong), _) => return Ok(Some(Stop::TooLong)),
             (Ok(()), Ok(())) => {}
             (Err(Stop::Error(a)), Err(b)) if a == b => {}
             (a, b) => different.push(format!("expected {a:?}, got {b:?}")),
@@ -122,11 +126,21 @@ impl Pair<'_> {
 fn compare(seed: u64, seen: &mut Seen) -> Result<(), String> {
     let mut rng = Rng(seed);
     let program = program(&mut rng);
-    let text = &program.text;
-    let files = [SourceFile {
-        path: "src/a.st".to_string(),
-        text: text.as_bytes().to_vec(),
-    }];
+    let count = program.statements.len() as i16;
+    let steps: Vec<_> = (1..=count).chain([0, 0]).chain(1..=count).collect();
+    let artifact = compiled(&program.text)?;
+    run_both(&program.text, &artifact, &steps, &mut rng, seen).map_err(|(step, why)| {
+        let statement = match step {
+            0 => "all statements",
+            _ => &program.statements[step as usize - 1],
+        };
+        format!("step {step}: {statement}\n{why}")
+    })
+}
+
+/// Why it isn't accepted, or the program, as it comes out of its file.
+fn compiled(text: &str) -> Result<Artifact, String> {
+    let files = [file(text)];
     let limits = Limits {
         steps_per_scan: 50_000_000,
         ..Limits::default()
@@ -158,22 +172,30 @@ fn compare(seed: u64, seen: &mut Seen) -> Result<(), String> {
             code.flatten().unwrap_or_default()
         ));
     };
-    let artifact = Artifact::decode(&artifact.encode()).map_err(|e| e.to_string())?;
+    Artifact::decode(&artifact.encode()).map_err(|e| e.to_string())
+}
+
+/// Runs a scan for each step in both. Gives the first step that differs, and how.
+fn run_both(
+    text: &str,
+    artifact: &Artifact,
+    steps: &[i16],
+    rng: &mut Rng,
+    seen: &mut Seen,
+) -> Result<(), (i16, String)> {
     for op in &artifact.program.code {
         seen.ops.insert(op.name());
     }
+    let files = [file(text)];
     let analysis = analyze(&files);
     let mut pair = Pair {
         interpreter: Interpreter::new(&analysis.checked, text),
         machine: Machine::new(artifact.program.clone()),
-        artifact: &artifact,
+        artifact,
         io: IoBytes::default(),
     };
-    let steps = (1..=program.statements.len() as i16)
-        .chain([0, 0])
-        .chain(1..=program.statements.len() as i16);
     let mut inputs = [0; 96];
-    for step in steps {
+    for step in steps.iter().copied() {
         for byte in (0..8).chain(64..96) {
             if rng.below(3) == 0 {
                 inputs[byte] = rng.next() as u8;
@@ -187,11 +209,7 @@ fn compare(seed: u64, seen: &mut Seen) -> Result<(), String> {
             Ok(_) => {}
             Err(different) => {
                 let shown = &different[..different.len().min(12)];
-                let statement = match step {
-                    0 => "all statements",
-                    _ => &program.statements[step as usize - 1],
-                };
-                return Err(format!("step {step}: {statement}\n{}", shown.join("\n")));
+                return Err((step, shown.join("\n")));
             }
         }
         seen.scans += 1;
@@ -201,6 +219,13 @@ fn compare(seed: u64, seen: &mut Seen) -> Result<(), String> {
         *seen.done.entry(what).or_default() += count;
     }
     Ok(())
+}
+
+fn file(text: &str) -> SourceFile {
+    SourceFile {
+        path: "src/a.st".to_string(),
+        text: text.as_bytes().to_vec(),
+    }
 }
 
 /// Compares these programs, and gives the first few that differ.
@@ -234,7 +259,7 @@ fn random_programs_do_the_same_in_both() {
         assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
         return;
     }
-    let seeds: Vec<u64> = (1..=number("PROGRAMS").unwrap_or(1_500)).collect();
+    let seeds: Vec<u64> = (1..=number("PROGRAMS").unwrap_or(4_000)).collect();
     let mut seen = Seen::default();
     let mut wrong = Vec::new();
     std::thread::scope(|scope| {
@@ -250,4 +275,47 @@ fn random_programs_do_the_same_in_both() {
     });
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     coverage::check(&seen);
+}
+
+/// A program with every kind of part, declaration and statement, written by hand.
+const VALID: &str = include_str!("../programs/all_statements.st");
+
+/// One or two words of it become other words of it. Many of those programs are still right,
+/// and do things that nobody would write.
+#[test]
+fn programs_with_exchanged_words_do_the_same_in_both() {
+    let tokens = tokenize(FileId(0), VALID).tokens;
+    let words: Vec<_> = tokens
+        .iter()
+        .filter(|t| !t.kind.is_blank())
+        .map(|t| (t.kind, t.span().range()))
+        .collect();
+    let mut rng = Rng(5);
+    let mut seen = Seen::default();
+    let mut accepted = 0;
+    for _ in 0..8_000 {
+        let mut text = VALID.to_string();
+        let mut places = [rng.below(words.len()), rng.below(words.len())];
+        places.sort();
+        let count = 1 + rng.below(2);
+        // From the back, so that the places stay right.
+        for at in places.into_iter().rev().take(count) {
+            // Of the same kind, or else hardly any program is right.
+            let (kind, place) = words[at].clone();
+            let same: Vec<_> = words.iter().filter(|(other, _)| *other == kind).collect();
+            let (_, other) = same[rng.below(same.len())].clone();
+            text.replace_range(place, &VALID[other]);
+        }
+        let artifact = match compiled(&text) {
+            Ok(artifact) => artifact,
+            Err(why) if why.contains("E0901") => panic!("{why}\n{text}"),
+            Err(_) => continue,
+        };
+        accepted += 1;
+        if let Err((_, why)) = run_both(&text, &artifact, &[0; 8], &mut rng, &mut seen) {
+            panic!("{why}\n{text}");
+        }
+    }
+    println!("{accepted} programs, {} scans", seen.scans);
+    assert!(accepted > 1_000, "only {accepted} programs are right");
 }

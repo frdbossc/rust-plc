@@ -227,21 +227,29 @@ impl<'a> Emitter<'a> {
 
     /// The inputs of a FUNCTION that the call leaves out (R-8.3.2).
     fn missing_inputs(&mut self, pou: usize, arguments: &[Argument]) {
-        let variables = self.checked.pous[pou].variables.iter();
-        let is_given = |position: usize| {
-            arguments.iter().any(|a| match a {
-                Argument::Input { variable, .. } => *variable as usize == position,
-                Argument::InOut { .. } => false,
-            })
-        };
-        let missing: Vec<_> = variables
-            .enumerate()
-            .filter(|(i, v)| v.class == Class::Input && !is_given(*i))
-            .collect();
-        for (position, variable) in missing {
+        let variables = &self.checked.pous[pou].variables;
+        let mut is_given = vec![false; variables.len()];
+        for argument in arguments {
+            if let Argument::Input { variable, .. } = argument {
+                is_given[*variable as usize] = true;
+            }
+        }
+        for (position, variable) in variables.iter().enumerate() {
+            if variable.class != Class::Input || is_given[position] {
+                continue;
+            }
             if let Home::Memory(at) = self.homes.pous[pou][position] {
-                let bytes = self.starts.bytes(variable.ty, &variable.start);
-                self.start_value(Spot::at(at), variable, bytes);
+                let key = (pou, position);
+                let source = match self.inputs.get(&key) {
+                    Some(source) => *source,
+                    None => {
+                        let bytes = self.starts.bytes(variable.ty, &variable.start);
+                        let source = self.start_source(variable, bytes);
+                        self.inputs.insert(key, source);
+                        source
+                    }
+                };
+                self.start_value(Spot::at(at), variable, source);
             }
         }
     }

@@ -69,6 +69,34 @@ fn after_an_error_the_next_scan_starts_at_the_first_statement() {
     assert_eq!(plc.show_all(&["Main.n", "Main.m"]), "3 1");
 }
 
+/// The deepest program that the parser accepts goes through the compiler and the VM.
+#[test]
+fn as_deep_as_it_gets() {
+    let parts = "FUNCTION F : INT VAR_INPUT a, b : INT; END_VAR F := a + b; END_FUNCTION
+        FUNCTION G : STRING VAR_INPUT s : STRING; END_VAR G := s; END_FUNCTION";
+    let around = |front: &str, middle: &str, back: &str| {
+        format!("{}{middle}{}", front.repeat(60), back.repeat(60))
+    };
+    let statements = [
+        around("IF n >= 0 THEN ", "n := n + 1;", " END_IF"),
+        around("CASE n OF 0..9: ", "n := n + 1;", " END_CASE"),
+        around("REPEAT ", "n := n + 1;", " UNTIL TRUE END_REPEAT"),
+        format!("n := {};", around("(1 + ", "n", ")")),
+        format!("n := {} - 60;", around("F(1, ", "n + 1", ")")),
+        format!("b := {};", around("NOT ", "b", "")),
+        format!("s := {};", around("CONCAT('a', ", "s", ")")),
+        format!("s := {};", around("G(", "s", ")")),
+        // `G` and `IN0` wait on the stack, two for each level.
+        format!("s := {}s{};", "SEL(b, 'x', ".repeat(31), ")".repeat(31)),
+        format!("n := {}n{};", "SEL(b, 1, ".repeat(31), ")".repeat(31)),
+        format!("n := {};", around("a[", "0", "]")),
+    ];
+    for statement in statements {
+        let variables = "n : INT; b : BOOL; s : STRING; a : ARRAY[0..1] OF INT;";
+        Plc::with(parts, variables, &statement).scan();
+    }
+}
+
 /// Code and line of all errors of `compile`.
 fn refused(text: &str, limits: Limits) -> Vec<(&'static str, u32)> {
     let output = compile(&[source("src/a.st", text)], &limits);
@@ -91,7 +119,7 @@ fn values_at_the_same_time() {
             "{parts}\n{}",
             main_with(
                 "n : INT := 1;",
-                &format!("n := {text};\nn := 1 +\n F(1, 2, 3, 4, 5, 6, 7, 8);")
+                &format!("n := {text};\nn := 1 +\n F(1, 2, 3, 4, 5, 6, 7, 8);\nn := {text};")
             )
         )
     };
@@ -100,7 +128,7 @@ fn values_at_the_same_time() {
     // 63 values and then one more is fine, two is not.
     assert_eq!(
         refused(&nested(9, "n / n"), Limits::default()),
-        [("E0602", 6)]
+        [("E0602", 6), ("E0602", 9)]
     );
 }
 
@@ -113,20 +141,57 @@ fn too_many_instructions() {
     assert_eq!(output.artifact.map(|a| a.program.code.len()), Some(200_001));
     let long = "a := b + b + b + b + b + b + b + b + b + b;".repeat(20_000);
     let many = main_with("a, b : INT;", &long);
-    let files: Vec<_> = (0..3)
-        .map(|i| {
+    // 20,000 times 20 instructions in each of three blocks, of which only the ones that are
+    // called count.
+    for (calls, errors) in [
+        ("x(); y();", vec![]),
+        ("x(); y(); z();", vec![("E0601", 1)]),
+    ] {
+        let main = format!("PROGRAM Main VAR x : B0; y : B1; z : B2; END_VAR {calls} END_PROGRAM");
+        let mut files = vec![source("src/a.st", &main)];
+        for i in 0..3 {
             let block = many.replace("PROGRAM Main", &format!("FUNCTION_BLOCK B{i}"));
-            source(
-                &format!("src/{i}.st"),
-                &block.replace("END_PROGRAM", "END_FUNCTION_BLOCK"),
-            )
-        })
-        .chain([source("src/a.st", "PROGRAM Main END_PROGRAM")])
-        .collect();
-    // 20,000 times 20 instructions in each of three blocks.
-    let output = compile(&files, &Limits::default());
-    assert_eq!(short(&output.diagnostics), [("E0601", 1)]);
-    assert!(compile(&files[1..], &Limits::default()).artifact.is_some());
+            let block = block.replace("END_PROGRAM", "END_FUNCTION_BLOCK");
+            files.push(source(&format!("src/{i}.st"), &block));
+        }
+        let output = compile(&files, &Limits::default());
+        let mut found = short(&output.diagnostics);
+        found.retain(|(code, _)| *code != "W0102");
+        assert_eq!(found, errors);
+        assert_eq!(output.artifact.is_some(), errors.is_empty());
+    }
+}
+
+// R-12.1.8
+#[test]
+fn what_is_not_called_is_not_in_the_program() {
+    let text = "FUNCTION_BLOCK Large VAR a : ARRAY[1..2000000] OF LREAL; i : INT; END_VAR a[i] := 1.0; END_FUNCTION_BLOCK
+        FUNCTION F VAR a : ARRAY[1..2000000] OF BYTE; END_VAR Large2(); END_FUNCTION
+        FUNCTION Large2 VAR a : ARRAY[1..2000000] OF BYTE; END_VAR END_FUNCTION
+        FUNCTION G END_FUNCTION
+        PROGRAM Main G(); END_PROGRAM";
+    let mut plc = Plc::new(text);
+    plc.scan();
+    let names = plc
+        .artifact
+        .program
+        .functions
+        .iter()
+        .map(|f| f.name.as_str());
+    assert_eq!(names.collect::<Vec<_>>(), ["G", "Main"]);
+    let text = text.replace("1..2000000] OF LREAL", "1..8000000] OF LREAL");
+    assert_eq!(refused(&text, Limits::default()), [("E0603", 1)]);
+}
+
+/// What only the emitter finds stands between the warnings of the checker.
+#[test]
+fn errors_and_warnings_are_in_the_order_of_the_text() {
+    let sum = format!("n := {}n{};", "SEL(b, 1, ".repeat(40), ")".repeat(40));
+    let text = format!(
+        "FUNCTION_BLOCK A VAR t : TON; END_VAR END_FUNCTION_BLOCK\nPROGRAM Main\nVAR b : BOOL; n : INT; a : A; END_VAR\n{sum}\na();\nEND_PROGRAM\nVAR_GLOBAL u : TON; END_VAR"
+    );
+    let found = refused(&text, Limits::default());
+    assert_eq!(found, [("W0102", 1), ("E0602", 4), ("W0102", 7)]);
 }
 
 #[test]

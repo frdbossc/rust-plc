@@ -118,24 +118,20 @@ For the two agents after step 0. Read [language.md](../language.md) and the [des
 - The PROGRAM has size 0, and its members can lie in the inputs and outputs (`AT`). These are never in a plan and never retained.
 - `Machine::take_over` leaves out a range outside the memory. `plan` must have a test that this never happens.
 
-## J1 and J2
+## J2
 
-What A leaves for J1:
+What J1 leaves for J2:
 
-- `plc_lang::v2::analyze(files)` gives the checked tree and the diagnostics. Without errors the tree is complete.
-- `TypeTable::layout(ty)` gives size, alignment and depth of every type, also of blocks, after `check`. `types::Packer` gives the offsets of members in the same way, so the emitter must use it for structures and blocks. The members of a block are its variables of class `Var`, `Input` and `Output`, in the order of `Pou::variables`.
-- `consts::evaluate(types, expression)` gives the value of a constant expression, or says why there is none. `integer_value` is the short form for a divisor or index.
-- `Standard::evaluate` has the order of the source for arguments with names (R-6.9.2). `arguments` is in the order of the parameters.
-- An address in `Base::Io` and in `Variable::at` has its bit in the `Address`, not in `Place::bit`.
-- Inputs that a call of a FUNCTION leaves out aren't in `Call::arguments`. The emitter writes their start values.
-- Not checked yet, because only the emitter knows the numbers: E0601, E0602 and E0603 for the sum of all variables. A single variable that is too large has E0603 already.
-- `tests/programs/all_statements.st` has every kind of statement, and `tests/rules/support.rs` the helpers of the rule tests. `main_with(variables, statements)` puts the statements on line 5.
-- Rules that are half proven by an error are still pending, with the test of that half in place: look for tests without a rule above them in `tests/rules/`.
-
-For B: `Symbols` has the PROGRAM as a structure around everything. So a limit on the depth of types in a file must be higher than `MAX_TYPE_DEPTH`, which counts from the variable.
-
-
-- `compile` runs `verify` on its result in every build, not only in tests.
-- The helper for tests of rules (`compile a text, run scans, read by path`) goes to `crates/plc-lang/tests/rules/` and is the first thing in J1, with one test: `x := 1;`.
+- `plc_lang::v2::compile(files, limits)` gives the `Artifact` and the diagnostics. `files` are all `.st` files with their path from the project folder, in any order. Finding them, a project without them, and a `main.st` in the old place are for `plc-project` (R-2.1.1, R-2.1.4).
+- `Limits::memory` is in bytes. The project file has KiB. The compiler takes what is outside the range of R-12.2.1 or R-12.2.2 as the nearest limit, so `plc-project` must refuse it.
+- `Output::artifact` has `program.id` 0. Only `encode` and `decode` know it.
+- `compile` runs `verify` and `Symbols::check` on its result in every build. When one of them refuses it, the user sees E0901 with the reason, and `plc_lang::v2::listing(files, limits)` gives the instructions as text.
+- A POU that nobody calls isn't in `Program::functions`.
+- `Program::written` has the bits that an instruction of the program writes. `scan` starts with these outputs only, so what the last program wrote elsewhere goes off (R-14.2.6).
+- `Machine::scan` goes on after an error: the next call begins at the first statement with all variables as they were. STOP, FAULT and the reset are for the runtime (R-11.1.1, R-11.1.3).
+- `tests/rules/run.rs` has `Plc`, a PLC without a runtime: `Plc::main(variables, statements)`, `scan`, `fault`, `set`, `show`. The same can serve `plc-testing`.
+- Half proven, with a test of the half that needs no runtime: R-3.3.8, R-10.3.2, R-11.1.3, R-12.2.1 and R-12.2.2. Look in `tests/rules/results/` for tests without a rule above them.
 - `cargo xtask rules` reads the codes from `crates/plc-lang/src/v2/diag.rs`. The path is a constant in `xtask/src/rules.rs`, and the switch moves the file.
 - The byte maps of `memory::IO_MAP` and `plc-project::address` must agree after the switch. `plc-runtime` can test that, because it sees both.
+
+For B: `Symbols` has the PROGRAM as a structure around everything. So a limit on the depth of types in a file must be higher than `MAX_TYPE_DEPTH`, which counts from the variable.

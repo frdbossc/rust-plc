@@ -11,3 +11,7 @@ plc-vm = { path = "../plc-vm" }
 
 [dev-dependencies]
 plc-core = { path = "../plc-core" }
+
+[[bench]]
+name = "compile"
+harness = false

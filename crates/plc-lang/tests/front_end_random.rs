@@ -1,10 +1,10 @@
-//! Random and damaged text: the front end never panics, always comes to an end, and loses
-//! nothing of the text.
+//! Random and damaged text: the compiler never panics, always comes to an end, and loses
+//! nothing of the text. What it accepts passes the verifier.
 
 use std::time::Instant;
 
 use plc_lang::v2::lexer::{tokenize, TokenKind};
-use plc_lang::v2::{analyze, parse, FileId, Severity, SourceFile, MAX_FILE_BYTES};
+use plc_lang::v2::{analyze, compile, parse, FileId, Limits, Severity, SourceFile, MAX_FILE_BYTES};
 
 /// SplitMix64. The same seed gives the same sequence.
 struct Rng(u64);
@@ -202,7 +202,8 @@ fn check_all(text: &str) {
         path: "src/a.st".to_string(),
         text: text.as_bytes().to_vec(),
     };
-    let analysis = analyze(&[file]);
+    let files = [file];
+    let analysis = analyze(&files);
     let found = &analysis.diagnostics;
     if found.iter().any(|d| d.severity() == Severity::Error) {
         return;
@@ -211,6 +212,25 @@ fn check_all(text: &str) {
     // The type of something with an error.
     assert!(!shown.contains("TypeId(0)"), "{text}");
     assert_eq!(analysis.checked.order.len(), analysis.checked.pous.len());
+    compiles(&files);
+}
+
+/// A checked program can only be too large. Everything else that `compile` finds, such as a
+/// program that the verifier refuses, is a mistake in the compiler. Gives the code.
+fn compiles(files: &[SourceFile]) -> Option<&'static str> {
+    let output = compile(files, &Limits::default());
+    let error = output
+        .diagnostics
+        .iter()
+        .find(|d| d.severity() == Severity::Error);
+    let is_size = error.is_none_or(|e| ["E0601", "E0602", "E0603"].contains(&e.code));
+    assert!(
+        is_size,
+        "{error:?}\n{}",
+        String::from_utf8_lossy(&files[0].text)
+    );
+    assert_eq!(output.artifact.is_none(), error.is_some());
+    error.map(|e| e.code)
 }
 
 /// A valid program with every kind of part and statement.
@@ -356,7 +376,7 @@ fn a_file_at_its_limit_is_checked_in_bounded_time() {
     let lines = |front: &str, line: &dyn Fn(usize) -> String, back: &str| {
         let mut text = front.to_string();
         let mut i = 0;
-        while text.len() + back.len() + 100 < MAX_FILE_BYTES {
+        while text.len() + back.len() + 2_000 < MAX_FILE_BYTES {
             text += &line(i);
             i += 1;
         }
@@ -472,6 +492,44 @@ fn a_file_at_its_limit_is_checked_in_bounded_time() {
                 "]; END_VAR END_PROGRAM",
             ),
         ),
+        ("inputs that are left out", {
+            let inputs: String = (0..20_000).map(|i| format!("i{i} : INT := 1; ")).collect();
+            let front = format!("FUNCTION F VAR_INPUT {inputs} END_VAR END_FUNCTION PROGRAM P\n");
+            lines(&front, &|_| "F();\n".into(), end)
+        }),
+        (
+            "a large input that is left out",
+            lines(
+                "FUNCTION F VAR_INPUT a : ARRAY[1..400000] OF BYTE := [1]; b : ARRAY[1..400000] OF BYTE; END_VAR END_FUNCTION PROGRAM P\n",
+                &|_| "F();\n".into(),
+                end,
+            ),
+        ),
+        (
+            "many strings",
+            lines(
+                "PROGRAM P VAR s, t : STRING; END_VAR\n",
+                &|i| format!("s := CONCAT('a{i}', t, 'b{i}');\n"),
+                end,
+            ),
+        ),
+        ("blocks of many sizes", {
+            let all = |part: &dyn Fn(usize) -> String| (1..4_000).map(part).collect::<String>();
+            let blocks = all(&|i| {
+                format!("FUNCTION_BLOCK B{i} VAR a : ARRAY[1..{}] OF BYTE; END_VAR END_FUNCTION_BLOCK\n", i % 200 + 1)
+            });
+            let variables = all(&|i| format!("b{i} : ARRAY[0..1] OF B{i};\n"));
+            let front = format!("{blocks}PROGRAM P VAR n : INT; {variables} END_VAR\n");
+            lines(&front, &|i| format!("b{}[n]();\n", i % 3_999 + 1), end)
+        }),
+        (
+            "deep calls with long arguments",
+            lines(
+                "FUNCTION F : INT VAR_INPUT a, b : INT; END_VAR END_FUNCTION PROGRAM P VAR n : INT; END_VAR\n",
+                &|_| format!("n := {}n{};\n", "F(n + n + n + n + n, ".repeat(60), ")".repeat(60)),
+                end,
+            ),
+        ),
         (
             "a normal program",
             lines(
@@ -494,9 +552,20 @@ fn a_file_at_its_limit_is_checked_in_bounded_time() {
             path: "src/a.st".to_string(),
             text: text.into_bytes(),
         };
-        let count = analyze(&[file]).diagnostics.len();
+        let files = [file];
+        let diagnostics = analyze(&files).diagnostics;
+        let is_right = diagnostics.iter().all(|d| d.severity() != Severity::Error);
+        let result = if is_right {
+            compiles(&files)
+        } else {
+            Some("not checked")
+        };
         let seconds = start.elapsed().as_secs_f64();
-        println!("{name}: {seconds:.3} s, {count} problems");
+        let count = diagnostics.len();
+        println!(
+            "{name}: {seconds:.3} s, {count} problems, {}",
+            result.unwrap_or("compiled")
+        );
         assert!(seconds < 5.0, "{name} took {seconds} s");
     }
 }
