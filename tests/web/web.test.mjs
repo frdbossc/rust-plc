@@ -225,6 +225,8 @@ describe("mock against the contract", () => {
     assert.deepEqual(keys(trace.samples[0]), ["ai", "aq", "cycle", "di", "dq", "exec_us", "fault_code", "wakeup_jitter_us"]);
     const csv = await mock.call("GET", "/api/trace.csv");
     assert.match(csv.headers["content-type"], /^text\/csv/);
+    const [columns, row] = csv.text.split("\n").map((line) => line.split(","));
+    assert.deepEqual([columns.length, row.length], [36, 36]);
     assert.equal((await mock.call("GET", "/metrics")).status, 200);
   });
 
