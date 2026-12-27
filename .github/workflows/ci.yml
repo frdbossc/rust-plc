@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        step: [fmt, names, clippy, test, ethercat, smoke]
+        step: [fmt, names, clippy, test, ethercat, web, smoke]
     steps:
       - uses: actions/checkout@v7
       # Installs what rust-toolchain.toml names.

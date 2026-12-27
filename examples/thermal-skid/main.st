@@ -1,4 +1,4 @@
-// Thermal Heating Skid — Pure IEC 61131-3 ST with Native Anti-Windup PID[0]
+// Thermal skid: a pump, and a heater controlled by a PID block.
 // Build, then run:
 //   plcctl build examples/thermal-skid
 //   plc-runtime --project examples/thermal-skid --no-rt

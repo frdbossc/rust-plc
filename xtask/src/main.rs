@@ -16,6 +16,7 @@ const CI: &[(&str, Step)] = &[
     ("clippy", clippy),
     ("test", test),
     ("ethercat", ethercat),
+    ("web", web),
     ("smoke", smoke),
 ];
 
@@ -44,7 +45,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: cargo xtask <ci|fmt|clippy|test|ethercat|names|smoke>");
+    eprintln!("usage: cargo xtask <ci|fmt|names|clippy|test|ethercat|web|smoke>");
     ExitCode::from(2)
 }
 
@@ -105,6 +106,13 @@ fn clippy(root: &Path) -> Result<(), String> {
 
 fn test(root: &Path) -> Result<(), String> {
     cargo(root, "test --workspace --all-features")
+}
+
+/// Tests the web page and the mock of its API. Needs Node 18 or newer.
+fn web(root: &Path) -> Result<(), String> {
+    run(Command::new("node")
+        .args(["--test", "tests/web/"])
+        .current_dir(root))
 }
 
 fn ethercat(root: &Path) -> Result<(), String> {
