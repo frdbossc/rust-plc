@@ -1,0 +1,232 @@
+//! The answers of the service, in the shapes of `docs/design/phase-1.md`.
+
+use plc_vm::Artifact;
+use serde::Serialize;
+use serde_json::Value as Json;
+
+use crate::host::Frame;
+use crate::Image;
+
+use super::Service;
+
+#[derive(Debug, Serialize)]
+pub struct StatusView {
+    pub name: String,
+    pub state: &'static str,
+    pub fault: Option<FaultView>,
+    pub cycle: u64,
+    pub period_us: u64,
+    pub fieldbus: &'static str,
+    pub active_forces: usize,
+    pub program: ProgramView,
+    pub timing: TimingView,
+    pub uptime_s: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FaultView {
+    pub code: u16,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProgramView {
+    pub crc: u32,
+    pub ops: usize,
+    pub layout_symbols: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TimingView {
+    pub avg_exec_us: f64,
+    pub max_exec_us: f64,
+    pub p99_jitter_us: u64,
+    pub max_jitter_us: f64,
+    pub overruns: u64,
+}
+
+fn us(ns: u64) -> f64 {
+    ns as f64 / 1_000.0
+}
+
+impl StatusView {
+    pub(super) fn new(
+        service: &Service,
+        frame: &Frame,
+        active_forces: usize,
+        artifact: &Artifact,
+    ) -> Self {
+        Self {
+            name: service.name.clone(),
+            state: frame.state.as_str(),
+            fault: frame.fault.map(|fault| FaultView {
+                code: fault.cause.code(),
+                message: fault.cause.to_string(),
+            }),
+            cycle: frame.cycle,
+            period_us: service.period.as_micros() as u64,
+            fieldbus: service.bus.as_str(),
+            active_forces,
+            program: ProgramView {
+                crc: artifact.program.crc32,
+                ops: artifact.program.len,
+                layout_symbols: artifact.symbols.len(),
+            },
+            timing: TimingView {
+                avg_exec_us: us(frame.jitter.avg_exec_ns),
+                max_exec_us: us(frame.jitter.max_exec_ns),
+                p99_jitter_us: frame.jitter.p99_abs_jitter_us,
+                max_jitter_us: us(frame.jitter.max_abs_jitter_ns),
+                overruns: frame.jitter.overruns,
+            },
+            uptime_s: service.started.elapsed().as_secs(),
+        }
+    }
+
+    /// The Prometheus text format.
+    pub fn metrics(&self) -> String {
+        let mut out = String::new();
+        let mut add = |name: &str, kind: &str, help: &str, value: String| {
+            out += &format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n");
+        };
+        let running = u8::from(self.state == "RUN");
+        let fault = self.fault.as_ref().map_or(0, |fault| fault.code);
+        let t = &self.timing;
+        add(
+            "plc_running",
+            "gauge",
+            "1 in RUN, 0 in STOP and FAULT",
+            running.to_string(),
+        );
+        add(
+            "plc_fault_code",
+            "gauge",
+            "0 without a fault",
+            fault.to_string(),
+        );
+        add(
+            "plc_cycles_total",
+            "counter",
+            "Scans since the start",
+            self.cycle.to_string(),
+        );
+        add(
+            "plc_overruns_total",
+            "counter",
+            "Scans that took too long",
+            t.overruns.to_string(),
+        );
+        add(
+            "plc_period_us",
+            "gauge",
+            "Scan time as set",
+            self.period_us.to_string(),
+        );
+        add(
+            "plc_exec_avg_us",
+            "gauge",
+            "Average time a scan needs",
+            t.avg_exec_us.to_string(),
+        );
+        add(
+            "plc_exec_max_us",
+            "gauge",
+            "Longest time a scan needed",
+            t.max_exec_us.to_string(),
+        );
+        add(
+            "plc_jitter_p99_us",
+            "gauge",
+            "99 % of the scans started within this time",
+            t.p99_jitter_us.to_string(),
+        );
+        add(
+            "plc_jitter_max_us",
+            "gauge",
+            "Largest error in the start of a scan",
+            t.max_jitter_us.to_string(),
+        );
+        add(
+            "plc_active_forces",
+            "gauge",
+            "Forced points",
+            self.active_forces.to_string(),
+        );
+        add(
+            "plc_uptime_seconds",
+            "gauge",
+            "Time since the start",
+            self.uptime_s.to_string(),
+        );
+        out
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct VariableView {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub value: Json,
+    pub retain: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IoView {
+    pub di: [u8; 8],
+    pub dq: [u8; 8],
+    pub ai: [i32; 8],
+    pub aq: [i32; 8],
+    pub encoders: [i32; 4],
+}
+
+impl From<&Image> for IoView {
+    fn from(image: &Image) -> Self {
+        Self {
+            di: *image.di.as_bytes(),
+            dq: *image.dq.as_bytes(),
+            ai: image.ai,
+            aq: image.aq,
+            encoders: image.encoders_in.map(|encoder| encoder.position),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct TagView {
+    pub name: String,
+    pub address: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub safety: bool,
+    pub comment: String,
+    /// `null` when the tag has no address and no variable has its name.
+    pub value: Json,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ForceView {
+    /// Without `%`.
+    pub address: String,
+    pub value: Json,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TraceView {
+    pub frozen: bool,
+    pub trigger_cycle: Option<u64>,
+    /// Oldest first.
+    pub samples: Vec<SampleView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SampleView {
+    pub cycle: u64,
+    pub di: [u8; 8],
+    pub dq: [u8; 8],
+    pub ai: [i32; 8],
+    pub aq: [i32; 8],
+    pub fault_code: u16,
+    pub wakeup_jitter_us: i32,
+    pub exec_us: u32,
+}
