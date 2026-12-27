@@ -406,24 +406,26 @@ impl Generator<'_> {
     }
 }
 
-/// Fills the variables and the inputs with anything, also with what no program would write.
+/// Fills the variables and the outputs with anything, also with what no program would write.
 fn random_values(rng: &mut Rng, machine: &mut Machine, io: &mut IoBytes) {
     let start = plc_vm::v2::memory::DATA_START;
     let mut data = vec![0; machine.data().len() - start as usize];
     rng.fill(&mut data);
     assert!(machine.write(start, &data));
-    rng.fill(&mut io.inputs);
     rng.fill(&mut io.outputs);
 }
 
-/// Runs some scans. Gives how each one ended.
+/// Runs 20 scans, each with other inputs. In between the program goes on from its own values, and
+/// now and then from random ones. Gives how each scan ended.
 pub fn run(rng: &mut Rng, program: &Arc<Program>) -> Vec<Option<VmError>> {
     let mut machine = Machine::new(program.clone());
     let mut io = IoBytes::default();
-    let scans = 4;
-    (0..scans)
-        .map(|_| {
-            random_values(rng, &mut machine, &mut io);
+    (0..20)
+        .map(|scan| {
+            if scan % 5 == 0 {
+                random_values(rng, &mut machine, &mut io);
+            }
+            rng.fill(&mut io.inputs);
             let mut result = Ok(());
             let work = measure(|| result = machine.scan(rng.next() >> 30, &mut io));
             assert_eq!(work.count_total, 0, "a scan must not allocate");
