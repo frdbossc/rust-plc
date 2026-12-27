@@ -314,10 +314,10 @@ impl Service {
     }
 
     /// Waits until a scan has run that started after this call.
-    fn settle(&self) {
+    fn settle(&self) -> Result<()> {
         // One scan may be under way already.
         let seen = self.frame().cycle;
-        let _ = self.wait(|frame| frame.cycle >= seen + 2);
+        self.wait(|frame| frame.cycle >= seen + 2).map(drop)
     }
 
     fn wait(&self, done: impl Fn(&Frame) -> bool) -> Result<Frame> {
@@ -345,3 +345,6 @@ fn no_answer() -> ServiceError {
         "the scan did not answer in time. The change may still happen later".to_string(),
     )
 }
+
+#[cfg(test)]
+mod tests;

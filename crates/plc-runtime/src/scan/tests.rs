@@ -95,6 +95,7 @@ fn a_panic_in_the_scan_stops_the_bus_and_leaves_the_service_up() {
     assert_eq!(status.state, "FAULT");
     assert_eq!(status.fault.unwrap().code, 7);
     assert_eq!(service.io().dq, [0; 8]);
+    assert!(service.trace().frozen);
     let refused = service.command("reset").unwrap_err();
     assert!(matches!(refused, ServiceError::Conflict(_)));
     assert!(refused.text().contains("must be restarted"));

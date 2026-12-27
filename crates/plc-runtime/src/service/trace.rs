@@ -22,7 +22,8 @@ impl Service {
             exec_us: s.exec_us,
         });
         TraceView {
-            frozen: trace.frozen,
+            // After a panic the scan had no chance to freeze it.
+            frozen: trace.frozen || self.has_ended(),
             trigger_cycle: trace.trigger_cycle,
             samples: samples.collect(),
         }
@@ -55,7 +56,6 @@ impl Service {
     pub fn rearm_trace(&self) -> Result<()> {
         self.check_scan()?;
         self.trace_rearm.store(true, Ordering::Release);
-        self.settle();
-        Ok(())
+        self.settle()
     }
 }

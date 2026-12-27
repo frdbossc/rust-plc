@@ -69,36 +69,43 @@ impl Service {
         let address = parse(address)?;
         let value = typed(address, value)?;
         self.check_scan()?;
-        self.change_forces(|forces| set_force(forces, address, value));
+        let result = self.change_forces(|forces| set_force(forces, address, value));
+        // Also when the scan did not answer: it finds the force when it goes on.
         let text = format!("{address} is forced to {}", to_json(value));
         self.log(Severity::Warn, "Force", text);
-        Ok(())
+        result
     }
 
     /// Without an address: removes all forces.
     pub fn unforce(&self, address: Option<&str>) -> Result<()> {
-        let text = match address {
-            None => {
-                self.change_forces(Forces::clear_all);
-                "All forces are removed".to_string()
-            }
+        let (result, text) = match address {
+            None => (
+                self.change_forces(Forces::clear_all),
+                "All forces are removed".to_string(),
+            ),
             Some(address) => {
                 let address = parse(address)?;
-                self.change_forces(|forces| clear_force(forces, address));
-                format!("{address} is no longer forced")
+                (
+                    self.change_forces(|forces| clear_force(forces, address)),
+                    format!("{address} is no longer forced"),
+                )
             }
         };
         self.log(Severity::Info, "Force", text);
-        Ok(())
+        // After the end of the scan all outputs are off, so the force is gone for sure.
+        if self.has_ended() {
+            return Ok(());
+        }
+        result
     }
 
-    fn change_forces(&self, change: impl FnOnce(&mut Forces)) {
+    fn change_forces(&self, change: impl FnOnce(&mut Forces)) -> Result<()> {
         let mut guard = lock(&self.forces);
         let (forces, writer) = &mut *guard;
         change(forces);
         writer.publish(*forces);
         drop(guard);
-        self.settle();
+        self.settle()
     }
 
     /// Sets simulated inputs: all of them, or none when one is wrong.
@@ -120,8 +127,7 @@ impl Service {
                 set_input(image, address, value);
             }
         });
-        self.settle();
-        Ok(())
+        self.settle()
     }
 }
 

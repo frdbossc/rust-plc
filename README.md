@@ -14,7 +14,7 @@ An open-source, Linux-native Rust soft-PLC stack built to replace proprietary ve
   - `#![no_std]` zero-alloc process image, IEC 61131-3 function blocks (`RTrig`, `FTrig`, `Ton`, `Tof`, `Tp`, `Sr`, `Rs`, `Pid`), jerk-limited S-curve motion kernel & PLCopen blocks (`McPower`, `McHome`, `McMoveAbsolute`, `McMoveVelocity`, `McStop`), CiA 402 drive state machine, and IO `ForceTable`.
   - Linux `PREEMPT_RT` engine with `SCHED_FIFO`, CPU pinning, `mlockall`, `TIMER_ABSTIME`, `/dev/watchdog`, 1 kHz black-box oscilloscope trace (`TraceRecorder`), wait-free SPSC/TripleBuffer IPC, and 32-bucket jitter histograms.
 - **Real Industrial Fieldbus Stack (`plc-fieldbus`)**
-  - **EtherCAT** (`--features plc-fieldbus/ethercat`): `ethercrab 0.7.1` + Linux `io_uring` raw sockets, CoE SDO CiA 402 PDO auto-mapping, Distributed Clocks (`DC SYNC0`), and a PI phase-lock drift controller (`DcClockPi`).
+  - **EtherCAT** (`--features plc-runtime/ethercat`): `ethercrab 0.7.1` + Linux `io_uring` raw sockets, CoE SDO CiA 402 PDO auto-mapping, Distributed Clocks (`DC SYNC0`), and a PI phase-lock drift controller (`DcClockPi`).
   - **Modbus TCP**: RFC-compliant MBAP client (`FC 01..06, 0F, 10`) on a `TCP_NODELAY` worker bridged to the RT loop via wait-free `TripleBuffer`s.
 - **Plain-text project folders**
   - `machine.toml`, `main.st`, `tags.toml` and `tests/*.toml`; see `examples/`.
