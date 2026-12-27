@@ -207,6 +207,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
             self.trace.freeze();
             channels.trace.publish(self.trace.snapshot());
         }
+        program.on_engine_end(&self.image);
         let jitter = self.stats.snapshot();
         channels
             .frames

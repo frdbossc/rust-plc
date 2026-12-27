@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use plc_core::{Fieldbus, PlcError};
-use plc_project::{AfterBusFault, MachineConfig, PlcConfig};
+use plc_project::{AfterBusFault, Limits, MachineConfig, PlcConfig};
 
 use super::*;
 use crate::bus::BusKind;
@@ -53,6 +53,7 @@ fn a_panic_in_the_scan_stops_the_bus_and_leaves_the_service_up() {
                 dc_sync0: false,
                 after_bus_fault: AfterBusFault::Stay,
             },
+            limits: Limits::default(),
             slots: Vec::new(),
         },
         tags: Vec::new(),

@@ -78,8 +78,20 @@ impl Machine {
         self.now_ns
     }
 
-    /// Goes on with a saved program time (R-3.5.4). For a machine that has not run yet.
+    /// Sets the program time of a machine that has not run yet.
     pub fn set_now_ns(&mut self, now_ns: i64) {
+        self.now_ns = now_ns;
+    }
+
+    /// Takes over values from a file: `data` is the memory of the program that wrote them, from
+    /// address 0, and `now_ns` its program time. For a machine that has not run yet.
+    pub fn restore(&mut self, data: &[u8], now_ns: i64, plan: &CopyPlan) {
+        for range in &plan.ranges {
+            let from = data.get(range.from as usize..);
+            if let Some(bytes) = from.and_then(|rest| rest.get(..range.len as usize)) {
+                self.write(range.to, bytes);
+            }
+        }
         self.now_ns = now_ns;
     }
 

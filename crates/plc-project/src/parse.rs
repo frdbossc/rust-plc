@@ -4,14 +4,15 @@
 //! position of values that are checked here, so that errors can name a line.
 
 use std::collections::HashSet;
+use std::ops::RangeInclusive;
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use toml::Spanned;
 
 use crate::{
-    rack, Address, AfterBusFault, MachineConfig, PlcConfig, Problem, ProjectError, RackSlot, Tag,
-    MACHINE_FILE, TAGS_FILE,
+    rack, Address, AfterBusFault, Limits, MachineConfig, PlcConfig, Problem, ProjectError,
+    RackSlot, Tag, MACHINE_FILE, TAGS_FILE,
 };
 
 const DEFAULT_SCAN_PERIOD_US: u64 = 1000;
@@ -22,6 +23,8 @@ const FIELDBUSES: [&str; 3] = ["sim", "ethercat", "modbus"];
 #[serde(deny_unknown_fields)]
 struct MachineFile {
     plc: PlcFile,
+    #[serde(default)]
+    limits: LimitsFile,
     #[serde(default)]
     rack: RackFile,
 }
@@ -39,6 +42,13 @@ struct PlcFile {
     #[serde(default)]
     dc_sync0: bool,
     after_bus_fault: Option<Spanned<String>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsFile {
+    memory_kib: Option<Spanned<u32>>,
+    steps_per_scan: Option<Spanned<u32>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -188,6 +198,37 @@ pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
         },
     };
 
+    let mut limit =
+        |name: &str, given: Option<Spanned<u32>>, default, range: RangeInclusive<u32>| {
+            let Some(given) = given else {
+                return default;
+            };
+            let value = *given.get_ref();
+            if !range.contains(&value) {
+                let (low, high) = range.into_inner();
+                checks.add(
+                    &given,
+                    format!("{name} is {value}, it must be {low} to {high}"),
+                );
+            }
+            value
+        };
+    let default = Limits::default();
+    let limits = Limits {
+        memory_kib: limit(
+            "memory_kib",
+            file.limits.memory_kib,
+            default.memory_kib,
+            64..=16_384,
+        ),
+        steps_per_scan: limit(
+            "steps_per_scan",
+            file.limits.steps_per_scan,
+            default.steps_per_scan,
+            1_000..=100_000_000,
+        ),
+    };
+
     // Where each slot is in the file: its number, and its module if it has one.
     let mut places = Vec::new();
     let mut slots = Vec::new();
@@ -225,6 +266,7 @@ pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
             dc_sync0: plc.dc_sync0,
             after_bus_fault,
         },
+        limits,
         slots,
     };
     checks.finish(config)

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use plc_project::{AfterBusFault, MachineConfig, PlcConfig, Tag};
+use plc_project::{AfterBusFault, Limits, MachineConfig, PlcConfig, Tag};
 
 use super::*;
 use crate::bus::BusKind;
@@ -27,6 +27,7 @@ fn variables_tags_and_io_are_there_by_name() {
                 dc_sync0: false,
                 after_bus_fault: AfterBusFault::Stay,
             },
+            limits: Limits::default(),
             slots: Vec::new(),
         },
         tags: vec![tag("Level", ""), tag("Tank.Raw", "%IW2"), tag("Unused", "")],

@@ -92,6 +92,16 @@ fn a_path_leads_to_its_place() {
 }
 
 #[test]
+fn a_path_without_the_program_was_meant_with_it() {
+    let symbols = symbols();
+    let meant = |path| symbols.meant(path);
+    assert_eq!(meant("count").as_deref(), Some("Main.Count"));
+    assert_eq!(meant("motors[2].On").as_deref(), Some("Main.Motors[2].On"));
+    assert_eq!(meant("Nope"), None);
+    assert_eq!(meant(""), None);
+}
+
+#[test]
 fn all_values_in_the_order_of_the_declaration() {
     let symbols = symbols();
     let list = |prefix| {

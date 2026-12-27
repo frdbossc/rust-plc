@@ -337,7 +337,9 @@ REF_GET 0;  CALL_FB 0
 | `symbols` | types and symbols |
 | `check` | the check of symbols that come from a file |
 | `paths` | from a path to a place, all values in order, and from an address to an instance |
-| `value` | `Value`: one value of a variable, from and to bytes |
+| `value` | `Value`: one value of a variable, from and to bytes, and from and to the forms of JSON and TOML |
+| `time` | TIME from and to text; the compiler uses it too |
+| `retained` | the bytes of the retained variables |
 | `plan` | `CopyPlan` for section 9 |
 | `artifact` | the `.plcb` file |
 | `fault` | `VmFault` |
@@ -386,7 +388,7 @@ A `Program` can be printed: one instruction on each line, with what it means.
 3. Runs the PROGRAM.
 4. Copies the outputs back, also after a fault. The engine then turns them off.
 
-`plc-runtime` turns the process image into `IoBytes` and back, with the map of R-10.4.2 and the limits of R-10.4.3. This is the only place with that map, together with the table of existing addresses in `plc-project::address`, and phase 4 replaces both.
+`plc-runtime` turns the process image into `IoBytes` and back, with the map of R-10.4.2 and the limits of R-10.4.3. This is the only place with that map, together with the points in `plc_project::Address`, and phase 4 replaces both. A test compares the two.
 
 **Timers** use `plc_core::fb` as it is. The block keeps `IN` of the last call, `ET`, `Q` and the program time of the last call with `IN` TRUE (for `TOF` and `TP`: of the last call while they run or see an edge). It passes the difference as `dt_ns`. A timer that rests doesn't write a new time. `plc-core` needs a way to make a timer from its stored parts.
 
@@ -499,7 +501,7 @@ pub struct Change {
     pub machine: Machine,                  // new, with start values
     pub plan: CopyPlan,
     pub from: u32, pub generation: u32,    // the program the plan is made for, and the new number
-    pub data: DataWriter,                  // buffers for readers, section 10
+    pub copies: Writer<Snapshot>,          // buffers for readers, section 10
 }
 // plc-rt::spsc_channel, both with room for 4
 to_scan: Box<Change>      from_scan: (Box<Change>, bool)   // false: refused
@@ -518,7 +520,7 @@ In the scan, at its start, after the requests and before the program:
 
 5. Take the `Box`, if there is one. When `from` isn't the active generation, send it back as refused.
 6. `new.take_over(&old, &plan)`: copy each range from the old memory to the new, and with them the program time and `started`. Without `started`, the first scan of the new program would not add its scan time, and every running timer would lose one scan (R-14.2.4).
-7. Exchange the machine and the `DataWriter` in the `Box` with the active ones, and set the active generation.
+7. Exchange the machine and the buffers for readers in the `Box` with the active ones, and set the active generation.
 8. Send the `Box`, now with the old machine, back.
 9. In RUN, run the new program in this same scan.
 
@@ -527,6 +529,8 @@ Outside again:
 10. Take the old `Box` and free it. Replace the active symbols. Log what was kept, new and lost.
 
 **No value gets lost**, because the copy is made in the scan thread, between the last instruction of the old program and the first of the new one. Nobody else writes that memory: writes from the API are requests that the scan itself carries out.
+
+**The text of a fault** needs the program that failed. A repaired program is accepted in FAULT, so the fault carries its generation, and the service keeps the program of before and the text once somebody has asked for it.
 
 **When the scan doesn't answer in time**, the request gives 503, and the change may still happen later. The service keeps the new symbols and the reader of the new buffers as "sent". Each read looks at the generation in the frame and takes the symbols that belong to it. A next change gets 409 until the first `Box` has come back. So at most one is on its way and the channel back always has room. Should it still be full, the scan keeps the `Box` in a field and tries again in the next scan. It never drops one.
 
@@ -563,7 +567,7 @@ Command::Write { generation: u32, offset: u32, len: u8, bytes: [u8; 255] }    //
 
 ### Retained variables
 
-The retain file, version 2, holds the symbols of the program that wrote it, the program time, and the bytes of the retained ranges. At start, `plan` with `Filter::Retained` on both sides gives the ranges to copy into the new machine. So a restart and an online change follow the same rules (R-3.5.3), with one piece of code. The program time and the hidden times in timers change in every scan. So the comparison "did something change since the last save" leaves both out: these members have the flag `clock`. When something else changed, everything is written together, so the times in one file always belong to each other. Files of version 1 are refused with a `WARN` event, and start values are used.
+The retain file, version 2, holds the symbols of the program that wrote it, the program time, and the bytes of the retained ranges. At start, `plan` with `Filter::Retained` on both sides gives the ranges to copy into the new machine. So a restart and an online change follow the same rules (R-3.5.3), with one piece of code. The program time and the hidden times in timers change in every scan. So the comparison "did something change since the last save" leaves both out: these members have the flag `clock`. When something else changed, everything is written together, so the times in one file always belong to each other. Other symbols are a reason to write too. The plan has no limit on its ranges here, because nobody waits for the copy. Files of version 1 are refused with a `WARN` event, and start values are used.
 
 ## 10. Symbols and values
 
@@ -607,16 +611,19 @@ impl Value {
 
 ### Reading values
 
-`Frame` stays small and `Copy`, and is published in every scan as today. It loses `vars`, and gets `generation` and `data_cycle`, the scan of the last copy of the data.
+`Frame` stays small and `Copy`, and is published in every scan as today. It loses `vars`, and gets `ProgramFrame { turn, generation, data_turn }`: the number of this look at the requests, the active program, and the turn of the last copy of the data. A turn is a scan, or a look at the requests while no scan runs. The cycle can't be used here, because it stands still while the bus is stopped, and variables can be read and written then too.
 
-The data itself goes through a triple buffer with three buffers, each with a generation, a cycle and a `Box<[u8]>` of the size of the data. They are allocated outside the scan, together with the `Machine`. The scan writes straight into its free buffer and then exchanges it. `plc-rt` gets this next to today's `publish`: `Writer::write_with(|buffer| ...)` and a constructor that takes the three buffers, so `T` needs no `Copy`.
+The data itself goes through a triple buffer. Each of its three buffers has a turn, a cycle, the program time and a `Box<[u8]>` of the size of the data. They are made outside the scan together with the `Machine` and hold the start values, so there is always something to read and the scan never waits for a page. The scan writes straight into its free buffer with `Writer::write_with`. The buffers belong to one program, so its generation tells which symbols fit.
 
-The scan makes a copy at the end of a scan when
+The scan makes a copy at the end of a turn when
 
-- a reader asked for one since the last copy (one `AtomicBool`), or
-- the state leaves RUN, or the scan ends. So the last values are always there, also for saving.
+- a reader asked for one since the last copy (one `AtomicBool`),
+- the program is new in this turn, because its buffers still have the start values,
+- the state leaves RUN, or a run of the engine ends (`PlcProgram::on_engine_end`). So the last values are always there, also for saving.
 
-A reader looks at the cycle of the newest frame, sets the flag, waits for a frame with a higher `data_cycle`, and reads the buffer. So a value that was written before the question is always in it. After the end of the scan it reads the last copy without waiting. The generation in the buffer tells which symbols belong to it. Only one thread owns the reader; the service keeps it behind its lock, as today.
+The inputs and outputs in the copy come from the process image, because the `Machine` only gets them in a scan. So a variable with `AT` is right in every state.
+
+A reader looks at the turn of the newest frame, sets the flag, waits for a frame with a higher `data_turn`, and reads the buffer. So a value that was written before the question is always in it. When the process stops or the scan thread is gone, it reads the last copy without waiting. When the scan thread broke off in the turn of an online change, before the first copy of the new program, the values are gone: reading gives 409, and nothing is saved over the last file. Only one thread at a time reads the buffers; `Desk` keeps them behind a lock, and never holds it while it waits.
 
 ### `/api/variables`
 
@@ -635,8 +642,8 @@ GET /api/variables?prefix=Main.pumps&offset=0&limit=1000
 |---|---|
 | BOOL | `true`, `false` |
 | integers and bit strings up to 32 bits | number |
-| LINT, ULINT, LWORD | text with decimal digits, because JSON readers lose digits above 2^53 |
-| REAL, LREAL | number; NaN and infinity are `null` and can't be written |
+| LINT, ULINT, LWORD | text with decimal digits, because JSON readers lose digits above 2^53. A number is accepted too |
+| REAL, LREAL | number with the shortest digits that read back; NaN and infinity are `null` and can't be written |
 | TIME | text such as `"T#1m30s500ms"`, `"T#-5ms"`, `"T#0s"`: all parts that aren't 0. Every literal of R-1.5.1 to R-1.5.7 can be written |
 | STRING | text; byte `n` is character U+00`n`. A text that is too long or has other characters is refused with 400 |
 | enumeration | text, the name of the value: `"Auto"`. Another name is refused with 400 |
@@ -726,7 +733,7 @@ A1 to A4 and B1 to B5 run at the same time.
 
 **The switch** is one change, because half of it doesn't work:
 
-- `plc-project`: reads `src/`, `[limits]`, and addresses by the new map. `Address` keeps area, byte, bit and size.
+- `plc-project`: reads `src/`, `[limits]`, and addresses by the new map. `Address` is one of the points of R-10.4.2 and tells its byte, bit and size.
 - `plc-testing`: `Machine`, paths and values of all types.
 - `plc-runtime`: `IoBytes`, `Change`, reading values, requests with a generation, retain file version 2, forces, simulated inputs and tags with the new addresses, fault texts, the API of section 10, MCP and OPC UA (a name for each variable of the list, up to 10,000).
 - `plcctl` and the web page: paths, new values, the new answer of `/api/variables`.

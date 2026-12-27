@@ -54,6 +54,8 @@ impl Fieldbus<2, 2, 1, 1, 1> for TestBus {
 struct TestProgram<F> {
     enabled: bool,
     error: Option<PlcError>,
+    /// What it knew at each `on_engine_end`: the error, and the first byte of the outputs.
+    ends: Vec<(Option<PlcError>, u8)>,
     each_scan: F,
 }
 
@@ -62,6 +64,7 @@ impl<F: FnMut(u64)> TestProgram<F> {
         Self {
             enabled: true,
             error: None,
+            ends: Vec::new(),
             each_scan,
         }
     }
@@ -81,6 +84,9 @@ impl<F: FnMut(u64)> PlcProgram<2, 2, 1, 1, 1> for TestProgram<F> {
     }
     fn on_engine_fault(&mut self, error: PlcError) {
         self.error = Some(error);
+    }
+    fn on_engine_end(&mut self, image: &Image) {
+        self.ends.push((self.error, image.dq.byte(0)));
     }
 }
 
@@ -187,6 +193,20 @@ fn outputs_are_off_while_not_enabled_also_when_forced() {
     // Forced inputs stay visible.
     assert_eq!(result.trace.len, 1);
     assert_eq!(result.trace.samples[0].di, [1, 0]);
+}
+
+#[test]
+fn the_program_is_told_about_every_end_once_with_its_outputs_off() {
+    for error in [None, Some(PlcError::CommunicationLost)] {
+        let mut bus = TestBus {
+            fail_on_cycles: error.map(|error| (3, error)).into_iter().collect(),
+            ..TestBus::default()
+        };
+        let mut program = TestProgram::new(|_| {});
+        let result = run(config(6), &mut bus, &mut program, triple_buffer(forced()).1);
+        assert_eq!(result.report.exit_error, error);
+        assert_eq!(program.ends, [(error, 0)]);
+    }
 }
 
 #[test]

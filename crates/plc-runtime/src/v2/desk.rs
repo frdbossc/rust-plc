@@ -1,0 +1,395 @@
+//! The program as everybody outside the scan sees it: its variables, and the online change.
+//!
+//! The methods block until the scan has answered. Never call them from the scan.
+//!
+//! Two locks, always taken in this order, and never held while something waits for the scan:
+//! `state`, then `texts`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use plc_rt::TripleBufferReader;
+use plc_vm::v2::{
+    plan, Artifact, ChangeReport, Filter, Leaf, Machine, Place, Symbols, TypeDef, Value, VmFault,
+};
+use serde::Serialize;
+use serde_json::Value as Json;
+
+use crate::lock;
+use crate::service::ServiceError;
+
+use super::json::{from_json, to_json};
+use super::program::{
+    Change, Loaded, Outcome, ProgramFrame, ProgramLines, ScanProgram, Snapshot, Write, MAX_VALUE,
+};
+
+pub type Result<T> = std::result::Result<T, ServiceError>;
+
+/// What the desk needs from the scan. The service has it.
+pub trait Scan {
+    /// Of the newest frame.
+    fn now(&self) -> ProgramFrame;
+    /// Waits until `done` is true. An error when the scan doesn't answer in time, or when no
+    /// scan will ever answer.
+    fn wait(&self, done: &dyn Fn(&ProgramFrame) -> bool) -> Result<ProgramFrame>;
+    /// Gives a value to the scan and waits.
+    fn write(&self, write: Write) -> Result<Outcome>;
+    /// Nothing changes any more: the process stops, or the scan thread is gone.
+    fn has_ended(&self) -> bool;
+}
+
+/// One variable of an elementary type, STRING or enumeration.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct VariableView {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub value: Json,
+    pub retain: bool,
+}
+
+/// A part of the list of variables.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Page {
+    /// How many there are, also outside this part.
+    pub total: usize,
+    pub variables: Vec<VariableView>,
+}
+
+/// The values of one moment. What belongs together is from one scan.
+pub struct Values {
+    pub artifact: Artifact,
+    pub cycle: u64,
+    /// The program time.
+    pub now_ns: i64,
+    /// The memory of the program from address 0.
+    pub data: Vec<u8>,
+}
+
+/// A program that the scan has or gets.
+struct Version {
+    generation: u32,
+    artifact: Artifact,
+    copies: TripleBufferReader<Snapshot>,
+}
+
+struct State {
+    lines: ProgramLines,
+    active: Version,
+    /// On its way to the scan.
+    sent: Option<Version>,
+    last_generation: u32,
+}
+
+/// The program that a fault belongs to is needed for its text, and it may be exchanged since.
+struct Texts {
+    /// The newest programs with their generation, at most two.
+    programs: Vec<(u32, Artifact)>,
+    /// The text of the last fault that somebody asked for.
+    known: Option<((u32, VmFault), String)>,
+}
+
+pub struct Desk {
+    state: Mutex<State>,
+    texts: Mutex<Texts>,
+    /// Held during an online change, so that there is one at a time.
+    changing: Mutex<()>,
+    wanted: Arc<AtomicBool>,
+}
+
+const FIRST_GENERATION: u32 = 1;
+
+impl Desk {
+    /// `machine` runs the program of `artifact`, and may have retained values already. The
+    /// second part goes to the scan.
+    pub fn new(artifact: Artifact, machine: Machine) -> (Self, ScanProgram) {
+        let (loaded, copies) = Loaded::new(machine, FIRST_GENERATION);
+        let (scan, lines) = ScanProgram::new(loaded);
+        let desk = Self {
+            wanted: Arc::clone(&lines.wanted),
+            texts: Mutex::new(Texts {
+                programs: vec![(FIRST_GENERATION, artifact.clone())],
+                known: None,
+            }),
+            state: Mutex::new(State {
+                lines,
+                active: Version {
+                    generation: FIRST_GENERATION,
+                    artifact,
+                    copies,
+                },
+                sent: None,
+                last_generation: FIRST_GENERATION,
+            }),
+            changing: Mutex::new(()),
+        };
+        (desk, scan)
+    }
+
+    /// Takes back what the scan has finished with, and frees it here. The service calls this now
+    /// and then: a change that nobody waits for any more would otherwise block the next one.
+    pub fn collect(&self) {
+        let mut done = Vec::new();
+        let mut state = lock(&self.state);
+        while let Some(returned) = state.lines.returned.try_pop() {
+            // There is one change at a time, so this is the one that was sent.
+            let sent = state.sent.take();
+            if let Some(version) = sent.filter(|_| returned.accepted) {
+                let old = std::mem::replace(&mut state.active, version);
+                done.push((returned, old));
+            }
+        }
+        drop(state);
+        // Freeing a large program takes time, so it happens without the lock.
+        drop(done);
+    }
+
+    /// The program that the scan runs now.
+    pub fn artifact(&self, scan: &dyn Scan) -> Artifact {
+        self.active(scan, |version| version.artifact.clone())
+    }
+
+    fn active<R>(&self, scan: &dyn Scan, read: impl FnOnce(&mut Version) -> R) -> R {
+        loop {
+            // Asked before the frame, so that the last one is seen.
+            let has_ended = scan.has_ended();
+            let generation = scan.now().generation;
+            self.collect();
+            let mut state = lock(&self.state);
+            let State { active, sent, .. } = &mut *state;
+            if active.generation == generation || has_ended {
+                return read(active);
+            }
+            if let Some(sent) = sent.as_mut().filter(|sent| sent.generation == generation) {
+                return read(sent);
+            }
+            // The program was exchanged since the frame, so there will be a newer one.
+            drop(state);
+            std::thread::sleep(NEXT_FRAME);
+        }
+    }
+
+    /// Reads from a copy that is newer than the newest frame, so everything that was written
+    /// before this call is in it. When nothing changes any more it is the last copy.
+    fn read<R>(&self, scan: &dyn Scan, read: impl FnOnce(&Artifact, &Snapshot) -> R) -> Result<R> {
+        if !scan.has_ended() {
+            let seen = scan.now().turn;
+            self.wanted.store(true, Ordering::Release);
+            let waited = scan.wait(&|frame| frame.data_turn > seen);
+            if !scan.has_ended() {
+                waited?;
+            }
+        }
+        self.active(scan, |version| {
+            let copy = version.copies.read();
+            // The scan broke off in the turn of the exchange. The start values that are here must
+            // never be taken for real ones, or they would be saved.
+            if copy.turn == 0 && version.generation != FIRST_GENERATION {
+                let text = "the scan ended during the online change, so the values are gone";
+                return Err(ServiceError::Conflict(text.to_string()));
+            }
+            Ok(read(&version.artifact, copy))
+        })
+    }
+
+    /// Everything, for the file with the retained variables and for OPC UA.
+    pub fn values(&self, scan: &dyn Scan) -> Result<Values> {
+        self.read(scan, |artifact, copy| Values {
+            artifact: artifact.clone(),
+            cycle: copy.cycle,
+            now_ns: copy.now_ns,
+            data: copy.data.to_vec(),
+        })
+    }
+
+    /// The variables at or inside `prefix`, all of them when it is empty.
+    pub fn variables(
+        &self,
+        scan: &dyn Scan,
+        prefix: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page> {
+        self.read(scan, |artifact, copy| {
+            let symbols = &artifact.symbols;
+            if !prefix.is_empty() && symbols.find(prefix).is_none() {
+                return Err(unknown(symbols, prefix));
+            }
+            let leaves = symbols.leaves_from(prefix, offset).take(limit);
+            Ok(Page {
+                total: symbols.count(prefix),
+                variables: leaves
+                    .map(|(name, leaf)| view(symbols, name, &leaf, &copy.data))
+                    .collect(),
+            })
+        })?
+    }
+
+    /// One variable. A structure, array or instance has no value of its own.
+    pub fn variable(&self, scan: &dyn Scan, path: &str) -> Result<VariableView> {
+        self.read(scan, |artifact, copy| {
+            let symbols = &artifact.symbols;
+            find(symbols, path)?;
+            // This gives the name as it is declared.
+            let (name, leaf) = symbols
+                .leaves(path)
+                .next()
+                .ok_or_else(|| unknown(symbols, path))?;
+            Ok(view(symbols, name, &leaf, &copy.data))
+        })?
+    }
+
+    pub fn write(&self, scan: &dyn Scan, path: &str, value: &Json) -> Result<()> {
+        // When the program is exchanged in between, the place is looked up again.
+        for _ in 0..MAX_ATTEMPTS {
+            let write = self.active(scan, |version| {
+                let symbols = &version.artifact.symbols;
+                let (leaf, ty) = find(symbols, path)?;
+                let refused = || {
+                    let (name, wanted) = (symbols.type_name(leaf.ty), ty.wanted());
+                    let text = format!("{path} is {name} and takes {wanted}, not {value}");
+                    ServiceError::Invalid(text)
+                };
+                let plain = from_json(value).ok_or_else(refused)?;
+                let value = Value::from_plain(ty, &plain).ok_or_else(refused)?;
+                let bytes = value.to_bytes(ty).ok_or_else(refused)?;
+                let at = match leaf.place {
+                    Place::Byte(at) if at >= plc_vm::v2::memory::DATA_START => at,
+                    _ => {
+                        return Err(ServiceError::Conflict(format!(
+                            "{path} has an address. Use a force or a simulated input"
+                        )));
+                    }
+                };
+                let mut write = Write {
+                    generation: version.generation,
+                    at,
+                    len: bytes.len() as u8,
+                    bytes: [0; MAX_VALUE],
+                };
+                write.bytes[..bytes.len()].copy_from_slice(&bytes);
+                Ok(write)
+            })?;
+            match scan.write(write)? {
+                Outcome::Accepted => return Ok(()),
+                Outcome::Outdated => {}
+                Outcome::Refused => {
+                    let text = format!("{path} can't be written");
+                    return Err(ServiceError::Conflict(text));
+                }
+            }
+        }
+        let text = "the program was exchanged at the same time. Try again".to_string();
+        Err(ServiceError::Conflict(text))
+    }
+
+    /// Online change to the program in `plcb`, the content of a `.plcb` file. Gives the new
+    /// program and what became of the variables.
+    pub fn change(&self, scan: &dyn Scan, plcb: &[u8]) -> Result<(Artifact, ChangeReport)> {
+        let artifact =
+            Artifact::decode(plcb).map_err(|e| ServiceError::BadProgram(e.to_string()))?;
+        let _one_at_a_time = lock(&self.changing);
+        self.collect();
+        let (from, old, generation) = {
+            let mut state = lock(&self.state);
+            if state.sent.is_some() {
+                let text = "the scan has not taken the last change yet. Try again later";
+                return Err(ServiceError::Conflict(text.to_string()));
+            }
+            state.last_generation = state.last_generation.wrapping_add(1);
+            let active = &state.active;
+            (
+                active.generation,
+                Arc::clone(&active.artifact.symbols),
+                state.last_generation,
+            )
+        };
+        // All of this can take long, and others go on.
+        let (plan, report) = plan(&old, &artifact.symbols, Filter::All)
+            .map_err(|e| ServiceError::Conflict(e.to_string()))?;
+        let (program, copies) = Loaded::new(Machine::new(artifact.program.clone()), generation);
+        let change = Box::new(Change {
+            program,
+            plan,
+            from,
+        });
+
+        let mut state = lock(&self.state);
+        state.sent = Some(Version {
+            generation,
+            artifact: artifact.clone(),
+            copies,
+        });
+        let full = state.lines.changes.try_push(change).is_err();
+        if full {
+            // Can't happen with one at a time. Better a refusal than a change that waits forever.
+            state.sent = None;
+            let text = "too many changes are on their way".to_string();
+            return Err(ServiceError::Conflict(text));
+        }
+        let mut texts = lock(&self.texts);
+        texts.programs.retain(|(known, _)| *known == from);
+        texts.programs.push((generation, artifact.clone()));
+        drop(texts);
+        drop(state);
+
+        // After an error the change may still happen. `sent` waits for that.
+        scan.wait(&|frame| frame.generation == generation)?;
+        self.collect();
+        Ok((artifact, report))
+    }
+
+    /// The text of R-11.1.2. It stays the same when the program is exchanged afterwards.
+    pub fn fault_text(&self, fault: &VmFault, generation: u32) -> String {
+        let mut texts = lock(&self.texts);
+        let key = (generation, *fault);
+        if let Some((_, text)) = texts.known.as_ref().filter(|(known, _)| *known == key) {
+            return text.clone();
+        }
+        let program = texts
+            .programs
+            .iter()
+            .find(|(known, _)| *known == generation);
+        let Some((_, artifact)) = program else {
+            // The PLC has had two other programs since, and nobody asked in all that time.
+            return format!("{}: {}", fault.error.code(), fault.error);
+        };
+        let text = fault.message(&artifact.program, &artifact.symbols, &artifact.lines);
+        texts.known = Some((key, text.clone()));
+        text
+    }
+}
+
+/// Between two looks for a frame of the program that was just exchanged.
+const NEXT_FRAME: Duration = Duration::from_micros(200);
+/// How often a write looks up its place again.
+const MAX_ATTEMPTS: usize = 3;
+
+fn unknown(symbols: &Symbols, path: &str) -> ServiceError {
+    let meant = symbols.meant(path);
+    let hint = meant.map_or_else(String::new, |meant| format!(", but there is {meant}"));
+    ServiceError::NotFound(format!("there is no variable {path:?}{hint}"))
+}
+
+/// A variable with a value of its own.
+fn find<'a>(symbols: &'a Symbols, path: &str) -> Result<(Leaf, &'a TypeDef)> {
+    let leaf = symbols.find(path).ok_or_else(|| unknown(symbols, path))?;
+    let ty = symbols.get(leaf.ty).ok_or_else(|| unknown(symbols, path))?;
+    if matches!(ty, TypeDef::Structure { .. } | TypeDef::Array { .. }) {
+        let name = symbols.type_name(leaf.ty);
+        let text = format!("{path} is {name}. Only its parts have a value");
+        return Err(ServiceError::Invalid(text));
+    }
+    Ok((leaf, ty))
+}
+
+fn view(symbols: &Symbols, name: String, leaf: &Leaf, data: &[u8]) -> VariableView {
+    let value = symbols.read(leaf, data).zip(symbols.get(leaf.ty));
+    VariableView {
+        name,
+        ty: symbols.type_name(leaf.ty),
+        value: value.map_or(Json::Null, |(value, ty)| to_json(value.to_plain(ty))),
+        retain: leaf.flags.retain,
+    }
+}

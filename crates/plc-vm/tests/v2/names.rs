@@ -3,6 +3,7 @@
 use plc_vm::v2::memory::{align_up, DATA_START};
 use plc_vm::v2::{Block, Elementary, Flags, Kind, Place, Symbol, Symbols, TypeDef, TypeId};
 
+pub const NONE: Flags = Flags::NONE;
 pub const RETAIN: Flags = Flags {
     retain: true,
     ..Flags::NONE
