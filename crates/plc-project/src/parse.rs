@@ -10,14 +10,13 @@ use serde::Deserialize;
 use toml::Spanned;
 
 use crate::{
-    Address, MachineConfig, PlcConfig, Problem, ProjectError, RackSlot, Tag, MACHINE_FILE,
+    rack, Address, MachineConfig, PlcConfig, Problem, ProjectError, RackSlot, Tag, MACHINE_FILE,
     TAGS_FILE,
 };
 
 const DEFAULT_SCAN_PERIOD_US: u64 = 1000;
 const DEFAULT_FIELDBUS: &str = "sim";
 const FIELDBUSES: [&str; 3] = ["sim", "ethercat", "modbus"];
-const SAFETY_PREFIXES: [&str; 3] = ["EL19", "EL29", "EL69"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,9 +99,13 @@ impl<'a> Checks<'a> {
     }
 
     fn add<T>(&mut self, at: &Spanned<T>, message: String) {
+        self.add_at(at.span().start, message);
+    }
+
+    fn add_at(&mut self, position: usize, message: String) {
         self.problems.push(Problem {
             file: self.file.to_string(),
-            line: Some(line_of(self.text, at.span().start)),
+            line: Some(line_of(self.text, position)),
             message,
         });
     }
@@ -170,34 +173,27 @@ pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
         }
     }
 
-    let mut numbers = HashSet::new();
+    // Where each slot is in the file: its number, and its module if it has one.
+    let mut places = Vec::new();
     let mut slots = Vec::new();
     for slot in file.rack.slots {
-        let number = *slot.slot.get_ref();
-        if !numbers.insert(number) {
-            checks.add(&slot.slot, format!("slot {number} is used twice"));
-        }
-        if let Some(module) = &slot.module {
-            let name = module.get_ref();
-            let upper = name.to_ascii_uppercase();
-            // One slot may name several terminals, such as "EL1008 / EL1904".
-            let mut words = upper.split(|c: char| !c.is_ascii_alphanumeric());
-            if words.any(|w| SAFETY_PREFIXES.iter().any(|p| w.starts_with(p))) {
-                let message = format!(
-                    "slot {number}: module {name:?} is a safety terminal. Safety terminals are \
-                     not supported and must not be read as ordinary I/O"
-                );
-                checks.add(module, message);
-            }
-        }
+        let number = slot.slot.span().start;
+        let module = slot.module.as_ref().map_or(number, |m| m.span().start);
+        places.push((number, module));
         slots.push(RackSlot {
-            slot: number,
+            slot: slot.slot.into_inner(),
             module: slot.module.map(Spanned::into_inner).unwrap_or_default(),
             part_number: slot.part_number,
             role: slot.role,
             address_range: slot.address_range,
             description: slot.description,
         });
+    }
+    let fieldbus = plc.fieldbus.as_ref().map(|f| f.get_ref().as_str());
+    for problem in rack::check(&slots, fieldbus).err().into_iter().flatten() {
+        let (number, module) = places[problem.index];
+        let position = if problem.number { number } else { module };
+        checks.add_at(position, problem.message);
     }
 
     let config = MachineConfig {

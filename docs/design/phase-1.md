@@ -124,6 +124,20 @@ impl Project {
 
 Built on `serde` and `toml`. Unknown keys are errors that name the file and line.
 
+### Rack
+
+`Project::load` checks the rack of `machine.toml`, so `check`, `build`, `test`, `deploy` and the runtime give the same answer, with file and line. `plc_project::rack::check` holds the table of known modules and every check; `plc-runtime` only turns the result into the configuration of a fieldbus.
+
+- The rack may be empty. Otherwise the slot numbers count up from 0 without gaps or doubles.
+- Slot 0 is the CPU: its `module` contains `CPU`. No other slot does.
+- Slot `n` is the `n`th device on the EtherCAT line. One slot is one device. Addresses are given out in slot order.
+- `module` must be known: a terminal from the table in `crates/plc-project/src/rack.rs`, a drive (starts with `CiA402`), a Modbus device (contains `Modbus`, with `IP:PORT` as `address_range`; only one) or a coupler. `role` and `description` are only text.
+- Couplers are only those without I/O of their own: `EK1100`, `EK1101`, `EK1101-0080`, `EK1110`, `EK1122`, `EK1521`, `EK1541`. Others, such as `EK1814`, `EK1818` and `EK1828`, are refused.
+- A suffix such as `-0010` is accepted only on plain digital terminals. Of other types the process data may differ.
+- A module with a word that starts with `EK19`, `EL19`, `EL29` or `EL69` is a safety terminal and is refused.
+- The modules must fit in the process image: 8 bytes DI, 8 bytes DQ, 8 AI, 8 AQ, 4 encoders, 2 drives.
+- With the fieldbus `modbus` in the project there are no EtherCAT modules, and with `ethercat` no Modbus device.
+
 ## plc-runtime
 
 - `plc-runtime --project DIR` needs `DIR/build/program.plcb`. If it is missing, or its `source_hash` differs from `main.st`, it stops with exit code 2 and says to run `plcctl build DIR`. Without `--project` it stops with exit code 2. There is no fallback.
@@ -158,13 +172,7 @@ After 1 a `reset` is possible. After the others the scan has ended.
 
 ### Fieldbus and rack
 
-The project chooses the fieldbus, `--fieldbus sim|ethercat|modbus` overrides it. The rack is checked at start with every fieldbus, also the simulator. Each problem stops the start with exit code 2:
-
-- Slot 0 is the CPU: its `module` contains `CPU`. No other slot does. The rack may also be empty.
-- Slot `n` is the `n`th device on the EtherCAT line. One slot is one device. Addresses are given out in slot order.
-- `module` must be known: a coupler (`EK1xxx`), a terminal from the table in `crates/plc-runtime/src/rack.rs`, a drive (starts with `CiA402`) or a Modbus device (contains `Modbus`, with `IP:PORT` as `address_range`). `role` and `description` are only text.
-- The modules must fit in the process image: 8 bytes DI, 8 bytes DQ, 8 AI, 8 AQ, 4 encoders, 2 drives.
-- EtherCAT modules can't be used with the fieldbus `modbus`, nor the other way round.
+The project chooses the fieldbus, `--fieldbus sim|ethercat|modbus` overrides it. The rack is checked when the project is loaded (see `plc-project`), with every fieldbus, also the simulator. A problem stops the start with exit code 2. So does an override that the rack doesn't fit: EtherCAT modules can't be used with the fieldbus `modbus`, nor a Modbus device with `ethercat`.
 
 ### HTTP API (`axum`, non-real-time threads)
 
