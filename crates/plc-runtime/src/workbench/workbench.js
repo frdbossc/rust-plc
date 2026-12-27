@@ -167,29 +167,182 @@ function cyclePosition(samples, cycle) {
   return last === first ? 0 : (cycle - first) / (last - first);
 }
 
+/** Links structured folders/blocks of ST code into one valid ST program. */
+function linkProgramBlocks(folders) {
+  const vars = new Map();
+  const varLines = [];
+  const bodies = [];
+
+  for (const folder of folders || []) {
+    for (const block of folder.blocks || []) {
+      const lines = String(block.code || "").split(/\r?\n/);
+      let inVar = false;
+      const bodyLines = [];
+      for (const raw of lines) {
+        const trimmed = raw.trim();
+        const codeOnly = trimmed.split("//")[0].trim();
+        if (!inVar && /^VAR$/i.test(codeOnly)) { inVar = true; continue; }
+        if (inVar && /^END_VAR$/i.test(codeOnly)) { inVar = false; continue; }
+        if (inVar) {
+          if (!codeOnly) continue;
+          const m = codeOnly.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*;?$/);
+          if (m) {
+            const key = m[1].toLowerCase();
+            const ty = m[2].toUpperCase();
+            if (vars.has(key)) {
+              if (vars.get(key) !== ty) {
+                return { ok: false, error: `Conflicting type for variable '${m[1]}' (${vars.get(key)} vs ${ty}) in ${folder.name}/${block.name}` };
+              }
+            } else {
+              vars.set(key, ty);
+              varLines.push(`    ${m[1]} : ${ty};`);
+            }
+          } else {
+            varLines.push("    " + trimmed);
+          }
+        } else {
+          bodyLines.push(raw);
+        }
+      }
+      const joined = bodyLines.join("\n").trim();
+      if (joined) {
+        bodies.push(`// === ${folder.name} / ${block.name} ===\n${joined}`);
+      }
+    }
+  }
+
+  const parts = ["// Linked ST program generated from Workbench folder tree"];
+  if (varLines.length) parts.push("VAR\n" + varLines.join("\n") + "\nEND_VAR");
+  if (bodies.length) parts.push(bodies.join("\n\n"));
+  return { ok: true, source: parts.join("\n\n") + "\n", blockCount: bodies.length };
+}
+
+/** Extracts simple boolean/assignment rungs from ST code for the read-only Ladder view. */
+function extractLadderNetworks(code) {
+  const nets = [];
+  const lines = String(code || "").split(/\r?\n/);
+  let curCond = null;
+  let inElse = false;
+  for (let i = 0; i < lines.length; i++) {
+    const clean = lines[i].split("//")[0].trim();
+    if (!clean) continue;
+    const ifM = clean.match(/^IF\s+(.+?)\s+THEN$/i);
+    if (ifM) { curCond = ifM[1].trim(); inElse = false; continue; }
+    if (/^ELSE$/i.test(clean)) { inElse = true; continue; }
+    if (/^END_IF;?$/i.test(clean)) { curCond = null; inElse = false; continue; }
+    const asg = clean.match(/^([%A-Za-z_][A-Za-z0-9_.]*)\s*:=\s*(.+?);?$/);
+    if (asg) {
+      const target = asg[1];
+      const rhs = asg[2].trim();
+      const contacts = [];
+      if (curCond) {
+        const parts = curCond.split(/\bAND\b/i);
+        for (const p of parts) {
+          const t = p.trim().replace(/^\(|\)$/g, "");
+          const neg = /^NOT\s+/i.test(t);
+          const sym = neg ? t.replace(/^NOT\s+/i, "").trim() : t;
+          contacts.push({ sym, nc: inElse ? !neg : neg });
+        }
+      }
+      nets.push({ line: i + 1, contacts, target, rhs });
+    }
+  }
+  return nets;
+}
+
 // ---------------------------------------------------------------- IDE application
 
 function main() {
   const $ = (id) => document.getElementById(id);
 
-  const DEFAULT_ST = [
-    "// IEC 61131-3 Structured Text (ST)",
-    "// Edit logic here and click Download (Hot-Reload) to push via PUT /api/program.",
-    "",
-    "VAR",
-    "    Running : BOOL;",
-    "    Counter : INT;",
-    "END_VAR",
-    "",
-    "IF NOT %IX0.0 THEN",
-    "    Running := FALSE;",
-    "    %QX0.0 := FALSE;",
-    "ELSE",
-    "    Running := TRUE;",
-    "    %QX0.0 := TRUE;",
-    "    Counter := Counter + 1;",
-    "END_IF;",
-  ].join("\n");
+  const DEFAULT_FOLDERS = [
+    {
+      id: "f-safety",
+      name: "01_Safety",
+      open: true,
+      blocks: [
+        {
+          id: "b-fc1",
+          name: "Safety_Interlocks [FC1]",
+          code: [
+            "// External safety relay status check",
+            "VAR",
+            "    SafetyOk : BOOL;",
+            "END_VAR",
+            "",
+            "SafetyOk := %IX0.0;",
+            "IF NOT SafetyOk THEN",
+            "    %QX0.0 := FALSE;",
+            "END_IF;",
+          ].join("\n"),
+        },
+      ],
+    },
+    {
+      id: "f-main",
+      name: "02_Main",
+      open: true,
+      blocks: [
+        {
+          id: "b-ob1",
+          name: "Main [OB1]",
+          code: [
+            "// Main cyclic program logic",
+            "VAR",
+            "    Running : BOOL;",
+            "    Counter : INT;",
+            "END_VAR",
+            "",
+            "IF SafetyOk THEN",
+            "    Running := TRUE;",
+            "    Counter := Counter + 1;",
+            "ELSE",
+            "    Running := FALSE;",
+            "END_IF;",
+          ].join("\n"),
+        },
+      ],
+    },
+    {
+      id: "f-out",
+      name: "03_Outputs",
+      open: true,
+      blocks: [
+        {
+          id: "b-fb1",
+          name: "Output_Control [FB1]",
+          code: [
+            "// Energize process outputs when Running",
+            "IF Running THEN",
+            "    %QX0.0 := TRUE;",
+            "END_IF;",
+          ].join("\n"),
+        },
+      ],
+    },
+  ];
+
+  function loadProgramTree() {
+    try {
+      const parsed = JSON.parse(stored("plc_program_tree_v1"));
+      if (Array.isArray(parsed) && parsed.length) return parsed;
+    } catch { /* fallback to default */ }
+    return JSON.parse(JSON.stringify(DEFAULT_FOLDERS));
+  }
+
+  function saveProgramTree() {
+    store("plc_program_tree_v1", JSON.stringify(state.programFolders));
+  }
+
+  function findBlock(blockId) {
+    for (const f of state.programFolders) {
+      for (const b of f.blocks) {
+        if (b.id === blockId) return { folder: f, block: b };
+      }
+    }
+    const f0 = state.programFolders[0];
+    return f0 && f0.blocks[0] ? { folder: f0, block: f0.blocks[0] } : null;
+  }
 
   const state = {
     online: null,
@@ -223,9 +376,28 @@ function main() {
     simBits: [0, 0, 0, 0, 0, 0, 0, 0],
     simAi0: 0,
     simEnc0: 0,
-    stSource: stored("plc_st_draft") || DEFAULT_ST,
+    programFolders: loadProgramTree(),
+    activeBlockId: "b-ob1",
+    stViewMode: "edit", // "edit" | "monitor" | "ladder" | "linked"
+    stErrorLine: null,
     stStatus: { kind: "", text: "" },
+    watchTables: loadWatchTables(),
+    activeWatchIdx: 0,
+    tagsDraft: null,
+    tagsDirty: false,
   };
+
+  function loadWatchTables() {
+    try {
+      const parsed = JSON.parse(stored("plc_watch_tables_v1"));
+      if (Array.isArray(parsed) && parsed.length) return parsed;
+    } catch { /* fallback */ }
+    return [{ name: "Watch_table_1", items: [{ kind: "io", ref: "IX0.0" }, { kind: "io", ref: "QX0.0" }, { kind: "io", ref: "IW0" }, { kind: "io", ref: "ENC0" }] }];
+  }
+
+  function saveWatchTables() {
+    store("plc_watch_tables_v1", JSON.stringify(state.watchTables));
+  }
 
   // ---------- storage
 
@@ -511,6 +683,7 @@ function main() {
     overview: { title: "Overview & health", short: "Overview", build: overviewPage },
     program: { title: "Program [main.st]", short: "Program (ST)", build: programPage },
     variables: { title: "Variables", short: "Variables", build: variablesPage },
+    watch: { title: "Watch tables", short: "Watch tables", build: watchPage },
     io: { title: "I/O & force table", short: "I/O & Force", build: ioPage },
     tags: { title: "PLC tags", short: "PLC Tags", build: tagsPage },
     hardware: { title: "Device configuration", short: "Hardware", build: hardwarePage, flush: true },
@@ -553,6 +726,95 @@ function main() {
     }
   }
 
+  function renderProgramTree() {
+    const host = $("progTreeHost");
+    if (!host) return;
+    host.replaceChildren();
+    for (const folder of state.programFolders) {
+      const fBtn = el("button", {
+        type: "button",
+        class: "pf-head",
+        onclick: () => {
+          folder.open = !folder.open;
+          saveProgramTree();
+          renderProgramTree();
+        },
+      },
+        el("span", null, folder.open ? "\u25be" : "\u25b8"),
+        el("span", null, folder.name),
+        el("span", { class: "pf-count" }, String(folder.blocks.length)),
+      );
+      host.append(fBtn);
+      if (folder.open) {
+        const list = el("div", { class: "pf-list" });
+        for (const blk of folder.blocks) {
+          const isAct = state.page === "program" && state.activeBlockId === blk.id;
+          list.append(el("button", {
+            type: "button",
+            class: "pf-block" + (isAct ? " active" : ""),
+            onclick: () => {
+              state.activeBlockId = blk.id;
+              if (state.stViewMode === "linked") state.stViewMode = "edit";
+              if (state.page === "program") {
+                const root = $("page");
+                root.replaceChildren();
+                state.view = programPage(root);
+                renderProgramTree();
+                poll();
+              } else {
+                openPage("program", false);
+              }
+            },
+          }, el("span", { class: "t-tag t-st" }, "ST"), el("span", { class: "pf-block-name" }, blk.name)));
+        }
+        host.append(list);
+      }
+    }
+  }
+
+  function addProgramFolder() {
+    const num = String(state.programFolders.length + 1).padStart(2, "0");
+    const name = prompt("New folder name:", `${num}_Subsystem`);
+    if (!name || !name.trim()) return;
+    state.programFolders.push({ id: "f-" + Date.now(), name: name.trim(), open: true, blocks: [] });
+    saveProgramTree();
+    renderProgramTree();
+    if (state.page === "program") {
+      const root = $("page");
+      root.replaceChildren();
+      state.view = programPage(root);
+    }
+    addLog(`Created folder '${name.trim()}'`);
+  }
+
+  function addProgramBlock(targetFolderId) {
+    const folder = state.programFolders.find((f) => f.id === targetFolderId)
+      || (findBlock(state.activeBlockId) && findBlock(state.activeBlockId).folder)
+      || state.programFolders[0];
+    if (!folder) return;
+    const name = prompt(`New ST block in '${folder.name}':`, `Logic_${folder.blocks.length + 1} [FC${folder.blocks.length + 1}]`);
+    if (!name || !name.trim()) return;
+    const blk = {
+      id: "b-" + Date.now(),
+      name: name.trim(),
+      code: `// ${folder.name} / ${name.trim()}\nVAR\nEND_VAR\n\n`,
+    };
+    folder.open = true;
+    folder.blocks.push(blk);
+    state.activeBlockId = blk.id;
+    state.stViewMode = "edit";
+    saveProgramTree();
+    renderProgramTree();
+    if (state.page === "program") {
+      const root = $("page");
+      root.replaceChildren();
+      state.view = programPage(root);
+    } else {
+      openPage("program", false);
+    }
+    addLog(`Created block '${blk.name}' in '${folder.name}'`);
+  }
+
   function openPage(id, focus) {
     const pageId = Object.prototype.hasOwnProperty.call(pages, id) ? id : "overview";
     if (!state.openTabs.includes(pageId)) state.openTabs.push(pageId);
@@ -561,6 +823,7 @@ function main() {
     }
     if (pageId === state.page) {
       renderTabs();
+      renderProgramTree();
       return;
     }
     state.page = pageId;
@@ -577,6 +840,7 @@ function main() {
     root.scrollTop = 0;
     state.view = pages[pageId].build(root);
     renderTabs();
+    renderProgramTree();
     $("paneTree").classList.add("mobile-hidden");
     if (focus) $("content").focus({ preventScroll: true });
     poll();
@@ -645,31 +909,69 @@ function main() {
     };
   }
 
-  // ---------- page: Program (ST Editor + Live Online Values + Hot-Reload)
+  // ---------- page: Program (Edit / Line-by-Line Online Monitor / SVG Ladder / Linked)
+
+  const ST_KEYWORDS = new Set(["VAR", "END_VAR", "IF", "THEN", "ELSIF", "ELSE", "END_IF", "AND", "OR", "XOR", "NOT", "TRUE", "FALSE", "BOOL", "INT", "DINT", "REAL", "LREAL", "TON", "TOF", "R_TRIG", "F_TRIG", "PID"]);
+
+  function buildHighlightedLine(lineText) {
+    const frag = document.createDocumentFragment();
+    const cmtIdx = lineText.indexOf("//");
+    const codePart = cmtIdx >= 0 ? lineText.slice(0, cmtIdx) : lineText;
+    const cmtPart = cmtIdx >= 0 ? lineText.slice(cmtIdx) : "";
+    const parts = codePart.split(/(%[A-Za-z0-9_.]+|\b[A-Za-z_][A-Za-z0-9_]*\b)/g);
+    for (const part of parts) {
+      if (!part) continue;
+      if (part.startsWith("%")) frag.append(el("span", { class: "tok-addr" }, part));
+      else if (ST_KEYWORDS.has(part.toUpperCase())) frag.append(el("span", { class: "tok-kw" }, part));
+      else frag.append(document.createTextNode(part));
+    }
+    if (cmtPart) frag.append(el("span", { class: "tok-cmt" }, cmtPart));
+    return frag;
+  }
+
+  function resolveSymbolValue(sym, varMap, io) {
+    const clean = String(sym || "").trim();
+    if (!clean) return null;
+    if (clean.startsWith("%")) {
+      const addr = normAddress(clean);
+      for (const [k, meta] of Object.entries(KINDS)) {
+        for (let i = 0; i < meta.count; i++) {
+          if (pointAddress(k, i) === addr) {
+            const v = ioValue(io, k, i);
+            return { isBool: meta.bits, value: meta.bits ? Boolean(v) : v, text: meta.bits ? (v ? "TRUE" : "FALSE") : formatValue("INT", v) };
+          }
+        }
+      }
+      return null;
+    }
+    const v = varMap.get(clean.toLowerCase());
+    if (!v) return null;
+    return { isBool: v.type === "BOOL", value: v.value, text: formatValue(v.type, v.value) };
+  }
+
+  function makeSvgElem(kind, active) {
+    const ns = ["http", "www.w3.org/2000/svg"].join("://");
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 52 24");
+    svg.setAttribute("class", "l-svg" + (active ? " on" : ""));
+    const addPath = (d) => {
+      const p = document.createElementNS(ns, "path");
+      p.setAttribute("d", d);
+      svg.append(p);
+    };
+    if (kind === "no") addPath("M0 12 H18 M18 3 V21 M34 3 V21 M34 12 H52");
+    else if (kind === "nc") addPath("M0 12 H18 M18 3 V21 M34 3 V21 M20 20 L32 4 M34 12 H52");
+    else addPath("M0 12 H14 M20 3 A12 12 0 0 0 20 21 M32 3 A12 12 0 0 1 32 21 M38 12 H52");
+    return svg;
+  }
 
   function programPage(root) {
+    const found = findBlock(state.activeBlockId);
+    const activeFolder = found ? found.folder : null;
+    const activeBlock = found ? found.block : null;
+    if (activeBlock) state.activeBlockId = activeBlock.id;
+
     const fileInput = el("input", { type: "file", accept: ".st,.scl,.txt", hidden: true });
-    const textarea = el("textarea", {
-      class: "st-ta",
-      spellcheck: "false",
-      "aria-label": "Structured Text source",
-    });
-    textarea.value = state.stSource;
-    textarea.addEventListener("input", () => {
-      state.stSource = textarea.value;
-      store("plc_st_draft", state.stSource);
-    });
-
-    fileInput.addEventListener("change", async () => {
-      const f = fileInput.files && fileInput.files[0];
-      if (!f) return;
-      state.stSource = await f.text();
-      textarea.value = state.stSource;
-      store("plc_st_draft", state.stSource);
-      addLog(`Loaded ${f.name} into ST editor`);
-      fileInput.value = "";
-    });
-
     const statusBanner = el("div", { class: "st-status", hidden: !state.stStatus.text }, state.stStatus.text);
     if (state.stStatus.kind) statusBanner.classList.add(state.stStatus.kind);
 
@@ -680,17 +982,34 @@ function main() {
       setText(statusBanner, text);
     }
 
+    function remountProgram() {
+      const pageRoot = $("page");
+      pageRoot.replaceChildren();
+      state.view = programPage(pageRoot);
+      renderProgramTree();
+      poll();
+    }
+
     async function downloadProgram() {
-      setStStatus("", "Compiling and downloading to PLC...");
+      const linked = linkProgramBlocks(state.programFolders);
+      if (!linked.ok) {
+        setStStatus("err", linked.error);
+        addLog("Link error: " + linked.error);
+        return;
+      }
+      state.stErrorLine = null;
+      setStStatus("", `Linking ${linked.blockCount} block(s) and downloading to PLC...`);
       state.revision++;
       try {
-        const res = await request("PUT", "/api/program", { source: textarea.value });
+        const res = await request("PUT", "/api/program", { source: linked.source });
         const crc = res && res.program ? formatCrc(res.program.crc) : formatCrc(res && res.crc);
-        const msg = `Hot-reload active (CRC ${crc}).`;
+        const msg = `Hot-reload active (${linked.blockCount} blocks linked, CRC ${crc}).`;
         setStStatus("ok", msg);
         addLog(msg);
         showError("");
       } catch (e) {
+        const lm = String(e.message).match(/line\s+(\d+)/i);
+        state.stErrorLine = lm ? Number(lm[1]) : null;
         setStStatus("err", "Download rejected: " + e.message);
         addLog("Download failed: " + e.message);
       }
@@ -699,28 +1018,240 @@ function main() {
     }
 
     function saveLocal() {
-      const href = "data:text/plain;charset=utf-8," + encodeURIComponent(textarea.value);
-      const a = el("a", { href, download: "main.st" });
+      const linked = linkProgramBlocks(state.programFolders);
+      const outText = state.stViewMode === "linked" && linked.ok ? linked.source : (activeBlock ? activeBlock.code : "");
+      const fname = state.stViewMode === "linked" ? "main.st" : ((activeBlock ? activeBlock.name.replace(/[^A-Za-z0-9_-]/g, "_") : "block") + ".st");
+      const href = "data:text/plain;charset=utf-8," + encodeURIComponent(outText);
+      const a = el("a", { href, download: fname });
       a.click();
-      addLog("Saved main.st locally");
+      addLog(`Exported ${fname}`);
     }
 
-    const monList = el("div", { class: "st-mon-list" });
-    const syncMon = keyed(monList);
+    fileInput.addEventListener("change", async () => {
+      const f = fileInput.files && fileInput.files[0];
+      if (!f || !activeBlock) return;
+      activeBlock.code = await f.text();
+      saveProgramTree();
+      state.stViewMode = "edit";
+      fileInput.value = "";
+      remountProgram();
+      addLog(`Loaded ${f.name} into ${activeFolder.name}/${activeBlock.name}`);
+    });
+
+    const folderSel = el("select", { class: "in-sm", "aria-label": "Move block to folder" });
+    for (const f of state.programFolders) folderSel.append(el("option", { value: f.id }, f.name));
+    if (activeFolder) folderSel.value = activeFolder.id;
+    folderSel.addEventListener("change", () => {
+      if (!activeFolder || !activeBlock || folderSel.value === activeFolder.id) return;
+      const dest = state.programFolders.find((f) => f.id === folderSel.value);
+      if (!dest) return;
+      activeFolder.blocks = activeFolder.blocks.filter((b) => b.id !== activeBlock.id);
+      dest.open = true;
+      dest.blocks.push(activeBlock);
+      saveProgramTree();
+      remountProgram();
+      addLog(`Moved '${activeBlock.name}' -> '${dest.name}'`);
+    });
+
+    const modeSeg = el("div", { class: "seg" },
+      ...[["edit", "Edit"], ["monitor", "Online monitor"], ["ladder", "Ladder (LAD)"], ["linked", "Linked"]].map(([m, lbl]) =>
+        el("button", {
+          type: "button",
+          class: state.stViewMode === m ? "active" : "",
+          onclick: () => { state.stViewMode = m; remountProgram(); },
+        }, lbl),
+      ),
+    );
+
     const crcLabel = el("span", { class: "mono" }, "\u2014");
+    const pathLabel = state.stViewMode === "linked"
+      ? "Linked output (all folders combined in scan order)"
+      : (activeFolder && activeBlock ? `${activeFolder.name} / ${activeBlock.name}` : "No block selected");
 
     root.append(
       fileInput,
       el("div", { class: "toolbar" },
-        el("button", { type: "button", class: "sbtn sbtn-primary", onclick: downloadProgram }, "Download (Hot-Reload)"),
-        el("button", { type: "button", class: "sbtn", onclick: () => fileInput.click() }, "Load .st file"),
-        el("button", { type: "button", class: "sbtn", onclick: saveLocal }, "Save .st"),
-        el("span", { class: "note" }, "Active PLC CRC: ", crcLabel),
+        el("button", { type: "button", class: "sbtn sbtn-primary", onclick: downloadProgram }, "Download All (Hot-Reload)"),
+        modeSeg,
+        el("button", { type: "button", class: "sbtn", onclick: addProgramFolder }, "+ Folder"),
+        el("button", { type: "button", class: "sbtn", onclick: () => addProgramBlock(activeFolder && activeFolder.id) }, "+ Block"),
+        el("label", null, "Folder", folderSel),
+        el("button", {
+          type: "button",
+          class: "sbtn",
+          onclick: () => {
+            if (!activeBlock) return;
+            const next = prompt("Rename block:", activeBlock.name);
+            if (!next || !next.trim()) return;
+            activeBlock.name = next.trim();
+            saveProgramTree();
+            remountProgram();
+          },
+        }, "Rename"),
+        el("button", {
+          type: "button",
+          class: "sbtn sbtn-err",
+          onclick: () => {
+            if (!activeFolder || !activeBlock) return;
+            const totalBlocks = state.programFolders.reduce((n, f) => n + f.blocks.length, 0);
+            if (totalBlocks <= 1) { showError("At least one program block is required."); return; }
+            activeFolder.blocks = activeFolder.blocks.filter((b) => b.id !== activeBlock.id);
+            const nextFound = findBlock("");
+            state.activeBlockId = nextFound ? nextFound.block.id : "";
+            saveProgramTree();
+            remountProgram();
+            addLog(`Deleted block '${activeBlock.name}'`);
+          },
+        }, "Delete"),
+        el("button", { type: "button", class: "sbtn", onclick: () => fileInput.click() }, "Load .st"),
+        el("button", { type: "button", class: "sbtn", onclick: saveLocal }, "Export .st"),
       ),
+    );
+
+    // MODE 1: LINE-BY-LINE ONLINE MONITOR (ZERO JUMP)
+    if (state.stViewMode === "monitor") {
+      const codeText = activeBlock ? activeBlock.code : "";
+      const lines = codeText.split(/\r?\n/);
+      const wrap = el("div", { class: "scl-wrap" },
+        el("div", { class: "scl-head" }, el("div", null, "#"), el("div", null, pathLabel), el("div", null, "Online value (live)")),
+      );
+      const monRefs = [];
+      lines.forEach((line, idx) => {
+        const ln = idx + 1;
+        const monCell = el("div", { class: "scl-mon" }, "");
+        const row = el("div", { class: "scl-row" + (state.stErrorLine === ln ? " is-err" : "") },
+          el("div", { class: "scl-ln" }, String(ln).padStart(2, "0")),
+          el("div", { class: "scl-code" }, buildHighlightedLine(line)),
+          monCell,
+        );
+        wrap.append(row);
+        const tokens = (line.split("//")[0].match(/%[A-Za-z0-9_.]+|\b[A-Za-z_][A-Za-z0-9_]*\b/g) || [])
+          .filter((t) => !ST_KEYWORDS.has(t.toUpperCase()));
+        if (tokens.length) monRefs.push({ row, monCell, tokens });
+      });
+      root.append(wrap, statusBanner);
+      return {
+        paths: () => ({ variables: "/api/variables", io: "/api/io" }),
+        update({ variables, io }) {
+          if (state.status) setText(crcLabel, formatCrc(state.status.program.crc));
+          const varMap = new Map((variables || []).map((v) => [v.name.toLowerCase(), v]));
+          for (const ref of monRefs) {
+            const parts = [];
+            let anyTrue = false;
+            for (const tok of ref.tokens) {
+              const r = resolveSymbolValue(tok, varMap, io);
+              if (r && !parts.some((p) => p.startsWith(tok + "="))) {
+                parts.push(`${tok}=${r.text}`);
+                if (r.isBool && r.value) anyTrue = true;
+              }
+            }
+            setText(ref.monCell, parts.slice(0, 2).join("  "));
+            setClass(ref.monCell, "scl-mon" + (anyTrue ? " v-on" : parts.length ? " v-num" : ""));
+          }
+        },
+      };
+    }
+
+    // MODE 2: AUTO-GENERATED SVG LADDER VIEW
+    if (state.stViewMode === "ladder") {
+      const codeText = activeBlock ? activeBlock.code : "";
+      const nets = extractLadderNetworks(codeText);
+      const host = el("div");
+      const netRefs = [];
+      if (!nets.length) {
+        host.append(el("p", { class: "note" }, "No IF / assignment rungs detected in this block. Switch to Edit to add logic."));
+      } else {
+        nets.forEach((n, idx) => {
+          const body = el("div", { class: "lad-body" });
+          const elems = [];
+          const wStart = el("div", { class: "l-wire" });
+          body.append(wStart);
+          for (const c of n.contacts) {
+            const svg = makeSvgElem(c.nc ? "nc" : "no", false);
+            const wire = el("div", { class: "l-wire" });
+            body.append(el("div", { class: "l-elem" }, el("span", { class: "l-lbl mono" }, (c.nc ? "/" : "") + c.sym), svg), wire);
+            elems.push({ type: "contact", sym: c.sym, nc: c.nc, svg, wire });
+          }
+          const wGrow = el("div", { class: "l-wire grow" });
+          const coilSvg = makeSvgElem("coil", false);
+          const wEnd = el("div", { class: "l-wire" });
+          body.append(wGrow, el("div", { class: "l-elem" }, el("span", { class: "l-lbl mono" }, `${n.target} := ${n.rhs}`), coilSvg), wEnd);
+          host.append(el("div", { class: "lad-net" },
+            el("div", { class: "lad-head" }, el("span", null, `Network ${idx + 1} (Line ${n.line})`), el("span", { class: "mono muted" }, n.target)),
+            body,
+          ));
+          netRefs.push({ body, wStart, wGrow, wEnd, coilSvg, target: n.target, elems });
+        });
+      }
+      root.append(host, statusBanner);
+      return {
+        paths: () => ({ variables: "/api/variables", io: "/api/io" }),
+        update({ variables, io }) {
+          const varMap = new Map((variables || []).map((v) => [v.name.toLowerCase(), v]));
+          for (const nr of netRefs) {
+            let power = true;
+            for (const c of nr.elems) {
+              const r = resolveSymbolValue(c.sym, varMap, io);
+              const bit = r ? Boolean(r.value) : false;
+              const pass = c.nc ? !bit : bit;
+              power = power && pass;
+              c.svg.setAttribute("class", "l-svg" + (pass ? " on" : ""));
+              setClass(c.wire, "l-wire" + (power ? " on" : ""));
+            }
+            const tRes = resolveSymbolValue(nr.target, varMap, io);
+            const coilOn = tRes ? Boolean(tRes.value) : power;
+            setClass(nr.body, "lad-body" + (power ? " on" : ""));
+            setClass(nr.wStart, "l-wire" + (power ? " on" : ""));
+            setClass(nr.wGrow, "l-wire grow" + (power ? " on" : ""));
+            setClass(nr.wEnd, "l-wire" + (coilOn ? " on" : ""));
+            nr.coilSvg.setAttribute("class", "l-svg" + (coilOn ? " on" : ""));
+          }
+        },
+      };
+    }
+
+    // MODE 3 & 4: EDIT (LINE-NUMBERED) OR LINKED PREVIEW
+    const gutter = el("div", { class: "st-gutter" });
+    const textarea = el("textarea", {
+      class: "st-ta",
+      spellcheck: "false",
+      "aria-label": "Structured Text source",
+    });
+
+    function renderGutter() {
+      const count = Math.max(1, textarea.value.split("\n").length);
+      gutter.replaceChildren();
+      for (let i = 1; i <= count; i++) {
+        gutter.append(el("div", { class: state.stErrorLine === i ? "st-gutter-err" : "" }, String(i).padStart(2, "0")));
+      }
+    }
+
+    if (state.stViewMode === "linked") {
+      const linked = linkProgramBlocks(state.programFolders);
+      textarea.value = linked.ok ? linked.source : "// Link error: " + linked.error;
+      textarea.readOnly = true;
+    } else {
+      textarea.value = activeBlock ? activeBlock.code : "";
+      textarea.readOnly = false;
+    }
+    renderGutter();
+
+    textarea.addEventListener("input", () => {
+      if (state.stViewMode === "linked" || !activeBlock) return;
+      activeBlock.code = textarea.value;
+      saveProgramTree();
+      renderGutter();
+    });
+    textarea.addEventListener("scroll", () => { gutter.scrollTop = textarea.scrollTop; });
+
+    const monList = el("div", { class: "st-mon-list" });
+    const syncMon = keyed(monList);
+
+    root.append(
       el("div", { class: "st-grid" },
         el("div", { class: "st-editor-wrap" },
-          el("div", { class: "st-col-head" }, el("span", null, "ST / SCL Source"), el("span", null, "Ctrl+D to Download")),
-          textarea,
+          el("div", { class: "st-col-head" }, el("span", null, pathLabel), el("span", { class: "mono" }, "PLC CRC: ", crcLabel)),
+          el("div", { class: "st-ed-body" }, gutter, textarea),
         ),
         el("div", null,
           el("div", { class: "st-col-head" }, el("span", null, "Online values (live)")),
@@ -746,6 +1277,122 @@ function main() {
             setText(row.val, formatValue(v.type, v.value));
             const cls = v.type === "BOOL" ? (v.value ? "pill pill-ok mono" : "pill mono") : "pill mono";
             setClass(row.val, cls);
+          },
+        );
+      },
+    };
+  }
+
+  // ---------- page: Custom Watch Tables
+
+  function watchPage(root) {
+    if (state.activeWatchIdx >= state.watchTables.length) state.activeWatchIdx = 0;
+    const wt = state.watchTables[state.activeWatchIdx];
+    const tableSel = el("select", { class: "in-sm", "aria-label": "Select watch table" });
+    state.watchTables.forEach((t, i) => tableSel.append(el("option", { value: String(i) }, t.name)));
+    tableSel.value = String(state.activeWatchIdx);
+    tableSel.addEventListener("change", () => {
+      state.activeWatchIdx = Number(tableSel.value) || 0;
+      const p = $("page");
+      p.replaceChildren();
+      state.view = watchPage(p);
+      poll();
+    });
+
+    const addIn = el("input", { class: "in-sm mono", placeholder: "Variable name or %IX0.0 / %QX0.0 / %IW0", style: "width:240px;", "aria-label": "Watch item" });
+    const view = table("Watch table", ["Item", "Source", "Live value", "Status", "Actions"]);
+    const sync = keyed(view.body);
+
+    function addWatchItem() {
+      const raw = addIn.value.trim();
+      if (!raw) return;
+      const isIo = raw.startsWith("%") || /^(IX|QX|IW|QW|ENC)\d/i.test(raw);
+      const item = isIo ? { kind: "io", ref: normAddress(raw) } : { kind: "var", ref: raw };
+      if (!wt.items.some((x) => x.kind === item.kind && x.ref.toLowerCase() === item.ref.toLowerCase())) {
+        wt.items.push(item);
+        saveWatchTables();
+      }
+      addIn.value = "";
+      poll();
+    }
+
+    addIn.addEventListener("keydown", (e) => { if (e.key === "Enter") addWatchItem(); });
+
+    root.append(
+      el("div", { class: "toolbar" },
+        el("label", null, "Table", tableSel),
+        el("button", {
+          type: "button",
+          class: "sbtn",
+          onclick: () => {
+            const name = prompt("New watch table name:", `Watch_table_${state.watchTables.length + 1}`);
+            if (!name || !name.trim()) return;
+            state.watchTables.push({ name: name.trim(), items: [] });
+            state.activeWatchIdx = state.watchTables.length - 1;
+            saveWatchTables();
+            const p = $("page");
+            p.replaceChildren();
+            state.view = watchPage(p);
+            poll();
+          },
+        }, "+ Table"),
+        addIn,
+        el("button", { type: "button", class: "sbtn sbtn-primary", onclick: addWatchItem }, "+ Watch"),
+      ),
+      view.node,
+    );
+
+    return {
+      paths: () => ({ variables: "/api/variables", io: "/api/io", forces: "/api/forces" }),
+      update({ variables, io, forces }) {
+        const varMap = new Map((variables || []).map((v) => [v.name.toLowerCase(), v]));
+        const forceMap = new Map((forces || []).map((f) => [normAddress(f.address), f]));
+        sync(
+          wt.items,
+          (it) => it.kind + ":" + it.ref,
+          (it) => {
+            const valPill = el("span", { class: "pill mono" }, "\u2014");
+            const stPill = el("span", { class: "muted" }, "Normal");
+            const acts = el("div", { class: "inline-actions" });
+            if (it.kind === "io" && !it.ref.startsWith("ENC")) {
+              if (it.ref.startsWith("IX") || it.ref.startsWith("QX")) {
+                acts.append(
+                  el("button", { type: "button", class: "sbtn", onclick: () => send("PUT", "/api/forces/" + it.ref, { value: true }, `Forced %${it.ref} = TRUE`) }, "Force 1"),
+                  el("button", { type: "button", class: "sbtn", onclick: () => send("PUT", "/api/forces/" + it.ref, { value: false }, `Forced %${it.ref} = FALSE`) }, "Force 0"),
+                );
+              }
+              acts.append(el("button", { type: "button", class: "sbtn", onclick: () => send("DELETE", "/api/forces/" + it.ref, undefined, `Released %${it.ref}`) }, "Release"));
+            }
+            acts.append(el("button", {
+              type: "button",
+              class: "sbtn sbtn-err",
+              onclick: () => {
+                wt.items = wt.items.filter((x) => !(x.kind === it.kind && x.ref === it.ref));
+                saveWatchTables();
+                poll();
+              },
+            }, "Remove"));
+            const node = el("tr", null,
+              el("td", { class: "mono name" }, it.kind === "io" ? "%" + it.ref : it.ref),
+              el("td", { class: "muted" }, it.kind === "io" ? "Process I/O" : "VM Variable"),
+              el("td", null, valPill),
+              el("td", null, stPill),
+              el("td", null, acts),
+            );
+            return { node, valPill, stPill };
+          },
+          (row, it) => {
+            const r = resolveSymbolValue(it.kind === "io" ? "%" + it.ref : it.ref, varMap, io);
+            setText(row.valPill, r ? r.text : "\u2014");
+            setClass(row.valPill, "pill mono" + (r && r.isBool && r.value ? " pill-ok" : ""));
+            const f = it.kind === "io" ? forceMap.get(it.ref) : null;
+            if (f) {
+              setText(row.stPill, "FORCED " + formatValue(r && r.isBool ? "BOOL" : "INT", f.value));
+              setClass(row.stPill, "pill pill-warn mono");
+            } else {
+              setText(row.stPill, r ? "Live" : "Not found");
+              setClass(row.stPill, "muted");
+            }
           },
         );
       },
@@ -978,13 +1625,37 @@ function main() {
     };
   }
 
-  // ---------- page: PLC Tags
+  // ---------- page: Editable PLC Tags + Load / Export tags.toml
+
+  function serializeTagsToml(tags) {
+    const esc = (s) => String(s || "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const out = ["# Symbolic PLC I/O Tags (Plain Text / Git-Native)"];
+    for (const t of tags) {
+      out.push(
+        "",
+        "[[tags]]",
+        `name = "${esc(t.name)}"`,
+        `address = "${esc(t.address)}"`,
+        `type = "${esc(t.type)}"`,
+        `safety = ${t.safety ? "true" : "false"}`,
+        `comment = "${esc(t.comment)}"`,
+      );
+    }
+    return out.join("\n") + "\n";
+  }
 
   function tagsPage(root) {
-    const view = table("PLC tags", ["Name", "Address", "Type", "Safety", "Live value", "Comment"]);
+    const view = table("PLC tags", ["Name", "Address", "Type", "Safety", "Live value", "Comment", "Actions"]);
     const sync = keyed(view.body);
     const count = el("span", { class: "note", role: "status" });
+    const dirtyBadge = el("span", { class: "pill pill-warn", hidden: !state.tagsDirty }, "Unsaved changes");
     let rows = [];
+
+    const inName = el("input", { class: "in-sm", placeholder: "Tag name", style: "width:160px;" });
+    const inAddr = el("input", { class: "in-sm mono", placeholder: "%IX1.0", style: "width:84px;" });
+    const inType = el("select", { class: "in-sm" }, el("option", null, "BOOL"), el("option", null, "INT"), el("option", null, "REAL"));
+    const inSafe = el("input", { type: "checkbox" });
+    const inCmt = el("input", { class: "in-sm", placeholder: "Comment", style: "flex:1; min-width:140px;" });
 
     function applyFilter() {
       let visible = 0;
@@ -995,20 +1666,73 @@ function main() {
       setText(count, `${visible} of ${rows.length} tags`);
     }
 
+    function addTagRow() {
+      const name = inName.value.trim();
+      const address = inAddr.value.trim();
+      if (!name || !address) { showError("Tag name and address are required."); return; }
+      if (!state.tagsDraft) state.tagsDraft = [];
+      state.tagsDraft.push({ name, address, type: inType.value, safety: inSafe.checked, comment: inCmt.value.trim(), value: null });
+      state.tagsDirty = true;
+      dirtyBadge.hidden = false;
+      inName.value = "";
+      inAddr.value = "";
+      inCmt.value = "";
+      inSafe.checked = false;
+      poll();
+      addLog(`Added tag '${name}' (${address})`);
+    }
+
+    function exportTagsToml() {
+      const list = state.tagsDraft || [];
+      const href = "data:text/plain;charset=utf-8," + encodeURIComponent(serializeTagsToml(list));
+      const a = el("a", { href, download: "tags.toml" });
+      a.click();
+      addLog(`Exported tags.toml (${list.length} tags)`);
+    }
+
     root.append(
-      el("div", { class: "toolbar" }, filterBox("tags", "Filter tag name or address...", applyFilter), count),
+      el("div", { class: "toolbar" },
+        filterBox("tags", "Filter tag name or address...", applyFilter),
+        dirtyBadge,
+        el("button", { type: "button", class: "sbtn sbtn-primary", onclick: exportTagsToml }, "Export tags.toml"),
+        el("button", {
+          type: "button",
+          class: "sbtn",
+          onclick: () => { state.tagsDraft = null; state.tagsDirty = false; dirtyBadge.hidden = true; poll(); addLog("Reset tags to live PLC table"); },
+        }, "Reset to PLC"),
+        count,
+      ),
+      el("div", { class: "tag-add-row" },
+        inName, inAddr, inType,
+        el("label", { class: "hw-check" }, inSafe, "Safety"),
+        inCmt,
+        el("button", { type: "button", class: "sbtn", onclick: addTagRow }, "+ Add tag"),
+      ),
       view.node,
     );
     return {
-      paths: () => ({ tags: "/api/tags" }),
-      update({ tags }) {
+      paths: () => ({ tags: "/api/tags", io: "/api/io" }),
+      update({ tags, io }) {
+        if (!state.tagsDraft && tags) state.tagsDraft = tags.map((t) => ({ ...t }));
+        const list = state.tagsDraft || tags || [];
+        const liveMap = new Map((tags || []).map((t) => [normAddress(t.address), t.value]));
         rows = [];
         sync(
-          tags,
+          list,
           (t) => t.name + ":" + t.address,
           (t) => {
             const valPill = el("span", { class: "pill mono" }, "\u2014");
             const safeCell = el("td", null, t.safety ? el("span", { class: "pill pill-warn" }, "SAFETY") : el("span", { class: "muted" }, "Standard"));
+            const delBtn = el("button", {
+              type: "button",
+              class: "sbtn sbtn-err",
+              onclick: () => {
+                state.tagsDraft = (state.tagsDraft || []).filter((x) => !(x.name === t.name && x.address === t.address));
+                state.tagsDirty = true;
+                dirtyBadge.hidden = false;
+                poll();
+              },
+            }, "Delete");
             const node = el("tr", null,
               el("td", { class: "name" }, t.name),
               el("td", { class: "mono nowrap" }, t.address),
@@ -1016,12 +1740,15 @@ function main() {
               safeCell,
               el("td", null, valPill),
               el("td", { class: "muted" }, t.comment || ""),
+              el("td", null, delBtn),
             );
             return { node, valPill, search: `${t.name} ${t.address} ${t.comment || ""}` };
           },
           (row, t) => {
-            setText(row.valPill, formatValue(t.type, t.value));
-            setClass(row.valPill, "pill mono" + (t.type === "BOOL" && t.value ? " pill-ok" : ""));
+            const resolved = resolveSymbolValue(t.address, new Map(), io);
+            const liveVal = resolved ? resolved.value : liveMap.get(normAddress(t.address));
+            setText(row.valPill, formatValue(t.type, liveVal));
+            setClass(row.valPill, "pill mono" + (t.type === "BOOL" && liveVal ? " pill-ok" : ""));
             rows.push(row);
           },
         );
@@ -1870,6 +2597,8 @@ function main() {
     setText($("btnCollapseTree"), collapsed ? "\u00bb" : "\u00ab");
   });
   $("btnTreeMobile").addEventListener("click", () => $("paneTree").classList.toggle("mobile-hidden"));
+  $("btnAddFolder").addEventListener("click", addProgramFolder);
+  $("btnAddBlock").addEventListener("click", () => addProgramBlock());
 
   $("dTabEvents").addEventListener("click", () => {
     state.drawerTab = "events";
@@ -1908,6 +2637,7 @@ function main() {
 
   addLog("Workbench IDE ready.");
   setTheme(stored("plc_theme"));
+  renderProgramTree();
   openPage(location.hash.slice(1) || "overview", false);
 }
 
@@ -1916,6 +2646,7 @@ if (typeof module !== "undefined" && module.exports) {
     THEMES, SEVERITIES, KINDS, themeName, formatValue, parseValue, formatDuration, formatCrc,
     commandsFor, matchesFilter, normAddress, pointAddress, bitOf, ioValue, eventRank,
     filterEvents, signalInfo, allSignalIds, signalValue, defaultSignals, laneRange, cyclePosition,
+    linkProgramBlocks, extractLadderNetworks,
   };
 }
 if (typeof document !== "undefined") main();

@@ -84,14 +84,19 @@
           <li><a href="#hardware" data-page="hardware"><span class="t-tag">HW</span><span>Device configuration</span></a></li>
         </ul>
 
-        <div class="t-group">Program</div>
-        <ul>
-          <li><a href="#program" data-page="program"><span class="t-tag t-st">ST</span><span>Program [main.st]</span></a></li>
-        </ul>
+        <div class="t-group t-group-row">
+          <span>Program blocks</span>
+          <span class="t-group-acts">
+            <button type="button" id="btnAddFolder" class="icon-btn" title="New folder" aria-label="New folder">+Dir</button>
+            <button type="button" id="btnAddBlock" class="icon-btn" title="New ST block" aria-label="New ST block">+ST</button>
+          </span>
+        </div>
+        <div id="progTreeHost" class="prog-tree"></div>
 
         <div class="t-group">Data &amp; I/O</div>
         <ul>
           <li><a href="#variables" data-page="variables"><span class="t-tag t-db">DB</span><span>Variables</span></a></li>
+          <li><a href="#watch" data-page="watch"><span class="t-tag t-st">WT</span><span>Watch tables</span></a></li>
           <li><a href="#io" data-page="io"><span class="t-tag t-io">IO</span><span>I/O &amp; force table</span></a></li>
           <li><a href="#tags" data-page="tags"><span class="t-tag">TG</span><span>PLC tags</span></a></li>
         </ul>
