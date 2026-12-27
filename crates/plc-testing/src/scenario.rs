@@ -113,9 +113,7 @@ fn walk(
             .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
         // A broken link may have been a folder of tests, so it counts whatever its name.
         let listed = match fs::metadata(&path) {
-            Ok(entry) if entry.is_dir() => {
-                walk(&path, &child, above, found).is_err() || is_toml
-            }
+            Ok(entry) if entry.is_dir() => walk(&path, &child, above, found).is_err() || is_toml,
             Ok(_) => is_toml,
             Err(_) => true,
         };
