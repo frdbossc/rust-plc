@@ -3,11 +3,12 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 use plc_runtime::state::State;
 use plc_runtime::v2::retain::RetainFile;
 use plc_runtime::v2::{Desk, Scan};
-use plc_vm::v2::{crc32, Artifact, ChangeReport, Elementary, Kind, Op, Value};
+use plc_vm::v2::{crc32, Artifact, ChangeReport, Elementary, Kind, Op, TypeDef, Value};
 use serde_json::{json, Value as Json};
 
 use crate::bench::{artifact, counting, machine, Bench, PERIOD_NS};
@@ -280,6 +281,23 @@ fn any_damage_is_found_and_nothing_is_restored() {
     }
     is_damaged(&sealed([body, &[0]].concat()));
     is_damaged(&sealed(body[..body.len() - 1].to_vec()));
+}
+
+/// Two variables at one place: nothing that the compiler would make.
+#[test]
+fn symbols_that_are_not_valid_are_refused() {
+    let folder = Folder::new();
+    let program = motors(&[], true);
+    let (desk, bench) = Bench::new(&program, State::Run);
+    let mut values = desk.values(&bench).unwrap();
+    let symbols = Arc::make_mut(&mut values.artifact.symbols);
+    let Some(TypeDef::Structure { members, .. }) = symbols.types.last_mut() else {
+        unreachable!()
+    };
+    members[1].place = members[0].place;
+    folder.file().save(&values).unwrap();
+    let result = folder.file().restore(&program, &mut machine(&program));
+    assert!(result.unwrap_err().ends_with("is damaged"));
 }
 
 #[test]

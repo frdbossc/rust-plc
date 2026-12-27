@@ -391,14 +391,38 @@ fn when_the_scan_has_ended_the_last_values_are_still_there() {
         bench.turn();
     }
     // Nobody has asked for a copy. The end of a run makes one.
-    {
-        let mut turning = bench.lock();
-        let image = turning.image;
-        turning.host.on_engine_end(&image);
-        turning.has_ended = true;
-    }
+    bench.lock().end_run();
+    bench.lock().has_ended = true;
     assert_eq!(numbers(&desk, &bench), (11, 10, 10));
     assert_eq!(value(&desk, &bench, "Main.Count"), "11");
+
+    // And so does the turn in which the PLC leaves RUN, by a stop or by a program error.
+    let (desk, bench) = Bench::new(&counting(1, 0), State::Run);
+    for _ in 0..10 {
+        bench.turn();
+    }
+    assert_eq!(bench.command(Command::Stop), Outcome::Accepted);
+    bench.lock().has_ended = true;
+    assert_eq!(numbers(&desk, &bench), (11, 10, 10));
+}
+
+/// The end of a run makes a copy, and so answers everybody who waits for one.
+#[test]
+fn a_question_at_the_end_of_a_run_is_answered() {
+    let (desk, bench) = Bench::new(&counting(1, 0), State::Run);
+    bench.lock().ends_in_next_wait = true;
+    assert_eq!(numbers(&desk, &bench), (1, 0, 0));
+}
+
+/// The scan of the exchange makes a copy without being asked.
+#[test]
+fn a_new_program_can_be_read_when_the_scan_ends_right_after_the_change() {
+    let (desk, bench) = Bench::new(&counting(1, 0), State::Run);
+    desk.change(&bench, &counting(2, 3).encode()).unwrap();
+    bench.lock().has_ended = true;
+    let (count, elapsed, now) = numbers(&desk, &bench);
+    assert_eq!(count, bench.lock().cycle as i64);
+    assert_eq!((elapsed, now), (count - 1, count - 1));
 }
 
 /// The scan thread breaks off right after the exchange, before it made a copy. The new program
@@ -435,6 +459,19 @@ fn start_values_are_never_taken_for_the_values_of_a_changed_program() {
         panic!()
     };
     assert!(text.contains("the values are gone"), "{text}");
+}
+
+#[test]
+fn a_write_that_comes_just_after_the_exchange_is_looked_up_again() {
+    let (desk, bench) = Bench::new(&counting(1, 0), State::Run);
+    bench.lock().has_ended = true;
+    assert!(desk.change(&bench, &counting(2, 5).encode()).is_err());
+    let mut turning = bench.lock();
+    (turning.has_ended, turning.turns_before_write) = (false, true);
+    drop(turning);
+    desk.write(&bench, "Main.Kept", &json!(5)).unwrap();
+    assert_eq!(value(&desk, &bench, "Main.Kept"), 5);
+    assert_eq!(value(&desk, &bench, "Main.Extra0"), "0");
 }
 
 /// Straight on the lines, because the desk never sends more than one.

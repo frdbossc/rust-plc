@@ -136,6 +136,10 @@ pub struct Turning {
     last: Frame,
     /// As when the process stops.
     pub has_ended: bool,
+    /// The run of the engine ends while the next one waits for the scan.
+    pub ends_in_next_wait: bool,
+    /// The scan makes a turn just before the next write.
+    pub turns_before_write: bool,
 }
 
 /// Runs a turn whenever somebody waits for the scan.
@@ -174,6 +178,8 @@ impl Bench {
             last_id: 0,
             last,
             has_ended: false,
+            ends_in_next_wait: false,
+            turns_before_write: false,
         }))
     }
 
@@ -218,6 +224,13 @@ impl Bench {
 }
 
 impl Turning {
+    /// The end of a run of the engine, as after a bus fault.
+    pub fn end_run(&mut self) {
+        self.host.on_engine_end(&self.image);
+        let jitter = JitterSnapshot::default();
+        self.last = self.host.frame(self.cycle, &self.image, &jitter);
+    }
+
     pub fn turn(&mut self) -> Frame {
         let ctx = ScanContext {
             cycle: self.cycle,
@@ -243,6 +256,9 @@ impl Scan for Bench {
     }
 
     fn wait(&self, done: &dyn Fn(&ProgramFrame) -> bool) -> Result<ProgramFrame> {
+        if std::mem::take(&mut self.lock().ends_in_next_wait) {
+            self.lock().end_run();
+        }
         for _ in 0..20 {
             let frame = self.now();
             if done(&frame) {
@@ -257,6 +273,9 @@ impl Scan for Bench {
     }
 
     fn write(&self, write: Write) -> Result<Outcome> {
+        if std::mem::take(&mut self.lock().turns_before_write) {
+            self.turn();
+        }
         Ok(self.command(Command::Write(write)))
     }
 
