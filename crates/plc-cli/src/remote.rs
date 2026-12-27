@@ -36,21 +36,21 @@ fn read(plc: &Plc, path: &str, show: fn(&Value) -> String) -> Outcome {
     }
 }
 
-/// An action: the PLC accepted it or it gives the reason why not.
-fn done(result: Result<(), String>, line: String) -> Outcome {
-    match result {
+/// An action: sends it to a PLC, which accepts it or gives the reason why not.
+fn change(plc: &Plc, send: impl FnOnce() -> Result<(), String>, line: String) -> Outcome {
+    match plc.status().and_then(|_| send()) {
         Ok(()) => Outcome::ok().text(line),
         Err(e) => Outcome::failed(e),
     }
 }
 
 fn mode(plc: &Plc, command: &str) -> Outcome {
-    let result = plc.post_json("/api/command", &json!({ "command": command }));
-    done(result, format!("ok: {command}"))
+    let send = || plc.post_json("/api/command", &json!({ "command": command }));
+    change(plc, send, format!("ok: {command}"))
 }
 
 fn set(plc: &Plc, name: &str, text: &str) -> Outcome {
-    let variables = match plc.get("/api/variables") {
+    let variables = match plc.status().and_then(|_| plc.get("/api/variables")) {
         Ok(variables) => variables,
         Err(e) => return Outcome::failed(e),
     };
@@ -115,25 +115,30 @@ fn force(plc: &Plc, address: Address, text: &str) -> Outcome {
         };
         return Outcome::usage(format!("{address} takes {wanted}, not \"{text}\""));
     };
-    let result = plc.put_json(&force_path(address), &json!({ "value": value }));
-    done(result, format!("{address} forced to {value}"))
+    let send = || plc.put_json(&force_path(address), &json!({ "value": value }));
+    change(plc, send, format!("{address} forced to {value}"))
 }
 
 /// Without an address: all forces.
 fn unforce(plc: &Plc, address: Option<Address>) -> Outcome {
     match address {
-        Some(address) => done(
-            plc.delete(&force_path(address)),
+        Some(address) => change(
+            plc,
+            || plc.delete(&force_path(address)),
             format!("force on {address} removed"),
         ),
-        None => done(plc.delete("/api/forces"), "all forces removed".to_string()),
+        None => change(
+            plc,
+            || plc.delete("/api/forces"),
+            "all forces removed".to_string(),
+        ),
     }
 }
 
 fn trace(plc: &Plc, csv: bool, rearm: bool) -> Outcome {
     if rearm {
-        let result = plc.post_empty("/api/trace/rearm");
-        return done(result, "trace is recording again".to_string());
+        let send = || plc.post_empty("/api/trace/rearm");
+        return change(plc, send, "trace is recording again".to_string());
     }
     if !csv {
         return read(plc, "/api/trace", show::trace);

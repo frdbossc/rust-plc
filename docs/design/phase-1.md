@@ -267,13 +267,14 @@ A step sets inputs, runs, then checks. Keys are addresses or variable names. `se
 | `plcctl check DIR` | loads the project and compiles | 0 ok, 1 errors in the project |
 | `plcctl build DIR` | check, then writes `build/program.plcb` | same |
 | `plcctl test DIR` | runs the scenario files | 0 all passed, 1 failure or no tests |
-| `plcctl deploy DIR` | build, test, then `PUT /api/program` | 1 when the PLC refuses |
+| `plcctl deploy DIR` | build, test, then `PUT /api/program` | 1 when the PLC is another machine, refuses or doesn't run the program |
 | `plcctl status`, `vars`, `set NAME VALUE`, `io`, `start`, `stop`, `reset`, `force`, `unforce`, `events`, `trace` | the HTTP API | 1 on an error from the PLC |
 
 All take `--json`. Commands that talk to a PLC, and `deploy`, take `--url` (default `http://127.0.0.1:8080`; `http://` may be left out; there is no TLS and no proxy). Exit code 2 is wrong usage.
 
 ```text
-plcctl deploy DIR [--skip-tests]     --skip-tests prints a warning
+plcctl deploy DIR [--skip-tests] [--other-machine]
+                                     --skip-tests prints a warning
 plcctl set NAME VALUE                asks the PLC for the type, refuses a wrong value without sending it
 plcctl force ADDRESS VALUE           such as `force IX0.0 1`; the `%` is optional
 plcctl unforce ADDRESS | --all
@@ -281,6 +282,9 @@ plcctl trace [--csv | --rearm]
 ```
 
 - A value that is wrong without asking the PLC (a bad address, or `force IW0 true`) is exit code 2. A value that doesn't fit the type the PLC reports, or an unknown variable, is exit code 1.
+- Before every change (`set`, `start`, `stop`, `reset`, `force`, `unforce`, `trace --rearm`, `deploy`) `plcctl` reads `/api/status`. A 2xx answer without a text `name`, a `state` of `STOP`, `RUN` or `FAULT` and a number `program.crc` fails with "this is not a PLC", and nothing is sent.
+- `deploy` sends nothing when the PLC's `name` or `period_us` differs from the project's `name` or `scan_period_us`; the error shows both. `--other-machine` sends the program anyway.
+- After sending, `deploy` reads the status until `program.crc` is the one of the file it sent, and fails after 5 s.
 - BOOL values are `true`, `false`, `1` or `0`.
 - `test` without a scenario file fails. So does `deploy`, unless `--skip-tests` is given.
 - `deploy` compiles once: the bytes it tests are the bytes it writes to `build/program.plcb` and sends.

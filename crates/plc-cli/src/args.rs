@@ -35,6 +35,9 @@ pub enum Command {
         /// Send the program without running the tests
         #[arg(long)]
         skip_tests: bool,
+        /// Send it although the PLC has another name or scan period than the project
+        #[arg(long)]
+        other_machine: bool,
         #[command(flatten)]
         plc: PlcArgs,
     },

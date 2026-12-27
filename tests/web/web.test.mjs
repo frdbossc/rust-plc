@@ -303,6 +303,10 @@ describe("mock against the contract", () => {
     assert.equal((await mock.call("POST", "/api/trace/rearm", { headers: own })).status, 200);
     refused(await mock.call("PUT", "/api/program", { body: Buffer.alloc(1024 * 1024 + 1) }), 413);
     refused(await mock.call("PUT", "/api/program", { body: "nonsense" }), 422);
+    // plcctl reads the status until the PLC reports the checksum of the file it sent.
+    const file = Buffer.from("PLCB....\x01\x02\x03\x04", "latin1");
+    assert.equal((await mock.call("PUT", "/api/program", { body: file })).status, 200);
+    assert.equal((await mock.call("GET", "/api/status")).body.program.crc, 0x04030201);
     refused(await mock.call("GET", "/api/nothing"), 404);
   });
 

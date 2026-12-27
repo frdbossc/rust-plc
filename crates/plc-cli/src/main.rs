@@ -30,8 +30,9 @@ fn main() -> ExitCode {
         Command::Deploy {
             dir,
             skip_tests,
+            other_machine,
             plc,
-        } => testing::deploy_command(&dir, skip_tests, &plc.url),
+        } => testing::deploy_command(&dir, skip_tests, other_machine, &plc.url),
         Command::Remote(command) => remote::run(command),
     };
     outcome.emit(cli.json)
