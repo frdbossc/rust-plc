@@ -1231,6 +1231,11 @@ name = "plc-testing"
 version = "0.1.0"
 dependencies = [
  "plc-core",
+ "plc-lang",
+ "plc-project",
+ "plc-vm",
+ "serde",
+ "toml",
 ]
 
 [[package]]

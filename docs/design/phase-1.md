@@ -182,6 +182,13 @@ expect = { "SortedParts" = 1 }
 
 A step sets inputs, runs, then checks. Keys are addresses or variable names. `set` accepts inputs only. REAL values compare with `tolerance` (default 0.001). Inputs keep their value until they are set again.
 
+- `name` and at least one `[[step]]` are required. A step has `set`, `run_ms`, `expect` (at least one of them) and `tolerance`, which counts for that step only and is 0 or more.
+- A key that starts with `%` is an address; any other key is a variable name, without regard to case. The same input or target twice in one table is an error.
+- Values: `true` or `false` for BOOL, a whole number of 32 bits for INT and `%IW`, `%QW`, `%ENC`, a finite number for REAL (also a whole one).
+- `run_ms` is a whole number from 0 to 3600000. The step takes `run_ms` divided by the scan period, rounded up, and at least one scan. Simulated time counts whole scans.
+- Each file starts from fresh state. After the first step with a failed check the scenario stops; all failed checks of that step are reported.
+- A file that can't be loaded counts as a failure; the other files still run.
+
 ## plcctl
 
 | Command | Does | Exit code |
