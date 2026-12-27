@@ -14,6 +14,9 @@ use common::{Plc, Project};
 use device::Device;
 
 const ROUNDS: usize = 30;
+/// A connection may be just open or just closed at the moment of counting. Something that stays
+/// behind after each recovery gives `ROUNDS` more, far above this.
+const MARGIN: usize = ROUNDS / 5;
 
 #[derive(Copy, Clone, Debug)]
 struct Usage {
@@ -40,7 +43,7 @@ fn settled(most: Usage) -> Usage {
     let start = Instant::now();
     loop {
         let now = usage();
-        let is_settled = now.threads <= most.threads && now.files <= most.files;
+        let is_settled = now.threads <= most.threads + MARGIN && now.files <= most.files + MARGIN;
         if is_settled || start.elapsed() > common::DEADLINE {
             return now;
         }
@@ -77,8 +80,9 @@ fn faults_and_recoveries_leave_no_threads_files_or_memory() {
         round();
     }
     let after = settled(before);
-    assert!(after.threads <= before.threads, "{before:?}, {after:?}");
-    assert!(after.files <= before.files, "{before:?}, {after:?}");
+    let is_settled =
+        after.threads <= before.threads + MARGIN && after.files <= before.files + MARGIN;
+    assert!(is_settled, "{before:?}, {after:?}");
     let more = after.memory_kib.saturating_sub(before.memory_kib);
     assert!(more < 4096, "{before:?}, {after:?}");
 }
