@@ -1,124 +1,95 @@
-//! Simulated fieldbus rack (8 DI bytes, 8 DO bytes, 8 AI, 8 AO, 2 servo drives)
-//! with thermal process physics and lock-free operator controls.
+//! The simulated bus: 8 bytes of digital inputs and outputs, 8 analog inputs and outputs,
+//! 4 encoders and 2 drives.
 
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use plc_core::{scale_eng_to_raw, scale_raw_to_eng, Fieldbus, PlcError, ProcessImage};
+use plc_core::{Fieldbus, PlcError, ProcessImage};
+use plc_rt::{triple_buffer, TripleBufferReader, TripleBufferWriter};
 
 use crate::drive::{SimDriveConfig, SimulatedDrive};
 
-/// Lock-free handle shared between the supervisory CLI/UI thread and the
-/// simulated fieldbus running inside the RT scan thread.
+type Image = ProcessImage<8, 8, 8, 8, 2>;
+
+/// What the simulated sensors give.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct InputImage {
+    /// Bit `n` of byte `b` is `%IXb.n`.
+    pub digital: [u8; 8],
+    pub analog: [i32; 8],
+    pub encoders: [i32; 4],
+}
+
+/// Sets inputs from any thread. All clones set the same inputs.
 #[derive(Clone)]
-pub struct SimControls {
-    estop_healthy: Arc<AtomicBool>,
-    power_good: Arc<AtomicBool>,
-    start_btn: Arc<AtomicBool>,
-    stop_btn: Arc<AtomicBool>,
-    reset_btn: Arc<AtomicBool>,
-    pending_drive0_fault: Arc<AtomicU16>,
-    ambient_temp_x10: Arc<AtomicU16>,
-}
+pub struct SimInputs(Arc<Mutex<(InputImage, TripleBufferWriter<InputImage>)>>);
 
-impl Default for SimControls {
-    fn default() -> Self {
-        Self::new()
+impl SimInputs {
+    /// Changes inputs. The scan sees all changes of one call at the same time.
+    pub fn update(&self, change: impl FnOnce(&mut InputImage)) {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (image, writer) = &mut *guard;
+        change(image);
+        writer.publish(*image);
+    }
+
+    /// Does nothing when the address doesn't exist, like the setters below.
+    pub fn set_digital(&self, byte: usize, bit: u8, value: bool) {
+        self.update(|image| {
+            if let (Some(byte), 0..=7) = (image.digital.get_mut(byte), bit) {
+                *byte = *byte & !(1 << bit) | u8::from(value) << bit;
+            }
+        });
+    }
+
+    pub fn set_analog(&self, channel: usize, value: i32) {
+        self.update(|image| {
+            if let Some(slot) = image.analog.get_mut(channel) {
+                *slot = value;
+            }
+        });
+    }
+
+    pub fn set_encoder(&self, channel: usize, position: i32) {
+        self.update(|image| {
+            if let Some(slot) = image.encoders.get_mut(channel) {
+                *slot = position;
+            }
+        });
     }
 }
 
-impl SimControls {
-    pub fn new() -> Self {
-        Self {
-            estop_healthy: Arc::new(AtomicBool::new(true)),
-            power_good: Arc::new(AtomicBool::new(true)),
-            start_btn: Arc::new(AtomicBool::new(false)),
-            stop_btn: Arc::new(AtomicBool::new(false)),
-            reset_btn: Arc::new(AtomicBool::new(false)),
-            pending_drive0_fault: Arc::new(AtomicU16::new(0)),
-            ambient_temp_x10: Arc::new(AtomicU16::new(220)), // 22.0 C
-        }
-    }
-
-    pub fn set_estop_healthy(&self, healthy: bool) {
-        self.estop_healthy.store(healthy, Ordering::Relaxed);
-    }
-
-    pub fn set_power_good(&self, ok: bool) {
-        self.power_good.store(ok, Ordering::Relaxed);
-    }
-
-    pub fn set_start_button(&self, pressed: bool) {
-        self.start_btn.store(pressed, Ordering::Relaxed);
-    }
-
-    pub fn set_stop_button(&self, pressed: bool) {
-        self.stop_btn.store(pressed, Ordering::Relaxed);
-    }
-
-    pub fn set_reset_button(&self, pressed: bool) {
-        self.reset_btn.store(pressed, Ordering::Relaxed);
-    }
-
-    pub fn inject_drive0_fault(&self, code: u16) {
-        self.pending_drive0_fault.store(code, Ordering::Release);
-    }
-
-    pub fn set_ambient_temp_c(&self, temp_c: f64) {
-        let clamped = (temp_c * 10.0).clamp(0.0, 1000.0) as u16;
-        self.ambient_temp_x10.store(clamped, Ordering::Relaxed);
-    }
-}
-
-/// Physical IO map (mirrors an industrial machine cell):
-/// - `DI 0.0`: E-stop circuit healthy (`1` = safe, `0` = tripped)
-/// - `DI 0.1`: Start pushbutton (momentary)
-/// - `DI 0.2`: Stop pushbutton (momentary)
-/// - `DI 0.3`: Fault reset pushbutton (momentary)
-/// - `DI 0.4`: Axis 0 home sensor (active when |pos| < 500)
-/// - `DI 0.5`: Axis 1 upper limit sensor (active when pos <= 200)
-/// - `DI 0.6`: Part-present photoeye (virtual pulse while conveyor moves)
-/// - `DI 0.7`: 24 V UPS Power-Good status (`1` = mains OK, `0` = power loss hold-up)
-/// - `AI 0`:   Heater zone temperature (`0..27648` -> `0..200 °C`)
-/// - `AQ 0`:   Heater SSR analog command (`0..27648` -> `0..100 %`)
 pub struct SimulatedFieldbus {
-    controls: SimControls,
-    dt_secs: f64,
-    operational: bool,
+    inputs: SimInputs,
+    reader: TripleBufferReader<InputImage>,
+    outputs: Image,
     drives: [SimulatedDrive; 2],
-    heater_temp_c: f64,
-    heater_cmd_pct: f64,
-    last_outputs_byte0: u8,
+    period_s: f64,
+    operational: bool,
 }
 
 impl SimulatedFieldbus {
-    pub fn new(dt_secs: f64, controls: SimControls) -> Self {
+    /// `period` is the scan time; the drives move by it in each scan.
+    pub fn new(period: Duration) -> Self {
+        let (writer, reader) = triple_buffer(InputImage::default());
+        let drive = SimulatedDrive::new(SimDriveConfig::default());
         Self {
-            controls,
-            dt_secs,
+            inputs: SimInputs(Arc::new(Mutex::new((InputImage::default(), writer)))),
+            reader,
+            outputs: Image::new(),
+            drives: [drive.clone(), drive],
+            period_s: period.as_secs_f64(),
             operational: false,
-            drives: [
-                SimulatedDrive::new(SimDriveConfig {
-                    max_velocity: 250_000.0,
-                    max_accel: 1_400_000.0,
-                    pos_kp: 60.0,
-                    max_following_error: 5_000.0,
-                }),
-                SimulatedDrive::new(SimDriveConfig {
-                    max_velocity: 200_000.0,
-                    max_accel: 1_500_000.0,
-                    pos_kp: 65.0,
-                    max_following_error: 4_000.0,
-                }),
-            ],
-            heater_temp_c: 22.0,
-            heater_cmd_pct: 0.0,
-            last_outputs_byte0: 0,
         }
     }
 
-    pub fn controls(&self) -> SimControls {
-        self.controls.clone()
+    pub fn inputs(&self) -> SimInputs {
+        self.inputs.clone()
+    }
+
+    /// The process image of the last write. Only its outputs have a meaning.
+    pub fn outputs(&self) -> &Image {
+        &self.outputs
     }
 }
 
@@ -128,77 +99,36 @@ impl Fieldbus<8, 8, 8, 8, 2> for SimulatedFieldbus {
         Ok(())
     }
 
-    fn read_inputs(&mut self, image: &mut ProcessImage<8, 8, 8, 8, 2>) -> Result<(), PlcError> {
+    fn read_inputs(&mut self, image: &mut Image) -> Result<(), PlcError> {
         if !self.operational {
             return Err(PlcError::FieldbusNotInitialized);
         }
-
-        let injected = self.controls.pending_drive0_fault.swap(0, Ordering::AcqRel);
-        if injected != 0 {
-            self.drives[0].inject_fault(injected);
+        let inputs = self.reader.read();
+        *image.di.as_bytes_mut() = inputs.digital;
+        image.ai = inputs.analog;
+        for (encoder, position) in image.encoders_in.iter_mut().zip(inputs.encoders) {
+            encoder.position = position;
         }
-
-        image.di.clear();
-        image
-            .di
-            .set(0, 0, self.controls.estop_healthy.load(Ordering::Relaxed));
-        image
-            .di
-            .set(0, 1, self.controls.start_btn.load(Ordering::Relaxed));
-        image
-            .di
-            .set(0, 2, self.controls.stop_btn.load(Ordering::Relaxed));
-        image
-            .di
-            .set(0, 3, self.controls.reset_btn.load(Ordering::Relaxed));
-
-        let ax0_pos = self.drives[0].position();
-        let ax1_pos = self.drives[1].position();
-        image.di.set(0, 4, ax0_pos.abs() < 500);
-        image.di.set(0, 5, ax1_pos <= 200);
-        image.di.set(0, 6, (ax0_pos.rem_euclid(40_000)) < 12_000);
-        image
-            .di
-            .set(0, 7, self.controls.power_good.load(Ordering::Relaxed));
-
-        let ambient = self.controls.ambient_temp_x10.load(Ordering::Relaxed) as f64 / 10.0;
-        let tau = 4.0;
-        let heater_gain = 1.6;
-        let dt_temp = ((heater_gain * self.heater_cmd_pct) - (self.heater_temp_c - ambient)) / tau;
-        self.heater_temp_c = (self.heater_temp_c + dt_temp * self.dt_secs).clamp(0.0, 200.0);
-
-        image.ai[0] = scale_eng_to_raw(self.heater_temp_c, 0.0, 200.0, 0, 27_648);
-        image.ai[1] = if (self.last_outputs_byte0 & 0x01) != 0 {
-            10_000
-        } else {
-            0
-        };
-
-        image.axes_in[0] = self.drives[0].feedback();
-        image.axes_in[1] = self.drives[1].feedback();
-
+        for (feedback, drive) in image.axes_in.iter_mut().zip(&self.drives) {
+            *feedback = drive.feedback();
+        }
         Ok(())
     }
 
-    fn write_outputs(&mut self, image: &ProcessImage<8, 8, 8, 8, 2>) -> Result<(), PlcError> {
+    fn write_outputs(&mut self, image: &Image) -> Result<(), PlcError> {
         if !self.operational {
             return Err(PlcError::FieldbusNotInitialized);
         }
-
-        self.last_outputs_byte0 = image.dq.byte(0);
-        self.heater_cmd_pct = scale_raw_to_eng(image.aq[0], 0, 27_648, 0.0, 100.0);
-
-        for (i, drive) in self.drives.iter_mut().enumerate() {
-            drive.step(&image.axes_out[i], self.dt_secs);
+        self.outputs = *image;
+        for (drive, command) in self.drives.iter_mut().zip(&image.axes_out) {
+            drive.step(command, self.period_s);
         }
-
         Ok(())
     }
 
     fn safe_stop(&mut self) {
         self.operational = false;
-        self.heater_cmd_pct = 0.0;
-        self.last_outputs_byte0 = 0;
+        self.outputs.clear_outputs();
         for drive in &mut self.drives {
             drive.safe_disable();
         }
@@ -210,5 +140,80 @@ impl Fieldbus<8, 8, 8, 8, 2> for SimulatedFieldbus {
 
     fn name(&self) -> &str {
         "sim"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bus() -> SimulatedFieldbus {
+        let mut bus = SimulatedFieldbus::new(Duration::from_millis(1));
+        bus.init().unwrap();
+        bus
+    }
+
+    #[test]
+    fn inputs_stay_until_they_are_set_again() {
+        let mut bus = bus();
+        let inputs = bus.inputs();
+        let from_thread = inputs.clone();
+        std::thread::spawn(move || {
+            from_thread.set_digital(1, 7, true);
+            from_thread.set_analog(3, -5);
+            from_thread.set_encoder(2, 1_000);
+        })
+        .join()
+        .unwrap();
+
+        for _ in 0..3 {
+            let mut image = Image::new();
+            bus.read_inputs(&mut image).unwrap();
+            assert_eq!(image.di.as_bytes(), &[0, 128, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(image.ai, [0, 0, 0, -5, 0, 0, 0, 0]);
+            assert_eq!(image.encoders_in[2].position, 1_000);
+            image.dq.set(1, 7, false);
+            bus.write_outputs(&image).unwrap();
+        }
+
+        inputs.set_digital(1, 7, false);
+        inputs.set_digital(1, 0, true);
+        let mut image = Image::new();
+        bus.read_inputs(&mut image).unwrap();
+        assert_eq!(image.di.byte(1), 1);
+        assert_eq!(image.ai[3], -5);
+    }
+
+    #[test]
+    fn addresses_that_do_not_exist_are_ignored() {
+        let mut bus = bus();
+        let inputs = bus.inputs();
+        inputs.set_digital(8, 0, true);
+        inputs.set_digital(0, 8, true);
+        inputs.set_analog(8, 1);
+        inputs.set_encoder(4, 1);
+        let mut image = Image::new();
+        bus.read_inputs(&mut image).unwrap();
+        assert_eq!(image.di.as_bytes(), &[0; 8]);
+        assert_eq!(image.ai, [0; 8]);
+    }
+
+    #[test]
+    fn outputs_can_be_read_and_go_off_when_stopped() {
+        let mut bus = bus();
+        let mut image = Image::new();
+        image.dq.set(2, 1, true);
+        image.aq[4] = 12;
+        bus.write_outputs(&image).unwrap();
+        assert!(bus.outputs().dq.get(2, 1));
+        assert_eq!(bus.outputs().aq[4], 12);
+
+        bus.safe_stop();
+        assert!(!bus.outputs().dq.get(2, 1));
+        assert_eq!(bus.outputs().aq[4], 0);
+        assert_eq!(
+            bus.write_outputs(&image),
+            Err(PlcError::FieldbusNotInitialized)
+        );
     }
 }

@@ -4,7 +4,8 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/plc-runtime --headless --period-us 1000 --cpu 2 --priority 80 --retain-path /var/lib/rust-plc/retain.bin
+# The project folder needs build/program.plcb: plcctl build /etc/rust-plc/project
+ExecStart=/usr/local/bin/plc-runtime --project /etc/rust-plc/project --cpu 2 --priority 80 --retain-path /var/lib/rust-plc/retain.bin
 Restart=on-failure
 RestartSec=2s
 

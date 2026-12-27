@@ -1,169 +1,182 @@
-//! Zero-allocation 1 kHz Digital Oscilloscope & Black-Box Fault Trace Recorder.
+//! Records the process image of the last scans. When a fault appears, it records a few scans
+//! more and then holds still, so that the moments before and after the fault can be read.
 //!
-//! Continuously records cycle-accurate process waveforms in a fixed circular
-//! buffer. When a fault occurs (`fault_code != 0` or E-stop drop), the recorder
-//! captures `POST_TRIGGER_SAMPLES` after the trigger event and freezes the
-//! waveform so humans or AI agents can inspect the exact pre- and post-fault
-//! dynamics down to the individual millisecond.
+//! Allocates nothing.
 
-/// Number of high-speed cyclic samples retained in one oscilloscope capture.
+use plc_core::ProcessImage;
+
+/// Scans in one recording.
 pub const TRACE_CAPACITY: usize = 256;
-/// Number of post-trigger samples recorded after a fault edge before freezing.
+/// Scans recorded from the fault on, before the recording holds still.
 pub const POST_TRIGGER_SAMPLES: usize = 64;
 
-/// Single cycle-accurate oscilloscope sample (48 bytes, `Copy`).
-#[derive(Copy, Clone, Debug, Default)]
-pub struct TraceSample {
+/// One scan: the process image with forces applied, and the timing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TraceSample<const DI: usize, const DO: usize, const AI: usize, const AO: usize> {
     pub cycle: u64,
-    pub di0: u8,
-    pub dq0: u8,
+    pub di: [u8; DI],
+    pub dq: [u8; DO],
+    pub ai: [i32; AI],
+    pub aq: [i32; AO],
     pub fault_code: u16,
-    pub ax0_target: i32,
-    pub ax0_pos: i32,
-    pub ax0_vel: i32,
-    pub ax1_target: i32,
-    pub ax1_pos: i32,
-    pub heater_pv_x10: i16,
-    pub heater_cv_x10: i16,
     pub wakeup_jitter_us: i32,
     pub exec_us: u32,
 }
 
-/// Ordered snapshot exported wait-free to the supervisory Web HMI / CSV / MCP plane.
-#[derive(Copy, Clone, Debug)]
-pub struct TraceCapture {
-    pub len: usize,
-    pub frozen: bool,
-    pub trigger_cycle: Option<u64>,
-    pub trigger_fault_code: u16,
-    pub samples: [TraceSample; TRACE_CAPACITY],
-}
-
-impl Default for TraceCapture {
-    fn default() -> Self {
+impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize>
+    TraceSample<DI, DO, AI, AO>
+{
+    pub const fn new() -> Self {
         Self {
-            len: 0,
-            frozen: false,
-            trigger_cycle: None,
-            trigger_fault_code: 0,
-            samples: [TraceSample::default(); TRACE_CAPACITY],
+            cycle: 0,
+            di: [0; DI],
+            dq: [0; DO],
+            ai: [0; AI],
+            aq: [0; AO],
+            fault_code: 0,
+            wakeup_jitter_us: 0,
+            exec_us: 0,
+        }
+    }
+
+    pub fn of_scan<const AXES: usize>(
+        cycle: u64,
+        image: &ProcessImage<DI, DO, AI, AO, AXES>,
+        fault_code: u16,
+        wakeup_jitter_ns: i64,
+        exec_ns: u64,
+    ) -> Self {
+        let jitter_us = wakeup_jitter_ns / 1_000;
+        Self {
+            cycle,
+            di: *image.di.as_bytes(),
+            dq: *image.dq.as_bytes(),
+            ai: image.ai,
+            aq: image.aq,
+            fault_code,
+            wakeup_jitter_us: jitter_us.clamp(i32::MIN.into(), i32::MAX.into()) as i32,
+            exec_us: u32::try_from(exec_ns / 1_000).unwrap_or(u32::MAX),
         }
     }
 }
 
-/// Real-time ring-buffer trace recorder (zero heap allocation).
-pub struct TraceRecorder {
-    ring: [TraceSample; TRACE_CAPACITY],
-    write_pos: usize,
-    total_written: usize,
-    prev_fault: u16,
-    post_remaining: Option<usize>,
-    frozen: bool,
-    trigger_cycle: Option<u64>,
-    trigger_fault_code: u16,
-}
-
-impl Default for TraceRecorder {
+impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize> Default
+    for TraceSample<DI, DO, AI, AO>
+{
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl TraceRecorder {
-    pub const fn new() -> Self {
+/// A copy of the recording, oldest sample first. Only the first `len` samples count.
+#[derive(Copy, Clone, Debug)]
+pub struct TraceCapture<const DI: usize, const DO: usize, const AI: usize, const AO: usize> {
+    pub len: usize,
+    pub frozen: bool,
+    pub trigger_cycle: Option<u64>,
+    pub samples: [TraceSample<DI, DO, AI, AO>; TRACE_CAPACITY],
+}
+
+impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize> Default
+    for TraceCapture<DI, DO, AI, AO>
+{
+    fn default() -> Self {
         Self {
-            ring: [TraceSample {
-                cycle: 0,
-                di0: 0,
-                dq0: 0,
-                fault_code: 0,
-                ax0_target: 0,
-                ax0_pos: 0,
-                ax0_vel: 0,
-                ax1_target: 0,
-                ax1_pos: 0,
-                heater_pv_x10: 0,
-                heater_cv_x10: 0,
-                wakeup_jitter_us: 0,
-                exec_us: 0,
-            }; TRACE_CAPACITY],
-            write_pos: 0,
-            total_written: 0,
-            prev_fault: 0,
-            post_remaining: None,
+            len: 0,
             frozen: false,
             trigger_cycle: None,
-            trigger_fault_code: 0,
+            samples: [TraceSample::new(); TRACE_CAPACITY],
+        }
+    }
+}
+
+pub struct TraceRecorder<const DI: usize, const DO: usize, const AI: usize, const AO: usize> {
+    ring: [TraceSample<DI, DO, AI, AO>; TRACE_CAPACITY],
+    write_pos: usize,
+    len: usize,
+    prev_fault: u16,
+    /// Samples still to record after the trigger.
+    remaining: Option<usize>,
+    frozen: bool,
+    trigger_cycle: Option<u64>,
+}
+
+impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize> Default
+    for TraceRecorder<DI, DO, AI, AO>
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize>
+    TraceRecorder<DI, DO, AI, AO>
+{
+    pub const fn new() -> Self {
+        Self {
+            ring: [TraceSample::new(); TRACE_CAPACITY],
+            write_pos: 0,
+            len: 0,
+            prev_fault: 0,
+            remaining: None,
+            frozen: false,
+            trigger_cycle: None,
         }
     }
 
-    #[inline]
     pub fn is_frozen(&self) -> bool {
         self.frozen
     }
 
-    /// Re-arms the oscilloscope after a frozen fault trace has been acknowledged.
-    #[inline]
+    /// Starts an empty recording. A fault that is still there doesn't trigger it again.
     pub fn rearm(&mut self) {
+        self.write_pos = 0;
+        self.len = 0;
+        self.remaining = None;
         self.frozen = false;
-        self.post_remaining = None;
         self.trigger_cycle = None;
-        self.trigger_fault_code = 0;
     }
 
-    /// Appends one cycle sample. Automatically arms post-trigger countdown on
-    /// rising fault edge (`0 -> non-zero`) and freezes once post-trigger completes.
-    #[inline]
-    pub fn record(&mut self, sample: TraceSample) -> bool {
-        let fault_rising = sample.fault_code != 0 && self.prev_fault == 0;
-        self.prev_fault = sample.fault_code;
+    /// Holds the recording as it is, because no more scans will follow.
+    pub fn freeze(&mut self) {
+        self.frozen = true;
+    }
 
+    /// Adds one scan. Returns true when the recording froze with this sample.
+    pub fn record(&mut self, sample: TraceSample<DI, DO, AI, AO>) -> bool {
+        let triggered = sample.fault_code != 0 && self.prev_fault == 0;
+        self.prev_fault = sample.fault_code;
         if self.frozen {
             return false;
         }
 
         self.ring[self.write_pos] = sample;
         self.write_pos = (self.write_pos + 1) % TRACE_CAPACITY;
-        self.total_written = self.total_written.saturating_add(1);
+        self.len = (self.len + 1).min(TRACE_CAPACITY);
 
-        if fault_rising && self.post_remaining.is_none() {
+        if triggered && self.remaining.is_none() {
             self.trigger_cycle = Some(sample.cycle);
-            self.trigger_fault_code = sample.fault_code;
-            self.post_remaining = Some(POST_TRIGGER_SAMPLES);
+            self.remaining = Some(POST_TRIGGER_SAMPLES);
         }
-
-        if let Some(rem) = self.post_remaining {
-            if rem <= 1 {
-                self.post_remaining = None;
-                self.frozen = true;
-                return true; // Newly frozen this cycle!
-            } else {
-                self.post_remaining = Some(rem - 1);
-            }
+        if let Some(remaining) = self.remaining.as_mut() {
+            *remaining -= 1;
+            self.frozen = *remaining == 0;
         }
-
-        false
+        self.frozen
     }
 
-    /// Exports samples in chronological order (`oldest .. newest`) into `TraceCapture`.
-    pub fn snapshot(&self) -> TraceCapture {
-        let count = self.total_written.min(TRACE_CAPACITY);
-        let mut out = [TraceSample::default(); TRACE_CAPACITY];
-        let start = if self.total_written >= TRACE_CAPACITY {
-            self.write_pos
-        } else {
-            0
-        };
-        for (i, slot) in out.iter_mut().take(count).enumerate() {
-            *slot = self.ring[(start + i) % TRACE_CAPACITY];
-        }
-        TraceCapture {
-            len: count,
+    pub fn snapshot(&self) -> TraceCapture<DI, DO, AI, AO> {
+        let mut capture = TraceCapture {
+            len: self.len,
             frozen: self.frozen,
             trigger_cycle: self.trigger_cycle,
-            trigger_fault_code: self.trigger_fault_code,
-            samples: out,
+            ..TraceCapture::default()
+        };
+        let oldest = (self.write_pos + TRACE_CAPACITY - self.len) % TRACE_CAPACITY;
+        for (i, slot) in capture.samples.iter_mut().take(self.len).enumerate() {
+            *slot = self.ring[(oldest + i) % TRACE_CAPACITY];
         }
+        capture
     }
 }
 
@@ -171,31 +184,66 @@ impl TraceRecorder {
 mod tests {
     use super::*;
 
-    #[test]
-    fn freezes_after_post_trigger_window_on_fault() {
-        let mut rec = TraceRecorder::new();
-        for cyc in 0..400u64 {
-            let fault = if cyc >= 200 { 0x2310 } else { 0 };
-            rec.record(TraceSample {
-                cycle: cyc,
-                fault_code: fault,
-                ax0_pos: cyc as i32 * 10,
-                ..TraceSample::default()
-            });
-        }
+    type Recorder = TraceRecorder<1, 1, 1, 1>;
 
+    fn sample(cycle: u64, fault_code: u16) -> TraceSample<1, 1, 1, 1> {
+        TraceSample {
+            cycle,
+            fault_code,
+            ..TraceSample::new()
+        }
+    }
+
+    #[test]
+    fn freezes_some_scans_after_a_fault_appears() {
+        let mut rec = Recorder::new();
+        let mut froze_at = None;
+        for cycle in 0..400 {
+            if rec.record(sample(cycle, u16::from(cycle >= 200))) {
+                froze_at = Some(cycle);
+            }
+        }
+        assert_eq!(froze_at, Some(263));
+        let capture = rec.snapshot();
+        assert!(capture.frozen);
+        assert_eq!(capture.trigger_cycle, Some(200));
+        assert_eq!(capture.len, TRACE_CAPACITY);
+        assert_eq!(capture.samples[0].cycle, 8);
+        assert_eq!(capture.samples[TRACE_CAPACITY - 1].cycle, 263);
+    }
+
+    #[test]
+    fn rearm_starts_empty_and_waits_for_a_new_fault() {
+        let mut rec = Recorder::new();
+        for cycle in 0..100 {
+            rec.record(sample(cycle, 1));
+        }
         assert!(rec.is_frozen());
-        let cap = rec.snapshot();
-        assert!(cap.frozen);
-        assert_eq!(cap.trigger_cycle, Some(200));
-        assert_eq!(cap.trigger_fault_code, 0x2310);
-        assert_eq!(cap.len, TRACE_CAPACITY);
-        // Last captured cycle must be 200 + POST_TRIGGER_SAMPLES - 1 = 263
-        assert_eq!(cap.samples[cap.len - 1].cycle, 263);
-        // First captured cycle must be 263 - 255 = 8
-        assert_eq!(cap.samples[0].cycle, 8);
 
         rec.rearm();
-        assert!(!rec.is_frozen());
+        assert_eq!(rec.snapshot().len, 0);
+        for cycle in 100..300 {
+            assert!(!rec.record(sample(cycle, 1)), "the old fault triggered");
+        }
+        rec.record(sample(300, 0));
+        rec.record(sample(301, 2));
+        let capture = rec.snapshot();
+        assert_eq!(capture.trigger_cycle, Some(301));
+        assert_eq!(capture.len, 202);
+        assert_eq!(capture.samples[0].cycle, 100);
+        assert_eq!(capture.samples[201].cycle, 301);
+    }
+
+    #[test]
+    fn a_sample_holds_the_raw_image() {
+        let mut image = ProcessImage::<2, 1, 1, 2, 0>::new();
+        image.di.set(1, 7, true);
+        image.dq.set(0, 0, true);
+        image.ai[0] = -5;
+        image.aq[1] = 6;
+        let s = TraceSample::of_scan(9, &image, 3, -2_500, 7_999);
+        assert_eq!((s.cycle, s.di, s.dq), (9, [0, 128], [1]));
+        assert_eq!((s.ai, s.aq), ([-5], [0, 6]));
+        assert_eq!((s.fault_code, s.wakeup_jitter_us, s.exec_us), (3, -2, 7));
     }
 }

@@ -1,8 +1,0 @@
-{
-  "theme": "tia-light",
-  "fontSizePx": 13,
-  "pollIntervalMs": 200,
-  "showInspector": true,
-  "showDiagnosticsDrawer": true,
-  "defaultTab": "fb1-sequence"
-}

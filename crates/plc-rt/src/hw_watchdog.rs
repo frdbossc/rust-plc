@@ -1,7 +1,7 @@
 //! Linux `/dev/watchdog` hardware watchdog interface.
 //!
 //! When armed on an industrial PC with a hardware WDT (`iTCO_wdt`, `sp5100_tco`,
-//! Kontron/Advantech WDT, or ARM SoC WDT), a kernel hang or `panic = "abort"`
+//! Kontron/Advantech WDT, or ARM SoC WDT), a kernel hang or a panic in the scan
 //! resets the system and drops the external watchdog safety relay.
 //! Intentional clean runtime shutdown writes the Linux magic `'V'` character
 //! before closing so planned stops disarm cleanly.

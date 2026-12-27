@@ -263,6 +263,9 @@ impl Pid {
     }
 
     /// Computes control output for `(setpoint, pv, dt_secs)`.
+    ///
+    /// When an input or a result is NaN or infinite, the output and the stored state stay as they
+    /// were, so the controller goes on normally with the next good value.
     #[inline]
     pub fn update(&mut self, setpoint: f64, pv: f64, dt_secs: f64) -> f64 {
         if dt_secs <= 0.0 {
@@ -275,14 +278,17 @@ impl Pid {
         let d = if self.initialized {
             -self.cfg.kd * (pv - self.prev_pv) / dt_secs
         } else {
-            self.initialized = true;
             0.0
         };
-        self.prev_pv = pv;
 
         // Candidate integral step with conditional integration (anti-windup).
         let next_integral = self.integral + self.cfg.ki * err * dt_secs;
         let raw_out = p + next_integral + d;
+        if !(err.is_finite() && next_integral.is_finite() && raw_out.is_finite()) {
+            return self.last_output;
+        }
+        self.initialized = true;
+        self.prev_pv = pv;
         let clamped = raw_out.clamp(self.cfg.out_min, self.cfg.out_max);
 
         let saturated_high = raw_out > self.cfg.out_max && err > 0.0;
@@ -352,5 +358,46 @@ mod tests {
         let out = pid.update(80.0, 20.0, 0.01);
         assert!((0.0..=100.0).contains(&out));
         assert_eq!(out, 100.0); // 2 * 60 = 120 -> clamped to 100
+    }
+
+    #[test]
+    fn pid_ignores_values_that_are_not_finite() {
+        let cfg = PidConfig {
+            kp: 1.0,
+            ki: 1.0,
+            kd: 0.1,
+            out_min: 0.0,
+            out_max: 100.0,
+        };
+        let mut pid = Pid::new(cfg);
+        let mut reference = Pid::new(cfg);
+        let mut last = 0.0;
+        for _ in 0..10 {
+            last = pid.update(20.0, 10.0, 0.01);
+            reference.update(20.0, 10.0, 0.01);
+        }
+        for (setpoint, pv, dt) in [
+            (20.0, f64::NAN, 0.01),
+            (20.0, f64::INFINITY, 0.01),
+            (f64::NEG_INFINITY, 10.0, 0.01),
+            (f64::NAN, 10.0, 0.01),
+            (20.0, 10.0, f64::NAN),
+            (f64::MAX, -f64::MAX, 0.01), // the difference overflows
+        ] {
+            assert_eq!(pid.update(setpoint, pv, dt), last, "{setpoint} {pv} {dt}");
+        }
+        assert_eq!(
+            pid.update(20.0, 11.0, 0.01),
+            reference.update(20.0, 11.0, 0.01)
+        );
+
+        // A bad first value must not count as the start.
+        let mut pid = Pid::new(cfg);
+        assert_eq!(pid.update(20.0, f64::NAN, 0.01), 0.0);
+        let mut reference = Pid::new(cfg);
+        assert_eq!(
+            pid.update(20.0, 10.0, 0.01),
+            reference.update(20.0, 10.0, 0.01)
+        );
     }
 }

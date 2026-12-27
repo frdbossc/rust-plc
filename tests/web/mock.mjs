@@ -243,10 +243,14 @@ export function createPlc({ hostile = false, fieldbus = "sim", start = "RUN" } =
       scan();
     },
     trace: () => ({ frozen, trigger_cycle: trigger, samples }),
-    traceCsv: () =>
-      ["cycle,di0,dq0,ai0,aq0,fault_code,wakeup_jitter_us,exec_us"]
-        .concat(samples.map((s) => [s.cycle, s.di[0], s.dq[0], s.ai[0], s.aq[0], s.fault_code, s.wakeup_jitter_us, s.exec_us].join()))
-        .join("\n") + "\n",
+    traceCsv() {
+      const areas = ["di", "dq", "ai", "aq"];
+      const columns = areas.flatMap((area) => samples[0][area].map((_, i) => area + i));
+      return [["cycle", ...columns, "fault_code", "wakeup_jitter_us", "exec_us"]]
+        .concat(samples.map((s) => [s.cycle, ...areas.flatMap((area) => s[area]), s.fault_code, s.wakeup_jitter_us, s.exec_us]))
+        .map((row) => row.join() + "\n")
+        .join("");
+    },
     rearm() {
       frozen = false;
       trigger = null;

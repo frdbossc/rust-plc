@@ -1,483 +1,323 @@
-//! Zero-dependency HTTP server for the non-RT supervisory plane:
-//! - `GET  /`                -> Live Industrial Dark-Mode Web HMI (with 1 kHz Scope & IO Forcing)
-//! - `GET  /api/telemetry`   -> Real-time JSON snapshot (wait-free TripleBuffer)
-//! - `GET  /api/tags`        -> Symbolic tag catalog & EtherCAT topology JSON
-//! - `GET  /api/diagnostics` -> Root-cause fault & RT health report JSON
-//! - `GET  /api/forces`      -> Active IO commissioning forces JSON
-//! - `POST /api/forces`      -> Set or clear IO commissioning forces
-//! - `GET  /api/trace`       -> 1 kHz Black-Box Digital Oscilloscope JSON waveform
-//! - `GET  /api/trace.csv`   -> Downloadable 1 kHz Oscilloscope CSV waveform
-//! - `POST /api/command`     -> Safety-guarded JSON command endpoint
-//! - `POST /api/verify`      -> On-demand fast-time Digital Twin verification
-//! - `GET  /metrics`         -> Prometheus / OpenMetrics exposition format
-//! - `POST /mcp`             -> HTTP JSON-RPC 2.0 Model Context Protocol endpoint
+//! The HTTP API and the web page. Runs on its own thread, and only translates between HTTP and
+//! [`Service`].
 
-use core::sync::atomic::{AtomicBool, Ordering};
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+mod guard;
+
+use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::events::EventSeverity;
-use crate::json::{escape_json, parse_json, JsonValue};
-use crate::mcp::{handle_mcp_request, run_virtual_commissioning_scenario};
-use crate::project_store::{
-    append_tag_to_toml, list_and_read_files_json, load_hardware_json, save_hardware_from_json,
-    save_project_file, validate_all_project_files,
-};
-use crate::supervisory::SupervisoryPlane;
+use axum::body::{to_bytes, Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::Router;
+use serde::Deserialize;
+use serde_json::{json, Map, Value as Json};
+use tokio::sync::oneshot;
 
-const WORKBENCH_HTML: &str = include_str!("workbench/index.html");
-const WORKBENCH_CSS: &str = include_str!("workbench/workbench.css");
-const WORKBENCH_JS: &str = include_str!("workbench/workbench.js");
+use crate::mcp;
+use crate::service::{Result, Service, ServiceError};
 
-pub fn spawn_http_server(
-    bind_addr: &str,
-    plane: Arc<SupervisoryPlane>,
-    stop_flag: Arc<AtomicBool>,
-) -> io::Result<thread::JoinHandle<()>> {
-    let listener = TcpListener::bind(bind_addr)?;
-    listener.set_nonblocking(true)?;
+const BODY_LIMIT: usize = 1024 * 1024;
+/// Threads for requests that wait for the scan.
+const WAITING_REQUESTS: usize = 16;
 
-    thread::Builder::new()
-        .name("plc-http-hmi".into())
-        .spawn(move || {
-            while !stop_flag.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _peer)) => {
-                        let p = Arc::clone(&plane);
-                        let _ = handle_connection(stream, &p);
+/// Serves until it is dropped.
+pub struct HttpServer {
+    address: SocketAddr,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl HttpServer {
+    /// `address` is `HOST:PORT`. The error text is for the user.
+    pub fn start(address: &str, service: Arc<Service>) -> std::result::Result<Self, String> {
+        let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
+        Self::serve(address, router(service, host))
+            .map_err(|e| format!("cannot serve HTTP on {address}: {e}"))
+    }
+
+    fn serve(address: &str, router: Router) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(address)?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(WAITING_REQUESTS)
+            .build()?;
+        let (stop, stopped) = oneshot::channel();
+        let thread = thread::Builder::new()
+            .name("plc-http".to_string())
+            .spawn(move || {
+                runtime.block_on(async {
+                    // This only fails without a tokio runtime or with a blocking listener.
+                    let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = axum::serve(listener, router) => {}
+                        _ = stopped => {}
                     }
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(15));
-                    }
-                    Err(_) => {
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                }
-            }
+                });
+                // Don't wait for a request that hangs.
+                runtime.shutdown_timeout(Duration::from_secs(1));
+            })?;
+        Ok(Self {
+            address,
+            stop: Some(stop),
+            thread: Some(thread),
+        })
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+}
+
+impl Drop for HttpServer {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+type Shared = State<Arc<Service>>;
+
+/// `host` is the name or address the server listens on.
+fn router(service: Arc<Service>, host: &str) -> Router {
+    let router = Router::new()
+        .route(
+            "/",
+            get(|| page("text/html", include_str!("workbench/index.html"))),
+        )
+        .route(
+            "/workbench.css",
+            get(|| page("text/css", include_str!("workbench/workbench.css"))),
+        )
+        .route(
+            "/workbench.js",
+            get(|| page("text/javascript", include_str!("workbench/workbench.js"))),
+        )
+        .route(
+            "/api/status",
+            get(|State(s): Shared| read(s, Service::status)),
+        )
+        .route(
+            "/api/variables",
+            get(|State(s): Shared| read(s, Service::variables)),
+        )
+        .route("/api/variables/{name}", put(put_variable))
+        .route("/api/io", get(|State(s): Shared| read(s, Service::io)))
+        .route("/api/sim/inputs", put(put_inputs))
+        .route("/api/tags", get(|State(s): Shared| read(s, Service::tags)))
+        .route(
+            "/api/hardware",
+            get(|State(s): Shared| read(s, |s| s.hardware().to_vec())),
+        )
+        .route(
+            "/api/forces",
+            get(|State(s): Shared| read(s, Service::forces))
+                .delete(|State(s): Shared| change(s, |s| s.unforce(None))),
+        )
+        .route(
+            "/api/forces/{address}",
+            put(put_force).merge(delete(delete_force)),
+        )
+        .route("/api/command", post(post_command))
+        .route("/api/program", put(put_program))
+        .route(
+            "/api/trace",
+            get(|State(s): Shared| read(s, Service::trace)),
+        )
+        .route(
+            "/api/trace.csv",
+            get(|State(s): Shared| text(s, "text/csv; charset=utf-8", Service::trace_csv)),
+        )
+        .route(
+            "/api/trace/rearm",
+            post(|State(s): Shared| change(s, Service::rearm_trace)),
+        )
+        .route(
+            "/api/events",
+            get(|State(s): Shared| read(s, Service::events)),
+        )
+        .route(
+            "/metrics",
+            get(|State(s): Shared| text(s, "text/plain; version=0.0.4", |s| s.status().metrics())),
+        )
+        .route("/mcp", post(post_mcp))
+        .with_state(service);
+    protect(router, host)
+}
+
+/// What counts for every request, also one for an address that doesn't exist.
+fn protect(router: Router, host: &str) -> Router {
+    let guard = Arc::new(guard::Guard::new(host));
+    router
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(middleware::from_fn_with_state(guard, guard::check))
+        .layer(middleware::from_fn(finish))
+}
+
+/// Turns every error into `{"error": text}`, also those of axum itself.
+async fn finish(method: Method, uri: Uri, request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let status = response.status();
+    let is_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|t| t == "application/json");
+    if (status.is_client_error() || status.is_server_error()) && !is_json {
+        let allow = response.headers_mut().remove(header::ALLOW); // of a 405
+        let detail = to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap_or_default();
+        let detail = match String::from_utf8_lossy(&detail).trim() {
+            "" => format!(
+                "{method} {}: {}",
+                uri.path(),
+                status.canonical_reason().unwrap_or("error")
+            ),
+            text => text.to_string(),
+        };
+        response = error(status, &detail);
+        if let Some(allow) = allow {
+            response.headers_mut().insert(header::ALLOW, allow);
+        }
+    }
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn error(status: StatusCode, text: &str) -> Response {
+    json_response(status, &json!({ "error": text }))
+}
+
+fn json_response(status: StatusCode, body: &Json) -> Response {
+    let headers = [(header::CONTENT_TYPE, "application/json")];
+    (status, headers, body.to_string()).into_response()
+}
+
+async fn page(content_type: &'static str, content: &'static str) -> Response {
+    let content_type = format!("{content_type}; charset=utf-8");
+    ([(header::CONTENT_TYPE, content_type)], content).into_response()
+}
+
+/// Runs `work` where it may block. A panic in it becomes an error 500.
+async fn run<T: Send + 'static>(
+    service: Arc<Service>,
+    work: impl FnOnce(&Service) -> T + Send + 'static,
+) -> std::result::Result<T, Response> {
+    tokio::task::spawn_blocking(move || work(&service))
+        .await
+        .map_err(|_| {
+            let text = "internal error in this request. The PLC goes on";
+            error(StatusCode::INTERNAL_SERVER_ERROR, text)
         })
 }
 
-fn handle_connection(mut stream: TcpStream, plane: &SupervisoryPlane) -> io::Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
-    }
-
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or("/");
-
-    let mut content_length = 0usize;
-    loop {
-        let mut header = String::new();
-        if reader.read_line(&mut header)? == 0 {
-            break;
-        }
-        let trimmed = header.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().unwrap_or(0).min(64 * 1024);
-            }
-        }
-    }
-
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body)?;
-    }
-    let body_str = String::from_utf8_lossy(&body);
-
-    match (method, path) {
-        ("OPTIONS", _) => write_response(&mut stream, 204, "text/plain", "", None),
-        ("HEAD", "/") | ("HEAD", "/index.html") => {
-            write_response(&mut stream, 200, "text/html; charset=utf-8", "", None)
-        }
-        ("GET", "/") | ("GET", "/index.html") => write_response(
-            &mut stream,
-            200,
-            "text/html; charset=utf-8",
-            WORKBENCH_HTML,
-            None,
-        ),
-        ("GET", "/workbench.css") => write_response(
-            &mut stream,
-            200,
-            "text/css; charset=utf-8",
-            WORKBENCH_CSS,
-            None,
-        ),
-        ("GET", "/workbench.js") => write_response(
-            &mut stream,
-            200,
-            "application/javascript; charset=utf-8",
-            WORKBENCH_JS,
-            None,
-        ),
-        ("GET", "/api/project") => {
-            let json = plane.project_json();
-            write_response(&mut stream, 200, "application/json", &json, None)
-        }
-        ("GET", "/api/hardware") => {
-            let json = load_hardware_json();
-            write_response(&mut stream, 200, "application/json", &json, None)
-        }
-        ("POST", "/api/hardware") => {
-            let parsed = match parse_json(&body_str) {
-                Ok(v) => v,
-                Err(e) => {
-                    let msg = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&e));
-                    return write_response(&mut stream, 400, "application/json", &msg, None);
-                }
-            };
-            match save_hardware_from_json(&parsed) {
-                Ok((msg, hw_json)) => {
-                    let cyc = plane.latest_telemetry().cycle;
-                    plane.record_event(cyc, EventSeverity::Info, "Hardware", &msg);
-                    let resp = format!(
-                        "{{\"ok\":true,\"message\":\"{}\",\"hardware\":{}}}",
-                        escape_json(&msg),
-                        hw_json
-                    );
-                    write_response(&mut stream, 200, "application/json", &resp, None)
-                }
-                Err(err) => {
-                    let resp = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&err));
-                    write_response(&mut stream, 400, "application/json", &resp, None)
-                }
-            }
-        }
-        ("GET", "/api/project/files") => {
-            let json = list_and_read_files_json();
-            write_response(&mut stream, 200, "application/json", &json, None)
-        }
-        ("POST", "/api/project/files") => {
-            let parsed = match parse_json(&body_str) {
-                Ok(v) => v,
-                Err(e) => {
-                    let msg = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&e));
-                    return write_response(&mut stream, 400, "application/json", &msg, None);
-                }
-            };
-            let name = parsed.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let content = parsed.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            match save_project_file(name, content) {
-                Ok(msg) => {
-                    let cyc = plane.latest_telemetry().cycle;
-                    plane.record_event(cyc, EventSeverity::Info, "Project", &msg);
-                    let resp = format!("{{\"ok\":true,\"message\":\"{}\"}}", escape_json(&msg));
-                    write_response(&mut stream, 200, "application/json", &resp, None)
-                }
-                Err(err) => {
-                    let resp = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&err));
-                    write_response(&mut stream, 400, "application/json", &resp, None)
-                }
-            }
-        }
-        ("POST", "/api/project/tags") => {
-            let parsed = match parse_json(&body_str) {
-                Ok(v) => v,
-                Err(e) => {
-                    let msg = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&e));
-                    return write_response(&mut stream, 400, "application/json", &msg, None);
-                }
-            };
-            let name = parsed.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let addr = parsed.get("address").and_then(|v| v.as_str()).unwrap_or("");
-            let dtype = parsed
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("BOOL");
-            let safety = matches!(parsed.get("safety"), Some(JsonValue::Bool(true)));
-            let comment = parsed.get("comment").and_then(|v| v.as_str()).unwrap_or("");
-            match append_tag_to_toml(name, addr, dtype, safety, comment) {
-                Ok(msg) => {
-                    let cyc = plane.latest_telemetry().cycle;
-                    plane.record_event(cyc, EventSeverity::Info, "Tags", &msg);
-                    let resp = format!("{{\"ok\":true,\"message\":\"{}\"}}", escape_json(&msg));
-                    write_response(&mut stream, 200, "application/json", &resp, None)
-                }
-                Err(err) => {
-                    let resp = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&err));
-                    write_response(&mut stream, 400, "application/json", &resp, None)
-                }
-            }
-        }
-        ("POST", "/api/vm/compile") => {
-            let src = match parse_json(&body_str) {
-                Ok(v) => v
-                    .get("source")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                Err(e) => {
-                    let msg = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&e));
-                    return write_response(&mut stream, 400, "application/json", &msg, None);
-                }
-            };
-            match plc_lang::compile(&src) {
-                Ok(out) => {
-                    let resp = format!(
-                        "{{\"ok\":true,\"ops\":{},\"symbols\":{},\"crc32\":\"0x{:08X}\",\"max_steps\":{}}}",
-                        out.program.len,
-                        out.symbols.len(),
-                        out.program.crc32,
-                        out.program.max_steps_per_scan
-                    );
-                    write_response(&mut stream, 200, "application/json", &resp, None)
-                }
-                Err(errors) => {
-                    let resp = format!(
-                        "{{\"ok\":false,\"error\":\"{}\"}}",
-                        escape_json(&errors[0].to_string())
-                    );
-                    write_response(&mut stream, 400, "application/json", &resp, None)
-                }
-            }
-        }
-        ("GET", "/api/plc/upload") => {
-            let cyc = plane.latest_telemetry().cycle;
-            plane.record_event(
-                cyc,
-                EventSeverity::Info,
-                "Upload",
-                "Uploaded active project bundle from PLC",
-            );
-            let json = plane.upload_bundle_json();
-            write_response(&mut stream, 200, "application/json", &json, None)
-        }
-        ("POST", "/api/plc/hot-reload") => {
-            let source_opt = parse_json(&body_str).ok().and_then(|v| {
-                v.get("program_toml")
-                    .and_then(|s| s.as_str())
-                    .map(str::to_string)
-            });
-            match plane.hot_reload_program(source_opt.as_deref()) {
-                Ok(resp) => write_response(&mut stream, 200, "application/json", &resp, None),
-                Err(err) => {
-                    let resp = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&err));
-                    write_response(&mut stream, 400, "application/json", &resp, None)
-                }
-            }
-        }
-        ("POST", "/api/project/download") => {
-            let check = match validate_all_project_files() {
-                Ok(m) => m,
-                Err(err) => {
-                    let resp = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&err));
-                    return write_response(&mut stream, 400, "application/json", &resp, None);
-                }
-            };
-            match run_virtual_commissioning_scenario("all") {
-                Ok(twin_json) => match plane.hot_reload_program(None) {
-                    Ok(hr_json) => {
-                        let cyc = plane.latest_telemetry().cycle;
-                        plane.record_event(
-                            cyc,
-                            EventSeverity::Info,
-                            "Download",
-                            &format!("Downloaded & hot-reloaded verified project ({check})"),
-                        );
-                        let resp = format!(
-                            "{{\"ok\":true,\"message\":\"Project verified & hot-reloaded ({})\",\"hot_reload\":{hr_json},\"twin\":{twin_json}}}",
-                            escape_json(&check)
-                        );
-                        write_response(&mut stream, 200, "application/json", &resp, None)
-                    }
-                    Err(err) => {
-                        let resp = format!(
-                            "{{\"ok\":false,\"error\":\"Hot-reload validation failed: {}\"}}",
-                            escape_json(&err)
-                        );
-                        write_response(&mut stream, 400, "application/json", &resp, None)
-                    }
-                },
-                Err(err) => {
-                    let resp = format!(
-                        "{{\"ok\":false,\"error\":\"Digital Twin safety gate blocked download: {}\"}}",
-                        escape_json(&err)
-                    );
-                    write_response(&mut stream, 409, "application/json", &resp, None)
-                }
-            }
-        }
-        ("GET", "/api/events") => {
-            let json = plane.events_json();
-            write_response(&mut stream, 200, "application/json", &json, None)
-        }
-        ("GET", "/api/telemetry") => {
-            let json = plane.telemetry_json();
-            write_response(&mut stream, 200, "application/json", &json, None)
-        }
-        ("GET", "/api/tags") => {
-            let json = plane.tags_json();
-            write_response(&mut stream, 200, "application/json", &json, None)
-        }
-        ("GET", "/api/logic") => {
-            let json = plane.logic_json();
-            write_response(&mut stream, 200, "application/json", &json, None)
-        }
-        ("GET", "/api/diagnostics") => {
-            let json = plane.diagnostics_json();
-            write_response(&mut stream, 200, "application/json", &json, None)
-        }
-        ("GET", "/api/forces") => {
-            let json = plane.forces_json();
-            write_response(&mut stream, 200, "application/json", &json, None)
-        }
-        ("POST", "/api/forces") => {
-            let parsed = match parse_json(&body_str) {
-                Ok(v) => v,
-                Err(e) => {
-                    let msg = format!(
-                        "{{\"ok\":false,\"error\":\"invalid JSON: {}\"}}",
-                        escape_json(&e)
-                    );
-                    return write_response(&mut stream, 400, "application/json", &msg, None);
-                }
-            };
-            if matches!(parsed.get("clear_all"), Some(JsonValue::Bool(true))) {
-                let msg = plane.clear_all_forces();
-                let resp = format!("{{\"ok\":true,\"message\":\"{}\"}}", escape_json(&msg));
-                return write_response(&mut stream, 200, "application/json", &resp, None);
-            }
-            let target = parsed.get("target").and_then(|v| v.as_str()).unwrap_or("");
-            let index = parsed.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let bit = parsed.get("bit").and_then(|v| v.as_u64()).map(|b| b as u8);
-            let forced = match parsed.get("forced") {
-                Some(JsonValue::Bool(b)) => *b,
-                _ => true,
-            };
-            let value = parsed
-                .get("value")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0)
-                .round() as i32;
-
-            match plane.set_force(target, index, bit, forced, value) {
-                Ok(msg) => {
-                    let resp = format!("{{\"ok\":true,\"message\":\"{}\"}}", escape_json(&msg));
-                    write_response(&mut stream, 200, "application/json", &resp, None)
-                }
-                Err(err) => {
-                    let resp = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&err));
-                    write_response(&mut stream, 400, "application/json", &resp, None)
-                }
-            }
-        }
-        ("GET", "/api/trace") => {
-            let json = plane.trace_json(256);
-            write_response(&mut stream, 200, "application/json", &json, None)
-        }
-        ("GET", "/api/trace.csv") => {
-            let csv = plane.trace_csv();
-            write_response(
-                &mut stream,
-                200,
-                "text/csv; charset=utf-8",
-                &csv,
-                Some("Content-Disposition: attachment; filename=\"plc_trace_1khz.csv\"\r\n"),
-            )
-        }
-        ("GET", "/metrics") => {
-            let metrics = plane.prometheus_metrics();
-            write_response(
-                &mut stream,
-                200,
-                "text/plain; version=0.0.4; charset=utf-8",
-                &metrics,
-                None,
-            )
-        }
-        ("POST", "/api/command") => {
-            let parsed = match parse_json(&body_str) {
-                Ok(v) => v,
-                Err(e) => {
-                    let msg = format!(
-                        "{{\"ok\":false,\"error\":\"invalid JSON: {}\"}}",
-                        escape_json(&e)
-                    );
-                    return write_response(&mut stream, 400, "application/json", &msg, None);
-                }
-            };
-            let cmd = parsed
-                .get("cmd")
-                .or_else(|| parsed.get("command"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let val = parsed.get("value").and_then(|v| v.as_f64());
-
-            match plane.execute_command(cmd, val) {
-                Ok(msg) => {
-                    let resp = format!("{{\"ok\":true,\"message\":\"{}\"}}", escape_json(&msg));
-                    write_response(&mut stream, 200, "application/json", &resp, None)
-                }
-                Err(err) => {
-                    let resp = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&err));
-                    write_response(&mut stream, 409, "application/json", &resp, None)
-                }
-            }
-        }
-        ("POST", "/api/verify") => {
-            let scenario = parse_json(&body_str)
-                .ok()
-                .and_then(|v| v.get("scenario").and_then(|s| s.as_str()).map(String::from))
-                .unwrap_or_else(|| "all".to_string());
-            match run_virtual_commissioning_scenario(&scenario) {
-                Ok(report) => write_response(&mut stream, 200, "application/json", &report, None),
-                Err(err) => {
-                    let resp = format!("{{\"passed\":false,\"error\":\"{}\"}}", escape_json(&err));
-                    write_response(&mut stream, 500, "application/json", &resp, None)
-                }
-            }
-        }
-        ("POST", "/mcp") => match handle_mcp_request(plane, body_str.trim()) {
-            Some(resp) => write_response(&mut stream, 200, "application/json", &resp, None),
-            None => write_response(&mut stream, 202, "application/json", "", None),
-        },
-        _ => write_response(
-            &mut stream,
-            404,
-            "application/json",
-            "{\"error\":\"not found\"}",
-            None,
-        ),
+async fn read<T: serde::Serialize>(
+    service: Arc<Service>,
+    work: impl FnOnce(&Service) -> T + Send + 'static,
+) -> Response {
+    // Serialized on the other thread too, so this one stays free for other requests.
+    match run(service, |s| serde_json::to_string(&work(s))).await {
+        Ok(Ok(body)) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(response) => response,
     }
 }
 
-fn write_response(
-    stream: &mut TcpStream,
-    status: u16,
-    content_type: &str,
-    body: &str,
-    extra_header: Option<&str>,
-) -> io::Result<()> {
-    let reason = match status {
-        200 => "OK",
-        202 => "Accepted",
-        204 => "No Content",
-        400 => "Bad Request",
-        404 => "Not Found",
-        409 => "Conflict",
-        _ => "Internal Server Error",
-    };
-    let bytes = body.as_bytes();
-    let extra = extra_header.unwrap_or("");
-    write!(
-        stream,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
-        bytes.len()
-    )?;
-    stream.write_all(bytes)?;
-    stream.flush()
+async fn text(
+    service: Arc<Service>,
+    content_type: &'static str,
+    work: impl FnOnce(&Service) -> String + Send + 'static,
+) -> Response {
+    match run(service, work).await {
+        Ok(body) => ([(header::CONTENT_TYPE, content_type)], body).into_response(),
+        Err(response) => response,
+    }
 }
+
+async fn change(
+    service: Arc<Service>,
+    work: impl FnOnce(&Service) -> Result<()> + Send + 'static,
+) -> Response {
+    match run(service, work).await {
+        Ok(Ok(())) => json_response(StatusCode::OK, &json!({})),
+        Ok(Err(e)) => error(status_of(&e), e.text()),
+        Err(response) => response,
+    }
+}
+
+fn status_of(error: &ServiceError) -> StatusCode {
+    match error {
+        ServiceError::Invalid(_) => StatusCode::BAD_REQUEST,
+        ServiceError::NotFound(_) => StatusCode::NOT_FOUND,
+        ServiceError::Conflict(_) => StatusCode::CONFLICT,
+        ServiceError::BadProgram(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        ServiceError::NoAnswer(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+/// The body as JSON. The content type doesn't matter, so `curl -d` works as it is.
+fn parse<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T> {
+    serde_json::from_slice(body)
+        .map_err(|e| ServiceError::Invalid(format!("the body is not what is expected here: {e}")))
+}
+
+/// A body like `{"value": true}`.
+fn parse_value(body: &[u8]) -> Result<Json> {
+    parse::<Map<String, Json>>(body)?
+        .remove("value")
+        .ok_or_else(|| ServiceError::Invalid("the body has no \"value\"".to_string()))
+}
+
+async fn put_variable(State(s): Shared, Path(name): Path<String>, body: Bytes) -> Response {
+    change(s, move |s| s.write_variable(&name, &parse_value(&body)?)).await
+}
+
+async fn put_inputs(State(s): Shared, body: Bytes) -> Response {
+    change(s, move |s| s.set_inputs(&parse(&body)?)).await
+}
+
+async fn put_force(State(s): Shared, Path(address): Path<String>, body: Bytes) -> Response {
+    change(s, move |s| s.force(&address, &parse_value(&body)?)).await
+}
+
+async fn delete_force(State(s): Shared, Path(address): Path<String>) -> Response {
+    change(s, move |s| s.unforce(Some(&address))).await
+}
+
+async fn post_command(State(s): Shared, body: Bytes) -> Response {
+    #[derive(Deserialize)]
+    struct Command {
+        command: String,
+    }
+    change(s, move |s| s.command(&parse::<Command>(&body)?.command)).await
+}
+
+async fn put_program(State(s): Shared, body: Bytes) -> Response {
+    change(s, move |s| s.change_program(&body)).await
+}
+
+async fn post_mcp(State(s): Shared, body: Bytes) -> Response {
+    match run(s, move |s| mcp::handle(s, &body)).await {
+        Ok(Some(answer)) => json_response(StatusCode::OK, &answer),
+        Ok(None) => (StatusCode::ACCEPTED, Body::empty()).into_response(),
+        Err(response) => response,
+    }
+}
+
+#[cfg(test)]
+mod tests;

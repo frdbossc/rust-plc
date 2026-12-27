@@ -1,113 +1,86 @@
-//! Chronological CPU Diagnostics Event Buffer (mirrors TIA Portal's
-//! Online & Diagnostics -> Diagnostics Buffer).
+//! The event log: the last events in memory, and each one as a line on stderr.
 
 use std::collections::VecDeque;
+use std::io::{self, Write};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::json::escape_json;
+use serde::Serialize;
 
-const MAX_EVENTS: usize = 120;
+use crate::lock;
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum EventSeverity {
+const MAX_EVENTS: usize = 200;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Severity {
     Info,
-    Warning,
+    Warn,
     Fault,
 }
 
-impl EventSeverity {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Info => "INFO",
-            Self::Warning => "WARN",
-            Self::Fault => "FAULT",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct DiagnosticEvent {
+#[derive(Clone, Debug, Serialize)]
+pub struct Event {
     pub seq: u64,
     pub unix_ms: u64,
     pub cycle: u64,
-    pub severity: EventSeverity,
-    pub source: String,
+    pub severity: Severity,
+    pub source: &'static str,
     pub message: String,
 }
 
-pub struct EventBuffer {
-    next_seq: u64,
-    entries: VecDeque<DiagnosticEvent>,
-}
+/// The number of the last event, and the events.
+#[derive(Default)]
+pub struct EventLog(Mutex<(u64, VecDeque<Event>)>);
 
-impl Default for EventBuffer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl EventBuffer {
-    pub fn new() -> Self {
-        let mut buf = Self {
-            next_seq: 1,
-            entries: VecDeque::with_capacity(MAX_EVENTS),
+impl EventLog {
+    pub fn push(&self, cycle: u64, severity: Severity, source: &'static str, message: String) {
+        let label = match severity {
+            Severity::Info => "INFO",
+            Severity::Warn => "WARN",
+            Severity::Fault => "FAULT",
         };
-        buf.push(
-            0,
-            EventSeverity::Info,
-            "CPU",
-            "Linux PREEMPT_RT Soft-PLC runtime initialized",
-        );
-        buf
-    }
+        // Unlike `eprintln!`, this doesn't panic when nobody reads stderr any more.
+        let _ = writeln!(io::stderr(), "{label} {source}: {message}");
 
-    pub fn push(
-        &mut self,
-        cycle: u64,
-        severity: EventSeverity,
-        source: impl Into<String>,
-        message: impl Into<String>,
-    ) {
         let unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-
-        if self.entries.len() >= MAX_EVENTS {
-            self.entries.pop_front();
+            .map_or(0, |d| d.as_millis() as u64);
+        let (last_seq, events) = &mut *lock(&self.0);
+        *last_seq += 1;
+        if events.len() >= MAX_EVENTS {
+            events.pop_front();
         }
-        self.entries.push_back(DiagnosticEvent {
-            seq: self.next_seq,
+        events.push_back(Event {
+            seq: *last_seq,
             unix_ms,
             cycle,
             severity,
-            source: source.into(),
-            message: message.into(),
+            source,
+            message,
         });
-        self.next_seq += 1;
     }
 
-    pub fn to_json(&self) -> String {
-        let mut items = String::new();
-        // Most recent events first (classic TIA Diagnostics Buffer order).
-        for (i, e) in self.entries.iter().rev().enumerate() {
-            if i > 0 {
-                items.push(',');
-            }
-            items.push_str(&format!(
-                "{{\"seq\":{},\"unix_ms\":{},\"cycle\":{},\"severity\":\"{}\",\"source\":\"{}\",\"message\":\"{}\"}}",
-                e.seq,
-                e.unix_ms,
-                e.cycle,
-                e.severity.as_str(),
-                escape_json(&e.source),
-                escape_json(&e.message),
-            ));
+    /// Newest last.
+    pub fn list(&self) -> Vec<Event> {
+        lock(&self.0).1.iter().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_newest_events_in_order() {
+        let log = EventLog::default();
+        for i in 0..MAX_EVENTS as u64 + 5 {
+            log.push(i, Severity::Info, "Test", i.to_string());
         }
-        format!(
-            "{{\"count\":{},\"events\":[{}]}}",
-            self.entries.len(),
-            items
-        )
+        let events = log.list();
+        assert_eq!(events.len(), MAX_EVENTS);
+        assert_eq!(events[0].seq, 6);
+        assert_eq!(events[MAX_EVENTS - 1].message, "204");
+        assert!(events.windows(2).all(|w| w[0].seq + 1 == w[1].seq));
     }
 }

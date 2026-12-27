@@ -1,0 +1,242 @@
+//! The tools: name, description, JSON Schema of the arguments, and the call.
+
+use base64::prelude::{Engine, BASE64_STANDARD};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value as Json};
+
+use crate::service::{Result as ServiceResult, Service};
+
+/// Samples of a trace when the agent doesn't say how many. All of them are a lot of text.
+const TRACE_SAMPLES: usize = 50;
+
+const ADDRESS: &str = "%IXb.n or %QXb.n (byte and bit 0 to 7), %IWc or %QWc (channel 0 to 7), \
+                       %ENCc (encoder 0 to 3); the % is optional";
+
+pub fn list() -> Json {
+    let tool = |name: &str, read_only: bool, text: &str, properties: Json, required: &[&str]| {
+        json!({
+            "name": name,
+            "description": text,
+            "inputSchema": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": read_only },
+        })
+    };
+    let read = |name, text| tool(name, true, text, json!({}), &[]);
+    let value = json!({
+        "type": ["boolean", "number"],
+        "description": "true or false for BOOL, a whole number for INT, a number for REAL",
+    });
+    let address = json!({ "type": "string", "description": ADDRESS });
+    json!([
+        read(
+            "plc_status",
+            "State (STOP, RUN or FAULT), fault, scan timing, program and fieldbus"
+        ),
+        read(
+            "plc_variables",
+            "All variables of the program with type and value"
+        ),
+        tool(
+            "plc_write_variable",
+            false,
+            "Writes a variable of the program. The program may write it again in the next scan",
+            json!({ "name": { "type": "string" }, "value": value }),
+            &["name", "value"],
+        ),
+        read(
+            "plc_io",
+            "The process image, with forces applied. Bit n of byte b in di is %IXb.n"
+        ),
+        tool(
+            "plc_set_inputs",
+            false,
+            "Sets simulated inputs. They stay until they are set again. Only with the simulator",
+            json!({ "inputs": {
+                "type": "object",
+                "description": "Address to value, such as {\"%IX0.0\": true, \"%IW1\": 5}",
+                "additionalProperties": { "type": ["boolean", "integer"] },
+            } }),
+            &["inputs"],
+        ),
+        read("plc_tags", "The tags of the project with their value"),
+        read("plc_hardware", "The rack of the project"),
+        read("plc_forces", "The forced points"),
+        tool(
+            "plc_force",
+            false,
+            "Forces an input or output to a value until it is removed. In STOP and FAULT outputs \
+             are off, also when forced",
+            json!({ "address": address, "value": {
+                "type": ["boolean", "integer"],
+                "description": "true or false for IX and QX, a whole number for the others",
+            } }),
+            &["address", "value"],
+        ),
+        tool(
+            "plc_unforce",
+            false,
+            "Removes the force on one address, or all forces when address is left out",
+            json!({ "address": address }),
+            &[],
+        ),
+        tool(
+            "plc_command",
+            false,
+            "start (from STOP), stop (from RUN) or reset (from FAULT, goes to STOP)",
+            json!({ "command": { "type": "string", "enum": ["start", "stop", "reset"] } }),
+            &["command"],
+        ),
+        tool(
+            "plc_change_program",
+            false,
+            "Online change to a compiled program with the same variables. Values and timers stay",
+            json!({ "plcb_base64": {
+                "type": "string",
+                "description": "Content of build/program.plcb in base64",
+            } }),
+            &["plcb_base64"],
+        ),
+        tool(
+            "plc_trace",
+            true,
+            "The process image of the last scans, oldest first. It holds still after a fault",
+            json!({ "samples": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "How many of the newest samples, 50 when left out",
+            } }),
+            &[],
+        ),
+        tool(
+            "plc_rearm_trace",
+            false,
+            "Starts an empty trace",
+            json!({}),
+            &[]
+        ),
+        read("plc_events", "The event log, newest last"),
+    ])
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Nothing {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteVariable {
+    name: String,
+    value: Json,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetInputs {
+    inputs: Map<String, Json>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Force {
+    address: String,
+    value: Json,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Unforce {
+    address: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Command {
+    command: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangeProgram {
+    plcb_base64: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Trace {
+    samples: Option<usize>,
+}
+
+/// `None` when there is no such tool.
+pub fn call(service: &Service, name: &str, arguments: &Json) -> Option<Result<Json, String>> {
+    Some(match name {
+        "plc_status" => read(arguments, || service.status()),
+        "plc_variables" => read(arguments, || service.variables()),
+        "plc_write_variable" => change(arguments, |a: WriteVariable| {
+            service.write_variable(&a.name, &a.value)
+        }),
+        "plc_io" => read(arguments, || service.io()),
+        "plc_set_inputs" => change(arguments, |a: SetInputs| service.set_inputs(&a.inputs)),
+        "plc_tags" => read(arguments, || service.tags()),
+        "plc_hardware" => read(arguments, || service.hardware()),
+        "plc_forces" => read(arguments, || service.forces()),
+        "plc_force" => change(arguments, |a: Force| service.force(&a.address, &a.value)),
+        "plc_unforce" => change(arguments, |a: Unforce| {
+            service.unforce(a.address.as_deref())
+        }),
+        "plc_command" => change(arguments, |a: Command| service.command(&a.command)),
+        "plc_change_program" => change_program(service, arguments),
+        "plc_trace" => trace(service, arguments),
+        "plc_rearm_trace" => change(arguments, |_: Nothing| service.rearm_trace()),
+        "plc_events" => read(arguments, || service.events()),
+        _ => return None,
+    })
+}
+
+fn parse<T: DeserializeOwned>(arguments: &Json) -> Result<T, String> {
+    T::deserialize(arguments).map_err(|e| format!("wrong arguments: {e}"))
+}
+
+fn to_json(value: impl Serialize) -> Result<Json, String> {
+    serde_json::to_value(value).map_err(|e| e.to_string())
+}
+
+fn read<T: Serialize>(arguments: &Json, get: impl FnOnce() -> T) -> Result<Json, String> {
+    let Nothing {} = parse(arguments)?;
+    to_json(get())
+}
+
+fn change<A: DeserializeOwned>(
+    arguments: &Json,
+    act: impl FnOnce(A) -> ServiceResult<()>,
+) -> Result<Json, String> {
+    act(parse(arguments)?).map_err(|e| e.text().to_string())?;
+    Ok(json!("ok"))
+}
+
+fn change_program(service: &Service, arguments: &Json) -> Result<Json, String> {
+    let ChangeProgram { plcb_base64 } = parse(arguments)?;
+    let plcb = BASE64_STANDARD
+        .decode(plcb_base64)
+        .map_err(|e| format!("plcb_base64 is not base64: {e}"))?;
+    service
+        .change_program(&plcb)
+        .map_err(|e| e.text().to_string())?;
+    Ok(json!("ok"))
+}
+
+fn trace(service: &Service, arguments: &Json) -> Result<Json, String> {
+    let Trace { samples } = parse(arguments)?;
+    let mut trace = service.trace();
+    let extra = trace
+        .samples
+        .len()
+        .saturating_sub(samples.unwrap_or(TRACE_SAMPLES));
+    trace.samples.drain(..extra);
+    to_json(trace)
+}
