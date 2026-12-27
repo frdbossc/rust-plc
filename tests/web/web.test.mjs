@@ -24,6 +24,7 @@ describe("pure functions of workbench.js", () => {
   test("values, times and checksums are formatted", () => {
     assert.equal(page.formatValue("BOOL", false), "FALSE");
     assert.equal(page.formatValue("REAL", 0.1 + 0.2), "0.3");
+    assert.equal(page.formatValue("REAL", 1234567.89), "1234567.89");
     assert.equal(page.formatValue("INT", null), "\u2014");
     assert.equal(page.formatDuration(93784), "1 d 02:03:04");
     assert.equal(page.formatDuration(59), "00:00:59");

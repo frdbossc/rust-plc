@@ -15,7 +15,7 @@ function themeName(stored) {
 function formatValue(type, value) {
   if (value === null || value === undefined) return "\u2014";
   if (type === "BOOL") return value ? "TRUE" : "FALSE";
-  if (type === "REAL" && typeof value === "number") return String(Number(value.toPrecision(7)));
+  if (type === "REAL" && typeof value === "number") return String(Number(value.toPrecision(12)));
   return String(value);
 }
 
@@ -292,9 +292,10 @@ function main() {
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = undefined; }
     if (!response.ok) {
-      throw new Error((data && data.error) || `HTTP ${response.status} ${response.statusText}`);
+      const plain = text.trim().slice(0, 200);
+      throw new Error((data && data.error) || plain || `HTTP ${response.status} ${response.statusText}`);
     }
-    if (data === undefined) throw new Error(`The answer from ${path} is not JSON.`);
+    if (method === "GET" && (data === undefined || data === null)) throw new Error(`The answer from ${path} is not JSON.`);
     return data;
   }
 
@@ -519,7 +520,10 @@ function main() {
         let dirty = false; // typed and not yet written
         let held = false; // focused: keep the field still until Enter or Escape
         row.show = () => {
-          if (!dirty && !held) input.value = formatValue(type, row.value);
+          const text = formatValue(type, row.value);
+          if (dirty || held || input.value === text) return;
+          input.value = text;
+          if (document.activeElement === input) input.select();
         };
         const release = () => {
           dirty = false;
@@ -541,6 +545,12 @@ function main() {
             release();
             input.select();
           } else if (event.key === "Enter") {
+            if (!dirty) {
+              // Nothing typed: writing the frozen text could put an old value back.
+              release();
+              input.select();
+              return;
+            }
             const parsed = parseValue(type, input.value);
             if (!parsed.ok) {
               input.setAttribute("aria-invalid", "true");
@@ -553,6 +563,7 @@ function main() {
             if (ok) {
               row.value = parsed.value;
               release();
+              if (document.activeElement === input) input.select();
             } else {
               input.setAttribute("aria-invalid", "true");
             }
@@ -603,7 +614,11 @@ function main() {
         const value = el("span", { class: "mono" }, "\u2014");
         const mark = el("small", null, k.bits ? "." + (index & 7) : "%" + address);
         const button = el("button", { type: "button", class: "point", "aria-pressed": "false" }, mark, value);
-        button.addEventListener("click", () => select(address));
+        button.addEventListener("click", (event) => {
+          select(address);
+          // detail 0: activated by keyboard, so take the focus along to the panel.
+          if (event.detail === 0) detail.querySelector("button, input").focus();
+        });
         grid.append(button);
         points.set(address, { kind, index, button, value, mark, label: mark.textContent });
       }
@@ -613,7 +628,11 @@ function main() {
     const detail = el("section", { class: "card", "aria-label": "Selected point" },
       el("h3", null, "Selected point"),
       el("p", { class: "note" }, "Pick a point to force it or, with the simulator, to set an input."));
+    detail.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && selected) points.get(selected).button.focus();
+    });
     const forceItems = el("ul", { class: "force-list" });
+    const unforceAll = el("button", { type: "button", onclick: () => send("DELETE", "/api/forces") }, "Unforce all");
     const syncForces = keyed(forceItems);
     const noForces = el("p", { class: "note" }, "No forced points.");
     const side = el("div", { class: "io-side" },
@@ -622,8 +641,7 @@ function main() {
         el("h3", null, "Forced points"),
         noForces,
         forceItems,
-        el("div", { class: "row" },
-          el("button", { type: "button", onclick: () => send("DELETE", "/api/forces") }, "Unforce all")),
+        el("div", { class: "row" }, unforceAll),
         el("p", { class: "note" }, "In STOP and FAULT all outputs are off, also forced ones.")),
     );
 
@@ -658,8 +676,9 @@ function main() {
       const actual = el("dd", { class: "mono" });
       const forced = el("dd", { class: "mono" });
       const tags = el("dd");
-      const unforce = el("button", { type: "button",
-        onclick: () => send("DELETE", "/api/forces/" + address) }, "Unforce");
+      const unforce = el("button", { type: "button", onclick: () => {
+        if (unforce.getAttribute("aria-disabled") !== "true") send("DELETE", "/api/forces/" + address);
+      } }, "Unforce");
       const simRow = KINDS[kind].input
         ? el("div", null,
             el("p", { class: "note" }, "Simulator input"),
@@ -710,7 +729,10 @@ function main() {
       const text = el("span", { class: "mono" });
       const node = el("li", null, text,
         el("button", { type: "button", "aria-label": "Unforce %" + address,
-          onclick: () => send("DELETE", "/api/forces/" + encodeURIComponent(address)) }, "Unforce"));
+          onclick: () => {
+            unforceAll.focus(); // this row is about to go
+            send("DELETE", "/api/forces/" + encodeURIComponent(address));
+          } }, "Unforce"));
       return { node, text };
     }
 
@@ -1059,8 +1081,15 @@ function main() {
       if ($(id).getAttribute("aria-disabled") !== "true") send("POST", "/api/command", { command });
     });
   }
-  $("forceClear").addEventListener("click", () => send("DELETE", "/api/forces"));
-  $("errorClose").addEventListener("click", () => showError(""));
+  // Both buttons disappear with their banner, so the focus moves to the page.
+  $("forceClear").addEventListener("click", () => {
+    $("content").focus();
+    send("DELETE", "/api/forces");
+  });
+  $("errorClose").addEventListener("click", () => {
+    showError("");
+    $("content").focus();
+  });
   $("skipLink").addEventListener("click", (e) => {
     e.preventDefault();
     $("content").focus();
