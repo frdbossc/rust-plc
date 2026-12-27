@@ -15,6 +15,7 @@ pub mod fault;
 pub mod lines;
 pub mod machine;
 pub mod memory;
+pub mod num;
 pub mod op;
 pub mod plan;
 pub mod program;
