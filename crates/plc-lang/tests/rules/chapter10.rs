@@ -87,3 +87,34 @@ fn addresses_that_exist() {
     );
     assert_eq!(lexer_errors("%IW65"), []);
 }
+
+// R-10.2.1
+#[test]
+fn the_type_of_an_address_without_a_name() {
+    for (address, ty) in [
+        ("%IX0.0", "BOOL"),
+        ("%I0.0", "BOOL"),
+        ("%IB0", "BYTE"),
+        ("%IW64", "WORD"),
+        ("%ID80", "DWORD"),
+        ("%QW64", "WORD"),
+    ] {
+        assert_eq!(type_of("", address), ty, "{address}");
+    }
+    let variables = "i : INT; r AT %IW64 : INT; f AT %QD64 : REAL; d : DINT;";
+    refused_in(
+        variables,
+        "E0401",
+        &["i := %IW64 * 2;", "i := %IW64;", "%QW64 := i;"],
+    );
+    accepted_in(
+        variables,
+        &[
+            "i := r * 2;",
+            "i := WORD_TO_INT(%IW64);",
+            "%QW64 := INT_TO_WORD(i);",
+            "f := 1.5;",
+            "%QD64 := 16#FF;",
+        ],
+    );
+}

@@ -1,7 +1,10 @@
 //! What the tests of all chapters use.
 
 use plc_lang::v2::lexer::{tokenize, TokenKind};
-use plc_lang::v2::{Diagnostic, FileId, LineIndex, Problem, SourceFile, Sources};
+use plc_lang::v2::literal::Value;
+use plc_lang::v2::tree::{ExpressionKind, StatementKind};
+use plc_lang::v2::types::Start;
+use plc_lang::v2::{analyze, consts, Diagnostic, FileId, LineIndex, Problem, SourceFile, Sources};
 
 /// The problems of the lexer.
 pub fn lexer_problems(text: &str) -> Vec<Problem> {
@@ -88,4 +91,75 @@ pub fn statements_read(statements: &[&str]) {
         let shown = &statement[..statement.len().min(200)];
         assert_eq!(errors, [], "{shown}");
     }
+}
+
+/// All errors and warnings of one text.
+pub fn check(text: &str) -> Vec<Diagnostic> {
+    analyze(&[source("src/a.st", text)]).diagnostics
+}
+
+/// Code and line of each error and warning.
+pub fn errors(text: &str) -> Vec<(&'static str, u32)> {
+    short(&check(text))
+}
+
+/// A PROGRAM with these variables on line 3 and these statements on line 5.
+pub fn main_with(variables: &str, statements: &str) -> String {
+    format!("PROGRAM Main\nVAR\n{variables}\nEND_VAR\n{statements}\nEND_PROGRAM\n")
+}
+
+/// The text has no errors and no warnings.
+pub fn accepted(text: &str) {
+    let found = check(text);
+    assert_eq!(found, [], "{text}");
+}
+
+/// Each of these statements has this one error, alone in a PROGRAM with these variables.
+pub fn refused_in(variables: &str, code: &str, statements: &[&str]) {
+    for statement in statements {
+        let found = check(&main_with(variables, statement));
+        assert_eq!(short(&found), [(code, 5)], "{statement}\n{found:#?}");
+    }
+}
+
+/// Each of these statements is right in a PROGRAM with these variables.
+pub fn accepted_in(variables: &str, statements: &[&str]) {
+    for statement in statements {
+        let found = check(&main_with(variables, statement));
+        let found: Vec<_> = found.into_iter().filter(|d| d.code != "W0102").collect();
+        assert_eq!(found, [], "{statement}");
+    }
+}
+
+/// Type of an expression, and its value when it is constant.
+pub fn typed(variables: &str, expression: &str) -> (String, Option<Value>) {
+    let text = main_with(variables, &format!("MOVE({expression});"));
+    let analysis = analyze(&[source("src/a.st", &text)]);
+    let found = analysis.diagnostics;
+    assert!(
+        found.iter().all(|d| d.code == "W0102"),
+        "{expression}: {found:#?}"
+    );
+    let StatementKind::Evaluate(value) = &analysis.checked.pous[0].body[0].kind else {
+        panic!("a standard function");
+    };
+    let ExpressionKind::Standard { arguments, .. } = &value.kind else {
+        panic!("MOVE");
+    };
+    let types = &analysis.checked.types;
+    let value = consts::evaluate(types, &arguments[0]).ok();
+    (types.name(arguments[0].ty), value)
+}
+
+pub fn type_of(variables: &str, expression: &str) -> String {
+    typed(variables, expression).0
+}
+
+/// The start value of the variable `x` of this type.
+pub fn start_of(types: &str, declaration: &str) -> Start {
+    let text = format!("{types}\nVAR_GLOBAL {declaration}; END_VAR\nPROGRAM Main END_PROGRAM");
+    let analysis = analyze(&[source("src/a.st", &text)]);
+    assert_eq!(analysis.diagnostics, [], "{declaration}");
+    let last = analysis.checked.globals.last();
+    last.expect("a variable").start.clone()
 }

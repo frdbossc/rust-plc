@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use plc_lang::v2::lexer::{tokenize, TokenKind};
-use plc_lang::v2::{parse, FileId};
+use plc_lang::v2::{analyze, parse, FileId, Severity, SourceFile, MAX_FILE_BYTES};
 
 /// SplitMix64. The same seed gives the same sequence.
 struct Rng(u64);
@@ -189,9 +189,28 @@ fn check_parser(text: &str) {
 fn random_words_are_read_to_the_end() {
     let mut rng = Rng(2);
     for _ in 0..200_000 {
-        check_parser(&random_words(&mut rng));
+        let text = random_words(&mut rng);
+        check_parser(&text);
+        check_all(&text);
         check_parser(&random_text(&mut rng));
     }
+}
+
+/// Checks the text, and that the program is complete when there are no errors.
+fn check_all(text: &str) {
+    let file = SourceFile {
+        path: "src/a.st".to_string(),
+        text: text.as_bytes().to_vec(),
+    };
+    let analysis = analyze(&[file]);
+    let found = &analysis.diagnostics;
+    if found.iter().any(|d| d.severity() == Severity::Error) {
+        return;
+    }
+    let shown = format!("{:?}", analysis.checked);
+    // The type of something with an error.
+    assert!(!shown.contains("TypeId(0)"), "{text}");
+    assert_eq!(analysis.checked.order.len(), analysis.checked.pous.len());
 }
 
 /// A valid program with every kind of part and statement.
@@ -224,6 +243,7 @@ fn damaged_programs_are_read_to_the_end() {
             }
         }
         check_parser(&text);
+        check_all(&text);
     }
 }
 
@@ -294,8 +314,189 @@ fn long_text_of_any_kind_is_read_in_bounded_time() {
             let text = format!("{front}{}", piece.repeat(200_000 / piece.len()));
             let start = Instant::now();
             check_parser(&text);
+            check_all(&text);
             let seconds = start.elapsed().as_secs_f64();
             assert!(seconds < 2.0, "{front:?} {piece:?} took {seconds} s");
         }
+    }
+}
+
+/// One word of a valid program becomes another word of it. That often leaves a program that can
+/// be read, so this reaches the checker.
+#[test]
+fn programs_with_exchanged_words_are_checked_to_the_end() {
+    let tokens = tokenize(FileId(0), VALID).tokens;
+    let words: Vec<_> = tokens
+        .iter()
+        .filter(|t| !t.kind.is_blank())
+        .map(|t| t.span().range())
+        .collect();
+    let mut rng = Rng(4);
+    let mut without_errors = 0;
+    for _ in 0..20_000 {
+        let (at, other) = (
+            words[rng.below(words.len())].clone(),
+            words[rng.below(words.len())].clone(),
+        );
+        let mut text = VALID.to_string();
+        text.replace_range(at, &VALID[other]);
+        check_all(&text);
+        without_errors += usize::from(parse(FileId(0), &text).problems.is_empty());
+    }
+    assert!(
+        without_errors > 2_000,
+        "only {without_errors} could be read"
+    );
+}
+
+/// Programs at the limit of a file that make a careless checker look at everything again for each
+/// line.
+#[test]
+fn a_file_at_its_limit_is_checked_in_bounded_time() {
+    let lines = |front: &str, line: &dyn Fn(usize) -> String, back: &str| {
+        let mut text = front.to_string();
+        let mut i = 0;
+        while text.len() + back.len() + 100 < MAX_FILE_BYTES {
+            text += &line(i);
+            i += 1;
+        }
+        text + back
+    };
+    let end = "END_PROGRAM";
+    let cases: Vec<(&str, String)> = vec![
+        (
+            "undeclared names",
+            lines("PROGRAM P\n", &|i| format!("n{i} := m{i};\n"), end),
+        ),
+        (
+            "many variables",
+            lines(
+                "PROGRAM P VAR\n",
+                &|i| format!("v{i} : INT := {};\n", i % 100),
+                "END_VAR END_PROGRAM",
+            ),
+        ),
+        (
+            "double names",
+            lines(
+                "PROGRAM P VAR\n",
+                &|_| "v : INT;\n".into(),
+                "END_VAR END_PROGRAM",
+            ),
+        ),
+        (
+            "a long expression",
+            lines(
+                "PROGRAM P VAR a : INT; END_VAR a := a",
+                &|_| " + a".into(),
+                ";\nEND_PROGRAM",
+            ),
+        ),
+        (
+            "a long constant",
+            lines(
+                "PROGRAM P VAR a : INT; END_VAR a := 1 / (INT#1",
+                &|_| " + INT#0".into(),
+                ");\nEND_PROGRAM",
+            ),
+        ),
+        ("many members", {
+            let half = lines(
+                "TYPE S : STRUCT\n",
+                &|i| {
+                    if i < 20_000 {
+                        format!("m{i} : INT;\n")
+                    } else {
+                        format!("x{i} : S{i};\n")
+                    }
+                },
+                "",
+            );
+            let half: String = half.lines().take(20_001).collect::<Vec<_>>().join("\n");
+            lines(
+                &format!("{half} END_STRUCT END_TYPE PROGRAM P VAR s : S; END_VAR\n"),
+                &|i| format!("s.m{} := s.n{i};\n", i % 20_000),
+                end,
+            )
+        }),
+        (
+            "many labels",
+            lines(
+                "PROGRAM P VAR a : DINT; END_VAR CASE a OF\n",
+                &|i| format!("{i}: ;\n"),
+                "END_CASE; END_PROGRAM",
+            ),
+        ),
+        (
+            "many functions",
+            lines(
+                "",
+                &|i| format!("FUNCTION F{i} F{}(); END_FUNCTION\n", i + 1),
+                "PROGRAM P END_PROGRAM",
+            ),
+        ),
+        ("many arguments", {
+            let inputs: String = (0..20_000).map(|i| format!("i{i} : INT; ")).collect();
+            let front = format!("FUNCTION_BLOCK B VAR_INPUT {inputs} END_VAR END_FUNCTION_BLOCK PROGRAM P VAR b : B; END_VAR\n");
+            lines(
+                &front,
+                &|i| format!("b(i{} := 1, j{i} := 2);\n", i % 20_000),
+                end,
+            )
+        }),
+        ("many values", {
+            let values: Vec<_> = (0..20_000).map(|i| format!("e{i}")).collect();
+            let front = format!(
+                "TYPE M : ({}); END_TYPE PROGRAM P VAR m : M; END_VAR\n",
+                values.join(", ")
+            );
+            lines(
+                &front,
+                &|i| format!("m := M#e{}; m := f{i};\n", i % 20_000),
+                end,
+            )
+        }),
+        (
+            "many types",
+            lines(
+                "TYPE\n",
+                &|i| format!("T{i} : ARRAY[0..{i}] OF INT;\n"),
+                "END_TYPE PROGRAM P END_PROGRAM",
+            ),
+        ),
+        (
+            "a large start value",
+            lines(
+                "PROGRAM P VAR a : ARRAY[1..1000000] OF INT := [0",
+                &|i| format!(", {}", i % 100),
+                "]; END_VAR END_PROGRAM",
+            ),
+        ),
+        (
+            "a normal program",
+            lines(
+                "PROGRAM P VAR a, b : INT; t : TON; r : ARRAY[1..9] OF REAL; END_VAR\n",
+                &|i| {
+                    format!("IF a > {} THEN r[{}] := r[a] * 2.0 + b; END_IF; t(IN := a = b, PT := T#5s);\n", i % 100, i % 9 + 1)
+                },
+                end,
+            ),
+        ),
+    ];
+    for (name, text) in cases {
+        assert!(
+            text.len() <= MAX_FILE_BYTES && text.len() > MAX_FILE_BYTES / 2,
+            "{name}: {}",
+            text.len()
+        );
+        let start = Instant::now();
+        let file = SourceFile {
+            path: "src/a.st".to_string(),
+            text: text.into_bytes(),
+        };
+        let count = analyze(&[file]).diagnostics.len();
+        let seconds = start.elapsed().as_secs_f64();
+        println!("{name}: {seconds:.3} s, {count} problems");
+        assert!(seconds < 5.0, "{name} took {seconds} s");
     }
 }

@@ -792,3 +792,43 @@ fn very_long_expressions_are_read() {
     assert_eq!(pou.body.len(), 50_000);
     assert!(matches!(pou.body[0].value, Stmt::Assign { .. }));
 }
+
+/// The same with names and types: one mistake in a program of 200 lines gives one or two errors.
+#[test]
+fn one_wrong_name_or_type_gives_one_error() {
+    let lines = long_program();
+    let whole = lines.join("\n");
+    assert_eq!(errors(&whole), []);
+    let change = |from: &str, to: &str| {
+        let at = whole.find(from).unwrap_or_else(|| panic!("no {from}"));
+        let line = whole[..at].matches('\n').count() as u32 + 1;
+        (line, errors(&whole.replacen(from, to, 1)))
+    };
+    for (from, to, code) in [
+        ("v5 := v5 + 1", "v5 := x5 + 1", "E0301"),
+        ("v5 := v5 + 1", "x5 := v5 + 1", "E0301"),
+        ("v5 := v5 + 1", "v5 := v5 + 'a'", "E0401"),
+        ("v5 := v5 + 1", "v5 := v5 + 1.5", "E0401"),
+        ("v7 > 3 THEN", "v7 THEN", "E0401"),
+        ("t(IN := v1 = 1", "t(INN := v1 = 1", "E0505"),
+        ("t(IN := v1 = 1", "tt(IN := v1 = 1", "E0501"),
+        ("CASE v3 OF", "CASE v3 > 1 OF", "E0401"),
+        ("3: v2 := 2;", "2: v2 := 2;", "E0409"),
+    ] {
+        let (line, found) = change(from, to);
+        assert_eq!(found, [(code, line)], "{from} to {to}");
+    }
+    // A wrong declaration is not repeated at every use.
+    for (from, to, code) in [
+        ("v3 : INT := 3;", "v3 : INTT := 3;", "E0305"),
+        ("t : TON;", "t : TONN;", "E0305"),
+        ("v3 : INT := 3;", "v3 : LTIME;", "E0204"),
+        ("v3 : INT := 3;", "v3 : ARRAY[5..1] OF INT;", "E0405"),
+    ] {
+        let (line, found) = change(from, to);
+        assert_eq!(found, [(code, line)], "{from} to {to}");
+    }
+    // A name that is written differently in its declaration: once for the whole POU.
+    let (_, found) = change("v3 : INT := 3;", "v33 : INT := 3;");
+    assert!((1..=2).contains(&found.len()), "{found:?}");
+}

@@ -14,7 +14,7 @@ END_TYPE
 VAR_GLOBAL CONSTANT
     Count : INT := 4;
     Size : INT := Count * 2;
-    Limit : LREAL := 1.0E3;
+    Fastest : LREAL := 1.0E3;
 END_VAR
 
 VAR_GLOBAL

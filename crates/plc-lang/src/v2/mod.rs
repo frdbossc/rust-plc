@@ -4,6 +4,7 @@
 //! The result of step J1 is `compile(files: &[SourceFile], limits: &Limits) -> Output`.
 
 pub mod ast;
+mod check;
 pub mod consts;
 pub mod diag;
 pub mod lexer;
@@ -17,6 +18,7 @@ pub mod types;
 
 use plc_vm::v2::Artifact;
 
+pub use check::check;
 pub use diag::{codes, Diagnostic, Severity};
 pub use parser::{parse, Parsed};
 pub use source::{FileId, LineIndex, Problem, Sources, Span};
@@ -59,6 +61,27 @@ pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 /// Most files, and most bytes of all files together (R-12.1.7).
 pub const MAX_FILES: usize = 1_000;
 pub const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+
+/// What is known about a project before it becomes instructions.
+pub struct Analysis {
+    /// Complete only when no diagnostic is an error.
+    pub checked: Checked,
+    /// By file name and place.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Reads and checks all files of a project.
+pub fn analyze(files: &[SourceFile]) -> Analysis {
+    let sources = Sources::new(files);
+    let parsed = sources.parse();
+    let (checked, found) = check(&sources, &parsed);
+    let mut problems: Vec<Problem> = parsed.into_iter().flat_map(|file| file.problems).collect();
+    problems.extend(found);
+    Analysis {
+        checked,
+        diagnostics: sources.diagnostics(problems),
+    }
+}
 
 /// What the compiler gives back.
 #[derive(Clone, Debug, PartialEq)]

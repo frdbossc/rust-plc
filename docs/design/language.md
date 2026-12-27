@@ -36,9 +36,10 @@ Main choices:
 | `parser` | tokens to syntax tree, goes on after an error |
 | `names` | the list of names of the project, keywords |
 | `types` | type table, common types, conversions by itself (chapters 4 to 6) |
-| `consts` | values of constant expressions |
+| `consts` | values of constant expressions, with `libm` for `**` as in the VM |
 | `stdlib` | table with the functions and conversions of chapters 5 and 9 |
-| `check` | syntax trees to checked tree (declarations, statements, expressions, calls) |
+| `check` | syntax trees to checked tree (declarations, constants, expressions, places, calls, statements) |
+| `tree` | the checked tree |
 | `layout` | sizes, alignment and addresses |
 | `emit` | checked tree to instructions, line table and symbols |
 | `diag` | `Diagnostic`, the codes, and the long text for `plcctl explain` |
@@ -58,7 +59,8 @@ pub struct Diagnostic {
 // The steps, for the formatter and the language server
 pub fn parse(file: FileId, text: &str) -> Parsed;                   // depends on this file only
 pub struct Parsed { pub file: FileId, pub tokens: Vec<Token>, pub parts: Vec<ast::Part>, pub problems: Vec<Problem> }
-pub fn check(files: &[&Parsed]) -> Checked;
+pub fn check(sources: &Sources, parsed: &[Parsed]) -> (Checked, Vec<Problem>);
+pub fn analyze(files: &[SourceFile]) -> Analysis;                   // all of it: Checked and the diagnostics
 ```
 
 ### Tokens and syntax tree
@@ -96,20 +98,27 @@ It works in this order, and collects all errors:
 4. Statements of each POU.
 5. The call graph: recursion, depth, the order of the functions, instances that are never called.
 
-The result has no names and no untyped numbers left:
+The result has no names and no untyped numbers left. It is in `tree`; this is the outline:
 
 ```rust
 pub struct Checked { pub types: TypeTable, pub globals: Vec<Variable>, pub pous: Vec<Pou>, pub order: Vec<PouId> }
-pub struct TExpr { pub ty: TypeId, pub kind: TExprKind, pub at: Pos }     // Pos: file, line
-pub enum TExprKind { Const(Value), Load(Place), Convert(Conversion, Box<TExpr>), Op(TypedOp, Vec<TExpr>), Chain(..), And(..), Or(..), Call(..), Bit(..) }
-pub struct Place { pub base: Base, pub steps: Vec<Step> }
-pub enum Base { Variable(VarId), Io(Address), Member(VarId), InOut(VarId) }
-pub enum Step { Field(MemberId), Index(Vec<TExpr>) }
+pub struct Variable { name, ty: TypeId, class: Class, retain: bool, start: Start, at: Option<Address>, file, span }
+pub enum Class { Var, Temp, Input, Output, InOut, Result, Constant }
+pub struct Expression { pub ty: TypeId, pub kind: ExpressionKind, pub span: Span }        // in the file of the POU
+pub enum ExpressionKind { Const(Value), Load(Place), Negate(..), Not(..), Chain { first, rest: Vec<Link> },
+    Convert(..), ConvertTo(..), Call(..), Standard { function, arguments, evaluate } }
+pub struct Link { pub op: Operation, pub right: Expression, pub ty: TypeId, pub span: Span }
+pub struct Place { pub base: Base, pub steps: Vec<Step>, pub bit: Option<u8>, pub ty: TypeId }
+pub enum Base { Global(u32), Local(u32), Io(Address) }
+pub enum Step { Member(u32), Index(Vec<Expression>) }                                      // each index is a LINT
 ```
 
-Every conversion, also one by itself, is a node. So the emitter never decides about types.
-
-`TypeId`s are equal exactly when R-4.6.1 and R-4.6.2 call the types the same.
+- Every conversion, also one by itself, is a node: `Convert` when it happens by itself, `ConvertTo` for a function such as `DINT_TO_INT`. The types of the value and of the node say which one. So the emitter never decides about types.
+- Both sides of an operation have the same type. Only TIME with a number has operations of its own.
+- A constant with a single value is a `Const`, so it needs no memory. Structures and arrays that are constant are loaded from the constants.
+- `TypeId`s are equal exactly when R-4.6.1 and R-4.6.2 call the types the same. An own start value of a type (R-2.5.1) isn't in the `TypeId`, but in the `Start` of each variable.
+- Something with an error has the type `TypeId::UNKNOWN` and stays silent from then on. When there is no error, it doesn't occur.
+- `analyze(files)` does everything up to here. `compile` starts from its result when there is no error.
 
 ### Emitter
 

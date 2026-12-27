@@ -652,6 +652,15 @@ fn signs_of_other_languages_are_explained_and_read_on() {
     }
 }
 
+// R-15.1.1
+#[test]
+fn pragmas_and_pointers_are_refused() {
+    for text in ["{attribute 'pack_mode' := '1'}", "{a\nb}", "p^", "p^.x"] {
+        assert_eq!(lexer_errors(text), [("E0204", 1)], "{text}");
+    }
+    statements_refused("E0204", &["{region}", "x := p^;", "p^ := 1;"]);
+}
+
 #[test]
 fn dates_and_typed_strings_are_not_supported() {
     for text in [

@@ -3,6 +3,14 @@
 
 mod chapter1;
 mod chapter10;
+mod chapter2;
+mod chapter3;
+mod chapter4;
+mod chapter5;
+mod chapter6;
+mod chapter7;
+mod chapter8;
+mod chapter9;
 mod support;
 mod syntax;
 mod tree;
