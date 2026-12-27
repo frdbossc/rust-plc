@@ -20,6 +20,9 @@ const METHOD_NOT_FOUND: i32 = -32601;
 const INVALID_PARAMS: i32 = -32602;
 const INTERNAL_ERROR: i32 = -32603;
 
+/// Each entry may wait for a few scans.
+const MAX_BATCH: usize = 50;
+
 struct RpcError {
     code: i32,
     message: String,
@@ -32,20 +35,43 @@ fn rpc_error(code: i32, message: impl Into<String>) -> RpcError {
     }
 }
 
-/// Answers one message, or a batch of them. `None` when there is nothing to answer.
-pub fn handle(service: &Service, message: &[u8]) -> Option<Json> {
+/// Answers one message, or a batch of them. `None` when there is nothing to answer. A batch ends
+/// early when `client_has_gone`.
+pub fn handle(
+    service: &Service,
+    message: &[u8],
+    client_has_gone: impl Fn() -> bool,
+) -> Option<Json> {
     match serde_json::from_slice(message) {
         Err(e) => Some(answer(
             Json::Null,
             Err(rpc_error(PARSE_ERROR, format!("not JSON: {e}"))),
         )),
         // Version 2025-03-26 has batches.
+        Ok(Json::Array(batch)) if batch.len() > MAX_BATCH => {
+            let text = format!("a batch has {MAX_BATCH} messages at most. Nothing was done");
+            Some(answer(Json::Null, Err(rpc_error(INVALID_REQUEST, text))))
+        }
         Ok(Json::Array(batch)) if !batch.is_empty() => {
-            let answers: Vec<Json> = batch.iter().filter_map(|m| single(service, m)).collect();
+            let answers: Vec<Json> = batch
+                .iter()
+                .take_while(|_| !client_has_gone())
+                .filter_map(|m| single(service, m))
+                .collect();
             (!answers.is_empty()).then_some(Json::Array(answers))
         }
         Ok(message) => single(service, &message),
     }
+}
+
+/// Whether this is one call that stops the PLC.
+pub fn is_stop(message: &[u8]) -> bool {
+    serde_json::from_slice::<Json>(message).is_ok_and(|message| {
+        let params = &message["params"];
+        message["method"] == "tools/call"
+            && params["name"] == "plc_command"
+            && params["arguments"]["command"] == "stop"
+    })
 }
 
 fn single(service: &Service, message: &Json) -> Option<Json> {
@@ -134,7 +160,7 @@ pub fn serve(service: &Service, input: impl BufRead, mut output: impl Write) -> 
         if line.trim_ascii().is_empty() {
             continue;
         }
-        if let Some(answer) = handle(service, &line) {
+        if let Some(answer) = handle(service, &line, || false) {
             writeln!(output, "{answer}")?;
             output.flush()?;
         }

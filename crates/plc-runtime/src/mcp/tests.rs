@@ -28,3 +28,21 @@ fn every_tool_has_a_complete_schema() {
     }
     assert_eq!(names.len(), 15);
 }
+
+#[test]
+fn only_a_single_stop_is_a_stop() {
+    let call = |command: &str| {
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "plc_command", "arguments": { "command": command } } })
+    };
+    assert!(is_stop(call("stop").to_string().as_bytes()));
+    for other in [
+        call("start"),
+        json!([call("stop")]),
+        json!("stop"),
+        json!({}),
+    ] {
+        assert!(!is_stop(other.to_string().as_bytes()), "{other}");
+    }
+    assert!(!is_stop(b"{"));
+}
