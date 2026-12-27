@@ -656,8 +656,8 @@ fn case_tables() {
     left.cases[0].other = START + 3;
     assert_eq!(verify(&left), Ok(()));
 
-    // Each table belongs to one CASE. Otherwise many of them with one large table would take the
-    // verifier hours.
+    // Each table belongs to one CASE. Otherwise the work would grow with the number of CASE
+    // times the size of the table.
     let case = Op::Case { table: 0 };
     let twice = program(&[I, case, I, case, RET], false);
     assert_eq!(verify(&twice), refused(3, Reason::CaseTwice));
