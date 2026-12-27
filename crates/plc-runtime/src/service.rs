@@ -94,6 +94,7 @@ struct Frames {
     reader: TripleBufferReader<Frame>,
     /// The fault that was logged last.
     logged: Option<Fault>,
+    logged_bus_starts: u32,
     encoders: EncoderLog,
 }
 
@@ -139,9 +140,10 @@ pub struct Service {
     retain: Mutex<RetainFile>,
     bus_status: Option<BusStatus>,
     /// Set when the scan thread is gone or hangs. Only a new process helps then.
-    died: OnceLock<Fault>,
-    /// The fault text in the log, so that attempts that fail in the same way don't fill it.
-    logged_fault: Mutex<String>,
+    died: OnceLock<Cause>,
+    /// The fault text in the log and the start of the bus it belongs to, so that attempts that
+    /// fail in the same way don't fill the log.
+    logged_fault: Mutex<(u32, String)>,
     /// Set when the scan is told to end.
     stopping: AtomicBool,
     /// The log doesn't say yet that the outputs are off after the end of the scan.
@@ -180,6 +182,7 @@ impl Service {
             next: machine.next(),
             retry_in: None,
             scan_runs: false,
+            bus_starts: 0,
             fault: None,
             answer: Answer::default(),
             stop_answer: Answer::default(),
@@ -218,6 +221,7 @@ impl Service {
             frames: Mutex::new(Frames {
                 reader: frame_reader,
                 logged: None,
+                logged_bus_starts: 0,
                 encoders: EncoderLog {
                     changes: [0; ENCODERS],
                     next: Instant::now(),
@@ -245,7 +249,7 @@ impl Service {
             retain: Mutex::new(retain),
             bus_status: setup.bus_status,
             died: OnceLock::new(),
-            logged_fault: Mutex::new(String::new()),
+            logged_fault: Mutex::default(),
             stopping: AtomicBool::new(false),
             owes_confirmation: AtomicBool::new(false),
         };
@@ -270,27 +274,41 @@ impl Service {
         let mut guard = lock(&self.frames);
         let frames = &mut *guard;
         let mut frame = *frames.reader.read();
-        if let Some(death) = self.died.get() {
+        if let Some(cause) = self.died.get() {
             // The last frame is from a scan that still ran.
             frame.state = State::Fault;
             frame.next = None;
             frame.retry_in = None;
             frame.scan_runs = false;
-            frame.fault.get_or_insert(*death);
+            frame.fault.get_or_insert(Fault::at(frame.cycle, *cause));
             frame.image.clear_outputs();
         } else if self.is_stopping() && frame.state == State::Run {
             frame.state = State::Stop;
         }
         let new_fault = frame.fault.filter(|_| frame.fault != frames.logged);
         frames.logged = frame.fault;
+        let has_started = frame.bus_starts != frames.logged_bus_starts;
+        frames.logged_bus_starts = frame.bus_starts;
         let encoder_events = frames.encoders.events(&frame);
         drop(guard); // the log must not hold up others
+
+        if has_started {
+            // The outputs were off, otherwise the bus would not have started again.
+            self.owes_confirmation.store(false, Ordering::Release);
+            let warnings = self.bus_status.as_ref().map(BusStatus::take_warnings);
+            for text in warnings.into_iter().flatten() {
+                self.events
+                    .push(frame.cycle, Severity::Warn, "Fieldbus", text);
+            }
+            let text = format!("The fieldbus has started. The PLC is in {}", frame.state);
+            self.events.push(frame.cycle, Severity::Info, "PLC", text);
+        }
 
         if let Some(fault) = new_fault {
             let text = format!("FAULT {}: {}", fault.cause.code(), self.describe(fault));
             let mut logged = lock(&self.logged_fault);
-            let is_new = *logged != text;
-            logged.clone_from(&text);
+            let is_new = *logged != (frame.bus_starts, text.clone());
+            *logged = (frame.bus_starts, text.clone());
             drop(logged);
             if is_new {
                 self.events.push(fault.cycle, Severity::Fault, "PLC", text);
@@ -385,19 +403,6 @@ impl Service {
         }
     }
 
-    /// Called by the scan thread when the bus is up and the scans begin.
-    pub(crate) fn bus_started(&self, state: State) {
-        // The outputs were off, otherwise the bus would not have started again.
-        self.owes_confirmation.store(false, Ordering::Release);
-        lock(&self.logged_fault).clear();
-        let warnings = self.bus_status.as_ref().map(BusStatus::take_warnings);
-        for text in warnings.into_iter().flatten() {
-            self.log(Severity::Warn, "Fieldbus", text);
-        }
-        let text = format!("The fieldbus has started. The PLC is in {state}");
-        self.log(Severity::Info, "PLC", text);
-    }
-
     /// Called by the scan thread when the scan ended by itself, or when the bus did not start.
     pub(crate) fn scan_ended(&self, retry_in: Option<Duration>) {
         let next = match retry_in {
@@ -421,15 +426,14 @@ impl Service {
         format!("{NOT_CONFIRMED}. {next}")
     }
 
-    /// Called when the scan thread is gone or hangs.
+    /// Called when the scan thread is gone or hangs. Takes no lock, so say it in the log later.
     pub(crate) fn scan_died(&self, cause: Cause) {
-        let _ = self.died.set(Fault::at(self.frame().cycle, cause));
-        self.log(Severity::Fault, "PLC", RESTART.to_string());
+        let _ = self.died.set(cause);
     }
 
-    /// Lets the bus turn its outputs off without the scan. False when it can't do that.
-    pub(crate) fn turn_outputs_off(&self) -> bool {
-        self.bus_status.as_ref().is_some_and(BusStatus::turn_off)
+    /// `None` for the simulator. It takes no lock to turn the outputs off with this.
+    pub(crate) fn bus_status(&self) -> Option<&BusStatus> {
+        self.bus_status.as_ref()
     }
 
     /// Refuses every change from now on, also one that waits for the scan.
@@ -465,10 +469,7 @@ impl Service {
                 Err(ServiceError::Conflict(text))
             }
             None => Ok(()),
-            Some(fault) => Err(ServiceError::Conflict(format!(
-                "{}. {RESTART}",
-                fault.cause
-            ))),
+            Some(cause) => Err(ServiceError::Conflict(format!("{}. {RESTART}", cause))),
         }
     }
 
@@ -559,3 +560,5 @@ fn no_answer() -> ServiceError {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::service as for_test;

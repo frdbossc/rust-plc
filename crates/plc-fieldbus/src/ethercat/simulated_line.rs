@@ -44,8 +44,14 @@ pub struct Device {
     eeprom: Vec<u8>,
     output_bytes: usize,
     last_frame: Instant,
+    /// Process data came since SAFE-OP. A real device may need that before it goes to OP, and its
+    /// watchdog runs from there on.
+    has_data: bool,
+    /// False for a coupler.
+    needs_data: bool,
     /// The register for the watchdog time keeps its value, as in a device without a watchdog.
     pub ignores_watchdog_time: bool,
+    pub refuses_op: bool,
     pub watchdog_trips: u32,
 }
 
@@ -61,7 +67,10 @@ impl Device {
             eeprom: eeprom(kind),
             output_bytes: usize::from(kind.output_bits).div_ceil(8),
             last_frame: Instant::now(),
+            has_data: false,
+            needs_data: kind.input_bits + kind.output_bits > 0,
             ignores_watchdog_time: false,
+            refuses_op: false,
             watchdog_trips: 0,
         }
     }
@@ -101,7 +110,13 @@ impl Device {
         }
         let touches = |register: usize| (address..address + data.len()).contains(&register);
         if touches(AL_CONTROL) {
-            self.memory[AL_STATUS] = self.memory[AL_CONTROL] & 0x0F;
+            let wanted = self.memory[AL_CONTROL] & 0x0F;
+            if wanted == SAFE_OP {
+                self.has_data = !self.needs_data;
+            }
+            if wanted != OP || (self.has_data && !self.refuses_op) {
+                self.memory[AL_STATUS] = wanted;
+            }
             self.last_frame = Instant::now();
         }
         if touches(EEPROM_CONTROL + 1) && self.memory[EEPROM_CONTROL + 1] & 1 != 0 {
@@ -139,6 +154,13 @@ impl Device {
                 self.memory[physical..physical + len].copy_from_slice(part);
                 self.last_frame = Instant::now();
                 counter += 2;
+            }
+        }
+        if counter > 0 {
+            self.has_data = true;
+            let wants_op = self.memory[AL_CONTROL] & 0x0F == OP && !self.refuses_op;
+            if wants_op && self.state() == SAFE_OP {
+                self.memory[AL_STATUS] = OP;
             }
         }
         counter

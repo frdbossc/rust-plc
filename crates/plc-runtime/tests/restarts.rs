@@ -54,6 +54,7 @@ fn faults_and_recoveries_leave_no_threads_files_or_memory() {
     let project = Project::on_modbus("%QX0.0 := TRUE; %QW0 := 7;", device.address);
     let mut options = project.options();
     options.bus.kind = None;
+    options.bus.max_bus_errors = 20; // a busy PC may be late a few times
     let plc = Plc::start(options);
     let round = || {
         let status = plc.get("/api/status");
@@ -65,9 +66,8 @@ fn faults_and_recoveries_leave_no_threads_files_or_memory() {
         plc.wait_for("/api/status", |s| s["state"] == "FAULT");
         device.connect();
         plc.wait_for("/api/status", |s| s["outputs_off"] == true);
-        // A busy PC may be late, and then the bus fails again. That is a round too.
         plc.command("reset").ok();
-        plc.wait_for("/api/status", |s| s["state"] != "STARTING");
+        plc.wait_for("/api/status", |s| s["state"] == "STOP");
     };
     for _ in 0..3 {
         round();

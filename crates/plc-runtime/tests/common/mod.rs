@@ -5,7 +5,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -361,10 +362,24 @@ impl HangingBus {
     }
 }
 
+/// A bus that starts only when it may.
+pub struct GatedBus {
+    inner: InnerBus,
+    may_start: Arc<AtomicBool>,
+}
+
+impl GatedBus {
+    pub fn new(inner: InnerBus, may_start: Arc<AtomicBool>) -> Self {
+        Self { inner, may_start }
+    }
+}
+
 macro_rules! wrap_bus {
-    ($bus:ty, $before_write:expr) => {
+    ($bus:ty, $before_init:expr, $before_write:expr) => {
         impl Fieldbus<8, 8, 8, 8, 2> for $bus {
             fn init(&mut self) -> Result<(), PlcError> {
+                #[allow(clippy::redundant_closure_call)]
+                ($before_init)(self);
                 self.inner.init()
             }
             fn read_inputs(&mut self, image: &mut Image) -> Result<(), PlcError> {
@@ -388,15 +403,29 @@ macro_rules! wrap_bus {
     };
 }
 
-wrap_bus!(SlowBus, |bus: &mut SlowBus| {
+wrap_bus!(SlowBus, |_: &mut SlowBus| {}, |bus: &mut SlowBus| {
     if bus.scans_before == 0 {
         thread::sleep(bus.time);
     }
     bus.scans_before = bus.scans_before.wrapping_sub(1);
 });
 
-wrap_bus!(HangingBus, |bus: &mut HangingBus| {
-    while bus.file.exists() {
-        std::hint::spin_loop();
+wrap_bus!(
+    HangingBus,
+    |_: &mut HangingBus| {},
+    |bus: &mut HangingBus| {
+        while bus.file.exists() {
+            std::hint::spin_loop();
+        }
     }
-});
+);
+
+wrap_bus!(
+    GatedBus,
+    |bus: &mut GatedBus| {
+        while !bus.may_start.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    },
+    |_: &mut GatedBus| {}
+);

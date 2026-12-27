@@ -7,6 +7,11 @@ use serde_json::json;
 
 use super::*;
 
+/// For tests of other modules.
+pub(crate) fn service() -> Service {
+    without_scan().0
+}
+
 /// The scan never runs, as when it hangs.
 fn without_scan() -> (Service, ScanSide) {
     let period = Duration::from_millis(1);

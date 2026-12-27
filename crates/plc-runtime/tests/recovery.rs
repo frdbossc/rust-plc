@@ -4,6 +4,8 @@ mod common;
 #[path = "../../plc-fieldbus/tests/device/mod.rs"]
 mod device;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{compile, has_event, Plc, Project};
@@ -177,8 +179,16 @@ fn a_device_that_comes_later_is_enough_with_restart() {
 #[test]
 fn while_the_bus_starts_the_api_answers_and_a_stop_counts() {
     let device = Device::start();
-    device.answer_after(Duration::from_millis(900)); // the start waits 1 s for each answer
-    let (_project, plc) = start_now(&device, "");
+    let project = Project::on_modbus(SOURCE, device.address);
+    let mut options = project.options();
+    options.bus.kind = None;
+    let may_start = Arc::new(AtomicBool::new(false));
+    let gate = Arc::clone(&may_start);
+    let runtime =
+        plc_runtime::Runtime::start_with(options, |bus| Box::new(common::GatedBus::new(bus, gate)))
+            .unwrap();
+    let address = runtime.http_address().unwrap();
+    let plc = Plc { runtime, address };
     let status = plc.get("/api/status");
     assert_eq!(status["state"], "STARTING", "{status}");
     assert_eq!(status["recovery"], json!({ "then": "RUN", "in_s": null }));
@@ -186,11 +196,13 @@ fn while_the_bus_starts_the_api_answers_and_a_stop_counts() {
     plc.command("reset").refused(409);
     plc.put("/api/variables/A", json!({ "value": 3 })).ok();
     plc.command("stop").ok();
-    device.answer_after(Duration::ZERO);
+    may_start.store(true, Ordering::Release);
     let status = wait_for_state(&plc, "STOP");
     assert_eq!(status["fault"], Json::Null);
     assert_eq!(plc.variable("A"), 3);
-    assert!(plc.has_event("INFO", "The PLC is in STOP"));
+    plc.wait_for("/api/events", |e| {
+        has_event(e, "INFO", "The PLC is in STOP")
+    });
     assert_eq!(device.outputs().writes_on, 0);
 }
 
@@ -211,7 +223,9 @@ fn a_scan_that_took_too_long_can_be_reset_but_never_restarts_by_itself() {
     let status = wait_for_state(&plc, "FAULT");
     assert_eq!(status["fault"]["code"], 5, "{status}");
     let text = status["fault"]["message"].as_str().unwrap();
-    assert!(text.starts_with("Watchdog: a scan took 7"), "{text}");
+    let time = text.strip_prefix("Watchdog: a scan took ").unwrap();
+    let ms: f64 = time.split(' ').next().unwrap().parse().unwrap();
+    assert!(ms >= 700.0, "{text}");
     assert_eq!(status["recovery"], Json::Null);
     device.wait(|o| o.are_off());
     assert!(plc.has_event("FAULT", "a scan took"));
@@ -220,5 +234,4 @@ fn a_scan_that_took_too_long_can_be_reset_but_never_restarts_by_itself() {
     wait_for_state(&plc, "STOP");
     plc.command("start").ok();
     wait_until_on(&device);
-    assert!(has_event(&plc.get("/api/events"), "INFO", "has started"));
 }

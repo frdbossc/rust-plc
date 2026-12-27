@@ -291,8 +291,8 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize> Worker<
                     errors.clear();
                 }
                 Err(e) => {
-                    self.shared.status.count_lost_frame();
                     if e.breaks_connection() {
+                        self.shared.status.count_lost_frame();
                         self.broken_at = Some(Instant::now());
                     }
                     if errors.add() {

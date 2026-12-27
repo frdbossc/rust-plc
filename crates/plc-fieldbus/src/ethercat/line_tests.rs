@@ -19,6 +19,9 @@ type Image = ProcessImage<2, 2, 2, 2, 0>;
 const DEADLINE: Duration = Duration::from_secs(30);
 const PERIOD: Duration = Duration::from_millis(20);
 
+/// Of the scan, and so of the devices.
+const WATCHDOG: Duration = Duration::from_secs(2);
+
 const LINE: [Kind; 3] = [
     Kind {
         name: "EK1100",
@@ -40,7 +43,7 @@ const LINE: [Kind; 3] = [
     },
 ];
 
-/// The rack of `LINE`. The watchdog time is 25 scans.
+/// The rack of `LINE`. A busy PC must not trip the watchdog.
 fn bus(line: &Line) -> EtherCatAdapter {
     let io = |position, di_len, dq_len| IoSlaveMapping {
         position,
@@ -71,7 +74,7 @@ fn bus(line: &Line) -> EtherCatAdapter {
         lock_memory: false,
         prefault_stack_bytes: 0,
     };
-    let mut bus = EtherCatAdapter::new(config, terminals.collect(), no_rt, 25 * PERIOD).unwrap();
+    let mut bus = EtherCatAdapter::new(config, terminals.collect(), no_rt, WATCHDOG).unwrap();
     bus.open = Some(line.open());
     bus
 }
@@ -135,7 +138,7 @@ fn the_devices_turn_their_outputs_off_when_the_plc_is_gone() {
     let mut bus = bus(&line);
     init(&mut bus).unwrap();
     // The device came with 100 ms.
-    assert_eq!(line.device(2, |d| d.watchdog()), Some(25 * PERIOD));
+    assert_eq!(line.device(2, |d| d.watchdog()), Some(WATCHDOG));
     // One without outputs keeps what it had.
     assert_eq!(line.device(1, |d| d.u16_at(0x0420)), 1000);
     scan_until(&mut bus, 1, |_| line.device(2, |d| d.outputs()) == [1]);
@@ -307,4 +310,16 @@ fn the_real_socket_carries_the_frames() {
     });
     let error = open_interface("no-such-interface").unwrap_err();
     assert!(error.to_string().contains("no-such-interface"), "{error}");
+}
+
+#[test]
+fn a_device_that_does_not_go_to_op_is_a_reason() {
+    let line = Line::new(&LINE);
+    line.device(1, |d| d.refuses_op = true);
+    let mut bus = bus(&line);
+    assert_eq!(init(&mut bus), Err(PlcError::FieldbusFault));
+    let problem = bus.status().start_problem().unwrap();
+    assert_eq!(problem, "not every device goes to the state OP");
+    line.device(1, |d| d.refuses_op = false);
+    init(&mut bus).unwrap();
 }

@@ -87,6 +87,11 @@ impl Service {
 
 #[cfg(test)]
 impl Service {
+    /// Holds the lock that everything needs, also the log.
+    pub(crate) fn lock_frames_for_test(&self) -> impl Drop + '_ {
+        lock(&self.frames)
+    }
+
     /// Holds the lock that most reads need.
     pub(crate) fn lock_program_for_test(&self) -> impl Drop + '_ {
         lock(&self.program)

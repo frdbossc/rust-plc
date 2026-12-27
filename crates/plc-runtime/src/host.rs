@@ -64,6 +64,8 @@ pub struct Frame {
     pub retry_in: Option<Duration>,
     /// False when the bus is stopped or starts.
     pub scan_runs: bool,
+    /// How often the bus has started.
+    pub bus_starts: u32,
     pub fault: Option<Fault>,
     pub answer: Answer,
     pub stop_answer: Answer,
@@ -89,6 +91,7 @@ pub struct ProgramHost {
     machine: Machine,
     retry_in: Option<Duration>,
     turn: u64,
+    bus_starts: u32,
     cycle: u64,
     encoder_errors: [bool; ENCODERS],
     encoder_error_changes: [u32; ENCODERS],
@@ -112,6 +115,7 @@ impl ProgramHost {
             machine,
             retry_in: None,
             turn: 0,
+            bus_starts: 0,
             cycle: 0,
             encoder_errors: [false; ENCODERS],
             encoder_error_changes: [0; ENCODERS],
@@ -126,6 +130,7 @@ impl ProgramHost {
             next: self.machine.next(),
             retry_in: self.retry_in,
             scan_runs: self.machine.scan_runs(),
+            bus_starts: self.bus_starts,
             fault: self.machine.fault(),
             answer: self.answer,
             stop_answer: self.stop_answer,
@@ -166,6 +171,7 @@ impl ProgramHost {
 
     pub fn bus_started(&mut self) {
         self.machine.handle(Event::BusStarted);
+        self.bus_starts = self.bus_starts.wrapping_add(1);
     }
 
     pub fn bus_did_not_start(&mut self, error: PlcError) {

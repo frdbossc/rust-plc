@@ -199,13 +199,13 @@ This is every transition; anything else is refused. The same table is `TRANSITIO
 | `FAULT` | the scan ended by itself | the scan runs | `FAULT`, with the first fault |
 
 - The process begins in `STARTING`. `--start run` or `--start stop` says what follows.
-- After a `reset` of a bus fault comes `STOP`. When the bus doesn't start, the state is `FAULT` again with the new reason.
+- After a `reset` of a bus fault comes `STOP`, except when an attempt with `RUN` was planned already (see below). When the bus doesn't start, the state is `FAULT` again with the new reason.
 - Variables, retained values, timers, forces and the last online change stay as they are through all of this.
 
 `after_bus_fault` in the `[plc]` part of `machine.toml` says what happens after a bus fault:
 
 - `"stay"`, the default: the PLC waits for a `reset`.
-- `"restart"`: the PLC starts the bus again by itself, after 1 s, then 2, 4, 8, 16 and 30 s. It goes back to `RUN` only when it was in `RUN` before, or when the first start with `--start run` failed. A `stop` in between means `STOP`. A `reset` in between tries at once. After 30 s without a fault the pauses begin at 1 s again. A watchdog fault, an overrun or a program error never restarts by itself.
+- `"restart"`: the PLC starts the bus again by itself, after 1 s, then 2, 4, 8, 16 and 30 s. It goes back to `RUN` only when it was in `RUN` before, or when the first start with `--start run` failed. A `stop` in between means `STOP`. A `reset` in between tries at once and changes nothing else. After 30 s without a fault the pauses begin at 1 s again. A watchdog fault, an overrun or a program error never restarts by itself.
 
 The bus only starts again when it can't leave an output on: Modbus when the device has confirmed that its outputs are off, EtherCAT because the start puts every device back to INIT, which has no outputs.
 

@@ -88,6 +88,8 @@ pub fn spawn(
                 // The engine didn't get to turn the outputs off.
                 let _ = catch_unwind(AssertUnwindSafe(|| scan.bus.safe_stop()));
                 scan.service.scan_died(Cause::Panic);
+                let text = "The scan thread is gone. plc-runtime must be restarted";
+                scan.service.log(Severity::Fault, "PLC", text.to_string());
             }
             scan.pulse.end();
         })
@@ -96,6 +98,7 @@ pub fn spawn(
 impl Scan {
     fn run(&mut self) {
         let mut pause = FIRST_PAUSE;
+        let mut is_told = false;
         while !self.is_stopping() {
             match self.start_bus() {
                 Ok(()) => {
@@ -103,6 +106,7 @@ impl Scan {
                     if self.scan().is_none() {
                         return;
                     }
+                    is_told = false;
                     if start.elapsed() >= STABLE {
                         pause = FIRST_PAUSE;
                     }
@@ -112,9 +116,10 @@ impl Scan {
                     self.host.bus_did_not_start(error);
                 }
             }
-            if !self.wait_for_start(pause) {
+            if !self.wait_for_start(pause, is_told) {
                 return;
             }
+            is_told = true;
             pause = (pause * 2).min(LONGEST_PAUSE);
         }
     }
@@ -149,8 +154,8 @@ impl Scan {
             starter.join().unwrap_or_else(|bug| resume_unwind(bug))
         });
         if result.is_ok() {
+            // No time for more: a device may turn its outputs off when the first scan is late.
             self.host.bus_started();
-            self.service.bus_started(self.host.state());
         }
         result
     }
@@ -175,10 +180,10 @@ impl Scan {
     }
 
     /// In FAULT until somebody resets it, or until `pause` is over when the PLC goes on by
-    /// itself. False when the process stops.
-    fn wait_for_start(&mut self, pause: Duration) -> bool {
+    /// itself. False when the process stops. `is_told`: the events say already that no scan runs.
+    /// Attempts for hours would otherwise push the first fault out of them.
+    fn wait_for_start(&mut self, pause: Duration, mut is_told: bool) -> bool {
         let due = Instant::now() + pause;
-        let mut is_told = false;
         while !self.is_stopping() {
             let left = due.saturating_duration_since(Instant::now());
             let retry_in = self.host.retry_is_planned().then_some(left);

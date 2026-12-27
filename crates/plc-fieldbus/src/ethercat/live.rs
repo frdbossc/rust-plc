@@ -28,6 +28,9 @@ const MAX_PDU_DATA: usize = PduStorage::element_size(1100);
 const MAX_FRAMES: usize = 32;
 const MAX_PDI_LEN: usize = 256;
 const OPEN_LIMIT: Duration = Duration::from_secs(1);
+/// For all devices to reach OP.
+const OP_LIMIT: Duration = Duration::from_secs(5);
+const NO_OP: &str = "not every device goes to the state OP";
 const SYNC_MANAGERS: u8 = 8;
 
 type Storage = PduStorage<MAX_FRAMES, MAX_PDU_DATA>;
@@ -238,7 +241,7 @@ fn bring_up(
                 .await
                 .map_err(|_| PlcError::FieldbusFault)?;
 
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + OP_LIMIT;
             loop {
                 let resp = group
                     .tx_rx_dc(md)
@@ -248,6 +251,7 @@ fn bring_up(
                     break;
                 }
                 if Instant::now() > deadline {
+                    problem(NO_OP.to_string());
                     return Err(PlcError::FieldbusFault);
                 }
                 thread::sleep(resp.extra.next_cycle_wait.min(period));
@@ -255,10 +259,27 @@ fn bring_up(
 
             Ok(ActiveGroup::Dc(group))
         } else {
+            // Frames must go on from SAFE-OP to the first scan: many devices only go to OP when
+            // they get data, and their watchdog runs from there on.
+            let period = Duration::from_nanos(config.cycle_period_ns);
             let group = group
-                .into_op(md)
+                .into_safe_op(md)
                 .await
                 .map_err(|_| PlcError::FieldbusFault)?;
+            let _ = group.tx_rx(md).await;
+            let group = group
+                .request_into_op(md)
+                .await
+                .map_err(|_| PlcError::FieldbusFault)?;
+            let deadline = Instant::now() + OP_LIMIT;
+            // One frame may get lost here too.
+            while !group.tx_rx(md).await.is_ok_and(|r| r.all_op()) {
+                if Instant::now() > deadline {
+                    problem(NO_OP.to_string());
+                    return Err(PlcError::FieldbusFault);
+                }
+                thread::sleep(period);
+            }
             Ok(ActiveGroup::FreeRun(group))
         }
     })
