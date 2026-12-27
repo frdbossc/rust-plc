@@ -85,6 +85,17 @@ INT arithmetic saturates, also `-2147483648 / -1`. Division by zero gives 0. REA
 
 The `.plcb` format is described in `crates/plc-vm/src/artifact.rs`.
 
+### Timers
+
+`TON`, `TOF` and `TP` follow IEC 61131-3: the elapsed time is 0 in the scan that sees the edge of the input, and every later scan adds the scan time. With a 10 ms scan and the edge in scan 1:
+
+| Preset | `TON` comes on | `TOF` goes off | `TP` goes off |
+|---|---|---|---|
+| 0 ms | scan 1 | scan 1 | never on |
+| 10 ms | scan 2 | scan 2 | scan 2 |
+| 15 ms | scan 3 | scan 3 | scan 3 |
+| 20 ms | scan 3 | scan 3 | scan 3 |
+
 ## plc-lang
 
 ```rust

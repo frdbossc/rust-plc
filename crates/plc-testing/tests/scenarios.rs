@@ -141,7 +141,7 @@ set = { "%IX0.0" = true }
 run_ms = 30
 expect = { "%QX0.0" = false }
 [[step]]
-run_ms = 19
+run_ms = 20
 expect = { "%QX0.0" = false }
 [[step]]
 run_ms = 1
@@ -152,7 +152,7 @@ expect = { "%QX0.0" = false }
 "#;
     let result = result(text, 1000);
     assert!(result.passed, "{:?}", result.failures);
-    assert_eq!(result.simulated_ms, 51.0);
+    assert_eq!(result.simulated_ms, 52.0);
 }
 
 #[test]

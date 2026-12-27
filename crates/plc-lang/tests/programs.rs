@@ -255,7 +255,7 @@ fn delay_edge_and_position_work_together() {
     plc.io.di.set(0, 0, true);
     plc.io.di.set(0, 1, true);
     plc.io.encoders_in[0].position = 5_000;
-    for _ in 0..4 {
+    for _ in 0..5 {
         plc.scan();
         assert!(plc.io.dq.get(0, 0));
         assert_eq!(plc.var("Count"), Value::Int(0), "before the 5 ms");
@@ -283,7 +283,7 @@ fn off_delay_and_falling_edge() {
         plc.scan();
         seen.push(plc.io.dq.byte(0));
     }
-    assert_eq!(seen, [0b01, 0b11, 0b00, 0b00]);
+    assert_eq!(seen, [0b01, 0b11, 0b01, 0b00]);
 }
 
 #[test]
