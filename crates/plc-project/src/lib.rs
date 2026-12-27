@@ -51,6 +51,18 @@ pub struct PlcConfig {
     pub fieldbus: String,
     pub interface: String,
     pub dc_sync0: bool,
+    pub after_bus_fault: AfterBusFault,
+}
+
+/// What the PLC does when the fieldbus is lost or doesn't start.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AfterBusFault {
+    /// It waits for a person.
+    #[default]
+    Stay,
+    /// It starts the bus again by itself, and goes on as it was.
+    Restart,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

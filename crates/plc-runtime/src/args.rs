@@ -7,11 +7,13 @@ use clap::{Parser, ValueEnum};
 use plc_rt::RtConfig;
 
 use crate::bus::{BusKind, BusOptions};
-use crate::host::State;
+use crate::state::State;
 use crate::Options;
 
 /// Without real-time priority the PC may hold up the scan this long.
 const NO_RT_WATCHDOG: Duration = Duration::from_millis(500);
+/// In a row. With a scan every millisecond the PLC is then 20 ms behind.
+const DEFAULT_MAX_OVERRUNS: u32 = 20;
 const YEAR_S: u64 = 366 * 24 * 3600;
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -47,8 +49,9 @@ pub struct Args {
     /// This many bus errors in a row end the scan
     #[arg(long, value_name = "N", default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
     pub max_bus_errors: u32,
-    /// Scans in a row that may take too long; no limit when left out
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    /// This many scans in a row that end too late end the scan; 0 means no limit [default: 20,
+    /// no limit with --no-rt]
+    #[arg(long, value_name = "N")]
     pub max_overruns: Option<u32>,
 
     /// Address of the web page and API, or "off"
@@ -115,7 +118,11 @@ impl Args {
             } else {
                 Duration::ZERO
             },
-            max_overruns: self.max_overruns,
+            max_overruns: match self.max_overruns {
+                // Without real-time priority another program can hold up any number of scans.
+                None => (!self.no_rt).then_some(DEFAULT_MAX_OVERRUNS),
+                Some(limit) => (limit > 0).then_some(limit),
+            },
             http: (self.http != "off").then(|| self.http.clone()),
             #[cfg(feature = "opcua")]
             opcua_port: self.opcua_port,
@@ -158,6 +165,18 @@ mod tests {
         assert_eq!(options.rt.fifo_priority, Some(80));
         assert!(options.rt.lock_memory);
         assert_eq!(options.min_watchdog_timeout, Duration::ZERO);
+        assert_eq!(options.max_overruns, Some(20));
+    }
+
+    #[test]
+    fn overruns_have_a_limit_only_with_real_time() {
+        let limit = |args: &str| {
+            let args = parse(&format!("--project p {args}")).unwrap();
+            args.options().max_overruns
+        };
+        assert_eq!(limit("--no-rt"), None);
+        assert_eq!(limit("--no-rt --max-overruns 5"), Some(5));
+        assert_eq!(limit("--max-overruns 0"), None);
     }
 
     #[test]

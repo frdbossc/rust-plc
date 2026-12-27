@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use plc_fieldbus::{outputs_are_off, BusStatus};
-use plc_project::{MachineConfig, RackSlot, Tag};
+use plc_project::{AfterBusFault, MachineConfig, RackSlot, Tag};
 use plc_rt::{
     spsc_channel, triple_buffer, JitterSnapshot, ScanChannels, SpscProducer, TripleBufferReader,
     TripleBufferWriter,
@@ -24,9 +24,10 @@ use plc_vm::{Artifact, VmProgram, VmState, ENCODERS};
 
 use crate::bus::BusKind;
 use crate::events::{Event, EventLog, Severity};
-use crate::fault::Fault;
-use crate::host::{Answer, Command, Frame, ProgramHost, Request, Requests, State, REQUEST_QUEUE};
+use crate::fault::{Cause, Fault};
+use crate::host::{Answer, Command, Frame, ProgramHost, Request, Requests, REQUEST_QUEUE};
 use crate::retain::RetainFile;
+use crate::state::{Machine, State};
 use crate::{lock, Forces, Image, Trace};
 
 pub use views::{ForceView, IoView, SampleView, StatusView, TagView, TraceView, VariableView};
@@ -36,6 +37,7 @@ const PATIENCE: Duration = Duration::from_secs(1);
 /// A loose cable can change the error flag of an encoder in each scan. The log gets one event in
 /// this time.
 const ENCODER_EVENT_INTERVAL: Duration = Duration::from_secs(1);
+const RESTART: &str = "plc-runtime must be restarted";
 const NOT_CONFIRMED: &str = "The device has not confirmed that its outputs are off";
 
 /// Why a request failed. The text is for the user.
@@ -136,8 +138,10 @@ pub struct Service {
     sim: Option<SimInputs>,
     retain: Mutex<RetainFile>,
     bus_status: Option<BusStatus>,
-    /// Set when the scan ended by itself.
-    ended: OnceLock<Fault>,
+    /// Set when the scan thread is gone or hangs. Only a new process helps then.
+    died: OnceLock<Fault>,
+    /// The fault text in the log, so that attempts that fail in the same way don't fill it.
+    logged_fault: Mutex<String>,
     /// Set when the scan is told to end.
     stopping: AtomicBool,
     /// The log doesn't say yet that the outputs are off after the end of the scan.
@@ -167,9 +171,15 @@ impl Service {
         }
 
         let program = setup.artifact.program;
+        let retries = setup.config.plc.after_bus_fault == AfterBusFault::Restart;
+        let machine = Machine::new(setup.start, retries);
         let first = Frame {
             cycle: 0,
-            state: setup.start,
+            turn: 0,
+            state: machine.state(),
+            next: machine.next(),
+            retry_in: None,
+            scan_runs: false,
             fault: None,
             answer: Answer::default(),
             stop_answer: Answer::default(),
@@ -189,7 +199,7 @@ impl Service {
         let trace_rearm = Arc::new(AtomicBool::new(false));
 
         let scan = ScanSide {
-            host: ProgramHost::new(program_reader, requests, vm, setup.start),
+            host: ProgramHost::new(program_reader, requests, vm, machine),
             channels: ScanChannels {
                 frames: frame_writer,
                 forces: force_reader,
@@ -234,7 +244,8 @@ impl Service {
             sim: setup.sim,
             retain: Mutex::new(retain),
             bus_status: setup.bus_status,
-            ended: OnceLock::new(),
+            died: OnceLock::new(),
+            logged_fault: Mutex::new(String::new()),
             stopping: AtomicBool::new(false),
             owes_confirmation: AtomicBool::new(false),
         };
@@ -259,10 +270,13 @@ impl Service {
         let mut guard = lock(&self.frames);
         let frames = &mut *guard;
         let mut frame = *frames.reader.read();
-        if let Some(end) = self.ended.get() {
-            // After a panic the last frame is from a scan that still ran.
+        if let Some(death) = self.died.get() {
+            // The last frame is from a scan that still ran.
             frame.state = State::Fault;
-            frame.fault.get_or_insert(*end);
+            frame.next = None;
+            frame.retry_in = None;
+            frame.scan_runs = false;
+            frame.fault.get_or_insert(*death);
             frame.image.clear_outputs();
         } else if self.is_stopping() && frame.state == State::Run {
             frame.state = State::Stop;
@@ -274,7 +288,13 @@ impl Service {
 
         if let Some(fault) = new_fault {
             let text = format!("FAULT {}: {}", fault.cause.code(), self.describe(fault));
-            self.events.push(fault.cycle, Severity::Fault, "PLC", text);
+            let mut logged = lock(&self.logged_fault);
+            let is_new = *logged != text;
+            logged.clone_from(&text);
+            drop(logged);
+            if is_new {
+                self.events.push(fault.cycle, Severity::Fault, "PLC", text);
+            }
         }
         for (severity, text) in encoder_events {
             self.events.push(frame.cycle, severity, "Encoder", text);
@@ -284,8 +304,11 @@ impl Service {
 
     /// The cause of a fault, with what the bus knows about it.
     fn describe(&self, fault: Fault) -> String {
-        let problem = self.bus_status.as_ref().and_then(BusStatus::start_problem);
-        match problem {
+        let bus = self
+            .bus_status
+            .as_ref()
+            .filter(|_| fault.cause.is_bus_fault());
+        match bus.and_then(BusStatus::start_problem) {
             Some(problem) => format!("{}: {problem}", fault.cause),
             None => fault.cause.to_string(),
         }
@@ -302,6 +325,11 @@ impl Service {
             Some(status) => status.outputs_off(),
             None => outputs_are_off(&frame.image),
         }
+    }
+
+    /// 0 for the simulator.
+    pub(crate) fn lost_frames(&self) -> u64 {
+        self.bus_status.as_ref().map_or(0, BusStatus::lost_frames)
     }
 
     /// Looks at what nobody may have asked for, so it gets into the events.
@@ -357,16 +385,47 @@ impl Service {
         }
     }
 
-    /// Called once by the scan thread when the scan ended by itself.
-    pub fn scan_ended(&self, fault: Fault) {
-        let _ = self.ended.set(fault);
-        let text = if self.outputs_off() {
-            "The scan has ended and the outputs are off. Restart plc-runtime to go on".to_string()
+    /// Called by the scan thread when the bus is up and the scans begin.
+    pub(crate) fn bus_started(&self, state: State) {
+        // The outputs were off, otherwise the bus would not have started again.
+        self.owes_confirmation.store(false, Ordering::Release);
+        lock(&self.logged_fault).clear();
+        let text = format!("The fieldbus has started. The PLC is in {state}");
+        self.log(Severity::Info, "PLC", text);
+    }
+
+    /// Called by the scan thread when the scan ended by itself, or when the bus did not start.
+    pub(crate) fn scan_ended(&self, retry_in: Option<Duration>) {
+        let next = match retry_in {
+            Some(pause) => format!(
+                "The next attempt to start the fieldbus is in {} s",
+                pause.as_secs_f32().ceil()
+            ),
+            None => "A reset starts the fieldbus again".to_string(),
+        };
+        if self.outputs_off() {
+            let text = format!("No scan runs and the outputs are off. {next}");
+            self.log(Severity::Fault, "PLC", text);
         } else {
             self.owes_confirmation.store(true, Ordering::Release);
-            format!("The scan has ended. {NOT_CONFIRMED}. Restart plc-runtime to go on")
-        };
-        self.log(Severity::Fault, "PLC", text);
+            let text = format!("No scan runs. {}", self.not_confirmed(&next));
+            self.log(Severity::Fault, "PLC", text);
+        }
+    }
+
+    pub(crate) fn not_confirmed(&self, next: &str) -> String {
+        format!("{NOT_CONFIRMED}. {next}")
+    }
+
+    /// Called when the scan thread is gone or hangs.
+    pub(crate) fn scan_died(&self, cause: Cause) {
+        let _ = self.died.set(Fault::at(self.frame().cycle, cause));
+        self.log(Severity::Fault, "PLC", RESTART.to_string());
+    }
+
+    /// Lets the bus turn its outputs off without the scan. False when it can't do that.
+    pub(crate) fn turn_outputs_off(&self) -> bool {
+        self.bus_status.as_ref().is_some_and(BusStatus::turn_off)
     }
 
     /// Refuses every change from now on, also one that waits for the scan.
@@ -383,24 +442,27 @@ impl Service {
         if let Some(status) = &self.bus_status {
             status.give_up();
         }
-        let text = format!("{NOT_CONFIRMED}. They may still be on");
+        let text = self.not_confirmed("They may still be on");
         self.log(Severity::Fault, "PLC", text);
     }
 
-    pub fn has_ended(&self) -> bool {
-        self.ended.get().is_some()
+    /// In FAULT, and nothing changes that before somebody does something. A program error doesn't
+    /// count: the scan still runs then.
+    pub fn waits_for_a_person(&self) -> bool {
+        let frame = self.frame();
+        frame.state == State::Fault && !frame.scan_runs && frame.next.is_none()
     }
 
-    /// An error when no scan is left to do anything.
+    /// An error when no thread is left to do anything.
     fn check_scan(&self) -> Result<()> {
-        match self.ended.get() {
+        match self.died.get() {
             None if self.is_stopping() => {
                 let text = "plc-runtime is stopping".to_string();
                 Err(ServiceError::Conflict(text))
             }
             None => Ok(()),
             Some(fault) => Err(ServiceError::Conflict(format!(
-                "the scan has ended ({}). plc-runtime must be restarted",
+                "{}. {RESTART}",
                 fault.cause
             ))),
         }
@@ -424,11 +486,12 @@ impl Service {
         Ok((frame, answer(&frame).accepted))
     }
 
-    /// Waits until a scan has run that started after this call.
+    /// Waits until a scan has run that started after this call. While no scan runs, a look at the
+    /// requests counts as one.
     fn settle(&self) -> Result<()> {
-        // One scan may be under way already.
-        let seen = self.frame().cycle;
-        self.wait(|frame| frame.cycle >= seen + 2).map(drop)
+        // One may be under way already.
+        let seen = self.frame().turn;
+        self.wait(|frame| frame.turn >= seen + 2).map(drop)
     }
 
     fn wait(&self, done: impl Fn(&Frame) -> bool) -> Result<Frame> {
@@ -436,7 +499,7 @@ impl Service {
         let pause = (self.period / 4).clamp(Duration::from_micros(100), Duration::from_millis(5));
         loop {
             // Before the frame, so the last one is seen.
-            let ended = self.has_ended() || self.is_stopping();
+            let ended = self.died.get().is_some() || self.is_stopping();
             let frame = self.frame();
             if done(&frame) {
                 return Ok(frame);

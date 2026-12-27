@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
-use plc_project::{MachineConfig, PlcConfig, Tag};
+use plc_project::{AfterBusFault, MachineConfig, PlcConfig, Tag};
 
 use super::*;
 use crate::bus::BusKind;
-use crate::host::State;
 use crate::service::Setup;
+use crate::state::State;
 
 #[test]
 fn variables_tags_and_io_are_there_by_name() {
@@ -25,6 +25,7 @@ fn variables_tags_and_io_are_there_by_name() {
                 fieldbus: "sim".to_string(),
                 interface: String::new(),
                 dc_sync0: false,
+                after_bus_fault: AfterBusFault::Stay,
             },
             slots: Vec::new(),
         },
@@ -47,7 +48,10 @@ fn variables_tags_and_io_are_there_by_name() {
     }
 
     let get = |name: &str| values.iter().find(|(n, _)| n == name).map(|(_, v)| v);
-    assert_eq!(get("PLC.State"), Some(&Scalar::Text("STOP".to_string())));
+    assert_eq!(
+        get("PLC.State"),
+        Some(&Scalar::Text("STARTING".to_string()))
+    );
     assert_eq!(get("Var.Level"), Some(&Scalar::Plc(Value::Real(0.0))));
     assert_eq!(get("Var.Count"), Some(&Scalar::Plc(Value::Int(0))));
     assert_eq!(get("Var.On"), Some(&Scalar::Plc(Value::Bool(false))));

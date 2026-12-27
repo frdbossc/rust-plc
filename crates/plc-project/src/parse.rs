@@ -10,8 +10,8 @@ use serde::Deserialize;
 use toml::Spanned;
 
 use crate::{
-    rack, Address, MachineConfig, PlcConfig, Problem, ProjectError, RackSlot, Tag, MACHINE_FILE,
-    TAGS_FILE,
+    rack, Address, AfterBusFault, MachineConfig, PlcConfig, Problem, ProjectError, RackSlot, Tag,
+    MACHINE_FILE, TAGS_FILE,
 };
 
 const DEFAULT_SCAN_PERIOD_US: u64 = 1000;
@@ -38,6 +38,7 @@ struct PlcFile {
     interface: String,
     #[serde(default)]
     dc_sync0: bool,
+    after_bus_fault: Option<Spanned<String>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -173,6 +174,20 @@ pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
         }
     }
 
+    let after_bus_fault = match &plc.after_bus_fault {
+        None => AfterBusFault::default(),
+        Some(text) => match text.get_ref().as_str() {
+            "stay" => AfterBusFault::Stay,
+            "restart" => AfterBusFault::Restart,
+            other => {
+                let message =
+                    format!("after_bus_fault is {other:?}, expected \"stay\" or \"restart\"");
+                checks.add(text, message);
+                AfterBusFault::default()
+            }
+        },
+    };
+
     // Where each slot is in the file: its number, and its module if it has one.
     let mut places = Vec::new();
     let mut slots = Vec::new();
@@ -208,6 +223,7 @@ pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
                 .map_or_else(|| DEFAULT_FIELDBUS.to_string(), Spanned::into_inner),
             interface: plc.interface,
             dc_sync0: plc.dc_sync0,
+            after_bus_fault,
         },
         slots,
     };

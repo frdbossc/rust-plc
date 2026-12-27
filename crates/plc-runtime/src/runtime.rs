@@ -8,12 +8,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use plc_project::Project;
-use plc_rt::{EngineConfig, RtConfig};
+use plc_rt::{EngineConfig, Pulse, RtConfig};
 
 use crate::bus::{self, BusOptions, OpenBus, ScanSettings};
 use crate::events::Severity;
 use crate::exclusive::Exclusive;
-use crate::host::State;
+use crate::hang;
 use crate::http::HttpServer;
 use crate::log;
 #[cfg(feature = "opcua")]
@@ -21,12 +21,14 @@ use crate::opcua::OpcUaServer;
 use crate::program_file;
 use crate::scan::{self, ScanConfig};
 use crate::service::{Service, Setup};
+use crate::state::State;
 
 const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 const WATCH_INTERVAL: Duration = Duration::from_millis(50);
 /// Time between two copies of the trace out of the scan.
 const TRACE_INTERVAL: Duration = Duration::from_millis(50);
-/// For the last scan and the stop of the bus. The engine allows a bus 60 s.
+/// For the last scan and the stop of the bus. The engine allows a bus 60 s. A scan that hangs
+/// ends the process long before.
 const SCAN_STOP_LIMIT: Duration = Duration::from_secs(65);
 /// For a device to confirm that its outputs are off. Enough for a new connection and two slow
 /// answers, and for a second attempt.
@@ -59,6 +61,8 @@ pub struct Runtime {
     stop: Arc<AtomicBool>,
     scan: JoinHandle<()>,
     keeper: JoinHandle<()>,
+    hang_watch: JoinHandle<()>,
+    stop_hang_watch: Arc<AtomicBool>,
     // Dropping a server stops it.
     http: Option<HttpServer>,
     #[cfg(feature = "opcua")]
@@ -71,6 +75,14 @@ impl Runtime {
     /// The error is for the user, and nothing runs then. A port that can't open is only a
     /// warning in the events.
     pub fn start(options: Options) -> Result<Runtime, String> {
+        Self::start_with(options, |bus| bus)
+    }
+
+    /// As `start`, with something between the scan and the bus. For tests.
+    pub fn start_with(
+        options: Options,
+        wrap_bus: impl FnOnce(bus::Bus) -> bus::Bus,
+    ) -> Result<Runtime, String> {
         log::start();
         let project = Project::load(&options.project)
             .map_err(|e| format!("cannot load {}:\n{e}", options.project.display()))?;
@@ -119,10 +131,21 @@ impl Runtime {
         service.log(Severity::Info, "PLC", started);
 
         let stop = Arc::new(AtomicBool::new(false));
+        let hang_timeout = hang::timeout(scan_settings.watchdog_timeout);
+        let pulse = Arc::new(Pulse::new(hang_timeout));
+        let stop_hang_watch = Arc::new(AtomicBool::new(false));
+        let hang_watch = hang::spawn(
+            Arc::clone(&pulse),
+            &scan_settings.rt,
+            Arc::clone(&service),
+            Arc::clone(&stop_hang_watch),
+        )
+        .map_err(|e| format!("cannot start the thread that watches the scan: {e}"))?;
         let config = ScanConfig {
             engine: EngineConfig {
                 period,
                 watchdog_timeout: scan_settings.watchdog_timeout,
+                hang_timeout,
                 trace_divider: (TRACE_INTERVAL.as_nanos() / period.as_nanos()).max(1) as u64,
                 max_consecutive_bus_errors: options.bus.max_bus_errors,
                 max_consecutive_overruns: options.max_overruns,
@@ -131,8 +154,18 @@ impl Runtime {
             rt: scan_settings.rt,
             hw_watchdog: options.hw_watchdog,
         };
-        let scan = scan::spawn(config, bus, side, Arc::clone(&service), Arc::clone(&stop))
-            .map_err(|e| format!("cannot start the scan thread: {e}"))?;
+        let scan = scan::spawn(
+            config,
+            wrap_bus(bus),
+            side,
+            Arc::clone(&service),
+            Arc::clone(&stop),
+            pulse,
+        )
+        .map_err(|e| {
+            stop_hang_watch.store(true, Ordering::Release);
+            format!("cannot start the scan thread: {e}")
+        })?;
         let keeper = spawn_keeper(Arc::clone(&service), Arc::clone(&stop));
 
         let http = options.http.as_deref().and_then(|address| {
@@ -154,6 +187,8 @@ impl Runtime {
             stop,
             scan,
             keeper,
+            hang_watch,
+            stop_hang_watch,
             http,
             #[cfg(feature = "opcua")]
             opcua,
@@ -172,7 +207,7 @@ impl Runtime {
 
     /// Stops everything: outputs off, retained variables saved. Every step has a time limit.
     ///
-    /// Returns false when the scan had ended by itself before, when it did not end now, or when
+    /// Returns false when no scan ran because of a fault, when the scan did not end now, or when
     /// the device did not confirm that its outputs are off.
     pub fn shutdown(self) -> bool {
         // The outputs come first. Nothing that a client does may hold them up.
@@ -186,6 +221,11 @@ impl Runtime {
             let text = "The scan does not end".to_string();
             self.service.log(Severity::Fault, "PLC", text);
         }
+        let frame = self.service.frame();
+        let was_scanning = scan_has_ended && (frame.state != State::Fault || frame.scan_runs);
+        self.stop_hang_watch.store(true, Ordering::Release);
+        self.hang_watch.thread().unpark();
+        let _ = self.hang_watch.join();
         self.keeper.thread().unpark();
         let _ = self.keeper.join();
         self.service.save_retained();
@@ -200,7 +240,7 @@ impl Runtime {
         drop(self.http);
         #[cfg(feature = "opcua")]
         drop(self.opcua);
-        scan_has_ended && outputs_are_off && !self.service.has_ended()
+        was_scanning && outputs_are_off
     }
 }
 

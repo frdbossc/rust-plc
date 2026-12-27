@@ -26,6 +26,8 @@ use crate::status::BusStatus;
 /// inputs, and to confirm the last zeros.
 const PATIENT_TIMEOUT: Duration = Duration::from_secs(1);
 const OFF_RETRY: Duration = Duration::from_millis(200);
+/// For a worker that is just about to finish with the outputs.
+const IDLE_LIMIT: Duration = Duration::from_millis(500);
 /// A device may still act on a request this long after its connection broke. Zeros only count
 /// when they come later.
 const LATE_REQUEST: Duration = Duration::from_millis(500);
@@ -57,8 +59,9 @@ impl<const DO: usize, const AO: usize> Outputs<DO, AO> {
 struct Shared {
     /// Counts the scans.
     scans: AtomicU64,
-    stop: AtomicBool,
     operational: AtomicBool,
+    /// The worker has nothing to do: the outputs are off and no exchange runs.
+    is_idle: AtomicBool,
     status: BusStatus,
 }
 
@@ -93,6 +96,8 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
         });
         let (outputs, outputs_reader) = triple_buffer(Outputs::OFF);
         let shared = Arc::new(Shared::default());
+        shared.status.set_has_worker();
+        shared.is_idle.store(true, Ordering::Release);
         let (starts, start_requests) = mpsc::channel();
         let worker = Worker {
             cfg: cfg.clone(),
@@ -124,7 +129,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
     for ModbusTcpFieldbus<DI, DO, AI, AO, AXES>
 {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.status.set_stop(true);
     }
 }
 
@@ -133,6 +138,8 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
 {
     /// Reads the inputs once, so the first scan has valid ones. After an error the worker turns
     /// the outputs off: another PLC may have left them on.
+    ///
+    /// Also starts again after a stop, but only when the outputs are off.
     fn init(&mut self) -> StartResult {
         if usize::from(self.cfg.di_bit_count) > DI * 8
             || usize::from(self.cfg.dq_bit_count) > DO * 8
@@ -141,7 +148,16 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
         {
             return Err(PlcError::InvalidConfig);
         }
-        self.shared.stop.store(false, Ordering::Release);
+        let start = Instant::now();
+        while !self.shared.is_idle.load(Ordering::Acquire) {
+            if start.elapsed() >= IDLE_LIMIT {
+                // The worker keeps the reason in the status up to date.
+                return Err(PlcError::FieldbusNotInitialized);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.shared.is_idle.store(false, Ordering::Release);
+        self.shared.status.set_stop(false);
         let (reply, result) = mpsc::sync_channel(1);
         self.starts
             .send(reply)
@@ -186,7 +202,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
     /// Doesn't wait for the device. `BusStatus::outputs_off` tells when it has confirmed.
     fn safe_stop(&mut self) {
         self.outputs.publish(Outputs::OFF);
-        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.status.set_stop(true);
         self.shared.operational.store(false, Ordering::Release);
     }
 
@@ -224,17 +240,25 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize> Worker<
             }
             self.shared.operational.store(false, Ordering::Release);
             self.turn_off();
+            self.shared.is_idle.store(true, Ordering::Release);
         }
     }
 
     fn start(&mut self) -> StartResult {
         let inputs = self.request(PATIENT_TIMEOUT, read_inputs);
-        let problem = inputs.as_ref().err();
-        let problem = problem.map(|e| format!("Modbus device {}: {e}", self.cfg.remote_addr));
-        self.shared.status.set_start_problem(problem);
+        match &inputs {
+            Ok(_) => self.shared.status.set_start_problem(None),
+            Err(e) => self.report(e),
+        }
         self.inputs
             .publish(inputs.map_err(|_| PlcError::FieldbusNotInitialized)?);
         Ok(())
+    }
+
+    /// Why the bus did not start, or does not start again.
+    fn report(&self, error: &ModbusError) {
+        let text = format!("Modbus device {}: {error}", self.cfg.remote_addr);
+        self.shared.status.set_start_problem(Some(text));
     }
 
     /// Ends on a stop, or when the connection is lost.
@@ -242,7 +266,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize> Worker<
         let mut errors = ErrorLimit::new(self.cfg.max_comm_errors);
         let mut scans = self.shared.scans.load(Ordering::Acquire);
         let mut last_scan = Instant::now();
-        while !self.shared.stop.load(Ordering::Acquire) {
+        while !self.shared.status.must_stop() {
             let now = self.shared.scans.load(Ordering::Acquire);
             if now != scans {
                 scans = now;
@@ -257,7 +281,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize> Worker<
                 self.shared.status.set_outputs_off(false);
                 // Whoever stops the bus and then finds the outputs off can rely on it: a stop
                 // that came before the line above is seen here, and nothing is turned on.
-                if self.shared.stop.load(Ordering::SeqCst) {
+                if self.shared.status.must_stop() {
                     return;
                 }
             }
@@ -267,6 +291,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize> Worker<
                     errors.clear();
                 }
                 Err(e) => {
+                    self.shared.status.count_lost_frame();
                     if e.breaks_connection() {
                         self.broken_at = Some(Instant::now());
                     }
@@ -303,9 +328,13 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize> Worker<
             let registers = self.request(PATIENT_TIMEOUT, |client, cfg| {
                 write_registers(client, cfg, &off)
             });
-            if coils.is_ok() && registers.is_ok() && self.nothing_is_late(start) {
-                self.shared.status.set_outputs_off(true);
-                break;
+            match coils.and(registers) {
+                Ok(()) if self.nothing_is_late(start) => {
+                    self.shared.status.set_outputs_off(true);
+                    break;
+                }
+                Ok(()) => {}
+                Err(e) => self.report(&e),
             }
             thread::sleep(OFF_RETRY);
         }

@@ -7,6 +7,7 @@ pub mod error_limit;
 pub mod hw_watchdog;
 pub mod jitter;
 pub mod linux;
+pub mod pulse;
 pub mod spsc;
 pub mod trace;
 pub mod triple_buffer;
@@ -17,6 +18,7 @@ pub use error_limit::ErrorLimit;
 pub use hw_watchdog::HardwareWatchdog;
 pub use jitter::{JitterSnapshot, JitterStats, HISTOGRAM_BUCKETS};
 pub use linux::{apply_rt_settings, prefault_stack, RtApplyReport, RtConfig};
+pub use pulse::{Pulse, PulseWatch};
 pub use spsc::{channel as spsc_channel, Consumer as SpscConsumer, Producer as SpscProducer};
 pub use trace::{TraceCapture, TraceRecorder, TraceSample, POST_TRIGGER_SAMPLES, TRACE_CAPACITY};
 pub use triple_buffer::{

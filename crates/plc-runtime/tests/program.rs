@@ -93,7 +93,7 @@ fn an_online_change_with_other_variables_is_refused() {
 fn a_program_error_is_a_fault_with_outputs_off() {
     let project = Project::with_artifact("// by hand", &endless());
     let mut options = project.options();
-    options.start = plc_runtime::host::State::Stop;
+    options.start = plc_runtime::state::State::Stop;
     let plc = Plc::start(options);
     plc.put("/api/forces/QX1.0", json!({ "value": true })).ok();
     plc.command("start").ok();

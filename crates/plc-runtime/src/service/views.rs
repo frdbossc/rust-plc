@@ -4,7 +4,8 @@ use plc_vm::Artifact;
 use serde::Serialize;
 use serde_json::Value as Json;
 
-use crate::host::{Frame, State};
+use crate::host::Frame;
+use crate::state::State;
 use crate::Image;
 
 use super::{Service, NOT_CONFIRMED};
@@ -16,9 +17,13 @@ pub struct StatusView {
     pub fault: Option<FaultView>,
     /// The devices have confirmed that every output is off.
     pub outputs_off: bool,
+    /// What the PLC does by itself. `null` when it waits for a command or runs.
+    pub recovery: Option<RecoveryView>,
     pub cycle: u64,
     pub period_us: u64,
     pub fieldbus: &'static str,
+    /// Exchanges with the bus that got no answer in time, since the start of the process.
+    pub lost_frames: u64,
     pub active_forces: usize,
     pub program: ProgramView,
     pub timing: TimingView,
@@ -29,6 +34,14 @@ pub struct StatusView {
 pub struct FaultView {
     pub code: u16,
     pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecoveryView {
+    /// STOP or RUN: the state after the fieldbus has started.
+    pub then: &'static str,
+    /// Until the next attempt. `null` while the fieldbus starts.
+    pub in_s: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -74,9 +87,14 @@ impl StatusView {
             state: frame.state.as_str(),
             fault,
             outputs_off,
+            recovery: frame.next.map(|next| RecoveryView {
+                then: next.as_str(),
+                in_s: frame.retry_in.map(|left| left.as_secs_f64()),
+            }),
             cycle: frame.cycle,
             period_us: service.period.as_micros() as u64,
             fieldbus: service.bus.as_str(),
+            lost_frames: service.lost_frames(),
             active_forces,
             program: ProgramView {
                 crc: artifact.program.crc32,
@@ -100,13 +118,19 @@ impl StatusView {
         let mut add = |name: &str, kind: &str, help: &str, value: String| {
             out += &format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n");
         };
+        add(
+            "plc_lost_frames_total",
+            "counter",
+            "Exchanges with the bus without an answer in time",
+            self.lost_frames.to_string(),
+        );
         let running = u8::from(self.state == "RUN");
         let fault = self.fault.as_ref().map_or(0, |fault| fault.code);
         let t = &self.timing;
         add(
             "plc_running",
             "gauge",
-            "1 in RUN, 0 in STOP and FAULT",
+            "1 in RUN, otherwise 0",
             running.to_string(),
         );
         add(

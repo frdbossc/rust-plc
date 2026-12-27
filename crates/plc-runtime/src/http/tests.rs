@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::bus::{BusKind, BusOptions};
-use crate::host::State as PlcState;
+use crate::state::State as PlcState;
 use crate::{Options, Runtime};
 
 fn get(server: &HttpServer, path: &str) -> String {

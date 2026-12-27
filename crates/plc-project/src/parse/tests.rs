@@ -99,6 +99,7 @@ fn fills_in_defaults() {
             fieldbus: "sim".into(),
             interface: String::new(),
             dc_sync0: false,
+            after_bus_fault: AfterBusFault::Stay,
         }
     );
     assert_eq!(config.slots[0].description, "");
@@ -196,6 +197,21 @@ fn fieldbus_names() {
     assert_eq!(
         machine_error(&plc("fieldbus = \"EtherCAT\"")),
         "machine.toml:3: unknown fieldbus \"EtherCAT\", expected sim, ethercat or modbus"
+    );
+}
+
+#[test]
+fn what_happens_after_a_bus_fault() {
+    for (text, expected) in [
+        ("stay", AfterBusFault::Stay),
+        ("restart", AfterBusFault::Restart),
+    ] {
+        let config = machine(&plc(&format!("after_bus_fault = \"{text}\""))).unwrap();
+        assert_eq!(config.plc.after_bus_fault, expected);
+    }
+    assert_eq!(
+        machine_error(&plc("after_bus_fault = \"retry\"")),
+        "machine.toml:3: after_bus_fault is \"retry\", expected \"stay\" or \"restart\""
     );
 }
 

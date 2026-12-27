@@ -31,10 +31,12 @@ fn read_routes_have_the_fields_of_the_contract() {
             "cycle",
             "fault",
             "fieldbus",
+            "lost_frames",
             "name",
             "outputs_off",
             "period_us",
             "program",
+            "recovery",
             "state",
             "timing",
             "uptime_s"
@@ -261,7 +263,7 @@ fn commands_follow_the_state() {
 fn a_plc_can_start_in_stop() {
     let project = Project::new(SOURCE);
     let mut options = project.options();
-    options.start = plc_runtime::host::State::Stop;
+    options.start = plc_runtime::state::State::Stop;
     let plc = Plc::start(options);
     plc.set_inputs(json!({ "%IX0.0": true }));
     assert_eq!(plc.state(), "STOP");
