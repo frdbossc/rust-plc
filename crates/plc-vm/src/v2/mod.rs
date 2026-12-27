@@ -12,6 +12,7 @@
 
 pub mod artifact;
 pub mod blocks;
+pub mod check;
 pub mod fault;
 mod int;
 pub mod lines;
@@ -20,20 +21,25 @@ pub mod machine;
 pub mod memory;
 pub mod num;
 pub mod op;
+pub mod paths;
 pub mod plan;
 pub mod program;
 mod run;
 pub mod symbols;
 pub mod text;
+pub mod value;
 pub mod verify;
 
-pub use artifact::{source_hash, Artifact};
+pub use artifact::{source_hash, Artifact, ArtifactError};
 pub use blocks::{Block, BlockMember};
+pub use check::SymbolError;
 pub use fault::{VmError, VmFault};
 pub use lines::{LineEntry, Lines};
 pub use machine::Machine;
 pub use op::{Cmp, IntType, Math1, Math2, Math3, MemType, Op};
+pub use paths::Leaf;
 pub use plan::{CopyPlan, CopyRange};
 pub use program::{CaseRange, CaseTable, Function, IndexTable, IoBytes, Program};
 pub use symbols::{Elementary, Flags, Kind, Place, Symbol, Symbols, TypeDef, TypeId};
+pub use value::Value;
 pub use verify::{verify, VerifyError};

@@ -1,7 +1,10 @@
 //! Tests of the VM of phase 3 on programs that are made by hand or at random.
 
 mod builder;
+mod check;
+mod file;
 mod integers;
+mod names;
 mod random;
 mod reals_and_texts;
 mod run;

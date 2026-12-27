@@ -40,7 +40,7 @@ macro_rules! number_operands {
         }
     )*};
 }
-number_operands!(u8 u16 u32 i32);
+number_operands!(u8 u16 u32 u64 i16 i32 i64);
 
 impl Operand for bool {
     const LEN: usize = 1;

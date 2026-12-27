@@ -46,7 +46,7 @@ struct Generator<'a> {
 }
 
 /// A valid program of up to about 300 instructions.
-fn random_program(rng: &mut Rng) -> Program {
+pub fn random_program(rng: &mut Rng) -> Program {
     let mut b = Builder::new();
     let mut image = vec![0; 8 + rng.below(300)];
     rng.fill(&mut image);
@@ -417,7 +417,7 @@ fn random_values(rng: &mut Rng, machine: &mut Machine, io: &mut IoBytes) {
 }
 
 /// Runs some scans. Gives how each one ended.
-fn run(rng: &mut Rng, program: &Arc<Program>) -> Vec<Option<VmError>> {
+pub fn run(rng: &mut Rng, program: &Arc<Program>) -> Vec<Option<VmError>> {
     let mut machine = Machine::new(program.clone());
     let mut io = IoBytes::default();
     let scans = 4;

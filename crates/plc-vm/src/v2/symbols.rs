@@ -145,11 +145,18 @@ pub enum TypeDef {
     },
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Structure,
-    Block,
-    Program,
+operand_enum! {
+    Kind { Structure, Block, Program, }
+}
+
+impl TypeDef {
+    /// The name of an enumeration, structure or block.
+    pub fn declared_name(&self) -> Option<&str> {
+        match self {
+            Self::Enumeration { name, .. } | Self::Structure { name, .. } => Some(name),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]

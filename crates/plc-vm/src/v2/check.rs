@@ -1,0 +1,278 @@
+//! Checks symbols that come from a file: a `.plcb` file or the file with retained variables.
+//!
+//! What passes can be walked without surprises: every type only has types before it, is at most
+//! [`MAX_TYPE_DEPTH`] deep and has a size of 1 byte or more, and no two variables share a byte.
+//! So there are never more values than bytes of memory.
+
+use alloc::collections::BTreeSet;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
+
+use super::memory::{
+    Area, DATA_START, INPUTS_START, INPUT_BYTES, MAX_DIMENSIONS, MAX_MEMORY, MAX_TEXT,
+    MAX_TYPE_DEPTH, OUTPUTS_START, OUTPUT_BYTES,
+};
+use super::symbols::is_name;
+use super::{Elementary, Kind, Place, Symbol, Symbols, TypeDef, TypeId};
+
+/// What is wrong, and with which variable or type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolError {
+    /// Empty for a type without a name.
+    pub name: String,
+    pub reason: &'static str,
+}
+
+impl fmt::Display for SymbolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The name can be anything, so it is written with escapes.
+        write!(f, "{:?}: {}", self.name, self.reason)
+    }
+}
+
+impl core::error::Error for SymbolError {}
+
+/// What is known about a type after its check.
+#[derive(Copy, Clone)]
+struct Checked {
+    /// 1 to [`MAX_MEMORY`], or 0 for the PROGRAM.
+    size: u32,
+    /// How many structures and arrays are inside each other.
+    depth: usize,
+}
+
+type Check<T> = Result<T, &'static str>;
+
+fn ensure(holds: bool, reason: &'static str) -> Check<()> {
+    holds.then_some(()).ok_or(reason)
+}
+
+impl Symbols {
+    /// `data_end` is the one of the program that the symbols belong to.
+    pub fn check(&self, data_end: u32) -> Result<(), SymbolError> {
+        let mut types: Vec<Checked> = Vec::with_capacity(self.types.len());
+        for ty in &self.types {
+            let checked = check_type(ty, &types).map_err(|reason| SymbolError {
+                name: ty.declared_name().unwrap_or_default().to_string(),
+                reason,
+            })?;
+            types.push(checked);
+        }
+
+        // The PROGRAM is the last root, and nothing else has its kind.
+        let error = |name: &str, reason| SymbolError {
+            name: name.to_string(),
+            reason,
+        };
+        let no_program = || error("", "there is no PROGRAM at the end");
+        let (program, globals) = self.roots.split_last().ok_or_else(no_program)?;
+        let members = match self.types.get(program.ty.0 as usize) {
+            Some(TypeDef::Structure {
+                kind: Kind::Program,
+                members,
+                ..
+            }) if program.place == Place::Byte(0) => members,
+            _ => return Err(no_program()),
+        };
+        unique_names(&self.roots).map_err(|reason| error("", reason))?;
+        ensure(is_name(&program.name), NAME).map_err(|reason| error(&program.name, reason))?;
+
+        let mut used = Vec::new();
+        for symbol in globals.iter().chain(members) {
+            let place = check_variable(symbol, self, &types, data_end);
+            used.extend(place.map_err(|reason| error(&symbol.name, reason))?);
+        }
+        apart(used).map_err(|reason| error("", reason))
+    }
+}
+
+const NAME: &str = "this name isn't allowed";
+const OVERLAP: &str = "two variables share memory";
+
+fn check_type(ty: &TypeDef, before: &[Checked]) -> Check<Checked> {
+    let part = |id: TypeId| {
+        let known = before.get(id.0 as usize).copied();
+        let known = known.ok_or("a type uses one that doesn't stand before it")?;
+        ensure(known.size > 0, "a PROGRAM can't be a part of something")?;
+        Ok(known)
+    };
+    let checked = match ty {
+        TypeDef::Elementary(elementary) => Checked {
+            size: elementary.size(),
+            depth: 0,
+        },
+        TypeDef::Text { max } => {
+            ensure((1..=MAX_TEXT).contains(max), "wrong length of a STRING")?;
+            Checked {
+                size: u32::from(*max) + 1,
+                depth: 0,
+            }
+        }
+        TypeDef::Enumeration { name, values } => {
+            ensure(is_name(name), NAME)?;
+            ensure(!values.is_empty(), "an enumeration without values")?;
+            let names: BTreeSet<_> = values.iter().map(|(n, _)| n.to_ascii_lowercase()).collect();
+            let numbers: BTreeSet<_> = values.iter().map(|(_, number)| *number).collect();
+            ensure(
+                names.len() == values.len() && numbers.len() == values.len(),
+                "two values of an enumeration are the same",
+            )?;
+            ensure(names.iter().all(|name| is_name(name)), NAME)?;
+            Checked {
+                size: Elementary::Int.size(),
+                depth: 0,
+            }
+        }
+        TypeDef::Structure {
+            name,
+            kind,
+            size,
+            members,
+        } => {
+            ensure(is_name(name), NAME)?;
+            unique_names(members)?;
+            let mut depth = 0;
+            let mut used = Vec::with_capacity(members.len());
+            for member in members {
+                check_symbol(member)?;
+                let ty = part(member.ty)?;
+                depth = depth.max(ty.depth);
+                if *kind == Kind::Program {
+                    // `check_variable` looks at the places.
+                    continue;
+                }
+                let Place::Byte(offset) = member.place else {
+                    return Err("a bit can't be a member");
+                };
+                let end = offset.checked_add(ty.size).filter(|end| end <= size);
+                used.push((offset, end.ok_or("a member is outside its structure")?));
+            }
+            if *kind == Kind::Program {
+                ensure(*size == 0, "the PROGRAM has a size of 0")?;
+                return Ok(Checked { size: 0, depth: 0 });
+            }
+            apart(used)?;
+            Checked {
+                size: *size,
+                depth: depth + 1,
+            }
+        }
+        TypeDef::Array {
+            bounds,
+            element,
+            stride,
+        } => {
+            let element = part(*element)?;
+            ensure(
+                (1..=MAX_DIMENSIONS).contains(&bounds.len()),
+                "wrong number of dimensions",
+            )?;
+            ensure(
+                bounds.iter().all(|(low, high)| low <= high),
+                "an array without elements",
+            )?;
+            ensure(element.size <= *stride, "the elements of an array overlap")?;
+            let counts = bounds
+                .iter()
+                .map(|(low, high)| high.abs_diff(*low) as u64 + 1);
+            let size = counts
+                .into_iter()
+                .try_fold(u64::from(*stride), u64::checked_mul)
+                .and_then(|size| u32::try_from(size).ok());
+            Checked {
+                size: size.ok_or("a type is larger than the memory")?,
+                depth: element.depth + 1,
+            }
+        }
+    };
+    ensure(checked.size > 0, "a type without a size")?;
+    ensure(
+        checked.size <= MAX_MEMORY,
+        "a type is larger than the memory",
+    )?;
+    ensure(checked.depth <= MAX_TYPE_DEPTH, "types are nested too deep")?;
+    Ok(checked)
+}
+
+/// The name and the flags.
+fn check_symbol(symbol: &Symbol) -> Check<()> {
+    let flags = symbol.flags;
+    let hidden = symbol.name.strip_prefix('$');
+    ensure(is_name(hidden.unwrap_or(&symbol.name)), NAME)?;
+    ensure(
+        hidden.is_some() == flags.hidden && (flags.hidden || !flags.clock),
+        "a hidden member needs a name with $, and only such a member",
+    )
+}
+
+/// Ignores case.
+fn unique_names(symbols: &[Symbol]) -> Check<()> {
+    let names: BTreeSet<_> = symbols
+        .iter()
+        .map(|symbol| symbol.name.to_ascii_lowercase())
+        .collect();
+    ensure(
+        names.len() == symbols.len(),
+        "two variables have the same name",
+    )
+}
+
+/// None of the ranges, from the first byte up to the last one not included, has a byte of
+/// another one.
+fn apart(mut used: Vec<(u32, u32)>) -> Check<()> {
+    used.sort_unstable();
+    ensure(used.is_sorted_by(|a, b| a.1 <= b.0), OVERLAP)
+}
+
+/// A global variable or one of the PROGRAM. It lies in the data, which gives its bytes, or it
+/// is an address of an input or output that exists.
+fn check_variable(
+    symbol: &Symbol,
+    symbols: &Symbols,
+    types: &[Checked],
+    data_end: u32,
+) -> Check<Option<(u32, u32)>> {
+    check_symbol(symbol)?;
+    let id = symbol.ty.0 as usize;
+    let size = types.get(id).map_or(0, |ty| ty.size);
+    ensure(size > 0, "a variable without a type")?;
+    let elementary = match symbols.types.get(id) {
+        Some(TypeDef::Elementary(elementary)) => Some(*elementary),
+        _ => None,
+    };
+
+    let at = match symbol.place {
+        Place::Byte(at) if at >= DATA_START => {
+            let end = at.checked_add(size).filter(|end| *end <= data_end);
+            let end = end.ok_or("a variable is outside the data")?;
+            return Ok(Some((at, end)));
+        }
+        Place::Byte(at) => {
+            ensure(
+                elementary.is_some_and(|ty| ty != Elementary::Bool),
+                "this type can't have an address",
+            )?;
+            at
+        }
+        Place::Bit(at, bit) => {
+            ensure(
+                elementary == Some(Elementary::Bool) && bit < 8,
+                "a bit needs a BOOL, and a number from 0 to 7",
+            )?;
+            at
+        }
+    };
+    let exists = [
+        (Area::Input, INPUTS_START, INPUT_BYTES),
+        (Area::Output, OUTPUTS_START, OUTPUT_BYTES),
+    ]
+    .into_iter()
+    .any(|(area, start, len)| {
+        let byte = at.checked_sub(start).filter(|byte| *byte < len as u32);
+        byte.is_some_and(|byte| area.exists(byte, size))
+    });
+    ensure(exists, "an address that doesn't exist")?;
+    ensure(!symbol.flags.retain, "an address can't be retained")?;
+    Ok(None)
+}

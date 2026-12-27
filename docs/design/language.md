@@ -323,7 +323,10 @@ REF_GET 0;  CALL_FB 0
 | `listing` | a program as text, one instruction on each line |
 | `num`, `text` | conversions and string functions, each tested alone |
 | `blocks` | layout and work of the standard blocks, on `plc_core::fb` |
-| `symbols` | types, symbols, paths |
+| `symbols` | types and symbols |
+| `check` | the check of symbols that come from a file |
+| `paths` | from a path to a place, all values in order, and from an address to an instance |
+| `value` | `Value`: one value of a variable, from and to bytes |
 | `plan` | `CopyPlan` for section 9 |
 | `artifact` | the `.plcb` file |
 | `fault` | `VmFault` |
@@ -373,7 +376,7 @@ pub struct VmFault { pub error: VmError, pub pc: u32, pub this: u32, pub value: 
 
 Little-endian. `PLCB`, version (2 bytes), source hash (32), then the parts of `Program`, `Symbols` and `Lines` in the order above, each list with its number of items (4 bytes) first, and a CRC-32 of everything before it at the end.
 
-`decode` first checks the magic, version and CRC. It checks each number of items against the bytes that are left before it allocates, so what it allocates is limited by the length of the file. Only the memory of the `Machine` is larger, with its own limit of 16 MiB. It checks everything in section 6 before it returns, and it never panics. The source hash is the SHA-256 of, for each file in order of path: the length of the path and the path, the length of the text and the text. Lengths have 8 bytes.
+`decode` first checks the magic, version and CRC. It checks each number of items against the bytes that are left before it allocates, so what it allocates is limited by the length of the file. Only the memory of the `Machine` is larger, with its own limit of 16 MiB. It checks everything in section 6 before it returns, and it never panics. Bytes that are left at the end are refused too, so a file has one form. The source hash is the SHA-256 of, for each file in order of path: the length of the path and the path, the length of the text and the text. Lengths have 8 bytes.
 
 ## 6. Verification
 
@@ -404,7 +407,13 @@ Little-endian. `PLCB`, version (2 bytes), source hash (32), then the parts of `P
 
 The VM is safe Rust. It reads memory with `get`, and the stack with an index that is cut to 2047. When something is impossible after verification and still happens, the answer is F0005, not a panic. Tests change bytes of valid files and check that `decode` refuses them or that the program runs without F0005 and without a panic.
 
-Symbols are checked too: every place lies in the data area or is an address of an input or output, types only refer to types before them, and names are unique. The same function checks the symbols in the retain file.
+Symbols are checked too, by `Symbols::check`. The same function checks the symbols in the retain file:
+
+- Types only refer to types before them and are at most 32 deep. Every type has at least 1 byte, and at most 16 MiB.
+- Names are names, and unique without case. A name starts with `$` exactly when the member is hidden.
+- The PROGRAM is the last root, and nothing else is one.
+- Every variable lies in the data area, or is an elementary type at an address that exists. Only a BOOL there is a bit.
+- No two variables, members or elements share a byte. So there are never more values than bytes. Without this, 32 structures in each other, each with two members at the same place, would make a list of variables with 4 billion entries from a file of 2 KB.
 
 ## 7. Steps and scan time
 

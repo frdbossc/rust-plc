@@ -1,6 +1,10 @@
 //! Errors that stop a program while it runs (chapter 11 of `docs/language.md`).
 
+use alloc::format;
+use alloc::string::{String, ToString};
 use core::fmt;
+
+use super::{Lines, Op, Program, Symbols};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum VmError {
@@ -61,4 +65,36 @@ pub struct VmFault {
     pub this: u32,
     /// The index for `IndexOutOfBounds`, otherwise 0.
     pub value: i64,
+}
+
+impl VmFault {
+    /// The message of R-11.1.2, such as
+    /// `F0002: division by zero, at src/mixer.st:31 in Mixer (Main.mixers[2])`.
+    /// The other parts are those of the program that stopped.
+    pub fn message(&self, program: &Program, symbols: &Symbols, lines: &Lines) -> String {
+        let error = match program.code.get(self.pc as usize) {
+            Some(Op::Index { table }) if self.error == VmError::IndexOutOfBounds => {
+                program.indexes.get(usize::from(*table)).map(|table| {
+                    let high = i64::from(table.low) + i64::from(table.count) - 1;
+                    format!("index {} is outside {}..{high}", self.value, table.low)
+                })
+            }
+            _ => None,
+        };
+        let error = error.unwrap_or_else(|| self.error.to_string());
+        let mut text = format!("{}: {error}", self.error.code());
+        match lines.find(self.pc) {
+            Some((file, line)) => text += &format!(", at {file}:{line}"),
+            None => text += &format!(", at instruction {}", self.pc),
+        }
+        if let Some(function) = program.function_at(self.pc) {
+            text += &format!(" in {}", function.name);
+            if function.this_size > 0 {
+                if let Some(path) = symbols.instance(self.this, &function.name) {
+                    text += &format!(" ({path})");
+                }
+            }
+        }
+        text
+    }
 }
