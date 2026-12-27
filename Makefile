@@ -1,4 +1,6 @@
-.PHONY: all check fmt test build build-ethercat run hmi mcp bench clean
+.PHONY: all check fmt test build build-ethercat run bench clean
+
+PROJECT ?= examples/conveyor-sorter
 
 all: check build
 
@@ -17,18 +19,14 @@ build:
 build-ethercat:
 	cargo build --release --bin plc-runtime --features plc-runtime/ethercat
 
+# Builds the project and runs it on the simulator, with the web page on http://127.0.0.1:8080
 run:
-	cargo run --release --bin plc-runtime -- --project examples/packaging-cell --period-us 1000 --no-rt
-
-hmi:
-	cargo run --release --bin plc-runtime -- --project examples/packaging-cell --period-us 1000 --no-rt --http 127.0.0.1:8080 --opcua-port 4840
-
-mcp:
-	cargo run --release --bin plc-runtime -- --period-us 1000 --no-rt --mcp-stdio
+	cargo run --release --bin plcctl -- build $(PROJECT)
+	cargo run --release --bin plc-runtime -- --project $(PROJECT) --fieldbus sim --no-rt
 
 bench:
-	cargo run --release --bin plc-runtime -- --headless --no-rt --period-us 500 --duration-s 5
+	cargo run --release --bin plcctl -- build $(PROJECT)
+	cargo run --release --bin plc-runtime -- --project $(PROJECT) --fieldbus sim --no-rt --http off --period-us 500 --duration-s 5
 
 clean:
 	cargo clean
-	rm -f plc_retain.bin plc_retain.bin.tmp

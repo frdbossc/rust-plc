@@ -1,5 +1,5 @@
 /target
 build/
-/plc_retain.bin
-/plc_retain.bin.tmp
+retain.bin
+retain.bin.tmp
 *.swp

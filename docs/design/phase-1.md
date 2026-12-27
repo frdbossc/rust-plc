@@ -19,12 +19,12 @@ The compiler never runs inside `plc-runtime`. The runtime loads only a `.plcb` f
 | `plc-vm` | `plc-core` | no, but `alloc` for load and save |
 | `plc-lang` | `plc-vm`, `plc-core` | yes |
 | `plc-project` | nothing of ours | yes |
-| `plc-rt`, `plc-fieldbus`, `plc-sim` | `plc-core` (fieldbus also `plc-rt`) | yes |
+| `plc-rt`, `plc-fieldbus`, `plc-sim` | `plc-core` (fieldbus and sim also `plc-rt`) | yes |
 | `plc-testing` | `plc-vm`, `plc-project`, `plc-core` (`plc-lang` for its tests) | yes |
 | `plc-runtime` | all except `plc-lang` and `plc-testing` | yes |
 | `plc-cli` | `plc-lang`, `plc-project`, `plc-testing`, `plc-vm` | yes |
 
-`plc-runtime` may use `plc-lang` as a dev-dependency, for its tests. Until the runtime loads `.plcb` files it's still a normal dependency.
+`plc-runtime` uses `plc-lang` only as a dev-dependency, for its tests.
 
 ## plc-vm
 
@@ -79,7 +79,7 @@ pub struct VmFault { pub error: VmError, pub pc: u16 }
 
 `verify()` also checks I/O addresses against the process image (8 bytes DI, 8 bytes DQ, 8 AI, 8 AQ, 4 encoders) and the maximum stack depth and operand types of the program, so none of these can fail at run time. A program that passes `verify()` can only stop on the step budget.
 
-To see whether a new program arrived, the runtime compares `crc32`. There is no revision number.
+`crc32` tells which program is active. There is no revision number. The scan runs the program where the triple buffer holds it, so a program is never copied in the scan.
 
 INT arithmetic saturates, also `-2147483648 / -1`. Division by zero gives 0. REAL to INT rounds to the nearest whole number, halves to the even one; it saturates outside the INT range and gives 0 for NaN.
 
@@ -117,35 +117,68 @@ Built on `serde` and `toml`. Unknown keys are errors that name the file and line
 - States: `STOP`, `RUN`, `FAULT`. It starts in `RUN`, or in `STOP` with `--start stop`.
   - `RUN`: the program executes.
   - `STOP`: the program doesn't execute and all outputs are off.
-  - `FAULT`: like `STOP`, and it remembers the first fault. `reset` goes to `STOP`. `start` is refused.
-  - From `STOP`, `start` goes to `RUN`. Variables keep their values.
+  - `FAULT`: like `STOP`, and it remembers the first fault.
   - A program error (`VmFault`) goes to `FAULT` in the same scan, with outputs off.
-- Forces apply as today: inputs before the program, outputs after it. In `STOP` and `FAULT`, outputs are off, also when forced.
-- Retained variables are saved by name every 5 s, on stop and on exit, in a checksummed file that is replaced atomically. At start, a value is restored when name and type match.
+- Commands: `start` goes from `STOP` to `RUN`, `stop` from `RUN` to `STOP`, `reset` from `FAULT` to `STOP`. Everything else is refused. Variables keep their values. The scan decides and answers, so a command never acts on an old state.
+- Forces: inputs before the program, outputs after it. Encoders can be forced too. In `STOP` and `FAULT`, outputs are off, also when forced. Forces are put on a copy of the process image: the program doesn't read back a forced output, and nothing of a force is left after it is removed.
+- An online change (`PUT /api/program`) keeps variables, timers and outputs. In `FAULT` it is allowed and the state stays `FAULT`. It isn't stored: a restart loads the program in the project folder.
+- The scan can end by itself: bus error, watchdog, overrun limit, or a bug. Then the outputs are off, the bus is stopped, the state is `FAULT` and the process stays up for reading. Every change is refused with 409 and the text that `plc-runtime` must be restarted, except removing forces. Phase 2 adds recovery. On shutdown the exit code is then 1. With `--duration-s` it exits at once with code 1.
+- The scan time is `scan_period_us` of the project, or `--period-us`. The engine, EtherCAT and the simulated drives use the same one.
+- The watchdog trips when a scan starts later than 20 periods, or 20 ms, after the end of the last one. With `--no-rt` this is at least 500 ms.
+- Retained variables are saved by name every 5 s when they changed, on `stop` and on exit, in a checksummed file that is replaced atomically: `retain.bin` in the project folder, or `--retain-path`. At start, a value is restored when name and type match. A damaged file gives start values and a `WARN` event.
+- A web or OPC UA port that can't open, and real-time settings that don't work, are `WARN` events. The PLC runs.
+- Each event is also a line on stderr. Only `--mcp-stdio` uses stdout, for JSON-RPC and nothing else.
 - Nothing in the runtime, simulator, trace, API or web page knows what a project does.
 
-### HTTP API (`axum`, non-real-time threads, default bind `127.0.0.1`)
+| Fault code | Meaning |
+|---|---|
+| 0 | no fault |
+| 1 | program error |
+| 2 | the fieldbus did not start |
+| 3 | fieldbus error |
+| 4 | connection to the fieldbus lost |
+| 5 | watchdog |
+| 6 | too many scans in a row took too long (`--max-overruns`) |
+| 7 | internal error: the scan thread stopped |
 
-All bodies are JSON unless noted. Errors: status 4xx with `{"error": "text"}`.
+After 1 a `reset` is possible. After the others the scan has ended.
+
+### Fieldbus and rack
+
+The project chooses the fieldbus, `--fieldbus sim|ethercat|modbus` overrides it. The rack is checked at start with every fieldbus, also the simulator. Each problem stops the start with exit code 2:
+
+- Slot 0 is the CPU: its `module` contains `CPU`. No other slot does. The rack may also be empty.
+- Slot `n` is the `n`th device on the EtherCAT line. One slot is one device. Addresses are given out in slot order.
+- `module` must be known: a coupler (`EK1xxx`), a terminal from the table in `crates/plc-runtime/src/rack.rs`, a drive (starts with `CiA402`) or a Modbus device (contains `Modbus`, with `IP:PORT` as `address_range`). `role` and `description` are only text.
+- The modules must fit in the process image: 8 bytes DI, 8 bytes DQ, 8 AI, 8 AQ, 4 encoders, 2 drives.
+- EtherCAT modules can't be used with the fieldbus `modbus`, nor the other way round.
+
+### HTTP API (`axum`, non-real-time threads)
+
+On `127.0.0.1:8080` unless `--http HOST:PORT` or `--http off` is given. All bodies are JSON unless noted; the content type of a request doesn't matter. Every error has the body `{"error": "text"}`, also for an unknown path (404) or method (405).
+
+A change waits until a scan has taken it, so the next `GET` shows it (a trace only every 50 ms). When the scan doesn't answer within 3 periods and 1 s, the answer is 503; the change may still happen later. A bug in one request gives 500, and the PLC goes on.
 
 | Request | Result |
 |---|---|
 | `GET /api/status` | `{name, state, fault: null or {code, message}, cycle, period_us, fieldbus, active_forces, program: {crc, ops, layout_symbols}, timing: {avg_exec_us, max_exec_us, p99_jitter_us, max_jitter_us, overruns}, uptime_s}` |
 | `GET /api/variables` | `[{name, type: "BOOL"/"INT"/"REAL", value, retain}]` |
-| `PUT /api/variables/{name}` | body `{"value": ...}`; type must match |
+| `PUT /api/variables/{name}` | body `{"value": ...}`; type must match, otherwise 400. The name ignores case; 404 when it doesn't exist |
 | `GET /api/io` | `{di: [8 bytes], dq: [...], ai: [8], aq: [8], encoders: [4]}` as numbers |
-| `PUT /api/sim/inputs` | body like `{"%IX0.0": true, "%IW1": 5, "%ENC0": 100}`; only with the simulator, otherwise 409 |
-| `GET /api/tags` | the project's tags, each with its current value or null |
+| `PUT /api/sim/inputs` | body like `{"%IX0.0": true, "%IW1": 5, "%ENC0": 100}`; only with the simulator, otherwise 409. All are set or none, and one scan sees them together. 404 for an address that doesn't exist, 400 for an output or a wrong value |
+| `GET /api/tags` | the project's tags, each with its current value: of its address, or without an address of the variable with its name. Otherwise null |
 | `GET /api/hardware` | the rack from `machine.toml` |
 | `GET /api/forces` | `[{address, value}]` |
-| `PUT /api/forces/{address}` | body `{"value": ...}`; address without `%`, such as `IX0.0` |
+| `PUT /api/forces/{address}` | body `{"value": ...}`; address without `%`, such as `IX0.0`. 404 and 400 as for inputs |
 | `DELETE /api/forces/{address}`, `DELETE /api/forces` | remove one, remove all |
 | `POST /api/command` | body `{"command": "start" / "stop" / "reset"}`; 409 when the state doesn't allow it |
 | `PUT /api/program` | body: the raw `.plcb` file. Online change. 422 when it doesn't pass `decode`; 409 with the reason when `same_layout` is false |
-| `GET /api/trace` | `{frozen, trigger_cycle, samples: [...]}`; `GET /api/trace.csv`; `POST /api/trace/rearm` |
-| `GET /api/events` | newest last: `[{seq, unix_ms, cycle, severity, source, message}]` |
+| `GET /api/trace` | `{frozen, trigger_cycle, samples: [...]}`: the last 256 scans. When a fault appears it records 64 scans more and freezes, or freezes at once when the scan has ended |
+| `GET /api/trace.csv` | the same as CSV, with a column for each byte and channel |
+| `POST /api/trace/rearm` | starts an empty trace that waits for the next fault |
+| `GET /api/events` | the last 200, newest last: `[{seq, unix_ms, cycle, severity, source, message}]` |
 | `GET /metrics` | Prometheus text |
-| `POST /mcp` | MCP JSON-RPC, same functions as above |
+| `POST /mcp` | MCP JSON-RPC, same functions as above. A notification gets 202 and no body |
 | `GET /`, `/workbench.css`, `/workbench.js` | web page |
 
 Shapes the web page and its mock (`tests/web/mock.mjs`) rely on:
@@ -161,7 +194,23 @@ Shapes the web page and its mock (`tests/web/mock.mjs`) rely on:
 - Events: `severity` is `"INFO"`, `"WARN"` or `"FAULT"`.
 - Trace: `samples` oldest first, each `{cycle, di: [8 bytes], dq: [8 bytes], ai: [8], aq: [8], fault_code, wakeup_jitter_us, exec_us}`; `trigger_cycle` is a cycle number or `null`.
 
-Limits: body 1 MiB. A request with an `Origin` header that isn't this server is refused with 403, and so is a `Host` header that isn't an IP address, `localhost` or the bind address. No `Access-Control-Allow-*` headers.
+Limits: body 1 MiB, otherwise 413. A request with an `Origin` header that isn't this server is refused with 403, and so is a `Host` header that isn't an IP address, `localhost` or the host of `--http`. This counts for every path. No `Access-Control-Allow-*` headers.
+
+### MCP
+
+`POST /mcp`, or `--mcp-stdio` with one message per line; the PLC stops when stdin closes. Tools: `plc_status`, `plc_variables`, `plc_write_variable`, `plc_io`, `plc_set_inputs`, `plc_tags`, `plc_hardware`, `plc_forces`, `plc_force`, `plc_unforce`, `plc_command`, `plc_change_program` (the `.plcb` file in base64), `plc_trace` (the newest 50 samples unless `samples` says otherwise), `plc_rearm_trace` and `plc_events`. A tool gives the JSON of the HTTP API as text. A request that the PLC refuses is a result with `isError`.
+
+### OPC UA
+
+With `--opcua-port PORT`, on `127.0.0.1` only, read-only, updated every 50 ms. Namespace `urn:rust-plc:runtime`.
+
+| Name | Value |
+|---|---|
+| `PLC.State`, `PLC.Cycle`, `PLC.FaultCode`, `PLC.FaultText`, `PLC.Name`, `PLC.ActiveForces`, `PLC.ProgramCrc` | the status |
+| `PLC.PeriodUs`, `PLC.AvgExecUs`, `PLC.MaxExecUs`, `PLC.P99JitterUs`, `PLC.MaxJitterUs`, `PLC.Overruns` | the timing |
+| `Var.NAME` | a variable of the program |
+| `Tag.NAME` | a tag that has a value |
+| `IO.DI0` to `IO.DI7`, the same for `DQ`, `AI`, `AQ`, and `IO.ENC0` to `IO.ENC3` | the process image, digital as bytes |
 
 ## Test files
 
