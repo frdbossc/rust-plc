@@ -88,7 +88,10 @@ fn a_panic_in_a_request_leaves_scan_and_server_running() {
     // On a busy PC the bus may still be starting, and then `start` is refused.
     let start = Instant::now();
     while service.frame().state != PlcState::Run {
-        assert!(start.elapsed() < Duration::from_secs(30), "it doesn't start");
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "it doesn't start"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
 
