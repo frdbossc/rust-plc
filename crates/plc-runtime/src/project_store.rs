@@ -6,6 +6,7 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use plc_fieldbus::{
@@ -16,12 +17,22 @@ use plc_fieldbus::{
 use crate::json::{escape_json, JsonValue};
 
 const ALLOWED_FILES: &[&str] = &[
+    "main.st",
     "program.toml",
     "machine.toml",
     "tags.toml",
     "watch_table.toml",
     "preferences.json",
 ];
+
+static OVERRIDE_PROJECT_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+/// Sets the active PLC project directory (called by `--project <DIR>` on startup).
+pub fn set_project_dir(path: PathBuf) {
+    let lock = OVERRIDE_PROJECT_DIR.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(path);
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlcConfig {
@@ -519,12 +530,27 @@ pub fn save_hardware_from_json(parsed: &JsonValue) -> Result<(String, String), S
     Ok((msg, machine_config_to_json(&cfg)))
 }
 
-fn resolve_project_dir() -> PathBuf {
+pub fn resolve_project_dir() -> PathBuf {
+    if let Some(lock) = OVERRIDE_PROJECT_DIR.get() {
+        if let Some(p) = lock.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return p;
+        }
+    }
+    if let Ok(env_dir) = std::env::var("PLC_PROJECT_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.is_dir() {
+            return p;
+        }
+    }
     let cwd_proj = PathBuf::from("project");
     if cwd_proj.is_dir() {
         return cwd_proj;
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../project")
+    let cwd_example = PathBuf::from("examples/packaging-cell");
+    if cwd_example.is_dir() {
+        return cwd_example;
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/packaging-cell")
 }
 
 pub fn read_project_file(name: &str) -> Result<String, String> {
@@ -611,22 +637,30 @@ pub fn append_tag_to_toml(
 pub fn validate_all_project_files() -> Result<String, String> {
     let dir = resolve_project_dir();
     let mut file_count = 0usize;
-    for &name in ALLOWED_FILES {
+    for &name in &["machine.toml", "tags.toml"] {
         let p = dir.join(name);
         if !p.exists() {
-            return Err(format!("missing project/{name}"));
+            return Err(format!("missing {}/{name}", dir.display()));
         }
-        let content = fs::read_to_string(&p).map_err(|e| format!("cannot read {name}: {e}"))?;
-        if name.ends_with(".json") {
-            let _ = crate::json::parse_json(&content)
-                .map_err(|e| format!("invalid JSON in project/{name}: {e}"))?;
-        }
+        let _ = fs::read_to_string(&p).map_err(|e| format!("cannot read {name}: {e}"))?;
         file_count += 1;
+    }
+    for &opt in &["main.st", "program.toml", "watch_table.toml", "preferences.json"] {
+        let p = dir.join(opt);
+        if p.exists() {
+            let content = fs::read_to_string(&p).map_err(|e| format!("cannot read {opt}: {e}"))?;
+            if opt.ends_with(".json") {
+                let _ = crate::json::parse_json(&content)
+                    .map_err(|e| format!("invalid JSON in {}/{opt}: {e}", dir.display()))?;
+            }
+            file_count += 1;
+        }
     }
     let tags_raw = fs::read_to_string(dir.join("tags.toml")).unwrap_or_default();
     let tag_count = tags_raw.matches("[[tags]]").count();
     Ok(format!(
-        "Validated {file_count} project files ({tag_count} tags in project/tags.toml)"
+        "Validated {file_count} project files in {} ({tag_count} tags)",
+        dir.display()
     ))
 }
 

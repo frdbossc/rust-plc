@@ -23,7 +23,9 @@ use plc_runtime::opcua_server::spawn_opcua_server;
 use plc_runtime::program_spec::{parse_program_toml, CompiledProgram, DEFAULT_PROGRAM_TOML};
 use plc_runtime::project_store::{
     build_ethercat_config, build_modbus_config, load_machine_config, read_project_file,
+    resolve_project_dir, set_project_dir,
 };
+use plc_runtime::st_compiler::compile_st;
 use plc_runtime::retentive::{load_verified, save_atomic, RetainData};
 use plc_runtime::supervisory::{CellForceTable, SupervisoryPlane};
 use plc_sim::{SimControls, SimulatedFieldbus};
@@ -136,6 +138,7 @@ struct CliArgs {
     mcp_stdio: bool,
     http_addr: Option<String>,
     opcua_port: Option<u16>,
+    project_dir: Option<PathBuf>,
     retain_path: PathBuf,
     fieldbus: String,
     interface: Option<String>,
@@ -157,6 +160,7 @@ impl Default for CliArgs {
             mcp_stdio: false,
             http_addr: None,
             opcua_port: None,
+            project_dir: None,
             retain_path: PathBuf::from("plc_retain.bin"),
             fieldbus: "sim".into(),
             interface: None,
@@ -223,6 +227,12 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                     .ok_or("missing port for --opcua-port (e.g. 4840)")?;
                 cfg.opcua_port = Some(v.parse::<u16>().map_err(|_| "invalid --opcua-port")?);
             }
+            "--project" => {
+                let v = args
+                    .next()
+                    .ok_or("missing directory path for --project (e.g. examples/packaging-cell)")?;
+                cfg.project_dir = Some(PathBuf::from(v));
+            }
             "--retain-path" => {
                 let v = args.next().ok_or("missing value for --retain-path")?;
                 cfg.retain_path = PathBuf::from(v);
@@ -284,6 +294,7 @@ OPTIONS:
   --no-mlock           Skip mlockall
   --http <HOST:PORT>   Serve Web HMI, 1 kHz Scope, IO Force API, Prometheus /metrics & /mcp
   --opcua-port <PORT>  Serve OPC UA (opc.tcp://127.0.0.1:<PORT>) for HMIs & SCADA (e.g. 4840)
+  --project <DIR>      Load machine project directory (e.g. examples/packaging-cell)
   --mcp-stdio          Run as a Model Context Protocol (MCP) stdio JSON-RPC 2.0 server
   --duration-s <N>     Stop automatically after N seconds (benchmark/CI mode)
   --headless           Non-interactive logging mode
@@ -381,6 +392,34 @@ fn main() {
     };
 
     signals::install();
+
+    if let Some(ref dir) = args.project_dir {
+        set_project_dir(dir.clone());
+    }
+    let active_proj_dir = resolve_project_dir();
+    log_info!(
+        args.mcp_stdio,
+        "Active PLC project directory: {}",
+        active_proj_dir.display()
+    );
+    if let Ok(st_src) = read_project_file("main.st") {
+        match compile_st(&st_src, 1) {
+            Ok(out) => {
+                log_info!(
+                    args.mcp_stdio,
+                    "Compiled {}/main.st -> Logic VM bytecode ({} ops, {} symbols, CRC 0x{:08X})",
+                    active_proj_dir.display(),
+                    out.program.len,
+                    out.symbols.len(),
+                    out.program.crc32
+                );
+            }
+            Err(err) => {
+                eprintln!("error: failed to compile main.st: {err}");
+                std::process::exit(2);
+            }
+        }
+    }
 
     let retain = match load_verified(&args.retain_path) {
         Some(r) => {

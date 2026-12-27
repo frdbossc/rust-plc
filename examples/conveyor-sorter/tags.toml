@@ -1,0 +1,29 @@
+# Conveyor Sorter Symbolic I/O Tags
+
+[[tags]]
+name = "Safety.EStopHealthy"
+address = "%IX0.0"
+type = "BOOL"
+safety = true
+comment = "External safety relay auxiliary healthy contact"
+
+[[tags]]
+name = "Conveyor.PartPhotoeye"
+address = "%IX0.1"
+type = "BOOL"
+safety = false
+comment = "Infeed part detection photoeye"
+
+[[tags]]
+name = "Conveyor.MotorRun"
+address = "%QX0.0"
+type = "BOOL"
+safety = false
+comment = "Belt drive motor run command"
+
+[[tags]]
+name = "Diverter.ValveCmd"
+address = "%QX0.1"
+type = "BOOL"
+safety = false
+comment = "Pneumatic diverter solenoid"

@@ -23,13 +23,13 @@ build:
 	cargo build --release
 
 build-ethercat:
-	cargo build --release --features plc-fieldbus/ethercat
+	cargo build --release --bin plc-runtime --features plc-runtime/ethercat
 
 run:
-	cargo run --release --bin plc-runtime -- --period-us 1000 --no-rt
+	cargo run --release --bin plc-runtime -- --project examples/packaging-cell --period-us 1000 --no-rt
 
 hmi:
-	cargo run --release --bin plc-runtime -- --period-us 1000 --no-rt --http 127.0.0.1:8080
+	cargo run --release --bin plc-runtime -- --project examples/packaging-cell --period-us 1000 --no-rt --http 127.0.0.1:8080 --opcua-port 4840
 
 mcp:
 	cargo run --release --bin plc-runtime -- --period-us 1000 --no-rt --mcp-stdio

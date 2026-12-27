@@ -1,0 +1,29 @@
+# Thermal Skid Symbolic I/O Tags
+
+[[tags]]
+name = "Safety.EStopHealthy"
+address = "%IX0.0"
+type = "BOOL"
+safety = true
+comment = "External safety relay auxiliary healthy contact"
+
+[[tags]]
+name = "Pump.Enable"
+address = "%QX0.0"
+type = "BOOL"
+safety = false
+comment = "Circulation pump contactor"
+
+[[tags]]
+name = "Heater.TempRaw"
+address = "%IW0"
+type = "INT"
+safety = false
+comment = "Process temperature analog input"
+
+[[tags]]
+name = "Heater.SsrCmd"
+address = "%QW0"
+type = "INT"
+safety = false
+comment = "0..10V SSR proportional command"

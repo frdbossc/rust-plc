@@ -523,7 +523,11 @@ fn cmd_project(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
     if sub != "check" {
         return Err("usage: plcctl project check [--dir ./project]".into());
     }
-    let mut dir = "project".to_string();
+    let mut dir = if Path::new("project").is_dir() {
+        "project".to_string()
+    } else {
+        "examples/packaging-cell".to_string()
+    };
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--dir" {
@@ -546,21 +550,19 @@ fn cmd_project(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
 }
 
 pub fn validate_project_dir(dir: &Path) -> Result<String, String> {
-    let required = [
-        "machine.toml",
-        "tags.toml",
-        "watch_table.toml",
-        "preferences.json",
-    ];
+    let required = ["machine.toml", "tags.toml"];
     for file in &required {
         let p = dir.join(file);
         if !p.exists() {
             return Err(format!("missing required project file: {}", p.display()));
         }
     }
-    let prefs_raw = fs::read_to_string(dir.join("preferences.json"))
-        .map_err(|e| format!("cannot read preferences.json: {e}"))?;
-    let _ = parse_json(&prefs_raw).map_err(|e| format!("invalid preferences.json: {e}"))?;
+    let prefs_path = dir.join("preferences.json");
+    if prefs_path.exists() {
+        let prefs_raw = fs::read_to_string(&prefs_path)
+            .map_err(|e| format!("cannot read preferences.json: {e}"))?;
+        let _ = parse_json(&prefs_raw).map_err(|e| format!("invalid preferences.json: {e}"))?;
+    }
 
     let tags_raw = fs::read_to_string(dir.join("tags.toml"))
         .map_err(|e| format!("cannot read tags.toml: {e}"))?;
@@ -762,9 +764,13 @@ mod tests {
 
     #[test]
     fn validates_workspace_project_directory() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../project");
-        let report = validate_project_dir(&dir).expect("valid project dir");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/packaging-cell");
+        let report = validate_project_dir(&dir).expect("valid example project dir");
         assert!(report.contains("\"valid\":true"));
         assert!(report.contains("\"rack_slots\":7"));
+
+        let sorter = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/conveyor-sorter");
+        let s_rep = validate_project_dir(&sorter).expect("valid conveyor-sorter dir");
+        assert!(s_rep.contains("\"valid\":true"));
     }
 }
