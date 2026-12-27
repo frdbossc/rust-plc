@@ -162,7 +162,7 @@ fn too_many_instructions() {
     }
 }
 
-/// A POU that isn't called takes nothing, however large it is.
+// R-12.1.8
 #[test]
 fn what_is_not_called_is_not_in_the_program() {
     let text = "FUNCTION_BLOCK Large VAR a : ARRAY[1..2000000] OF LREAL; i : INT; END_VAR a[i] := 1.0; END_FUNCTION_BLOCK
@@ -179,6 +179,19 @@ fn what_is_not_called_is_not_in_the_program() {
         .iter()
         .map(|f| f.name.as_str());
     assert_eq!(names.collect::<Vec<_>>(), ["G", "Main"]);
+    let text = text.replace("1..2000000] OF LREAL", "1..8000000] OF LREAL");
+    assert_eq!(refused(&text, Limits::default()), [("E0603", 1)]);
+}
+
+/// What only the emitter finds stands between the warnings of the checker.
+#[test]
+fn errors_and_warnings_are_in_the_order_of_the_text() {
+    let sum = format!("n := {}n{};", "SEL(b, 1, ".repeat(40), ")".repeat(40));
+    let text = format!(
+        "FUNCTION_BLOCK A VAR t : TON; END_VAR END_FUNCTION_BLOCK\nPROGRAM Main\nVAR b : BOOL; n : INT; a : A; END_VAR\n{sum}\na();\nEND_PROGRAM\nVAR_GLOBAL u : TON; END_VAR"
+    );
+    let found = refused(&text, Limits::default());
+    assert_eq!(found, [("W0102", 1), ("E0602", 4), ("W0102", 7)]);
 }
 
 #[test]

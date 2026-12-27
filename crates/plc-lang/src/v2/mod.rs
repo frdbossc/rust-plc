@@ -133,6 +133,7 @@ fn make(files: &[SourceFile], limits: &Limits) -> (Option<Artifact>, Vec<Diagnos
         Ok(artifact) => (Some(artifact), diagnostics),
         Err(problems) => {
             diagnostics.extend(sources.diagnostics(problems));
+            diagnostics.sort_by(|a, b| (&a.file, a.span.start).cmp(&(&b.file, b.span.start)));
             (None, diagnostics)
         }
     }

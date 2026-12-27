@@ -862,7 +862,7 @@ F0005 is an internal error: the PLC found something that its own checks should h
 | **R-12.1.6** | one source file | 1 MiB | E0605 |
 | **R-12.1.7** | all source files together | 1,000 files, 16 MiB | E0605 |
 
-A POU that the PROGRAM doesn't call, directly or through others, isn't in the compiled program. It has to be right, but it doesn't count for R-12.1.3, R-12.1.5 and R-12.2.1. So a file with many blocks costs nothing for those that aren't used.
+- **R-12.1.8** A POU that the PROGRAM doesn't call, directly or through others, isn't in the compiled program. It has to be right, but it doesn't count for R-12.1.3, R-12.1.5 and R-12.2.1. Only a single variable that is larger than the highest limit of R-12.2.1 is refused everywhere (E0603).
 
 Other fixed limits are in their own rules: names (R-1.3.3), strings (R-1.6.4, R-4.2.1), dimensions (R-4.5.2), number of inputs (R-9.5.9).
 
