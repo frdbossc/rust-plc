@@ -114,6 +114,10 @@ fn accepts_windows_line_endings_and_a_byte_order_mark() {
     let windows = MACHINE.replace('\n', "\r\n");
     assert_eq!(machine(&windows), machine(MACHINE));
     assert!(machine(&format!("\u{feff}{MACHINE}")).is_ok());
+    assert_eq!(
+        machine_error(&format!("\u{feff}{}", plc("scan_time = 5"))),
+        "machine.toml:3: unknown field \"scan_time\""
+    );
     assert_eq!(tags(&TAGS.replace('\n', "\r\n")), tags(TAGS));
 }
 

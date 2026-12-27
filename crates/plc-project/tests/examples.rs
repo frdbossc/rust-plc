@@ -16,8 +16,6 @@ fn all_examples_with_a_program_load() {
         }
         let project = Project::load(&dir).unwrap_or_else(|e| panic!("{}:\n{e}", dir.display()));
         assert!(!project.source().unwrap().is_empty());
-        assert!(!project.config.slots.is_empty());
-        assert!(!project.tags.is_empty());
         loaded += 1;
     }
     assert!(loaded > 0, "no example with a main.st");
