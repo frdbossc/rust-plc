@@ -7,18 +7,23 @@
 //! - [`memory`]: the areas of the memory, the limits, and which addresses exist
 //! - [`Program`], [`Symbols`] and [`Lines`]: what the compiler makes, together an [`Artifact`]
 //! - [`Block`]: the standard blocks and the layout of their instances
-//! - [`Machine`]: the memory of a running program
+//! - [`verify`]: refuses every program that could do something outside its own memory
+//! - [`Machine`]: the memory of a running program, and [`Machine::scan`]
 
 pub mod artifact;
 pub mod blocks;
 pub mod fault;
+mod int;
 pub mod lines;
+mod listing;
 pub mod machine;
 pub mod memory;
 pub mod op;
 pub mod plan;
 pub mod program;
+mod run;
 pub mod symbols;
+pub mod verify;
 
 pub use artifact::{source_hash, Artifact};
 pub use blocks::{Block, BlockMember};
@@ -29,3 +34,4 @@ pub use op::{Cmp, IntType, Math1, Math2, Math3, MemType, Op};
 pub use plan::{CopyPlan, CopyRange};
 pub use program::{CaseRange, CaseTable, Function, IndexTable, IoBytes, Program};
 pub use symbols::{Elementary, Flags, Kind, Place, Symbol, Symbols, TypeDef, TypeId};
+pub use verify::{verify, VerifyError};

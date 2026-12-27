@@ -6,6 +6,7 @@
 //! stack is the last one in every list here.
 
 use alloc::vec::Vec;
+use core::fmt;
 
 use super::blocks::Block;
 use super::memory::{MAX_INPUTS, MAX_TEXT};
@@ -17,6 +18,8 @@ pub(crate) trait Operand: Sized {
     fn put(self, out: &mut Vec<u8>);
     /// Takes its bytes from the front. `None` when they are missing or have no meaning.
     fn take(bytes: &mut &[u8]) -> Option<Self>;
+    /// Writes it as in the text form of a program.
+    fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
 }
 
 macro_rules! number_operands {
@@ -30,6 +33,9 @@ macro_rules! number_operands {
                 let (head, rest) = bytes.split_first_chunk()?;
                 *bytes = rest;
                 Some(Self::from_le_bytes(*head))
+            }
+            fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Display::fmt(self, f)
             }
         }
     )*};
@@ -47,6 +53,9 @@ impl Operand for bool {
             1 => Some(true),
             _ => None,
         }
+    }
+    fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if *self { "TRUE" } else { "FALSE" })
     }
 }
 
@@ -71,6 +80,9 @@ macro_rules! operand_enum {
             fn take(bytes: &mut &[u8]) -> Option<Self> {
                 let number = <u8 as $crate::v2::op::Operand>::take(bytes)?;
                 Self::ALL.get(usize::from(number)).copied()
+            }
+            fn show(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str(&alloc::format!("{self:?}").to_uppercase())
             }
         }
     };
@@ -143,7 +155,7 @@ impl IntType {
 }
 
 /// The type of a value on the stack. Only the verifier and the compiler know it.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Slot {
     /// 0 or 1.
     B,
@@ -311,6 +323,19 @@ macro_rules! ops {
                     $($code => Self::$name $({ $($field: <$ty as Operand>::take(bytes)?),* })?,)*
                     _ => return None,
                 })
+            }
+        }
+
+        /// The name and the operands, such as `LOAD I16 192`.
+        impl fmt::Display for Op {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.name())?;
+                match self {
+                    $(Self::$name $({ $($field),* })? => {
+                        $($(f.write_str(" ")?; $field.show(f)?;)*)?
+                    })*
+                }
+                Ok(())
             }
         }
     };

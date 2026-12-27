@@ -318,6 +318,9 @@ REF_GET 0;  CALL_FB 0
 | `lines` | `Lines` |
 | `verify` | section 6 |
 | `machine` | `Machine`: memory, stack, `scan` |
+| `run` | the loop over the instructions |
+| `int` | integer arithmetic, for every `i64` |
+| `listing` | a program as text, one instruction on each line |
 | `num`, `text` | conversions and string functions, each tested alone |
 | `blocks` | layout and work of the standard blocks, on `plc_core::fb` |
 | `symbols` | types, symbols, paths |
@@ -382,7 +385,7 @@ Little-endian. `PLCB`, version (2 bytes), source hash (32), then the parts of `P
 2. Every reference has a length from 1 to `memory_len`. So the start value 0 of a reference is a valid address.
 3. `count` and `stride` are 1 or more, and `count * stride` is at most `memory_len`, calculated in 64 bits. `low + count - 1` fits DINT.
 4. The ranges of a `CASE` are sorted and don't overlap.
-5. `data_end`, `image` and the areas fit in `memory_len`, and that is at most 16 MiB + 192.
+5. `192 <= data_end <= 192 + length of image <= memory_len <= 192 + 16 MiB`. The step limit and the number of instructions and entries are inside their limits, an instance isn't larger than the memory, and the names of the functions are names (R-1.3.1).
 
 **Code**, for each function, with the list of types on the stack, which starts empty:
 
@@ -391,7 +394,7 @@ Little-endian. `PLCB`, version (2 bytes), source hash (32), then the parts of `P
 8. `LOAD_AT`, `STORE_AT`, `COPY`, `ZERO`: the size is at most `n` of the address. String instructions: the maximum length plus 1 is at most `n`. `BLOCK`: the size of the block is at most `n`.
 9. `OFFSET o`: `o` is less than `n`. `INDEX`: `count * stride` is at most `n`, and the result has `m = n - (count - 1) * stride`. `REF_SET r`: the length of `r` is at most `n`.
 10. `CALL f` and `CALL_FB f`: `f` is lower than the number of this function. So there is no recursion. The depth of each function is one more than the highest of those it calls, and at most 32. `CALL` needs a function, `CALL_FB` a block with `this_size` at most `n`.
-11. A jump stays inside the function. A jump forward stores the types on the stack for its target; all ways to a target must have the same types. A jump back goes to an instruction where the stack was empty, and is only allowed when it is empty now. `AND_JUMP`, `OR_JUMP` and `CASE` only jump forward.
+11. A jump stays inside the function. A jump forward stores the types on the stack for its target; all ways to a target must have the same types. A jump back goes to an instruction where the stack was empty, and is only allowed when it is empty now. `AND_JUMP`, `OR_JUMP` and `CASE` only jump forward. Each `CASE` has its own table: with one table of 1,000,000 ranges for 300,000 of them, the check would take hours.
 12. After `RET`, `JUMP` and `CASE`, the next instruction must be the target of an earlier jump. So there is no code that can't be reached.
 13. At `RET` the stack is empty. The function doesn't run past its end.
 

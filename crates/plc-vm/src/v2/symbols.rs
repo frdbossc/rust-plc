@@ -3,6 +3,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::memory::MAX_NAME;
 use super::op::operand_enum;
 use super::{IntType, MemType};
 
@@ -72,6 +73,15 @@ impl Elementary {
     pub const fn size(self) -> u32 {
         self.mem_type().size()
     }
+}
+
+/// Whether a program can declare something with this name (R-1.3.1, R-1.3.3). The words of the
+/// language aren't checked.
+pub(crate) fn is_name(name: &str) -> bool {
+    name.len() <= MAX_NAME
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.contains(|c| c != '_')
 }
 
 /// Position in [`Symbols::types`].

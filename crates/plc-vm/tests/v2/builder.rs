@@ -1,0 +1,160 @@
+//! Makes programs by hand.
+
+use plc_vm::v2::memory::{align_up, DATA_START, OUTPUT_BYTES};
+use plc_vm::v2::{CaseRange, CaseTable, Function, IndexTable, MemType, Op, Program};
+
+/// While building, `to` of a jump is the number of a label. `build` puts the instruction there.
+pub struct Builder {
+    code: Vec<Op>,
+    functions: Vec<Function>,
+    numbers: Vec<u64>,
+    indexes: Vec<IndexTable>,
+    cases: Vec<CaseTable>,
+    refs: Vec<u32>,
+    image: Vec<u8>,
+    /// The instruction of each label.
+    labels: Vec<Option<u32>>,
+}
+
+/// Bytes of memory after the variables of every program that is built here.
+pub const WORK: u32 = 1024;
+
+impl Builder {
+    pub fn new() -> Self {
+        Self {
+            code: Vec::new(),
+            functions: Vec::new(),
+            numbers: Vec::new(),
+            indexes: Vec::new(),
+            cases: Vec::new(),
+            refs: Vec::new(),
+            image: Vec::new(),
+            labels: Vec::new(),
+        }
+    }
+
+    pub fn op(&mut self, op: Op) -> &mut Self {
+        self.code.push(op);
+        self
+    }
+
+    pub fn ops(&mut self, ops: impl IntoIterator<Item = Op>) -> &mut Self {
+        self.code.extend(ops);
+        self
+    }
+
+    /// A label that jumps can use before it has a place.
+    pub fn label(&mut self) -> u32 {
+        self.labels.push(None);
+        self.labels.len() as u32 - 1
+    }
+
+    /// The label stands for the next instruction.
+    pub fn place(&mut self, label: u32) -> &mut Self {
+        let place = &mut self.labels[label as usize];
+        assert_eq!(*place, None, "label {label} is placed twice");
+        *place = Some(self.code.len() as u32);
+        self
+    }
+
+    /// A label for the next instruction.
+    pub fn here(&mut self) -> u32 {
+        let label = self.label();
+        self.place(label);
+        label
+    }
+
+    /// A variable with this start value. Gives its address, a multiple of 8.
+    pub fn var(&mut self, start: &[u8]) -> u32 {
+        let at = align_up(self.image.len() as u32, 8);
+        self.image.resize(at as usize, 0);
+        self.image.extend_from_slice(start);
+        DATA_START + at
+    }
+
+    pub fn number(&mut self, bits: u64) -> u32 {
+        self.numbers.push(bits);
+        self.numbers.len() as u32 - 1
+    }
+
+    pub fn index(&mut self, low: i32, count: u32, stride: u32) -> Op {
+        self.indexes.push(IndexTable { low, count, stride });
+        let table = self.indexes.len() as u16 - 1;
+        Op::Index { table }
+    }
+
+    /// A `CASE` with the ranges, each with its label, and the label for all other values.
+    pub fn case(&mut self, unsigned: bool, ranges: &[(i64, i64, u32)], other: u32) -> Op {
+        let range = |&(low, high, to)| CaseRange { low, high, to };
+        self.cases.push(CaseTable {
+            unsigned,
+            ranges: ranges.iter().map(range).collect(),
+            other,
+        });
+        let table = self.cases.len() as u16 - 1;
+        Op::Case { table }
+    }
+
+    /// A reference to something of this length.
+    pub fn reference(&mut self, len: u32) -> u16 {
+        self.refs.push(len);
+        self.refs.len() as u16 - 1
+    }
+
+    /// Everything since the last function is one. `this_size` is 0 when it isn't a block.
+    pub fn function(&mut self, name: &str, this_size: u32) -> u16 {
+        self.functions.push(Function {
+            name: name.to_string(),
+            start: self.functions.last().map_or(0, |f| f.end),
+            end: self.code.len() as u32,
+            this_size,
+        });
+        self.functions.len() as u16 - 1
+    }
+
+    /// Everything since the last function is the PROGRAM `Main`.
+    pub fn build(mut self) -> Program {
+        self.function("Main", 0);
+        let place = |to: &mut u32| *to = self.labels[*to as usize].expect("a label has no place");
+        for op in &mut self.code {
+            if let Op::Jump { to }
+            | Op::JumpF { to }
+            | Op::JumpT { to }
+            | Op::AndJump { to }
+            | Op::OrJump { to } = op
+            {
+                place(to);
+            }
+        }
+        for table in &mut self.cases {
+            table
+                .ranges
+                .iter_mut()
+                .for_each(|range| place(&mut range.to));
+            place(&mut table.other);
+        }
+        let data_end = DATA_START + self.image.len() as u32;
+        Program {
+            id: 0,
+            steps_per_scan: 100_000,
+            memory_len: data_end + WORK,
+            data_end,
+            code: self.code.into(),
+            functions: self.functions.into(),
+            numbers: self.numbers.into(),
+            indexes: self.indexes.into(),
+            cases: self.cases.into(),
+            refs: self.refs.into(),
+            image: self.image.into(),
+            written: [0xFF; OUTPUT_BYTES],
+        }
+    }
+}
+
+pub fn load(ty: MemType, at: u32) -> Op {
+    Op::Load { ty, at }
+}
+
+pub fn store(ty: MemType, at: u32) -> Op {
+    Op::Store { ty, at }
+}
