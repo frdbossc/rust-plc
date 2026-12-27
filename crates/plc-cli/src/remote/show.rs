@@ -26,11 +26,18 @@ pub fn status(s: &Value) -> String {
         Value::Null => "-".to_string(),
         fault => format!("{}: {}", word(&fault["code"]), word(&fault["message"])),
     };
+    // What the PLC does by itself.
+    let next = match (&s["recovery"]["then"], s["recovery"]["in_s"].as_f64()) {
+        (Value::Null, _) => "-".to_string(),
+        (then, None) => format!("{} when the fieldbus has started", word(then)),
+        (then, Some(wait)) => format!("{}, next attempt in {wait:.0} s", word(then)),
+    };
     let timing = &s["timing"];
     [
         format!("name      {}", word(&s["name"])),
         format!("state     {}", word(&s["state"])),
         format!("fault     {fault}"),
+        format!("next      {next}"),
         format!(
             "cycle     {} (every {} us)",
             word(&s["cycle"]),

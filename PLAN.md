@@ -211,12 +211,12 @@ flowchart LR
 
 **Result:** the PLC behaves predictably when something goes wrong.
 
-- [ ] 2.1 Add runtime states that don't depend on the machine: `STARTING`, `STOP`, `RUN`, `FAULT`. Write the allowed transitions in one table and test every one.
-- [ ] 2.2 On a bus fault: outputs safe, state `FAULT`, process and API stay up, bus reconnects, restart on command or automatically if configured. Today the whole process exits with code 0. A web or OPC UA port that can't open is only an alarm; today it stops the PLC.
+- [x] 2.1 Add runtime states that don't depend on the machine: `STARTING`, `STOP`, `RUN`, `FAULT`. Write the allowed transitions in one table and test every one. *Proof: `state.rs`, `exactly_the_transitions_of_the_table_are_allowed`.*
+- [x] 2.2 On a bus fault: outputs safe, state `FAULT`, process and API stay up, bus reconnects, restart on command or automatically if configured. Today the whole process exits with code 0. A web or OPC UA port that can't open is only an alarm; today it stops the PLC. *Proof: `tests/recovery.rs`, `tests/restarts.rs`, `ethercat/line_tests.rs`.*
 - [ ] 2.3 A program error (division, array bounds, endless loop) latches `FAULT`. It doesn't simply run again next scan. The engine then applies the safe state: each output goes to its configured safe value (off by default) and axes stop. File and line of the error follow in 3.10.
-- [ ] 2.4 Measure the scan itself. Today the watchdog is reset at scan end, so a long scan is never seen. Turn the overrun limit on by default.
-- [ ] 2.5 Add an independent watchdog thread for a scan that never returns. It stops the process, and the terminals fall back through their own EtherCAT watchdog. Set and test that watchdog.
-- [ ] 2.6 Never wait 100 ms for a lost EtherCAT frame inside a 1 ms scan. Tie the timeout to the scan time and count lost frames.
+- [x] 2.4 Measure the scan itself. Today the watchdog is reset at scan end, so a long scan is never seen. Turn the overrun limit on by default. *Proof: `a_scan_that_takes_too_long_ends_with_the_measured_time`.*
+- [x] 2.5 Add an independent watchdog thread for a scan that never returns. It stops the process, and the terminals fall back through their own EtherCAT watchdog. Set and test that watchdog. *Proof: `tests/hang.rs`, `the_devices_turn_their_outputs_off_when_the_plc_is_gone`.*
+- [x] 2.6 Never wait 100 ms for a lost EtherCAT frame inside a 1 ms scan. Tie the timeout to the scan time and count lost frames. *Proof: `a_lost_or_late_frame_is_one_error_and_no_more`.*
 - [ ] 2.7 Report failed real-time settings at start, not at shutdown. Add `--require-rt`, which refuses RUN without them.
 - [x] 2.8 One scan time, from `plc.toml`, used by the engine and by EtherCAT distributed clocks.
 - [ ] 2.9 Timers use real elapsed time, so they stay correct after an overrun.
