@@ -12,6 +12,10 @@ path = "src/lib.rs"
 name = "plc-runtime"
 path = "src/main.rs"
 
+[features]
+default = []
+ethercat = ["plc-fieldbus/ethercat"]
+
 [dependencies]
 plc-core = { path = "../plc-core" }
 plc-rt = { path = "../plc-rt" }

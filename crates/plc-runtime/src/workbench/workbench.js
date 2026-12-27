@@ -1,820 +1,1064 @@
-/* OpenPLC Workbench Client Controller (Zero Dependencies) */
+/* OpenPLC Portal — Zero-Jump In-Place DOM Patching Controller */
 
 const TAB_META = {
-  "device-config": { title: "Device Configuration", icon: "&#9635;" },
-  "online-diag": { title: "Online & Diagnostics", icon: "&#9888;" },
-  "ob1": { title: "OB1 [Main_Cyclic]", icon: "OB1" },
-  "fb1": { title: "FB1 [Packaging_Sequence]", icon: "FB1" },
-  "fb2": { title: "FB2 [Heater_PID]", icon: "FB2" },
-  "db1": { title: "DB1 [Retain_Counters]", icon: "DB1" },
-  "plc-tags": { title: "PLC Tags", icon: "&#9776;" },
-  "watch-table": { title: "Watch & Force Table 1", icon: "&#128083;" },
-  "axis0": { title: "Axis0_Conveyor", icon: "TO" },
-  "axis1": { title: "Axis1_SealingPress", icon: "TO" },
-  "trace-1khz": { title: "Trace_1kHz", icon: "&#8767;" },
+  "device-config": { title: "Device configuration" },
+  "online-diag": { title: "Online & diagnostics" },
+  "ob1": { title: "Main [OB1]" },
+  "fb1": { title: "Packaging_Cell [FB1]" },
+  "fb2": { title: "Heater_PID [FB2]" },
+  "db1": { title: "Retain_Data [DB1]" },
+  "plc-tags": { title: "Default tag table" },
+  "watch-table": { title: "Watch table_1" },
+  "axis0": { title: "Axis0_Conveyor" },
+  "axis1": { title: "Axis1_SealingPress" },
+  "trace-1khz": { title: "Trace_1kHz" },
+  "file-machine": { title: "project/machine.toml", file: "machine.toml" },
+  "file-tags": { title: "project/tags.toml", file: "tags.toml" },
 };
 
 const state = {
   online: true,
   monitor: true,
-  openTabs: ["device-config", "fb1", "watch-table", "trace-1khz"],
+  fb1View: "scl", // Default to clean TIA SCL Code + Right Monitor Column ("scl" | "lad")
+  openTabs: ["fb1", "device-config", "watch-table", "trace-1khz"],
   activeTab: "fb1",
-  bottomTab: "events",
+  builtTabKey: "", // Tracks which static DOM template is currently mounted (NEVER rebuilt on poll!)
+  drawerTab: "events",
+  drawerOpen: false,
   selectedSlot: 0,
   tagFilter: "",
-  consoleLog: ["[INFO] OpenPLC Workbench ready. Connected to Packaging_Cell_1."],
+  catFilter: "",
+  hw: null,
+  hwDirty: false,
+  hwPropsCollapsed: false,
+  hwCatCollapsed: false,
+  plcs: [{ name: "PLC_1 (Local)", baseUrl: "" }],
+  activePlcIdx: 0,
+  logs: ["Ready. Connected to PLC_1 (127.0.0.1:8080)."],
   project: null,
+  files: {},
   tags: [],
-  telemetry: null,
+  tel: null,
   logic: null,
-  diagnostics: null,
+  diag: null,
   forces: null,
   trace: null,
   events: [],
-  tempHistory: [],
 };
 
-/* ---------------- PREFERENCES & LAYOUT ---------------- */
+const api = (p) => ((state.plcs[state.activePlcIdx] || state.plcs[0]).baseUrl || "") + p;
+const setText = (id, v) => { const el = document.getElementById(id); if (el && el.textContent !== String(v)) el.textContent = String(v); };
+const setClass = (id, c) => { const el = document.getElementById(id); if (el && el.className !== c) el.className = c; };
 
-function initPreferences() {
-  const savedTheme = localStorage.getItem("plc_theme") || "tia-light";
-  document.documentElement.setAttribute("data-theme", savedTheme);
-  const sel = document.getElementById("themeSelect");
-  if (sel) sel.value = savedTheme;
+/* ---------------- MENUS, SHORTCUTS & SPLITTERS ---------------- */
+
+function toggleMenu(id, e) {
+  e.stopPropagation();
+  document.querySelectorAll(".menu-drop").forEach((m) => { if (m.id !== id) m.classList.remove("open"); });
+  document.getElementById(id).classList.toggle("open");
+}
+document.addEventListener("click", () => document.querySelectorAll(".menu-drop").forEach((m) => m.classList.remove("open")));
+
+document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey && e.key.toLowerCase() === "b") { e.preventDefault(); verifyTwin(); }
+  else if (e.ctrlKey && e.key.toLowerCase() === "d") { e.preventDefault(); downloadToPlc(); }
+  else if (e.ctrlKey && e.key.toLowerCase() === "s") { e.preventDefault(); saveActiveFile(); }
+  else if (e.key === "F7") { e.preventDefault(); toggleOnline(); }
+  else if (e.key === "F8") { e.preventDefault(); toggleMonitor(); }
+  else if (e.key === "F5" && !e.shiftKey) { e.preventDefault(); sendCmd("start"); }
+  else if (e.key === "F5" && e.shiftKey) { e.preventDefault(); sendCmd("stop"); }
+});
+
+function initSplitters() {
+  const tree = document.getElementById("paneTree");
+  const drawer = document.getElementById("bottomDrawer");
+  const drag = (el, fn) => {
+    el.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      const mv = (ev) => fn(ev);
+      const up = () => { window.removeEventListener("mousemove", mv); window.removeEventListener("mouseup", up); };
+      window.addEventListener("mousemove", mv);
+      window.addEventListener("mouseup", up);
+    });
+  };
+  drag(document.getElementById("splitLeft"), (ev) => {
+    tree.style.width = Math.min(Math.max(ev.clientX, 170), 380) + "px";
+  });
+  drag(document.getElementById("splitBottom"), (ev) => {
+    if (state.drawerOpen) drawer.style.height = Math.min(Math.max(window.innerHeight - ev.clientY - 22, 90), 360) + "px";
+  });
 }
 
-function setTheme(theme) {
-  document.documentElement.setAttribute("data-theme", theme);
-  localStorage.setItem("plc_theme", theme);
-  logConsole(`[UI] Switched theme to '${theme}'`);
+function setTheme(t) {
+  document.documentElement.setAttribute("data-theme", t);
+  localStorage.setItem("plc_theme", t);
+  document.getElementById("themeSelect").value = t;
 }
 
-function togglePane(which) {
-  const shell = document.getElementById("workbenchShell");
-  if (which === "inspector") shell.classList.toggle("hide-inspector");
-  if (which === "bottom") shell.classList.toggle("hide-bottom");
+function togglePlcSim() {
+  const p = document.getElementById("plcsimPanel");
+  p.classList.toggle("hidden");
+  document.getElementById("btnSim").classList.toggle("is-active", !p.classList.contains("hidden"));
+}
+
+function toggleBottomDrawer(forceOpen) {
+  state.drawerOpen = forceOpen !== undefined ? forceOpen : !state.drawerOpen;
+  const d = document.getElementById("bottomDrawer");
+  d.classList.toggle("collapsed", !state.drawerOpen);
+  document.getElementById("btnDrawerToggle").innerHTML = state.drawerOpen ? "&#9660;" : "&#9650;";
+  if (state.drawerOpen) renderDrawer();
+}
+
+function openDrawerTab(tab) {
+  state.drawerTab = tab;
+  document.querySelectorAll(".dtab").forEach((b) => b.classList.toggle("active", b.getAttribute("data-dtab") === tab));
+  toggleBottomDrawer(true);
 }
 
 function toggleOnline() {
   state.online = !state.online;
-  const btn = document.getElementById("btnOnline");
-  const stripe = document.getElementById("onlineStripe");
-  if (state.online) {
-    btn.classList.add("active-online");
-    btn.innerHTML = "&#9679; Online";
-    stripe.classList.remove("offline");
-    logConsole("[ONLINE] Connected to PLC runtime.");
-    pollAll();
-  } else {
-    btn.classList.remove("active-online");
-    btn.innerHTML = "&#9675; Offline";
-    stripe.classList.add("offline");
-    document.getElementById("onlineStripText").textContent = "OFFLINE — Viewing local project configuration";
-    logConsole("[OFFLINE] Disconnected from live polling.");
-  }
+  document.getElementById("btnOnline").classList.toggle("is-online", state.online);
+  document.getElementById("editorOnlineBar").classList.toggle("offline", !state.online);
+  document.getElementById("treeHeader").classList.toggle("online-head", state.online);
+  if (state.online) poll();
+  else setText("edLiveMeta", "OFFLINE");
 }
 
 function toggleMonitor() {
   state.monitor = !state.monitor;
-  const btn = document.getElementById("btnMonitor");
-  if (state.monitor) {
-    btn.classList.add("active-monitor");
-    btn.innerHTML = "&#128083; Monitor ON";
-  } else {
-    btn.classList.remove("active-monitor");
-    btn.innerHTML = "&#128083; Monitor OFF";
-  }
-  renderActiveTab();
+  document.getElementById("btnMonitor").classList.toggle("is-monitor", state.monitor);
+  patchActiveTab();
 }
 
-/* ---------------- TABS & NAVIGATION ---------------- */
+function logMsg(msg) {
+  const ts = new Date().toTimeString().slice(0, 8);
+  state.logs.unshift(`[${ts}] ${msg}`);
+  if (state.logs.length > 60) state.logs.pop();
+  setText("drawerHint", msg);
+  if (state.drawerOpen && state.drawerTab === "console") renderDrawer();
+}
+
+/* ---------------- TABS ---------------- */
 
 function openTab(id) {
   if (!state.openTabs.includes(id)) state.openTabs.push(id);
   state.activeTab = id;
   renderTabs();
-  highlightTree();
-  renderActiveTab();
-  updateInspectorForTab(id);
+  document.querySelectorAll(".t-row").forEach((r) => r.classList.toggle("active", r.getAttribute("data-tab") === id));
+  mountActiveTab(true);
 }
 
-function closeTab(id, evt) {
-  if (evt) evt.stopPropagation();
+function closeTab(id, e) {
+  if (e) e.stopPropagation();
   if (state.openTabs.length <= 1) return;
   state.openTabs = state.openTabs.filter((t) => t !== id);
-  if (state.activeTab === id) {
-    state.activeTab = state.openTabs[state.openTabs.length - 1];
-  }
+  if (state.activeTab === id) state.activeTab = state.openTabs[state.openTabs.length - 1];
   renderTabs();
-  highlightTree();
-  renderActiveTab();
+  mountActiveTab(true);
 }
 
 function renderTabs() {
-  const bar = document.getElementById("tabBar");
-  bar.innerHTML = state.openTabs
-    .map((id) => {
-      const m = TAB_META[id] || { title: id };
-      const cls = id === state.activeTab ? "tab active" : "tab";
-      return `<div class="${cls}" onclick="openTab('${id}')">
-        <span>${m.title}</span>
-        <span class="tab-close" onclick="closeTab('${id}', event)">&times;</span>
-      </div>`;
-    })
+  document.getElementById("tabBar").innerHTML = state.openTabs
+    .map((id) => `<div class="tab ${id === state.activeTab ? "active" : ""}" onclick="openTab('${id}')">
+      <span>${(TAB_META[id] || { title: id }).title}</span>
+      <span class="tab-x" onclick="closeTab('${id}', event)">&times;</span>
+    </div>`)
     .join("");
 }
 
-function highlightTree() {
-  document.querySelectorAll(".tree-item").forEach((el) => {
-    el.classList.toggle("active", el.getAttribute("data-tab") === state.activeTab);
-  });
+function setFb1View(mode) {
+  state.fb1View = mode;
+  mountActiveTab(true);
 }
 
-function setBottomTab(id) {
-  state.bottomTab = id;
-  document.querySelectorAll(".btab").forEach((b) => {
-    b.classList.toggle("active", b.getAttribute("data-btab") === id);
-  });
-  renderBottom();
-}
-
-function logConsole(msg) {
-  const ts = new Date().toTimeString().slice(0, 8);
-  state.consoleLog.unshift(`[${ts}] ${msg}`);
-  if (state.consoleLog.length > 80) state.consoleLog.pop();
-  document.getElementById("bottomStatus").textContent = msg;
-  if (state.bottomTab === "console") renderBottom();
-}
-
-/* ---------------- PLC COMMANDS & FORCING ---------------- */
+/* ---------------- COMMANDS ---------------- */
 
 async function sendCmd(cmd, value) {
-  try {
-    const body = value !== undefined ? { cmd, value } : { cmd };
-    const res = await fetch("/api/command", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const d = await res.json();
-    logConsole(d.ok ? `[CMD] ${d.message}` : `[BLOCKED] ${d.error}`);
-    pollAll();
-  } catch (e) {
-    logConsole(`[ERROR] Command failed: ${e}`);
-  }
+  const body = value !== undefined ? { cmd, value } : { cmd };
+  const res = await fetch(api("/api/command"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const d = await res.json();
+  logMsg(d.ok ? d.message : `Blocked: ${d.error}`);
+  poll();
 }
 
 async function setForce(target, index, bit, forced, value) {
-  try {
-    const res = await fetch("/api/forces", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ target, index, bit, forced, value }),
-    });
-    const d = await res.json();
-    logConsole(d.ok ? `[FORCE] ${d.message}` : `[ERROR] ${d.error}`);
-    pollAll();
-  } catch (e) {
-    logConsole(`[ERROR] Force failed: ${e}`);
-  }
+  const res = await fetch(api("/api/forces"), {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ target, index, bit, forced, value }),
+  });
+  const d = await res.json();
+  logMsg(d.ok ? d.message : d.error);
+  poll();
 }
 
 async function clearForces() {
-  try {
-    const res = await fetch("/api/forces", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ clear_all: true }),
-    });
-    const d = await res.json();
-    logConsole(`[FORCE] ${d.message}`);
-    pollAll();
-  } catch (_) {}
+  const res = await fetch(api("/api/forces"), { method: "POST", headers: { "Content-Type": "application/json" }, body: '{"clear_all":true}' });
+  const d = await res.json();
+  logMsg(d.message);
+  poll();
 }
 
 async function verifyTwin() {
-  setBottomTab("console");
-  logConsole("[TWIN] Running fast-time Digital Twin S-curve & safety invariant proofs...");
+  openDrawerTab("console");
+  logMsg("Compiling & running Digital Twin safety verification...");
+  const res = await fetch(api("/api/verify"), { method: "POST", body: '{"scenario":"all"}' });
+  const d = await res.json();
+  if (d.passed) logMsg(`PASS: 0 errors — ${d.virtual_cycles_executed} virtual cycles verified in ${d.wall_time_ms} ms`);
+  else logMsg(`FAIL: ${d.error}`);
+}
+
+async function downloadToPlc() {
+  openDrawerTab("console");
+  if (state.hwDirty && state.hw) {
+    const ok = await downloadHardwareConfig(true);
+    if (!ok) return;
+  }
+  const res = await fetch(api("/api/project/download"), { method: "POST", body: "{}" });
+  const d = await res.json();
+  logMsg(d.ok ? d.message : `Download blocked: ${d.error}`);
+  poll();
+}
+
+async function downloadHardwareConfig(quiet = false) {
+  if (!state.hw) return false;
+  const res = await fetch(api("/api/hardware"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ plc: state.hw.plc, slots: state.hw.slots }),
+  });
+  const d = await res.json();
+  if (d.ok) {
+    state.hw = d.hardware;
+    state.hwDirty = false;
+    logMsg(d.message);
+    try {
+      const fR = await fetch(api("/api/project/files"));
+      ((await fR.json()).files || []).forEach((f) => { state.files[f.name] = f.content; });
+    } catch (_) {}
+    if (!quiet) mountActiveTab(true);
+    poll();
+    return true;
+  }
+  logMsg(`Hardware error: ${d.error}`);
+  return false;
+}
+
+async function reloadHardwareConfig() {
   try {
-    const res = await fetch("/api/verify", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ scenario: "all" }),
+    const r = await fetch(api("/api/hardware"));
+    state.hw = await r.json();
+    state.hwDirty = false;
+    if (state.selectedSlot >= state.hw.slots.length) state.selectedSlot = 0;
+    logMsg("Reloaded hardware configuration from project/machine.toml");
+    mountActiveTab(true);
+  } catch (_) {}
+}
+
+function updatePlcField(field, val) {
+  if (!state.hw) return;
+  state.hw.plc[field] = val;
+  state.hwDirty = true;
+  setHwDirtyUi();
+}
+
+function updateSlotField(field, val) {
+  if (!state.hw || !state.hw.slots[state.selectedSlot]) return;
+  state.hw.slots[state.selectedSlot][field] = val;
+  state.hwDirty = true;
+  setHwDirtyUi();
+  if (field === "module" || field === "part_number" || field === "address_range") {
+    const idx = state.selectedSlot;
+    setText(`slot-mod-${idx}`, state.hw.slots[idx].module || "(unnamed)");
+    setText(`slot-part-${idx}`, state.hw.slots[idx].part_number);
+    setText(`slot-addr-${idx}`, state.hw.slots[idx].address_range);
+  }
+}
+
+function setHwDirtyUi() {
+  const b = document.getElementById("hwDirtyBadge");
+  if (b) b.style.display = state.hwDirty ? "inline-block" : "none";
+}
+
+function addCatalogModule(catIdx) {
+  if (!state.hw || !state.hw.catalog || !state.hw.catalog[catIdx]) return;
+  const item = state.hw.catalog[catIdx];
+  const nextSlot = state.hw.slots.length;
+  let addr = item.default_addr || "";
+  if (item.module.startsWith("CiA402")) {
+    const axisCount = state.hw.slots.filter((s) => s.role.toLowerCase().includes("axis")).length;
+    addr = `EtherCAT.Slave${nextSlot}`;
+    state.hw.slots.push({
+      slot: nextSlot,
+      module: `CiA402-Axis${axisCount}`,
+      part_number: item.part_number,
+      role: `Motion Axis ${axisCount}`,
+      address_range: addr,
+      description: item.description,
     });
-    const d = await res.json();
-    if (d.passed) {
-      logConsole(
-        `[TWIN PASS] ${d.virtual_cycles_executed} virtual cycles verified in ${d.wall_time_ms} ms (${d.speedup_factor}x real-time)`
-      );
-      (d.results || []).forEach((r) => logConsole(`  ✓ ${r}`));
-    } else {
-      logConsole(`[TWIN FAIL] ${d.error}`);
-    }
-  } catch (e) {
-    logConsole(`[TWIN ERROR] ${e}`);
+  } else {
+    state.hw.slots.push({
+      slot: nextSlot,
+      module: item.module,
+      part_number: item.part_number,
+      role: item.role,
+      address_range: addr,
+      description: item.description,
+    });
+  }
+  state.selectedSlot = nextSlot;
+  state.hwDirty = true;
+  logMsg(`Added ${state.hw.slots[nextSlot].module} to Slot ${nextSlot} (click Download to save to machine.toml)`);
+  mountActiveTab(true);
+}
+
+function moveSelectedSlot(delta) {
+  if (!state.hw) return;
+  const i = state.selectedSlot;
+  const j = i + delta;
+  if (i <= 0 || j <= 0 || j >= state.hw.slots.length) return;
+  const arr = state.hw.slots;
+  [arr[i], arr[j]] = [arr[j], arr[i]];
+  arr.forEach((s, idx) => { s.slot = idx; });
+  state.selectedSlot = j;
+  state.hwDirty = true;
+  mountActiveTab(true);
+}
+
+function removeSelectedSlot() {
+  if (!state.hw || state.selectedSlot <= 0) return;
+  const removed = state.hw.slots.splice(state.selectedSlot, 1)[0];
+  state.hw.slots.forEach((s, idx) => { s.slot = idx; });
+  state.selectedSlot = Math.min(state.selectedSlot, state.hw.slots.length - 1);
+  state.hwDirty = true;
+  logMsg(`Removed ${removed.module} from rack (click Download to save to machine.toml)`);
+  mountActiveTab(true);
+}
+
+async function saveActiveFile() {
+  const m = TAB_META[state.activeTab];
+  if (!m || !m.file) return;
+  const ta = document.getElementById("fileEditorTa");
+  if (!ta) return;
+  const res = await fetch(api("/api/project/files"), {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: m.file, content: ta.value }),
+  });
+  const d = await res.json();
+  if (d.ok) {
+    state.files[m.file] = ta.value;
+    logMsg(d.message);
+    if (m.file === "machine.toml") await reloadHardwareConfig();
+  } else logMsg(d.error);
+}
+
+async function addTag() {
+  const name = document.getElementById("ntName").value.trim();
+  const address = document.getElementById("ntAddr").value.trim();
+  const type = document.getElementById("ntType").value;
+  const comment = document.getElementById("ntCmt").value.trim();
+  if (!name || !address) return;
+  const res = await fetch(api("/api/project/tags"), {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, address, type, safety: false, comment }),
+  });
+  const d = await res.json();
+  if (d.ok) {
+    state.tags.push({ name, address, type, direction: address.startsWith("%I") ? "input" : "output", safety_critical: false, description: comment });
+    logMsg(d.message);
+    mountActiveTab(true);
   }
 }
 
-function applyHeaterSetpoint(inputId) {
-  const el = document.getElementById(inputId);
-  if (!el) return;
-  const v = parseFloat(el.value);
-  if (!Number.isNaN(v)) sendCmd("set_heater_setpoint", v);
-}
+/* ==========================================================================
+   STATIC TAB MOUNTING (RUNS ONCE PER TAB SWITCH — NEVER ON 250ms POLL!)
+   ========================================================================== */
 
-/* ---------------- VIEW RENDERERS ---------------- */
+function mountActiveTab(force = false) {
+  const key = state.activeTab + ":" + state.fb1View + ":" + state.selectedSlot;
+  if (!force && state.builtTabKey === key) return;
+  state.builtTabKey = key;
 
-function renderActiveTab() {
-  const host = document.getElementById("workspaceView");
+  const host = document.getElementById("workspace");
+  host.classList.toggle("workspace-flush", state.activeTab === "device-config");
+  setText("edTitle", (TAB_META[state.activeTab] || { title: state.activeTab }).title);
+
+  const meta = TAB_META[state.activeTab];
+  if (meta && meta.file) {
+    host.innerHTML = `
+      <div class="ws-head">
+        <h2>project/${meta.file}</h2>
+        <button class="sbtn" onclick="saveActiveFile()">Save (Ctrl+S)</button>
+      </div>
+      <textarea id="fileEditorTa" class="code-ta" spellcheck="false"></textarea>`;
+    document.getElementById("fileEditorTa").value = state.files[meta.file] || "";
+    return;
+  }
+
   switch (state.activeTab) {
-    case "device-config": renderDeviceConfig(host); break;
-    case "online-diag": renderOnlineDiag(host); break;
-    case "ob1": renderOb1(host); break;
-    case "fb1": renderFb1(host); break;
-    case "fb2": renderFb2(host); break;
-    case "db1": renderDb1(host); break;
-    case "plc-tags": renderPlcTags(host); break;
-    case "watch-table": renderWatchTable(host); break;
-    case "axis0": renderAxisView(host, 0); break;
-    case "axis1": renderAxisView(host, 1); break;
-    case "trace-1khz": renderTraceView(host); break;
+    case "fb1": mountFb1(host); break;
+    case "ob1": mountOb1(host); break;
+    case "fb2": mountFb2(host); break;
+    case "db1": mountDb1(host); break;
+    case "device-config": mountDeviceConfig(host); break;
+    case "plc-tags": mountPlcTags(host); break;
+    case "watch-table": mountWatchTable(host); break;
+    case "axis0": mountAxis(host, 0); break;
+    case "axis1": mountAxis(host, 1); break;
+    case "trace-1khz": mountTrace(host); break;
+    case "online-diag": mountOnlineDiag(host); break;
   }
+  patchActiveTab();
 }
 
-function renderDeviceConfig(host) {
-  const rack = (state.project && state.project.rack) || [];
-  const t = state.telemetry;
-  const mon = state.online && state.monitor && t;
+function mountFb1(host) {
+  const header = `
+    <div class="ws-head">
+      <h2>Packaging_Cell [FB1] &mdash; <span id="fb1StepTitle" class="muted">--</span></h2>
+      <div class="seg">
+        <button class="${state.fb1View === "scl" ? "active" : ""}" onclick="setFb1View('scl')">SCL (Structured Text)</button>
+        <button class="${state.fb1View === "lad" ? "active" : ""}" onclick="setFb1View('lad')">LAD (Ladder Diagram)</button>
+      </div>
+    </div>`;
 
-  const slotLed = (slot) => {
-    if (!mon) return "";
-    if (slot === 0) return t.machine_state === "FAULT" ? "red" : t.machine_state === "AUTO_RUNNING" ? "green" : "amber";
-    if (slot === 2) return t.estop_ok ? "green" : "red";
-    if (slot === 3) return (t.io.dq0_byte & 0x02) ? "red" : (t.io.dq0_byte & 0x01) ? "green" : "";
-    if (slot === 5) return t.axes[0].state === "OPERATION_ENABLED" ? "green" : t.axes[0].state === "FAULT" ? "red" : "amber";
-    if (slot === 6) return t.axes[1].state === "OPERATION_ENABLED" ? "green" : t.axes[1].state === "FAULT" ? "red" : "amber";
-    return "green";
-  };
+  if (state.fb1View === "scl") {
+    const lines = [
+      { r: true, c: `<span class="cmt">// REGION 1: Safety Interlock (SR-01 — checked every 1 ms)</span>`, m: "" },
+      { c: `<span class="kw">IF NOT</span> "Safety.EStopHealthy" <span class="kw">THEN</span>`, mid: "m-estop" },
+      { c: `    #State := FAULT;  #FaultCode := 16#E500;`, mid: "m-fault" },
+      { c: `    "Heater.PowerCV" := 0.0;`, mid: "m-hcv" },
+      { c: `<span class="kw">END_IF</span>;`, m: "" },
+      { r: true, c: `<span class="cmt">// REGION 2: Main Machine Sequence</span>`, m: "" },
+      { c: `<span class="kw">CASE</span> #State <span class="kw">OF</span>`, mid: "m-state" },
+      { step: 0, c: `    <span class="kw">0:</span> <span class="cmt">// IDLE — waiting for START command</span>`, mid: "m-s0" },
+      { step: 0, c: `        <span class="kw">IF</span> "Operator.StartBtn" <span class="kw">AND</span> "Safety.EStopHealthy" <span class="kw">THEN</span>`, m: "" },
+      { step: 0, c: `            #State := HOMING;`, m: "" },
+      { step: 0, c: `        <span class="kw">END_IF</span>;`, m: "" },
+      { step: 1, c: `    <span class="kw">1:</span> <span class="cmt">// HOMING — power on both servo axes and home to 0</span>`, mid: "m-s1" },
+      { step: 1, c: `        MC_Power(Axis0, Axis1);  MC_Home(Position := 0);`, m: "" },
+      { step: 2, c: `    <span class="kw">2:</span> <span class="cmt">// INDEX_CONVEYOR — advance conveyor by 40,000 counts</span>`, mid: "m-s2" },
+      { step: 2, c: `        MC_MoveAbsolute(Axis := Axis0, Position := +40000);`, mid: "m-ax0" },
+      { step: 2, c: `        <span class="kw">IF</span> Axis0.InPosition <span class="kw">AND</span> Axis0.Standstill <span class="kw">THEN</span>`, mid: "m-ax0v" },
+      { step: 2, c: `            #Step := PRESS_DOWN;`, m: "" },
+      { step: 2, c: `        <span class="kw">END_IF</span>;`, m: "" },
+      { step: 3, c: `    <span class="kw">3:</span> <span class="cmt">// PRESS_DOWN — clamp product and lower sealing bar</span>`, mid: "m-s3" },
+      { step: 3, c: `        "Press.ClampSolenoid" := TRUE;`, mid: "m-clamp" },
+      { step: 3, c: `        MC_MoveAbsolute(Axis := Axis1, Position := 20000);`, mid: "m-ax1" },
+      { step: 4, c: `    <span class="kw">4:</span> <span class="cmt">// PRESS_DWELL — hold sealing bar for 200 ms</span>`, mid: "m-s4" },
+      { step: 4, c: `        TON_SealDwell(IN := TRUE, PT := T#200ms);`, mid: "m-dwell" },
+      { step: 5, c: `    <span class="kw">5:</span> <span class="cmt">// PRESS_UP — retract sealing bar and count +1 part</span>`, mid: "m-s5" },
+      { step: 5, c: `        MC_MoveAbsolute(Axis := Axis1, Position := 0);`, mid: "m-parts" },
+      { c: `<span class="kw">END_CASE</span>;`, m: "" },
+    ];
 
-  const cards = rack
-    .map((m) => {
-      const sel = m.slot === state.selectedSlot ? " selected" : "";
-      const led = slotLed(m.slot);
-      return `<div class="rack-card${sel}" onclick="selectRackSlot(${m.slot})">
-        <div class="rack-slot"><span>Slot ${m.slot}</span><i class="cpu-led ${led}"></i></div>
-        <div>
-          <div class="rack-name">${m.module}</div>
-          <div class="rack-part">${m.part}</div>
-        </div>
-        <div class="rack-addr">${m.addr}</div>
+    host.innerHTML = `${header}
+      <div class="scl-wrap">
+        <div class="scl-header"><div>#</div><div>SCL Program Code (FB1)</div><div>Online Value (Live)</div></div>
+        ${lines.map((l, idx) => `
+          <div class="scl-row ${l.r ? "region-row" : ""}" ${l.step !== undefined ? `data-step="${l.step}"` : ""}>
+            <div class="scl-ln">${String(idx + 1).padStart(2, "0")}</div>
+            <div class="scl-code">${l.c}</div>
+            <div class="scl-mon" ${l.mid ? `id="${l.mid}"` : ""}>${l.m || ""}</div>
+          </div>`).join("")}
       </div>`;
-    })
-    .join("");
+  } else {
+    const svgNO = `<svg class="l-svg" id="ID" viewBox="0 0 54 26"><line x1="0" y1="13" x2="20" y2="13"/><line x1="20" y1="3" x2="20" y2="23"/><line x1="34" y1="3" x2="34" y2="23"/><line x1="34" y1="13" x2="54" y2="13"/></svg>`;
+    const svgCoil = `<svg class="l-svg" id="ID" viewBox="0 0 54 26"><line x1="0" y1="13" x2="14" y2="13"/><path d="M20 3 C13 8, 13 18, 20 23"/><path d="M34 3 C41 8, 41 18, 34 23"/><line x1="40" y1="13" x2="54" y2="13"/></svg>`;
 
-  const activeMod = rack.find((m) => m.slot === state.selectedSlot) || rack[0];
-  let detailHtml = "";
-  if (activeMod) {
-    detailHtml = `<div style="margin-top:10px;">
-      <h3 style="font-size:13px; margin-bottom:6px;">Slot ${activeMod.slot}: ${activeMod.module} (${activeMod.part})</h3>
-      <p class="muted" style="margin-bottom:10px;">${activeMod.desc}</p>
-      ${renderSlotLiveTable(activeMod.slot)}
-    </div>`;
+    host.innerHTML = `${header}
+      <div class="lad-net">
+        <div class="lad-title"><span>Network 1: Safety Interlock &amp; Machine Run Output</span><span class="muted">SR-01</span></div>
+        <div id="ladNet1" class="lad-body">
+          <div id="w1a" class="l-wire"></div>
+          <div class="l-elem"><div class="l-name">Safety.EStopHealthy</div>${svgNO.replace("ID", "c-estop")}<div class="l-addr">%IX0.0</div></div>
+          <div id="w1b" class="l-wire"></div>
+          <div class="l-elem"><div class="l-name">AutoCycle.Running</div>${svgNO.replace("ID", "c-run")}<div class="l-addr">FB1.Run</div></div>
+          <div id="w1c" class="l-wire grow"></div>
+          <div class="l-elem"><div class="l-name">StackLight.RunGreen</div>${svgCoil.replace("ID", "q-run")}<div class="l-addr">%QX0.0</div></div>
+        </div>
+      </div>
+
+      <div class="lad-net">
+        <div class="lad-title"><span>Network 2: Conveyor Indexing (Axis 0 — S-Curve CSP)</span><span class="muted">STEP 2</span></div>
+        <div id="ladNet2" class="lad-body">
+          <div id="w2a" class="l-wire"></div>
+          <div class="l-elem"><div class="l-name">Step.INDEX</div>${svgNO.replace("ID", "c-idx")}<div class="l-addr">STEP 2</div></div>
+          <div id="w2b" class="l-wire"></div>
+          <div id="fb-ax0" class="l-fb">
+            <div class="l-fb-h">MC_MoveAbsolute [Axis0]</div>
+            <div class="l-fb-b">
+              <div class="l-fb-line"><span>Position</span><span id="l-ax0p">0 cts</span></div>
+              <div class="l-fb-line"><span>Velocity</span><span id="l-ax0v">0 cts/s</span></div>
+              <div class="l-fb-line"><span>FollowErr</span><span id="l-ax0e">0 cts</span></div>
+            </div>
+          </div>
+          <div id="w2c" class="l-wire grow"></div>
+          <div class="l-elem"><div class="l-name">Axis0.Powered</div>${svgCoil.replace("ID", "q-ax0")}<div class="l-addr">0x6041.OP</div></div>
+        </div>
+      </div>
+
+      <div class="lad-net">
+        <div class="lad-title"><span>Network 3: Sealing Press &amp; Mechanical Interlock</span><span class="muted">SR-02</span></div>
+        <div id="ladNet3" class="lad-body">
+          <div id="w3a" class="l-wire"></div>
+          <div class="l-elem"><div class="l-name">Axis0.Standstill</div>${svgNO.replace("ID", "c-still")}<div class="l-addr">|Vel| &lt; 1000</div></div>
+          <div id="w3b" class="l-wire"></div>
+          <div id="fb-ax1" class="l-fb">
+            <div class="l-fb-h">MC_MoveAbs [Axis1] + TON</div>
+            <div class="l-fb-b">
+              <div class="l-fb-line"><span>Stroke</span><span id="l-ax1p">0 / 20000</span></div>
+              <div class="l-fb-line"><span>Dwell ET</span><span id="l-dwell">0 / 200 ms</span></div>
+              <div class="l-fb-line"><span>Parts</span><span id="l-parts">0</span></div>
+            </div>
+          </div>
+          <div id="w3c" class="l-wire grow"></div>
+          <div class="l-elem"><div class="l-name">Press.ClampSolenoid</div>${svgCoil.replace("ID", "q-clamp")}<div class="l-addr">%QX0.2</div></div>
+        </div>
+      </div>`;
   }
+}
 
+function mountOb1(host) {
   host.innerHTML = `
-    <div class="view-title">
-      <h2>Device Configuration — Hardware Rack (project/machine.toml)</h2>
-      <span class="muted">Click any DIN-rail module to inspect live channels &amp; wiring</span>
-    </div>
-    <div class="din-rail-wrap">
-      <div class="din-rail-bar"></div>
-      <div class="rack-modules">${cards}</div>
-    </div>
-    ${detailHtml}`;
-}
-
-function renderSlotLiveTable(slot) {
-  const t = state.telemetry;
-  if (!t || !state.monitor) return `<div class="muted">Enable Monitor (Glasses) to inspect live module channels.</div>`;
-  if (slot === 2) {
-    const names = ["Safety.EStopHealthy", "Operator.StartBtn", "Operator.StopBtn", "Operator.ResetBtn", "Conveyor.HomeSensor", "Press.UpperLimitSensor", "Conveyor.PartPresentEye", "System.PowerGood24V"];
-    return `<table class="plc-table"><thead><tr><th>Ch</th><th>Address</th><th>Tag</th><th>Live Value</th></tr></thead><tbody>` +
-      names.map((n, i) => `<tr><td>DI ${i}</td><td class="mono">%IX0.${i}</td><td>${n}</td><td><span class="val-pill ${t.io.di0_bits[i] ? "true" : "false"}">${t.io.di0_bits[i] ? "TRUE (24V)" : "FALSE (0V)"}</span></td></tr>`).join("") +
-      `</tbody></table>`;
-  }
-  if (slot === 3) {
-    const names = ["StackLight.RunGreen", "StackLight.FaultRed", "Press.ClampSolenoid", "Spare.DO3"];
-    return `<table class="plc-table"><thead><tr><th>Ch</th><th>Address</th><th>Tag</th><th>Live Value</th></tr></thead><tbody>` +
-      names.map((n, i) => `<tr><td>DO ${i}</td><td class="mono">%QX0.${i}</td><td>${n}</td><td><span class="val-pill ${t.io.dq0_bits[i] ? "true" : "false"}">${t.io.dq0_bits[i] ? "ON (24V)" : "OFF (0V)"}</span></td></tr>`).join("") +
-      `</tbody></table>`;
-  }
-  if (slot === 5 || slot === 6) {
-    const ax = t.axes[slot === 5 ? 0 : 1];
-    return `<table class="plc-table"><thead><tr><th>Parameter</th><th>Value</th></tr></thead><tbody>
-      <tr><td>CiA 402 State</td><td><span class="val-pill ${ax.state === "OPERATION_ENABLED" ? "true" : "false"}">${ax.state}</span></td></tr>
-      <tr><td>Actual Position (0x6064)</td><td class="mono">${ax.position} counts</td></tr>
-      <tr><td>Actual Velocity (0x606C)</td><td class="mono">${ax.velocity} counts/s</td></tr>
-      <tr><td>CSP Following Error</td><td class="mono">${ax.following_error} counts</td></tr>
-    </tbody></table>`;
-  }
-  return `<table class="plc-table"><thead><tr><th>Property</th><th>Live Value</th></tr></thead><tbody>
-    <tr><td>PLC Mode</td><td><span class="val-pill ${t.machine_state === "AUTO_RUNNING" ? "true" : "false"}">${t.machine_state}</span></td></tr>
-    <tr><td>Scan Period / Avg Exec</td><td class="mono">${t.period_us} us / ${t.jitter.avg_exec_us} us</td></tr>
-    <tr><td>Heater PV / SP / CV</td><td class="mono">${t.heater.pv_c} C / ${t.heater.sp_c} C / ${t.heater.cv_pct} %</td></tr>
-  </tbody></table>`;
-}
-
-function selectRackSlot(slot) {
-  state.selectedSlot = slot;
-  renderActiveTab();
-  const rack = (state.project && state.project.rack) || [];
-  const m = rack.find((x) => x.slot === slot);
-  if (m) {
-    document.getElementById("inspProps").innerHTML =
-      `<strong>Slot ${m.slot}: ${m.module}</strong><br/>Part: ${m.part}<br/>Role: ${m.role}<br/>Address: <code>${m.addr}</code><br/><span class="muted">${m.desc}</span>`;
-  }
-}
-
-function renderFb1(host) {
-  const l = state.logic;
-  const t = state.telemetry;
-  const mon = state.online && state.monitor && l && t;
-
-  const steps = (l && l.steps) || [];
-  const mainSteps = steps.filter((s) => s.id <= 5);
-  const sideSteps = steps.filter((s) => s.id > 5);
-
-  const box = (s) => {
-    let cls = "sfc-box";
-    if (mon && s.id === l.active_step_id) {
-      if (s.group === "fault") cls += " active-fault";
-      else if (s.group === "hold" || s.group === "standby") cls += " active-hold";
-      else cls += " active";
-    }
-    return `<div class="${cls}" title="${s.action}"><div class="sn">STEP ${s.id}</div><div class="st">${s.name}</div></div>`;
-  };
-
-  const sfcHtml =
-    mainSteps.map((s, i) => box(s) + (i < mainSteps.length - 1 ? '<span class="muted" style="font-weight:700;">&rarr;</span>' : "")).join("") +
-    '<span class="muted" style="margin:0 8px;">|</span>' +
-    sideSteps.map(box).join("");
-
-  const condsHtml = mon
-    ? (l.conditions || [])
-        .map((c) => {
-          const val = c.unit === "bool" ? (c.satisfied ? "TRUE" : "FALSE") : `${c.current_val} / ${c.target_val} ${c.unit}`;
-          return `<div class="cond-card ${c.satisfied ? "ok" : ""}">
-            <span><strong>${c.satisfied ? "&#10003;" : "&#9719;"} ${c.label}</strong> <span class="muted">(${c.tag})</span></span>
-            <strong class="mono">${val}</strong>
-          </div>`;
-        })
-        .join("")
-    : `<div class="muted">Monitor is OFF. Click &#128083; Monitor ON in the toolbar to view live transition power-flow.</div>`;
-
-  const v = (ok, txt) => (mon ? `<span class="st-inline-val ${ok ? "" : "off"}">${txt}</span>` : "");
-  const ln = (stepId, content) => `<div class="${mon && l.active_step_id === stepId ? "st-line-active" : ""}">${content}</div>`;
-
-  host.innerHTML = `
-    <div class="view-title">
-      <h2>FB1 [Packaging_Sequence] — Sequential Function Chart &amp; Structured Text</h2>
-      <span class="mono muted">${mon ? `Step.T: ${(l.step_elapsed_ms / 1000).toFixed(2)} s | Dwell TON: ${l.timer_elapsed_ms}/${l.timer_preset_ms || 200} ms` : "Offline / Monitor OFF"}</span>
-    </div>
-
-    <div class="sfc-chain">${sfcHtml}</div>
-
-    ${mon ? `<div class="status-strip">
-      <span><strong>Active:</strong> [${l.active_step_name}] ${l.active_action}</span>
-      <span style="color:var(--accent); font-weight:700;">${l.waiting_on}</span>
-    </div>` : ""}
-
-    <div style="font-size:11px; font-weight:700; text-transform:uppercase; color:var(--muted); margin-bottom:6px;">
-      Next Transition Conditions (Online Power-Flow)
-    </div>
-    <div class="cond-list">${condsHtml}</div>
-
-    <div style="font-size:11px; font-weight:700; text-transform:uppercase; color:var(--muted); margin-bottom:6px;">
-      Readable IEC Structured Text View (Auto-Synced With Compiled RT Rust)
-    </div>
-    <div class="st-editor">
-      <div><span class="st-cmt">// Safety Interlock SR-01 (evaluated every 1 ms scan)</span></div>
-      <div><span class="st-kw">IF NOT</span> Safety.EStopHealthy ${v(t && t.estop_ok, t ? String(t.estop_ok).toUpperCase() : "")} <span class="st-kw">THEN</span> State := FAULT(16#E500); Heater.PowerCV := 0.0; <span class="st-kw">END_IF</span>;</div>
-      <div style="height:6px;"></div>
-      ${ln(0, `<span class="st-kw">STEP 0 IDLE:</span>          <span class="st-kw">IF</span> Operator.StartBtn <span class="st-kw">AND</span> Safety.EStopHealthy <span class="st-kw">THEN</span> GOTO HOMING;`)}
-      ${ln(1, `<span class="st-kw">STEP 1 HOMING:</span>        MC_Power(Axis0, Axis1); MC_Home(0); <span class="st-kw">WHEN</span> BothHomed <span class="st-kw">THEN</span> GOTO INDEX_CONVEYOR;`)}
-      ${ln(2, `<span class="st-kw">STEP 2 INDEX_CONVEYOR:</span> MC_MoveAbsolute(Axis0, +40000) ${v(true, t ? `Pos=${t.axes[0].position} Err=${t.axes[0].following_error}` : "")}; <span class="st-kw">WHEN</span> InPos <span class="st-kw">AND</span> Standstill <span class="st-kw">THEN</span> GOTO PRESS_DOWN;`)}
-      ${ln(3, `<span class="st-kw">STEP 3 PRESS_DOWN:</span>     Press.ClampSolenoid := TRUE; MC_MoveAbsolute(Axis1, 20000) ${v(true, t ? `Pos=${t.axes[1].position}` : "")}; <span class="st-kw">WHEN</span> InPos <span class="st-kw">THEN</span> GOTO PRESS_DWELL;`)}
-      ${ln(4, `<span class="st-kw">STEP 4 PRESS_DWELL:</span>    TON_Seal(IN := TRUE, PT := T#200ms) ${v(l && l.timer_elapsed_ms > 0, l ? `ET=${l.timer_elapsed_ms}ms` : "")}; <span class="st-kw">WHEN</span> TON_Seal.Q <span class="st-kw">THEN</span> GOTO PRESS_UP;`)}
-      ${ln(5, `<span class="st-kw">STEP 5 PRESS_UP:</span>       MC_MoveAbsolute(Axis1, 0); <span class="st-kw">WHEN</span> InPos <span class="st-kw">THEN</span> Retain.TotalParts += 1 ${v(true, t ? `Parts=${t.counters.total_parts}` : "")}; GOTO INDEX_CONVEYOR;`)}
+    <div class="ws-head"><h2>Main [OB1] &mdash; 1 ms Deterministic Cyclic Organization Block</h2></div>
+    <div class="scl-wrap">
+      <div class="scl-header"><div>#</div><div>OB1 Cyclic Execution Order</div><div>Status</div></div>
+      <div class="scl-row"><div class="scl-ln">01</div><div class="scl-code">Fieldbus.ReadInputs(ProcessImage);</div><div class="scl-mon v-true">OK</div></div>
+      <div class="scl-row"><div class="scl-ln">02</div><div class="scl-code">ForceTable.ApplyInputs(ProcessImage);</div><div class="scl-mon" id="ob1-frc">0 forces</div></div>
+      <div class="scl-row"><div class="scl-ln">03</div><div class="scl-code"><span class="kw">CALL</span> "Packaging_Cell" [FB1];</div><div class="scl-mon" id="ob1-st">--</div></div>
+      <div class="scl-row"><div class="scl-ln">04</div><div class="scl-code"><span class="kw">CALL</span> "Heater_PID" [FB2];</div><div class="scl-mon" id="ob1-pid">--</div></div>
+      <div class="scl-row"><div class="scl-ln">05</div><div class="scl-code">ForceTable.ApplyOutputs();  Fieldbus.WriteOutputs();</div><div class="scl-mon v-true">OK</div></div>
+      <div class="scl-row"><div class="scl-ln">06</div><div class="scl-code">Watchdog.Kick();  Trace_1kHz.Record();</div><div class="scl-mon" id="ob1-ex">-- us</div></div>
     </div>`;
 }
 
-function renderOb1(host) {
-  const t = state.telemetry;
+function mountFb2(host) {
   host.innerHTML = `
-    <div class="view-title">
-      <h2>OB1 [Main_Cyclic] — Deterministic 1 ms Real-Time Scan Organization Block</h2>
-      <span class="mono muted">Period: ${t ? t.period_us : 1000} us</span>
-    </div>
-    <div class="st-editor">
-      <div><span class="st-cmt">// Organization Block OB1 executes deterministically on isolated RT core via TIMER_ABSTIME</span></div>
-      <div><span class="st-kw">NETWORK 1:</span> Fieldbus.ReadInputs(ProcessImage); <span class="st-cmt">// EtherCAT io_uring PDI or Simulator</span></div>
-      <div><span class="st-kw">NETWORK 2:</span> ForceTable.ApplyInputs(ProcessImage); <span class="st-cmt">// Active forces: ${t ? t.active_forces : 0}</span></div>
-      <div><span class="st-kw">NETWORK 3:</span> <span class="st-kw">CALL</span> FB1_Packaging_Sequence(IO := ProcessImage, Retain := DB1);</div>
-      <div><span class="st-kw">NETWORK 4:</span> <span class="st-kw">CALL</span> FB2_Heater_PID(PV := %IW0, SP := DB1.HeaterSetpointC, CV =&gt; %QW0);</div>
-      <div><span class="st-kw">NETWORK 5:</span> ForceTable.ApplyOutputs(ProcessImage); Fieldbus.WriteOutputs(ProcessImage);</div>
-      <div><span class="st-kw">NETWORK 6:</span> Watchdog.Kick(); Trace_1kHz.RecordSample();</div>
-    </div>`;
-}
-
-function renderFb2(host) {
-  const t = state.telemetry;
-  host.innerHTML = `
-    <div class="view-title">
-      <h2>FB2 [Heater_PID] — Thermal Sealing Zone Controller (%IW0 &rarr; %QW0)</h2>
+    <div class="ws-head">
+      <h2>Heater_PID [FB2]</h2>
       <div>
         <span class="muted">Setpoint (&deg;C):</span>
-        <input id="fb2Sp" class="search-input" style="width:90px;" type="number" min="0" max="180" step="5" value="${t ? t.heater.sp_c.toFixed(1) : 85}" />
-        <button class="btn btn-primary" onclick="applyHeaterSetpoint('fb2Sp')">Modify Setpoint</button>
+        <input id="fb2SpIn" class="in-sm" style="width:76px;" type="number" min="0" max="180" value="85" />
+        <button class="sbtn" onclick="sendCmd('set_heater_setpoint', parseFloat(document.getElementById('fb2SpIn').value))">Apply</button>
       </div>
     </div>
-    <div class="kpi-strip">
-      <div class="kpi-card"><div class="k-lbl">Process Value (PV)</div><div class="k-val mono">${t ? t.heater.pv_c.toFixed(1) : "--"} &deg;C</div></div>
-      <div class="kpi-card"><div class="k-lbl">Setpoint (SP)</div><div class="k-val mono">${t ? t.heater.sp_c.toFixed(1) : "--"} &deg;C</div></div>
-      <div class="kpi-card"><div class="k-lbl">Control Output (CV)</div><div class="k-val mono">${t ? t.heater.cv_pct.toFixed(1) : "--"} %</div></div>
-      <div class="kpi-card"><div class="k-lbl">PID Gains</div><div class="k-val mono" style="font-size:13px;">Kp=4.0 Ki=0.45 Kd=0.5</div></div>
-    </div>
-    <canvas id="pidCanvas" class="scope"></canvas>`;
-  drawPidCanvas();
+    <div class="kpi-row">
+      <div class="kpi"><div class="kl">Actual Temp (PV)</div><div class="kv" id="k-pv">--</div></div>
+      <div class="kpi"><div class="kl">Setpoint (SP)</div><div class="kv" id="k-sp">--</div></div>
+      <div class="kpi"><div class="kl">SSR Output (CV)</div><div class="kv" id="k-cv">--</div></div>
+      <div class="kpi"><div class="kl">Tuning</div><div class="kv" style="font-size:13px;">Kp 4.0 / Ki 0.45</div></div>
+    </div>`;
 }
 
-function renderDb1(host) {
-  const t = state.telemetry;
+function mountDb1(host) {
   host.innerHTML = `
-    <div class="view-title">
-      <h2>DB1 [Retain_Counters] — CRC32-Protected Retentive Data Block</h2>
-      <span class="muted">Persisted atomically with fsync &amp; instant flush on 24V power drop (%IX0.7)</span>
-    </div>
-    <table class="plc-table">
-      <thead><tr><th>Name</th><th>Address</th><th>Data Type</th><th>Retain</th><th>Monitor Value</th><th>Modify Value</th></tr></thead>
+    <div class="ws-head"><h2>Retain_Data [DB1] &mdash; CRC32 Retentive Variables</h2></div>
+    <table class="t-grid">
+      <thead><tr><th>Name</th><th>Address</th><th>Type</th><th>Retain</th><th>Monitor Value</th><th>Modify</th></tr></thead>
       <tbody>
-        <tr>
-          <td><strong>TotalPartsProduced</strong></td><td class="mono">%MR0</td><td class="mono">ULINT</td><td><span class="val-pill true">RETAIN</span></td>
-          <td class="mono"><strong>${t ? t.counters.total_parts : "--"}</strong> parts</td><td class="muted">read-only</td>
-        </tr>
-        <tr>
-          <td><strong>TotalRuntimeCycles</strong></td><td class="mono">%MR8</td><td class="mono">ULINT</td><td><span class="val-pill true">RETAIN</span></td>
-          <td class="mono">${t ? t.counters.total_runtime_cycles : "--"} cycles</td><td class="muted">read-only</td>
-        </tr>
-        <tr>
-          <td><strong>HeaterSetpointC</strong></td><td class="mono">%MR16</td><td class="mono">LREAL</td><td><span class="val-pill true">RETAIN</span></td>
-          <td class="mono"><strong>${t ? t.heater.sp_c.toFixed(1) : "--"}</strong> &deg;C</td>
-          <td>
-            <input id="db1Sp" class="search-input" style="width:85px;" type="number" min="0" max="180" value="${t ? t.heater.sp_c.toFixed(1) : 85}" />
-            <button class="btn btn-primary" onclick="applyHeaterSetpoint('db1Sp')">Apply</button>
-          </td>
+        <tr><td><strong>TotalPartsProduced</strong></td><td class="mono">%MR0</td><td class="mono">ULINT</td><td><span class="pill on">RETAIN</span></td><td class="mono" id="db-parts">--</td><td class="muted">read-only</td></tr>
+        <tr><td><strong>TotalRuntimeCycles</strong></td><td class="mono">%MR8</td><td class="mono">ULINT</td><td><span class="pill on">RETAIN</span></td><td class="mono" id="db-cyc">--</td><td class="muted">read-only</td></tr>
+        <tr><td><strong>HeaterSetpointC</strong></td><td class="mono">%MR16</td><td class="mono">LREAL</td><td><span class="pill on">RETAIN</span></td><td class="mono" id="db-sp">--</td>
+          <td><input id="dbSpIn" class="in-sm" style="width:72px;" type="number" min="0" max="180" value="85" /> <button class="sbtn" onclick="sendCmd('set_heater_setpoint', parseFloat(document.getElementById('dbSpIn').value))">Modify</button></td>
         </tr>
       </tbody>
     </table>`;
 }
 
-function renderPlcTags(host) {
-  const q = state.tagFilter.toLowerCase();
-  const rows = state.tags.filter(
-    (t) => !q || t.name.toLowerCase().includes(q) || t.address.toLowerCase().includes(q) || t.description.toLowerCase().includes(q)
-  );
-  host.innerHTML = `
-    <div class="view-title">
-      <h2>PLC Tags — Default Tag Table (project/tags.toml)</h2>
-      <input class="search-input" type="text" placeholder="Filter by tag, address, comment..." value="${state.tagFilter}" oninput="state.tagFilter=this.value; renderActiveTab();" />
+function escAttr(s) {
+  return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+}
+
+function renderCatalogRows() {
+  const el = document.getElementById("hwCatList");
+  if (!el || !state.hw) return;
+  const q = state.catFilter.toLowerCase();
+  const cat = (state.hw.catalog || []).map((c, idx) => ({ ...c, idx }))
+    .filter((c) => !q || c.module.toLowerCase().includes(q) || c.part_number.toLowerCase().includes(q) || c.category.toLowerCase().includes(q));
+  el.innerHTML = cat.map((c) => `<div class="cat-item">
+    <div>
+      <div><strong>${escAttr(c.module)}</strong> <span class="muted">&mdash; ${escAttr(c.part_number)}</span></div>
+      <div class="cat-meta">${escAttr(c.category)} &middot; <span class="mono">${escAttr(c.default_addr)}</span></div>
     </div>
-    <table class="plc-table">
-      <thead><tr><th>Name</th><th>Address</th><th>Data Type</th><th>Direction</th><th>Safety</th><th>Comment</th></tr></thead>
+    <button class="sbtn" onclick="addCatalogModule(${c.idx})">+ Add</button>
+  </div>`).join("");
+}
+
+function initHwSplitters() {
+  const props = document.getElementById("hwPropsPane");
+  const cat = document.getElementById("hwCatPane");
+  const splitH = document.getElementById("hwSplitH");
+  const splitV = document.getElementById("hwSplitV");
+  const drag = (el, fn) => {
+    if (!el) return;
+    el.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      const mv = (ev) => fn(ev);
+      const up = () => { window.removeEventListener("mousemove", mv); window.removeEventListener("mouseup", up); };
+      window.addEventListener("mousemove", mv);
+      window.addEventListener("mouseup", up);
+    });
+  };
+  drag(splitH, (ev) => {
+    if (!props || state.hwPropsCollapsed) return;
+    const rect = props.parentElement.getBoundingClientRect();
+    props.style.height = Math.min(Math.max(rect.bottom - ev.clientY, 120), Math.max(220, rect.height - 180)) + "px";
+  });
+  drag(splitV, (ev) => {
+    if (!cat || state.hwCatCollapsed) return;
+    const rect = cat.parentElement.getBoundingClientRect();
+    cat.style.width = Math.min(Math.max(rect.right - ev.clientX, 210), 440) + "px";
+  });
+}
+
+function toggleHwProps() {
+  state.hwPropsCollapsed = !state.hwPropsCollapsed;
+  const p = document.getElementById("hwPropsPane");
+  if (p) p.classList.toggle("collapsed", state.hwPropsCollapsed);
+  const b = document.getElementById("hwPropsBtn");
+  if (b) b.textContent = state.hwPropsCollapsed ? "\u25B2" : "\u25BC";
+}
+
+function toggleHwCat() {
+  state.hwCatCollapsed = !state.hwCatCollapsed;
+  const p = document.getElementById("hwCatPane");
+  if (p) p.classList.toggle("collapsed", state.hwCatCollapsed);
+  const b = document.getElementById("hwCatBtn");
+  if (b) b.textContent = state.hwCatCollapsed ? "\u00AB" : "\u00BB";
+}
+
+function mountDeviceConfig(host) {
+  if (!state.hw) {
+    host.innerHTML = `<div class="hw-center"><div class="hw-canvas"><div class="ws-head"><h2>Device configuration &mdash; DIN-Rail Rack</h2></div><p class="muted">Loading project/machine.toml...</p></div></div>`;
+    return;
+  }
+  const plc = state.hw.plc;
+  const rack = state.hw.slots || [];
+  if (state.selectedSlot >= rack.length) state.selectedSlot = 0;
+  const sel = rack[state.selectedSlot] || rack[0];
+  const q = state.catFilter.toLowerCase();
+  const cat = (state.hw.catalog || []).map((c, idx) => ({ ...c, idx }))
+    .filter((c) => !q || c.module.toLowerCase().includes(q) || c.part_number.toLowerCase().includes(q) || c.category.toLowerCase().includes(q));
+
+  host.innerHTML = `
+    <div class="hw-center">
+      <div class="hw-canvas">
+        <div class="ws-head">
+          <div style="display:flex; align-items:center; gap:10px;">
+            <h2>Device configuration &mdash; DIN-Rail Rack</h2>
+            <span id="hwDirtyBadge" class="pill warn" style="display:${state.hwDirty ? "inline-block" : "none"};">Unsaved changes</span>
+          </div>
+          <div style="display:flex; gap:6px;">
+            <button class="sbtn sbtn-primary" onclick="downloadHardwareConfig()">Download to PLC (Save)</button>
+            <button class="sbtn" onclick="reloadHardwareConfig()">Reload</button>
+            <button class="sbtn" onclick="openTab('file-machine')">View machine.toml</button>
+          </div>
+        </div>
+        <div class="din-wrap">
+          <div class="din-bar"></div>
+          <div class="din-slots">
+            ${rack.map((m, i) => `<div class="slot-card ${i === 0 ? "slot-cpu" : ""} ${i === state.selectedSlot ? "sel" : ""}" onclick="state.selectedSlot=${i}; mountActiveTab(true);">
+              <div style="display:flex; justify-content:space-between; font-size:10.5px;" class="muted"><span>Slot ${i}</span><i id="slot-led-${i}" class="led green"></i></div>
+              <div>
+                <div id="slot-mod-${i}" style="font-weight:700; margin-top:4px;">${escAttr(m.module)}</div>
+                <div id="slot-part-${i}" style="font-size:11px;" class="muted">${escAttr(m.part_number)}</div>
+              </div>
+              <div id="slot-addr-${i}" class="mono" style="font-size:10.5px; color:var(--tia-blue); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escAttr(m.address_range || m.role)}</div>
+            </div>`).join("")}
+          </div>
+        </div>
+      </div>
+
+      <div id="hwSplitH" class="split-h"></div>
+
+      <section id="hwPropsPane" class="hw-props-pane ${state.hwPropsCollapsed ? "collapsed" : ""}">
+        <div class="hw-pane-head">
+          <div style="display:flex; align-items:center; gap:12px;">
+            <span class="hw-pane-tab">Properties</span>
+            <span class="muted" style="font-weight:500;">Slot ${state.selectedSlot}: ${sel ? escAttr(sel.module) : ""} &mdash; ${state.selectedSlot === 0 ? "CPU & Fieldbus" : "I/O / Drive Module"}</span>
+          </div>
+          <button id="hwPropsBtn" class="drawer-toggle" title="Collapse/Expand Properties" onclick="toggleHwProps()">${state.hwPropsCollapsed ? "\u25B2" : "\u25BC"}</button>
+        </div>
+        <div class="hw-pane-body">
+          ${state.selectedSlot === 0 ? `
+            <div class="hw-form">
+              <label>PLC Name</label><input class="in-sm" value="${escAttr(plc.name)}" oninput="updatePlcField('name', this.value)" />
+              <label>Controller Model</label><input class="in-sm" value="${escAttr(plc.model)}" oninput="updatePlcField('model', this.value)" />
+              <label>Scan Cycle (us)</label><input class="in-sm mono" type="number" min="250" max="100000" step="250" value="${plc.scan_period_us}" oninput="updatePlcField('scan_period_us', parseInt(this.value,10)||1000)" />
+              <label>Fieldbus</label>
+              <select class="in-sm" onchange="updatePlcField('fieldbus', this.value)">
+                <option value="ethercat" ${plc.fieldbus === "ethercat" ? "selected" : ""}>EtherCAT (CoE / CiA 402)</option>
+                <option value="modbus_tcp" ${plc.fieldbus === "modbus_tcp" ? "selected" : ""}>Modbus TCP</option>
+                <option value="sim" ${plc.fieldbus === "sim" ? "selected" : ""}>Simulation (Digital Twin)</option>
+              </select>
+              <label>NIC Interface</label><input class="in-sm mono" value="${escAttr(plc.interface)}" oninput="updatePlcField('interface', this.value)" />
+              <label>DC SYNC0 Clock</label>
+              <label style="display:flex; align-items:center; gap:6px; color:var(--text); font-weight:400;">
+                <input type="checkbox" ${plc.dc_sync0 ? "checked" : ""} onchange="updatePlcField('dc_sync0', this.checked)" /> Enable Distributed Clocks sync
+              </label>
+              <label>Slot 0 Description</label><input class="in-sm" value="${escAttr(sel ? sel.description : "")}" oninput="updateSlotField('description', this.value)" />
+            </div>
+          ` : `
+            <div class="hw-form">
+              <label>Module Name</label><input class="in-sm" value="${escAttr(sel.module)}" oninput="updateSlotField('module', this.value)" />
+              <label>Part Number</label><input class="in-sm" value="${escAttr(sel.part_number)}" oninput="updateSlotField('part_number', this.value)" />
+              <label>Role</label><input class="in-sm" value="${escAttr(sel.role)}" oninput="updateSlotField('role', this.value)" />
+              <label>Address Range</label><input class="in-sm mono" value="${escAttr(sel.address_range)}" oninput="updateSlotField('address_range', this.value)" />
+              <label>Description</label><input class="in-sm" value="${escAttr(sel.description)}" oninput="updateSlotField('description', this.value)" />
+            </div>
+            <div class="hw-actions">
+              <button class="sbtn" ${state.selectedSlot <= 1 ? "disabled" : ""} onclick="moveSelectedSlot(-1)">&larr; Move Left</button>
+              <button class="sbtn" ${state.selectedSlot >= rack.length - 1 ? "disabled" : ""} onclick="moveSelectedSlot(1)">Move Right &rarr;</button>
+              <button class="sbtn sbtn-red" style="margin-left:auto;" onclick="removeSelectedSlot()">Remove Module</button>
+            </div>
+          `}
+        </div>
+      </section>
+    </div>
+
+    <div id="hwSplitV" class="split-v"></div>
+
+    <aside id="hwCatPane" class="hw-catalog-pane ${state.hwCatCollapsed ? "collapsed" : ""}">
+      <div class="hw-pane-head">
+        <span class="hw-pane-title">Hardware catalog</span>
+        <button id="hwCatBtn" class="drawer-toggle" title="Collapse/Expand Hardware Catalog" onclick="toggleHwCat()">${state.hwCatCollapsed ? "\u00AB" : "\u00BB"}</button>
+        <span class="hw-cat-vlabel" onclick="toggleHwCat()">Hardware catalog</span>
+      </div>
+      <div class="hw-cat-search">
+        <input class="in-sm" placeholder="Filter modules..." value="${escAttr(state.catFilter)}" oninput="state.catFilter=this.value; renderCatalogRows();" />
+      </div>
+      <div id="hwCatList" class="cat-list">
+        ${cat.map((c) => `<div class="cat-item">
+          <div>
+            <div><strong>${escAttr(c.module)}</strong> <span class="muted">&mdash; ${escAttr(c.part_number)}</span></div>
+            <div class="cat-meta">${escAttr(c.category)} &middot; <span class="mono">${escAttr(c.default_addr)}</span></div>
+          </div>
+          <button class="sbtn" onclick="addCatalogModule(${c.idx})">+ Add</button>
+        </div>`).join("")}
+      </div>
+    </aside>`;
+  initHwSplitters();
+}
+
+function mountPlcTags(host) {
+  const q = state.tagFilter.toLowerCase();
+  const rows = state.tags.filter((t) => !q || t.name.toLowerCase().includes(q) || t.address.toLowerCase().includes(q));
+  host.innerHTML = `
+    <div class="ws-head">
+      <h2>Default tag table (project/tags.toml)</h2>
+      <input class="in-sm" style="width:200px;" placeholder="Filter tags..." value="${state.tagFilter}" oninput="state.tagFilter=this.value; mountActiveTab(true);" />
+    </div>
+    <div style="display:flex; gap:6px; margin-bottom:10px; flex-wrap:wrap;">
+      <input id="ntName" class="in-sm" placeholder="New tag name" style="width:160px;" />
+      <input id="ntAddr" class="in-sm mono" placeholder="%IX1.0" style="width:80px;" />
+      <select id="ntType" class="in-sm"><option>BOOL</option><option>INT</option><option>REAL</option></select>
+      <input id="ntCmt" class="in-sm" placeholder="Comment" style="flex:1; min-width:140px;" />
+      <button class="sbtn" onclick="addTag()">+ Add Tag</button>
+    </div>
+    <table class="t-grid">
+      <thead><tr><th>Name</th><th>Address</th><th>Data type</th><th>Safety</th><th>Comment</th></tr></thead>
       <tbody>
-        ${rows.map((t) => `<tr>
-          <td><strong>${t.name}</strong></td>
-          <td class="mono">${t.address}</td>
-          <td class="mono">${t.type}</td>
-          <td>${t.direction}</td>
-          <td>${t.safety_critical ? '<span class="val-pill force">SAFETY</span>' : "std"}</td>
-          <td class="muted">${t.description}</td>
+        ${rows.map((t) => `<tr><td><strong>${t.name}</strong></td><td class="mono">${t.address}</td><td class="mono">${t.type}</td><td>${t.safety_critical ? '<span class="pill warn">SAFETY</span>' : 'std'}</td><td class="muted">${t.description}</td></tr>`).join("")}
+      </tbody>
+    </table>`;
+}
+
+function mountWatchTable(host) {
+  const rows = [
+    ["Safety.EStopHealthy", "%IX0.0", "di", 0], ["Operator.StartBtn", "%IX0.1", "di", 1],
+    ["Operator.StopBtn", "%IX0.2", "di", 2], ["Operator.ResetBtn", "%IX0.3", "di", 3],
+    ["Conveyor.HomeSensor", "%IX0.4", "di", 4], ["Press.UpperLimitSensor", "%IX0.5", "di", 5],
+    ["Conveyor.PartPresentEye", "%IX0.6", "di", 6], ["System.PowerGood24V", "%IX0.7", "di", 7],
+    ["StackLight.RunGreen", "%QX0.0", "dq", 0], ["StackLight.FaultRed", "%QX0.1", "dq", 1],
+    ["Press.ClampSolenoid", "%QX0.2", "dq", 2], ["Spare.DO3", "%QX0.3", "dq", 3],
+  ];
+  host.innerHTML = `
+    <div class="ws-head">
+      <h2>Watch table_1</h2>
+      <button class="sbtn sbtn-amber" onclick="clearForces()">Unforce All (<span id="wt-fc">0</span> active)</button>
+    </div>
+    <table class="t-grid">
+      <thead><tr><th>Name</th><th>Address</th><th>Monitor value</th><th>Force status</th><th>Action</th></tr></thead>
+      <tbody>
+        ${rows.map(([n, a, tgt, b]) => `<tr>
+          <td><strong>${n}</strong></td>
+          <td class="mono">${a}</td>
+          <td><span id="wt-v-${tgt}-${b}" class="pill">--</span></td>
+          <td><span id="wt-f-${tgt}-${b}" class="muted">Normal</span></td>
+          <td>
+            <button class="sbtn" onclick="setForce('${tgt}',0,${b},true,1)">Force 1</button>
+            <button class="sbtn" onclick="setForce('${tgt}',0,${b},true,0)">Force 0</button>
+            <button class="sbtn" onclick="setForce('${tgt}',0,${b},false,0)">Release</button>
+          </td>
         </tr>`).join("")}
       </tbody>
     </table>`;
 }
 
-function renderWatchTable(host) {
-  const t = state.telemetry;
-  const f = state.forces;
-  const mon = state.online && state.monitor && t && f;
-
-  const diRows = [
-    ["Safety.EStopHealthy", "%IX0.0", 0],
-    ["Operator.StartBtn", "%IX0.1", 1],
-    ["Operator.StopBtn", "%IX0.2", 2],
-    ["Operator.ResetBtn", "%IX0.3", 3],
-    ["Conveyor.HomeSensor", "%IX0.4", 4],
-    ["Press.UpperLimitSensor", "%IX0.5", 5],
-    ["Conveyor.PartPresentEye", "%IX0.6", 6],
-    ["System.PowerGood24V", "%IX0.7", 7],
-  ];
-  const dqRows = [
-    ["StackLight.RunGreen", "%QX0.0", 0],
-    ["StackLight.FaultRed", "%QX0.1", 1],
-    ["Press.ClampSolenoid", "%QX0.2", 2],
-    ["Spare.DO3", "%QX0.3", 3],
-  ];
-
-  const makeRow = (name, addr, target, bit) => {
-    const val = mon ? (target === "di" ? t.io.di0_bits[bit] : t.io.dq0_bits[bit]) : false;
-    const isF = mon ? (target === "di" ? f.di0_forced[bit] : f.dq0_forced[bit]) : false;
-    const fVal = mon ? (target === "di" ? f.di0_values[bit] : f.dq0_values[bit]) : false;
-    return `<tr>
-      <td><strong>${name}</strong></td>
-      <td class="mono">${addr}</td>
-      <td class="mono">BOOL</td>
-      <td>${mon ? `<span class="val-pill ${val ? "true" : "false"}">${val ? "TRUE" : "FALSE"}</span>` : "--"}</td>
-      <td>${isF ? `<span class="val-pill force">FORCED ${fVal ? "1" : "0"}</span>` : '<span class="muted">Normal</span>'}</td>
-      <td>
-        <button class="btn" onclick="setForce('${target}',0,${bit},true,1)">Force 1</button>
-        <button class="btn" onclick="setForce('${target}',0,${bit},true,0)">Force 0</button>
-        <button class="btn" onclick="setForce('${target}',0,${bit},false,0)">Release</button>
-      </td>
-    </tr>`;
-  };
-
+function mountAxis(host, idx) {
   host.innerHTML = `
-    <div class="view-title">
-      <h2>Watch &amp; Force Table 1 — Live Commissioning Override Table</h2>
-      <button class="btn btn-stop" onclick="clearForces()">Clear All Forces (${f ? f.active_count : 0} Active)</button>
+    <div class="ws-head">
+      <h2>${idx === 0 ? "Axis0_Conveyor" : "Axis1_SealingPress"} &mdash; Technology Object (CiA 402 CSP)</h2>
+      <span id="ax-st" class="pill">--</span>
     </div>
-    <table class="plc-table">
-      <thead><tr><th>Tag Name</th><th>Address</th><th>Type</th><th>Monitor Value</th><th>Force Status</th><th>Force Controls</th></tr></thead>
-      <tbody>
-        ${diRows.map(([n, a, b]) => makeRow(n, a, "di", b)).join("")}
-        ${dqRows.map(([n, a, b]) => makeRow(n, a, "dq", b)).join("")}
-      </tbody>
-    </table>`;
+    <div class="kpi-row">
+      <div class="kpi"><div class="kl">Actual Position</div><div class="kv" id="ax-pos">--</div></div>
+      <div class="kpi"><div class="kl">Target Position</div><div class="kv" id="ax-tgt">--</div></div>
+      <div class="kpi"><div class="kl">Actual Velocity</div><div class="kv" id="ax-vel">--</div></div>
+      <div class="kpi"><div class="kl">Following Error</div><div class="kv" id="ax-err">--</div></div>
+    </div>`;
 }
 
-function renderAxisView(host, axisIdx) {
-  const t = state.telemetry;
-  const ax = t ? t.axes[axisIdx] : null;
-  const title = axisIdx === 0 ? "Axis0_Conveyor (Indexing Pitch: 40,000 cts)" : "Axis1_SealingPress (Stroke: 20,000 cts)";
-  const pct = ax
-    ? axisIdx === 0
-      ? ((((ax.position % 40000) + 40000) % 40000) / 400).toFixed(1)
-      : Math.min(Math.max(ax.position / 200, 0), 100).toFixed(1)
-    : 0;
-
+function mountTrace(host) {
   host.innerHTML = `
-    <div class="view-title">
-      <h2>Technology Object — ${title}</h2>
-      <span class="val-pill ${ax && ax.state === "OPERATION_ENABLED" ? "true" : "false"}">${ax ? ax.state : "--"}</span>
-    </div>
-    <div class="kpi-strip">
-      <div class="kpi-card"><div class="k-lbl">Actual Position (0x6064)</div><div class="k-val mono">${ax ? ax.position : "--"} cts</div></div>
-      <div class="kpi-card"><div class="k-lbl">Target Setpoint (0x607A)</div><div class="k-val mono">${ax ? ax.target : "--"} cts</div></div>
-      <div class="kpi-card"><div class="k-lbl">Actual Velocity (0x606C)</div><div class="k-val mono">${ax ? ax.velocity : "--"} cts/s</div></div>
-      <div class="kpi-card"><div class="k-lbl">CSP Following Error</div><div class="k-val mono">${ax ? ax.following_error : "--"} cts</div></div>
-    </div>
-    <div style="margin-bottom:14px;">
-      <div style="display:flex; justify-content:space-between; font-size:12px; margin-bottom:4px;">
-        <span>Motion Stroke / Pitch Progress</span><span class="mono">${pct}%</span>
-      </div>
-      <div class="bar-bg"><div class="bar-fg" style="width:${pct}%;"></div></div>
-    </div>
-    <table class="plc-table">
-      <thead><tr><th>S-Curve Motion Parameter</th><th>Configured Value</th><th>Mode</th></tr></thead>
-      <tbody>
-        <tr><td>CiA 402 Operating Mode</td><td class="mono">Cyclic Synchronous Position (0x08)</td><td>1 kHz Interpolated</td></tr>
-        <tr><td>Max Velocity</td><td class="mono">${axisIdx === 0 ? "200,000" : "160,000"} cts/s</td><td>PLCopen MC_MoveAbsolute</td></tr>
-        <tr><td>Max Acceleration / Deceleration</td><td class="mono">${axisIdx === 0 ? "850,000" : "950,000"} cts/s&sup2;</td><td>S-Curve Bounded</td></tr>
-        <tr><td>Max Jerk</td><td class="mono">${axisIdx === 0 ? "18,000,000" : "20,000,000"} cts/s&sup3;</td><td>Zero-Overshoot</td></tr>
-        <tr><td>Drive Following Error Fault Limit</td><td class="mono">${axisIdx === 0 ? "5,000" : "4,000"} cts</td><td>Trips CiA 402 0x8611</td></tr>
-      </tbody>
-    </table>`;
-}
-
-function renderTraceView(host) {
-  const tr = state.trace;
-  host.innerHTML = `
-    <div class="view-title">
-      <h2>Traces — Trace_1kHz (Black-Box Digital Oscilloscope)</h2>
-      <div style="display:flex; gap:6px; align-items:center;">
-        <span class="val-pill ${tr && tr.frozen ? "fault" : "true"}">${tr && tr.frozen ? `FROZEN @ CYC ${tr.trigger_cycle} (${tr.trigger_fault_hex})` : "LIVE RECORDING (1 kHz)"}</span>
-        <button class="btn" onclick="sendCmd('rearm_trace')">Re-Arm Trigger</button>
-        <a class="btn btn-primary" href="/api/trace.csv" style="text-decoration:none;">Export CSV</a>
+    <div class="ws-head">
+      <h2>Trace_1kHz &mdash; Black-Box Oscilloscope</h2>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <span id="tr-badge" class="pill on">LIVE 1 kHz</span>
+        <button class="sbtn" onclick="sendCmd('rearm_trace')">Re-Arm</button>
+        <a class="sbtn" href="${api("/api/trace.csv")}" style="text-decoration:none;">Export CSV</a>
       </div>
     </div>
     <canvas id="traceCanvas" class="scope"></canvas>
-    <div style="display:flex; justify-content:space-between; font-size:12px; margin-top:8px;" class="muted">
-      <span><strong style="color:#0284c7;">&#9473;</strong> Axis 0 Velocity (cts/s) &nbsp;&nbsp; <strong style="color:#16a34a;">&#9473;</strong> Axis 1 Press Stroke (cts) &nbsp;&nbsp; <strong style="color:#dc2626;">&#9475;</strong> Fault Trigger</span>
-      <span class="mono">${tr ? `${tr.captured_samples} samples @ 1 ms` : ""}</span>
+    <div style="margin-top:8px; font-size:12px;" class="muted">
+      <strong style="color:#006494;">&mdash;</strong> Axis 0 Velocity &nbsp;&nbsp; <strong style="color:#00994d;">&mdash;</strong> Axis 1 Press Stroke &nbsp;&nbsp; <strong style="color:#c62828;">|</strong> Fault Trigger
     </div>`;
-  drawTraceCanvas();
 }
 
-function renderOnlineDiag(host) {
-  const t = state.telemetry;
-  const d = state.diagnostics;
+function mountOnlineDiag(host) {
   host.innerHTML = `
-    <div class="view-title">
-      <h2>Online &amp; Diagnostics — CPU Health &amp; RT Determinism</h2>
-      <span class="val-pill ${d && d.severity === "fault" ? "fault" : "true"}">${d ? d.title : "--"}</span>
+    <div class="ws-head"><h2>Online &amp; diagnostics</h2><span id="od-title" class="pill">--</span></div>
+    <div class="kpi-row">
+      <div class="kpi"><div class="kl">Total Cycles</div><div class="kv" id="od-cyc">--</div></div>
+      <div class="kpi"><div class="kl">Avg / Max Exec</div><div class="kv" id="od-ex">--</div></div>
+      <div class="kpi"><div class="kl">Avg / p99 Jitter</div><div class="kv" id="od-jit">--</div></div>
+      <div class="kpi"><div class="kl">Overruns</div><div class="kv" id="od-ovr">--</div></div>
     </div>
-    <div class="kpi-strip">
-      <div class="kpi-card"><div class="k-lbl">Total Scan Cycles</div><div class="k-val mono">${t ? t.jitter.cycles : "--"}</div></div>
-      <div class="kpi-card"><div class="k-lbl">Avg / Max Exec Time</div><div class="k-val mono">${t ? `${t.jitter.avg_exec_us} / ${t.jitter.max_exec_us} us` : "--"}</div></div>
-      <div class="kpi-card"><div class="k-lbl">Avg / p99 Wakeup Jitter</div><div class="k-val mono">${t ? `${t.jitter.avg_abs_us} / <=${t.jitter.p99_us} us` : "--"}</div></div>
-      <div class="kpi-card"><div class="k-lbl">Deadline Overruns</div><div class="k-val mono">${t ? t.jitter.overruns : "--"}</div></div>
-    </div>
-    <table class="plc-table">
-      <thead><tr><th>Diagnostic Field</th><th>Status</th></tr></thead>
-      <tbody>
-        <tr><td>Summary</td><td>${d ? d.summary : "--"}</td></tr>
-        <tr><td>RT Timing Notes</td><td>${d ? d.rt_health_notes.join(" | ") : "--"}</td></tr>
-        <tr><td>Probable Causes</td><td>${d && d.probable_causes.length ? d.probable_causes.join("; ") : "None (Healthy)"}</td></tr>
-        <tr><td>Recommended Recovery</td><td>${d && d.recommended_actions.length ? d.recommended_actions.join(" -> ") : "None required"}</td></tr>
-      </tbody>
-    </table>`;
+    <div id="od-summary" class="muted"></div>`;
 }
 
-/* ---------------- CANVAS CHARTS ---------------- */
+/* ==========================================================================
+   IN-PLACE LIVE VALUE PATCHING (ZERO DOM REBUILD, ZERO LAYOUT SHIFT!)
+   ========================================================================== */
 
-function drawTraceCanvas() {
+function patchActiveTab() {
+  const t = state.tel;
+  const l = state.logic;
+  const f = state.forces;
+  const d = state.diag;
+  const mon = state.online && state.monitor && t && l;
+
+  if (state.activeTab === "fb1") {
+    setText("fb1StepTitle", mon ? `${l.active_step_name} (${(l.step_elapsed_ms / 1000).toFixed(2)} s)` : "Monitor OFF");
+    if (state.fb1View === "scl") {
+      document.querySelectorAll(".scl-row[data-step]").forEach((row) => {
+        row.classList.toggle("active-step", mon && Number(row.getAttribute("data-step")) === l.active_step_id);
+      });
+      if (mon) {
+        setText("m-estop", t.estop_ok ? "TRUE" : "FALSE");
+        setClass("m-estop", "scl-mon " + (t.estop_ok ? "v-true" : "v-fault"));
+        setText("m-fault", t.fault_hex);
+        setClass("m-fault", "scl-mon " + (t.fault_code ? "v-fault" : ""));
+        setText("m-hcv", `${t.heater.cv_pct.toFixed(1)} %`);
+        setText("m-state", t.machine_state);
+        setClass("m-state", "scl-mon " + (t.machine_state === "AUTO_RUNNING" ? "v-true" : t.machine_state === "FAULT" ? "v-fault" : ""));
+        setText("m-ax0", `Pos = ${t.axes[0].position} cts`);
+        setClass("m-ax0", "scl-mon v-num");
+        setText("m-ax0v", `Vel = ${t.axes[0].velocity} cts/s`);
+        setText("m-clamp", t.io.dq0_bits[2] ? "TRUE" : "FALSE");
+        setClass("m-clamp", "scl-mon " + (t.io.dq0_bits[2] ? "v-true" : ""));
+        setText("m-ax1", `Pos = ${t.axes[1].position} cts`);
+        setClass("m-ax1", "scl-mon v-num");
+        setText("m-dwell", `ET = ${l.timer_elapsed_ms} / 200 ms`);
+        setText("m-parts", `Parts = ${t.counters.total_parts}`);
+        setClass("m-parts", "scl-mon v-num");
+      }
+    } else if (mon) {
+      const estop = t.estop_ok;
+      const run = t.machine_state === "AUTO_RUNNING";
+      const idx = l.active_step_id === 2;
+      const press = l.active_step_id >= 3 && l.active_step_id <= 5;
+      const still = Math.abs(t.axes[0].velocity) < 1000;
+      const clamp = t.io.dq0_bits[2];
+
+      setClass("ladNet1", "lad-body" + (estop ? " energized" : ""));
+      setClass("w1a", "l-wire" + (estop ? " on" : ""));
+      setClass("c-estop", "l-svg" + (estop ? " on" : " fault"));
+      setClass("w1b", "l-wire" + (estop ? " on" : ""));
+      setClass("c-run", "l-svg" + (run ? " on" : ""));
+      setClass("w1c", "l-wire grow" + (run ? " on" : ""));
+      setClass("q-run", "l-svg" + (run ? " on" : ""));
+
+      setClass("ladNet2", "lad-body" + (idx ? " energized" : ""));
+      setClass("w2a", "l-wire" + (run ? " on" : ""));
+      setClass("c-idx", "l-svg" + (idx ? " on" : ""));
+      setClass("w2b", "l-wire" + (idx ? " on" : ""));
+      setClass("fb-ax0", "l-fb" + (idx ? " on" : ""));
+      setClass("w2c", "l-wire grow" + (idx ? " on" : ""));
+      setClass("q-ax0", "l-svg" + (t.axes[0].state === "OPERATION_ENABLED" ? " on" : ""));
+      setText("l-ax0p", `${t.axes[0].position} cts`);
+      setText("l-ax0v", `${t.axes[0].velocity} cts/s`);
+      setText("l-ax0e", `${t.axes[0].following_error} cts`);
+
+      setClass("ladNet3", "lad-body" + (press ? " energized" : ""));
+      setClass("w3a", "l-wire" + (press ? " on" : ""));
+      setClass("c-still", "l-svg" + (still ? " on" : ""));
+      setClass("w3b", "l-wire" + (press && still ? " on" : ""));
+      setClass("fb-ax1", "l-fb" + (press ? " on" : ""));
+      setClass("w3c", "l-wire grow" + (clamp ? " on" : ""));
+      setClass("q-clamp", "l-svg" + (clamp ? " on" : ""));
+      setText("l-ax1p", `${t.axes[1].position} / 20000`);
+      setText("l-dwell", `${l.timer_elapsed_ms} / 200 ms`);
+      setText("l-parts", `${t.counters.total_parts}`);
+    }
+  } else if (state.activeTab === "ob1" && mon) {
+    setText("ob1-frc", `${t.active_forces} active`);
+    setText("ob1-st", l.active_step_name);
+    setText("ob1-pid", `${t.heater.pv_c.toFixed(1)} / ${t.heater.sp_c.toFixed(1)} C`);
+    setText("ob1-ex", `${t.jitter.avg_exec_us} us`);
+  } else if (state.activeTab === "fb2" && mon) {
+    setText("k-pv", `${t.heater.pv_c.toFixed(1)} °C`);
+    setText("k-sp", `${t.heater.sp_c.toFixed(1)} °C`);
+    setText("k-cv", `${t.heater.cv_pct.toFixed(1)} %`);
+  } else if (state.activeTab === "db1" && mon) {
+    setText("db-parts", t.counters.total_parts);
+    setText("db-cyc", t.counters.total_runtime_cycles);
+    setText("db-sp", `${t.heater.sp_c.toFixed(1)} °C`);
+  } else if (state.activeTab === "watch-table" && mon && f) {
+    setText("wt-fc", f.active_count);
+    for (let b = 0; b < 8; b++) {
+      setText(`wt-v-di-${b}`, t.io.di0_bits[b] ? "TRUE" : "FALSE");
+      setClass(`wt-v-di-${b}`, "pill " + (t.io.di0_bits[b] ? "on" : ""));
+      setText(`wt-f-di-${b}`, f.di0_forced[b] ? `FORCED ${f.di0_values[b] ? 1 : 0}` : "Normal");
+      setClass(`wt-f-di-${b}`, f.di0_forced[b] ? "pill warn" : "muted");
+    }
+    for (let b = 0; b < 4; b++) {
+      setText(`wt-v-dq-${b}`, t.io.dq0_bits[b] ? "TRUE" : "FALSE");
+      setClass(`wt-v-dq-${b}`, "pill " + (t.io.dq0_bits[b] ? "on" : ""));
+      setText(`wt-f-dq-${b}`, f.dq0_forced[b] ? `FORCED ${f.dq0_values[b] ? 1 : 0}` : "Normal");
+      setClass(`wt-f-dq-${b}`, f.dq0_forced[b] ? "pill warn" : "muted");
+    }
+  } else if ((state.activeTab === "axis0" || state.activeTab === "axis1") && mon) {
+    const ax = t.axes[state.activeTab === "axis0" ? 0 : 1];
+    setText("ax-st", ax.state);
+    setClass("ax-st", "pill " + (ax.state === "OPERATION_ENABLED" ? "on" : ax.state === "FAULT" ? "err" : ""));
+    setText("ax-pos", `${ax.position} cts`);
+    setText("ax-tgt", `${ax.target} cts`);
+    setText("ax-vel", `${ax.velocity} cts/s`);
+    setText("ax-err", `${ax.following_error} cts`);
+  } else if (state.activeTab === "trace-1khz" && state.trace) {
+    setText("tr-badge", state.trace.frozen ? `FROZEN @ ${state.trace.trigger_cycle}` : "LIVE 1 kHz");
+    setClass("tr-badge", "pill " + (state.trace.frozen ? "err" : "on"));
+    drawTrace();
+  } else if (state.activeTab === "online-diag" && mon && d) {
+    setText("od-title", d.title);
+    setClass("od-title", "pill " + (d.severity === "fault" ? "err" : "on"));
+    setText("od-cyc", t.jitter.cycles);
+    setText("od-ex", `${t.jitter.avg_exec_us} / ${t.jitter.max_exec_us} us`);
+    setText("od-jit", `${t.jitter.avg_abs_us} / <=${t.jitter.p99_us} us`);
+    setText("od-ovr", t.jitter.overruns);
+    setText("od-summary", d.summary);
+  }
+}
+
+function drawTrace() {
   const c = document.getElementById("traceCanvas");
   const tr = state.trace;
   if (!c || !tr || !tr.samples || tr.samples.length < 2) return;
-  const rect = c.getBoundingClientRect();
-  if (rect.width > 0) c.width = rect.width;
-  c.height = 220;
+  const r = c.getBoundingClientRect();
+  if (r.width > 0 && c.width !== Math.round(r.width)) c.width = Math.round(r.width);
+  c.height = 240;
   const ctx = c.getContext("2d");
   ctx.clearRect(0, 0, c.width, c.height);
-
-  // Subtle oscilloscope grid
-  ctx.strokeStyle = "rgba(128,145,165,0.22)";
-  ctx.lineWidth = 1;
-  for (let i = 1; i < 4; i++) {
-    const y = (i / 4) * c.height;
-    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(c.width, y); ctx.stroke();
-  }
-
+  ctx.strokeStyle = "rgba(130,145,165,0.22)";
+  for (let i = 1; i < 4; i++) { const y = (i / 4) * c.height; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(c.width, y); ctx.stroke(); }
   const pts = tr.samples;
-  // Axis 0 Velocity
-  ctx.beginPath(); ctx.strokeStyle = "#0284c7"; ctx.lineWidth = 2;
-  pts.forEach((s, i) => {
-    const x = (i / (pts.length - 1)) * c.width;
-    const norm = (s.a0v + 210000) / 420000;
-    const y = c.height - Math.min(Math.max(norm, 0.04), 0.96) * c.height;
-    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-  });
+  ctx.beginPath(); ctx.strokeStyle = "#006494"; ctx.lineWidth = 2;
+  pts.forEach((s, i) => { const x = (i / (pts.length - 1)) * c.width; const y = c.height - Math.min(Math.max((s.a0v + 210000) / 420000, 0.05), 0.95) * c.height; if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
   ctx.stroke();
-
-  // Axis 1 Press Stroke
-  ctx.beginPath(); ctx.strokeStyle = "#16a34a"; ctx.lineWidth = 2;
-  pts.forEach((s, i) => {
-    const x = (i / (pts.length - 1)) * c.width;
-    const norm = s.a1p / 22000;
-    const y = c.height - Math.min(Math.max(norm, 0.05), 0.95) * c.height;
-    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-  });
+  ctx.beginPath(); ctx.strokeStyle = "#00994d"; ctx.lineWidth = 2;
+  pts.forEach((s, i) => { const x = (i / (pts.length - 1)) * c.width; const y = c.height - Math.min(Math.max(s.a1p / 22000, 0.05), 0.95) * c.height; if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
   ctx.stroke();
-
   if (tr.trigger_cycle !== null) {
     const idx = pts.findIndex((s) => s.c >= tr.trigger_cycle);
-    if (idx >= 0) {
-      const tx = (idx / (pts.length - 1)) * c.width;
-      ctx.beginPath(); ctx.strokeStyle = "#dc2626"; ctx.lineWidth = 2;
-      ctx.moveTo(tx, 0); ctx.lineTo(tx, c.height); ctx.stroke();
-    }
+    if (idx >= 0) { const tx = (idx / (pts.length - 1)) * c.width; ctx.beginPath(); ctx.strokeStyle = "#c62828"; ctx.lineWidth = 2; ctx.moveTo(tx, 0); ctx.lineTo(tx, c.height); ctx.stroke(); }
   }
 }
 
-function drawPidCanvas() {
-  const c = document.getElementById("pidCanvas");
-  if (!c || state.tempHistory.length < 2) return;
-  const rect = c.getBoundingClientRect();
-  if (rect.width > 0) c.width = rect.width;
-  c.height = 180;
-  const ctx = c.getContext("2d");
-  ctx.clearRect(0, 0, c.width, c.height);
-
-  const plot = (key, color) => {
-    ctx.beginPath(); ctx.strokeStyle = color; ctx.lineWidth = 2;
-    state.tempHistory.forEach((pt, i) => {
-      const x = (i / Math.max(state.tempHistory.length - 1, 1)) * c.width;
-      const y = c.height - Math.min(Math.max(pt[key] / 180, 0), 1) * (c.height - 16) - 8;
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
-  };
-  plot("sp", "#d97706");
-  plot("pv", "#0284c7");
-}
-
-/* ---------------- BOTTOM DRAWER & TOP CHROME ---------------- */
-
-function renderBottom() {
-  const host = document.getElementById("bottomContent");
-  if (state.bottomTab === "events") {
-    host.innerHTML = `<table class="plc-table"><thead><tr><th>#</th><th>Time</th><th>Cycle</th><th>Level</th><th>Source</th><th>Event Message</th></tr></thead><tbody>` +
-      state.events.slice(0, 30).map((e) => {
-        const ts = new Date(e.unix_ms).toTimeString().slice(0, 8);
-        const cls = e.severity === "FAULT" ? "fault" : e.severity === "WARN" ? "force" : "true";
-        return `<tr><td class="mono">${e.seq}</td><td class="mono">${ts}</td><td class="mono">${e.cycle}</td><td><span class="val-pill ${cls}">${e.severity}</span></td><td class="mono">${e.source}</td><td>${e.message}</td></tr>`;
-      }).join("") + `</tbody></table>`;
-  } else if (state.bottomTab === "console") {
-    host.innerHTML = `<div class="mono" style="line-height:1.6;">${state.consoleLog.map((l) => `<div>${l}</div>`).join("")}</div>`;
-  } else if (state.bottomTab === "safety") {
+function renderDrawer() {
+  const b = document.getElementById("drawerBody");
+  if (state.drawerTab === "events") {
+    b.innerHTML = `<table class="t-grid"><thead><tr><th>#</th><th>Time</th><th>Cycle</th><th>Level</th><th>Source</th><th>Message</th></tr></thead><tbody>` +
+      state.events.slice(0, 20).map((e) => `<tr><td class="mono">${e.seq}</td><td class="mono">${new Date(e.unix_ms).toTimeString().slice(0, 8)}</td><td class="mono">${e.cycle}</td><td><span class="pill ${e.severity === "FAULT" ? "err" : e.severity === "WARN" ? "warn" : "on"}">${e.severity}</span></td><td class="mono">${e.source}</td><td>${e.message}</td></tr>`).join("") +
+      `</tbody></table>`;
+  } else if (state.drawerTab === "console") {
+    b.innerHTML = `<div class="mono" style="line-height:1.6;">${state.logs.map((x) => `<div>${x}</div>`).join("")}</div>`;
+  } else {
     const rules = (state.logic && state.logic.safety_rules) || [];
-    host.innerHTML = `<table class="plc-table"><thead><tr><th>ID</th><th>Condition</th><th>Guaranteed RT Reaction</th></tr></thead><tbody>` +
-      rules.map((r) => `<tr><td><span class="val-pill force">${r.id}</span></td><td><strong>${r.rule}</strong></td><td>${r.reaction}</td></tr>`).join("") + `</tbody></table>`;
+    b.innerHTML = `<table class="t-grid"><tbody>${rules.map((r) => `<tr><td><span class="pill warn">${r.id}</span></td><td><strong>${r.rule}</strong></td><td>${r.reaction}</td></tr>`).join("")}</tbody></table>`;
   }
 }
 
-function updateChrome() {
-  const t = state.telemetry;
-  const d = state.diagnostics;
-  if (!t) return;
-
-  const isRun = t.machine_state === "AUTO_RUNNING" || t.machine_state === "HOMING";
-  const isFault = t.machine_state === "FAULT" || !t.estop_ok;
-  document.getElementById("ledRun").className = "cpu-led" + (isRun ? " green" : "");
-  document.getElementById("ledStop").className = "cpu-led" + (!isRun && !isFault ? " amber" : "");
-  document.getElementById("ledErr").className = "cpu-led" + (isFault ? " red" : "");
-  document.getElementById("ledForce").className = "cpu-led" + (t.active_forces > 0 ? " amber" : "");
-
-  if (state.online) {
-    document.getElementById("onlineStripText").textContent =
-      `ONLINE — Packaging_Cell_1 | Mode: ${t.machine_state} | Scan: ${t.period_us} us (Avg Exec: ${t.jitter.avg_exec_us} us) | Monitor: ${state.monitor ? "ON" : "OFF"}`;
-    document.getElementById("onlineStripRight").textContent =
-      `Cycle: ${t.cycle} | Parts: ${t.counters.total_parts} | E-Stop: ${t.estop_ok ? "OK" : "TRIPPED"} | Forces: ${t.active_forces}`;
-  }
-
-  if (d) {
-    const card = document.getElementById("inspDiagCard");
-    card.className = "insp-diag" + (d.severity === "fault" ? " fault" : d.severity === "warning" ? " warn" : "");
-    const next = d.recommended_actions && d.recommended_actions.length ? `<br/><strong>Action:</strong> ${d.recommended_actions[0]}` : "";
-    card.innerHTML = `<strong>${d.title}</strong><br/>${d.summary}${next}`;
-  }
+function openPlcModal() {
+  document.getElementById("modalTitle").textContent = "Target PLCs";
+  document.getElementById("modalBody").innerHTML = `
+    <div style="display:flex; gap:6px; margin-bottom:10px;">
+      <input id="pName" class="in-sm" placeholder="PLC_2" style="flex:1;" />
+      <input id="pUrl" class="in-sm" placeholder="http://192.168.1.50:8080" style="flex:1;" />
+      <button class="sbtn" onclick="const n=document.getElementById('pName').value,u=document.getElementById('pUrl').value; if(n&&u){state.plcs.push({name:n,baseUrl:u}); closeModal();}">Add</button>
+    </div>
+    <table class="t-grid"><tbody>${state.plcs.map((p, i) => `<tr><td><strong>${p.name}</strong></td><td class="mono">${p.baseUrl || "127.0.0.1:8080"}</td><td><button class="sbtn" onclick="state.activePlcIdx=${i}; closeModal(); poll();">Select</button></td></tr>`).join("")}</tbody></table>`;
+  document.getElementById("modalBg").classList.remove("hidden");
 }
+function closeModal() { document.getElementById("modalBg").classList.add("hidden"); }
 
-function updateInspectorForTab(id) {
-  const m = TAB_META[id];
-  if (m && id !== "device-config") {
-    document.getElementById("inspProps").innerHTML =
-      `<strong>${m.title}</strong><br/>Workspace Tab: <code>${id}</code><br/><span class="muted">100% text-based configuration under <code>project/</code>.</span>`;
-  }
-}
-
-/* ---------------- POLLING LOOP ---------------- */
-
-async function loadStaticProject() {
+async function loadStatic() {
   try {
-    const [projRes, tagsRes] = await Promise.all([fetch("/api/project"), fetch("/api/tags")]);
-    state.project = await projRes.json();
-    const tagsData = await tagsRes.json();
-    state.tags = tagsData.tags || [];
-    renderActiveTab();
+    const [pR, tR, fR, hR] = await Promise.all([
+      fetch(api("/api/project")),
+      fetch(api("/api/tags")),
+      fetch(api("/api/project/files")),
+      fetch(api("/api/hardware")),
+    ]);
+    state.project = await pR.json();
+    state.tags = (await tR.json()).tags || [];
+    ((await fR.json()).files || []).forEach((f) => { state.files[f.name] = f.content; });
+    state.hw = await hR.json();
+    mountActiveTab(true);
   } catch (_) {}
 }
 
-async function pollAll() {
+async function poll() {
   if (!state.online) return;
   try {
-    const [telR, logR, diagR, frcR, trR, evR] = await Promise.all([
-      fetch("/api/telemetry"),
-      fetch("/api/logic"),
-      fetch("/api/diagnostics"),
-      fetch("/api/forces"),
-      fetch("/api/trace"),
-      fetch("/api/events"),
+    const [tR, lR, dR, fR, trR, eR] = await Promise.all([
+      fetch(api("/api/telemetry")), fetch(api("/api/logic")), fetch(api("/api/diagnostics")),
+      fetch(api("/api/forces")), fetch(api("/api/trace")), fetch(api("/api/events")),
     ]);
-    const [tel, lg, dg, fr, tr, ev] = await Promise.all([
-      telR.json(), logR.json(), diagR.json(), frcR.json(), trR.json(), evR.json(),
-    ]);
-    state.telemetry = tel;
-    state.logic = lg;
-    state.diagnostics = dg;
-    state.forces = fr;
-    state.trace = tr;
-    state.events = ev.events || [];
+    const [t, l, d, f, tr, e] = await Promise.all([tR.json(), lR.json(), dR.json(), fR.json(), trR.json(), eR.json()]);
+    state.tel = t; state.logic = l; state.diag = d; state.forces = f; state.trace = tr; state.events = e.events || [];
 
-    state.tempHistory.push({ pv: tel.heater.pv_c, sp: tel.heater.sp_c });
-    if (state.tempHistory.length > 120) state.tempHistory.shift();
+    const run = t.machine_state === "AUTO_RUNNING" || t.machine_state === "HOMING";
+    const err = t.machine_state === "FAULT" || !t.estop_ok;
+    setClass("ledRun", "led" + (run ? " green" : ""));
+    setClass("ledStop", "led" + (!run && !err ? " amber" : ""));
+    setClass("ledErr", "led" + (err ? " red" : ""));
+    setClass("ledForce", "led" + (t.active_forces > 0 ? " amber" : ""));
 
-    updateChrome();
-    const focused = document.activeElement && document.activeElement.tagName;
-    if (focused !== "INPUT" && focused !== "SELECT") {
-      renderActiveTab();
-    }
-    renderBottom();
+    setText("edLiveMeta", `Mode: ${t.machine_state}  |  Parts: ${t.counters.total_parts}  |  E-Stop: ${t.estop_ok ? "OK" : "TRIPPED"}  |  Forces: ${t.active_forces}`);
+    setText("sbCycle", `Cycle: ${t.cycle}`);
+    setText("sbScan", `Scan: ${(t.period_us / 1000).toFixed(2)} ms (Exec ${t.jitter.avg_exec_us} us)`);
+    setText("sbFault", `Status: ${d.title}`);
+    setText("simDiagText", `${d.title} — ${d.summary}`);
+
+    patchActiveTab();
+    if (state.drawerOpen && state.drawerTab === "events") renderDrawer();
   } catch (_) {}
 }
 
-initPreferences();
+setTheme(localStorage.getItem("plc_theme") || "tia-light");
+initSplitters();
 renderTabs();
-highlightTree();
-loadStaticProject();
-pollAll();
-setInterval(pollAll, 250);
+mountActiveTab(true);
+loadStatic();
+poll();
+setInterval(poll, 250);

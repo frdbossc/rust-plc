@@ -205,6 +205,7 @@ fn cyclic_engine_applies_io_forces_and_freezes_1khz_fault_trace() {
             prefault_stack_bytes: 0,
         },
         overrun_policy: OverrunPolicy::SkipMissedCycles,
+        ..EngineConfig::default()
     });
 
     let report = engine.run_with_commissioning(

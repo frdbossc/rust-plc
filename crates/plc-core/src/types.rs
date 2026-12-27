@@ -8,6 +8,7 @@ pub enum PlcError {
     CommunicationLost,
     DriveFault { axis: usize, code: u16 },
     WatchdogTimeout,
+    ScanOverrunLimit { consecutive: u32 },
     InvalidState,
     InvalidConfig,
 }

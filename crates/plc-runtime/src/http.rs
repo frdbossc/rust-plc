@@ -19,8 +19,13 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use crate::events::EventSeverity;
 use crate::json::{escape_json, parse_json, JsonValue};
 use crate::mcp::{handle_mcp_request, run_virtual_commissioning_scenario};
+use crate::project_store::{
+    append_tag_to_toml, list_and_read_files_json, load_hardware_json, save_hardware_from_json,
+    save_project_file, validate_all_project_files,
+};
 use crate::supervisory::SupervisoryPlane;
 
 const WORKBENCH_HTML: &str = include_str!("workbench/index.html");
@@ -122,6 +127,123 @@ fn handle_connection(mut stream: TcpStream, plane: &SupervisoryPlane) -> io::Res
         ("GET", "/api/project") => {
             let json = plane.project_json();
             write_response(&mut stream, 200, "application/json", &json, None)
+        }
+        ("GET", "/api/hardware") => {
+            let json = load_hardware_json();
+            write_response(&mut stream, 200, "application/json", &json, None)
+        }
+        ("POST", "/api/hardware") => {
+            let parsed = match parse_json(&body_str) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&e));
+                    return write_response(&mut stream, 400, "application/json", &msg, None);
+                }
+            };
+            match save_hardware_from_json(&parsed) {
+                Ok((msg, hw_json)) => {
+                    let cyc = plane.latest_telemetry().cycle;
+                    plane.record_event(cyc, EventSeverity::Info, "Hardware", &msg);
+                    let resp = format!(
+                        "{{\"ok\":true,\"message\":\"{}\",\"hardware\":{}}}",
+                        escape_json(&msg),
+                        hw_json
+                    );
+                    write_response(&mut stream, 200, "application/json", &resp, None)
+                }
+                Err(err) => {
+                    let resp = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&err));
+                    write_response(&mut stream, 400, "application/json", &resp, None)
+                }
+            }
+        }
+        ("GET", "/api/project/files") => {
+            let json = list_and_read_files_json();
+            write_response(&mut stream, 200, "application/json", &json, None)
+        }
+        ("POST", "/api/project/files") => {
+            let parsed = match parse_json(&body_str) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&e));
+                    return write_response(&mut stream, 400, "application/json", &msg, None);
+                }
+            };
+            let name = parsed.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let content = parsed.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            match save_project_file(name, content) {
+                Ok(msg) => {
+                    let cyc = plane.latest_telemetry().cycle;
+                    plane.record_event(cyc, EventSeverity::Info, "Project", &msg);
+                    let resp = format!("{{\"ok\":true,\"message\":\"{}\"}}", escape_json(&msg));
+                    write_response(&mut stream, 200, "application/json", &resp, None)
+                }
+                Err(err) => {
+                    let resp = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&err));
+                    write_response(&mut stream, 400, "application/json", &resp, None)
+                }
+            }
+        }
+        ("POST", "/api/project/tags") => {
+            let parsed = match parse_json(&body_str) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&e));
+                    return write_response(&mut stream, 400, "application/json", &msg, None);
+                }
+            };
+            let name = parsed.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let addr = parsed.get("address").and_then(|v| v.as_str()).unwrap_or("");
+            let dtype = parsed
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("BOOL");
+            let safety = matches!(parsed.get("safety"), Some(JsonValue::Bool(true)));
+            let comment = parsed.get("comment").and_then(|v| v.as_str()).unwrap_or("");
+            match append_tag_to_toml(name, addr, dtype, safety, comment) {
+                Ok(msg) => {
+                    let cyc = plane.latest_telemetry().cycle;
+                    plane.record_event(cyc, EventSeverity::Info, "Tags", &msg);
+                    let resp = format!("{{\"ok\":true,\"message\":\"{}\"}}", escape_json(&msg));
+                    write_response(&mut stream, 200, "application/json", &resp, None)
+                }
+                Err(err) => {
+                    let resp = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&err));
+                    write_response(&mut stream, 400, "application/json", &resp, None)
+                }
+            }
+        }
+        ("POST", "/api/project/download") => {
+            let check = match validate_all_project_files() {
+                Ok(m) => m,
+                Err(err) => {
+                    let resp = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&err));
+                    return write_response(&mut stream, 400, "application/json", &resp, None);
+                }
+            };
+            match run_virtual_commissioning_scenario("all") {
+                Ok(twin_json) => {
+                    let cyc = plane.latest_telemetry().cycle;
+                    plane.record_event(
+                        cyc,
+                        EventSeverity::Info,
+                        "Download",
+                        &format!("Downloaded verified project to PLC ({check})"),
+                    );
+                    let resp = format!(
+                        "{{\"ok\":true,\"message\":\"Project compiled, verified, and downloaded ({})\",\"twin\":{twin_json}}}",
+                        escape_json(&check)
+                    );
+                    write_response(&mut stream, 200, "application/json", &resp, None)
+                }
+                Err(err) => {
+                    let resp = format!(
+                        "{{\"ok\":false,\"error\":\"Digital Twin safety gate blocked download: {}\"}}",
+                        escape_json(&err)
+                    );
+                    write_response(&mut stream, 409, "application/json", &resp, None)
+                }
+            }
         }
         ("GET", "/api/events") => {
             let json = plane.events_json();

@@ -6,6 +6,7 @@ pub mod events;
 pub mod http;
 pub mod json;
 pub mod mcp;
+pub mod project_store;
 pub mod retentive;
 pub mod sequence_spec;
 pub mod supervisory;

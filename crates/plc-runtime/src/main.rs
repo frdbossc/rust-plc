@@ -9,6 +9,8 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use plc_core::{ClockSyncOffset, Fieldbus, PlcError, ProcessImage};
+use plc_fieldbus::{EtherCatAdapter, ModbusTcpFieldbus};
 use plc_rt::{
     spsc_channel, triple_buffer, CommissioningChannels, CyclicEngine, EngineConfig, JitterSnapshot,
     OverrunPolicy, RtConfig, TraceCapture,
@@ -16,9 +18,78 @@ use plc_rt::{
 use plc_runtime::app::{OperatorCmd, PackagingCellProgram, TelemetryFrame};
 use plc_runtime::http::spawn_http_server;
 use plc_runtime::mcp::run_stdio_loop;
+use plc_runtime::project_store::{
+    build_ethercat_config, build_modbus_config, load_machine_config,
+};
 use plc_runtime::retentive::{load_verified, save_atomic, RetainData};
 use plc_runtime::supervisory::{CellForceTable, SupervisoryPlane};
 use plc_sim::{SimControls, SimulatedFieldbus};
+
+enum RuntimeFieldbus {
+    Sim(SimulatedFieldbus),
+    EtherCat(Box<EtherCatAdapter>),
+    ModbusTcp(Box<ModbusTcpFieldbus<8, 8, 8, 8, 2>>),
+}
+
+impl Fieldbus<8, 8, 8, 8, 2> for RuntimeFieldbus {
+    fn init(&mut self) -> Result<(), PlcError> {
+        match self {
+            Self::Sim(f) => f.init(),
+            Self::EtherCat(f) => <EtherCatAdapter as Fieldbus<8, 8, 8, 8, 2>>::init(f),
+            Self::ModbusTcp(f) => f.init(),
+        }
+    }
+
+    fn read_inputs(&mut self, image: &mut ProcessImage<8, 8, 8, 8, 2>) -> Result<(), PlcError> {
+        match self {
+            Self::Sim(f) => f.read_inputs(image),
+            Self::EtherCat(f) => f.read_inputs(image),
+            Self::ModbusTcp(f) => f.read_inputs(image),
+        }
+    }
+
+    fn write_outputs(&mut self, image: &ProcessImage<8, 8, 8, 8, 2>) -> Result<(), PlcError> {
+        match self {
+            Self::Sim(f) => f.write_outputs(image),
+            Self::EtherCat(f) => f.write_outputs(image),
+            Self::ModbusTcp(f) => f.write_outputs(image),
+        }
+    }
+
+    fn clock_sync_offset(&self) -> ClockSyncOffset {
+        match self {
+            Self::Sim(f) => f.clock_sync_offset(),
+            Self::EtherCat(f) => {
+                <EtherCatAdapter as Fieldbus<8, 8, 8, 8, 2>>::clock_sync_offset(f)
+            }
+            Self::ModbusTcp(f) => f.clock_sync_offset(),
+        }
+    }
+
+    fn is_operational(&self) -> bool {
+        match self {
+            Self::Sim(f) => f.is_operational(),
+            Self::EtherCat(f) => <EtherCatAdapter as Fieldbus<8, 8, 8, 8, 2>>::is_operational(f),
+            Self::ModbusTcp(f) => f.is_operational(),
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Sim(f) => f.name(),
+            Self::EtherCat(f) => <EtherCatAdapter as Fieldbus<8, 8, 8, 8, 2>>::name(f),
+            Self::ModbusTcp(f) => f.name(),
+        }
+    }
+
+    fn safe_stop(&mut self) {
+        match self {
+            Self::Sim(f) => f.safe_stop(),
+            Self::EtherCat(f) => <EtherCatAdapter as Fieldbus<8, 8, 8, 8, 2>>::safe_stop(f),
+            Self::ModbusTcp(f) => f.safe_stop(),
+        }
+    }
+}
 
 static GLOBAL_STOP: AtomicBool = AtomicBool::new(false);
 
@@ -62,6 +133,11 @@ struct CliArgs {
     mcp_stdio: bool,
     http_addr: Option<String>,
     retain_path: PathBuf,
+    fieldbus: String,
+    interface: Option<String>,
+    modbus_addr: Option<String>,
+    max_bus_errors: u32,
+    max_overruns: Option<u32>,
 }
 
 impl Default for CliArgs {
@@ -77,6 +153,11 @@ impl Default for CliArgs {
             mcp_stdio: false,
             http_addr: None,
             retain_path: PathBuf::from("plc_retain.bin"),
+            fieldbus: "sim".into(),
+            interface: None,
+            modbus_addr: None,
+            max_bus_errors: 3,
+            max_overruns: None,
         }
     }
 }
@@ -135,6 +216,37 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                 let v = args.next().ok_or("missing value for --retain-path")?;
                 cfg.retain_path = PathBuf::from(v);
             }
+            "--fieldbus" => {
+                let v = args
+                    .next()
+                    .ok_or("missing value for --fieldbus (sim|ethercat|modbus|auto)")?;
+                cfg.fieldbus = v.to_ascii_lowercase();
+            }
+            "--interface" => {
+                let v = args.next().ok_or("missing NIC name for --interface")?;
+                cfg.interface = Some(v);
+            }
+            "--modbus-addr" => {
+                let v = args
+                    .next()
+                    .ok_or("missing IP:PORT for --modbus-addr (e.g. 192.168.1.50:502)")?;
+                cfg.modbus_addr = Some(v);
+            }
+            "--max-bus-errors" => {
+                let v = args.next().ok_or("missing value for --max-bus-errors")?;
+                cfg.max_bus_errors = v
+                    .parse::<u32>()
+                    .map_err(|_| "invalid --max-bus-errors")?
+                    .max(1);
+            }
+            "--max-overruns" => {
+                let v = args.next().ok_or("missing value for --max-overruns")?;
+                cfg.max_overruns = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| "invalid --max-overruns")?
+                        .max(1),
+                );
+            }
             "-h" | "--help" => {
                 print_usage();
                 return Ok(None);
@@ -164,6 +276,11 @@ OPTIONS:
   --duration-s <N>     Stop automatically after N seconds (benchmark/CI mode)
   --headless           Non-interactive logging mode
   --retain-path <PATH> Retentive state file path (default: plc_retain.bin)
+  --fieldbus <MODE>    Fieldbus backend: sim (default), ethercat, modbus, or auto (from machine.toml)
+  --interface <NIC>    Override EtherCAT network interface (e.g. enp2s0)
+  --modbus-addr <ADDR> Override Modbus TCP remote I/O address (e.g. 192.168.1.50:502)
+  --max-bus-errors <N> Consecutive fieldbus errors before safe-state trip (default: 3)
+  --max-overruns <N>   Optional consecutive scan overruns before safe-state trip
   -h, --help           Show this help"
     );
 }
@@ -287,8 +404,65 @@ fn main() {
     let (trace_tx, trace_rx) = triple_buffer(TraceCapture::default());
     let trace_rearm = Arc::new(AtomicBool::new(false));
 
-    let sim_controls = SimControls::new();
-    let mut fieldbus = SimulatedFieldbus::new(dt_secs, sim_controls.clone());
+    let machine_cfg = load_machine_config();
+    let effective_bus = if args.fieldbus == "auto" {
+        machine_cfg.plc.fieldbus.to_ascii_lowercase()
+    } else {
+        args.fieldbus.clone()
+    };
+
+    let (mut fieldbus, sim_controls_opt, bus_banner) = match effective_bus.as_str() {
+        "sim" | "simulation" => {
+            let sc = SimControls::new();
+            let fb = RuntimeFieldbus::Sim(SimulatedFieldbus::new(dt_secs, sc.clone()));
+            (fb, Some(sc), "SimulatedFieldbus (Digital Twin)".to_string())
+        }
+        "ethercat" => {
+            let ecat_cfg = build_ethercat_config(
+                &machine_cfg,
+                args.interface.as_deref(),
+                args.cpu_core.map(|c| c.saturating_add(1)),
+                args.max_bus_errors,
+            );
+            let banner = format!(
+                "EtherCatFieldbus (nic={}, dc_sync0={}, io_slaves={}, drives={}, max_wkc_err={})",
+                ecat_cfg.interface,
+                ecat_cfg.uses_dc_sync0(),
+                ecat_cfg.io_slaves.len(),
+                ecat_cfg.drives.len(),
+                ecat_cfg.max_wkc_errors
+            );
+            let fb = RuntimeFieldbus::EtherCat(Box::new(EtherCatAdapter::new(ecat_cfg)));
+            (fb, None, banner)
+        }
+        "modbus" | "modbus_tcp" => {
+            let mb_cfg = match build_modbus_config(
+                &machine_cfg,
+                args.modbus_addr.as_deref(),
+                args.max_bus_errors,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let banner = format!(
+                "ModbusTcpFieldbus (remote={}, unit_id={}, poll={} ms, max_err={})",
+                mb_cfg.remote_addr,
+                mb_cfg.unit_id,
+                mb_cfg.poll_interval.as_millis(),
+                mb_cfg.max_comm_errors
+            );
+            let fb = RuntimeFieldbus::ModbusTcp(Box::new(ModbusTcpFieldbus::new(mb_cfg)));
+            (fb, None, banner)
+        }
+        other => {
+            eprintln!("error: unsupported --fieldbus '{other}' (expected sim, ethercat, modbus, or auto)");
+            std::process::exit(2);
+        }
+    };
+
     let mut program = PackagingCellProgram::new(cmd_rx, retain);
 
     let plane = Arc::new(SupervisoryPlane::new(
@@ -298,7 +472,7 @@ fn main() {
         force_tx,
         trace_rx,
         Arc::clone(&trace_rearm),
-        Some(sim_controls),
+        sim_controls_opt,
     ));
 
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -318,16 +492,20 @@ fn main() {
             prefault_stack_bytes: 128 * 1024,
         },
         overrun_policy: OverrunPolicy::SkipMissedCycles,
+        max_consecutive_bus_errors: args.max_bus_errors,
+        max_consecutive_overruns: args.max_overruns,
     };
 
     log_info!(
         args.mcp_stdio,
-        "Launching rust-plc RT scan thread (period={} us, cpu={:?}, SCHED_FIFO={:?}, mlock={}, wdt={:?})",
+        "Launching rust-plc RT scan thread (bus={bus_banner}, period={} us, cpu={:?}, SCHED_FIFO={:?}, mlock={}, wdt={:?}, max_bus_err={}, max_ovr={:?})",
         args.period_us,
         args.cpu_core,
         args.priority,
         args.lock_memory,
-        args.hw_watchdog
+        args.hw_watchdog,
+        args.max_bus_errors,
+        args.max_overruns
     );
 
     let commissioning = CommissioningChannels {

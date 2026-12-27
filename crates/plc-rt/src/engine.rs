@@ -44,6 +44,12 @@ pub struct EngineConfig {
     pub rt: RtConfig,
     /// Behavior on cycle overrun.
     pub overrun_policy: OverrunPolicy,
+    /// Consecutive transient fieldbus read/write errors tolerated before tripping
+    /// to safe state (default: 3). `PlcError::CommunicationLost` always trips immediately.
+    pub max_consecutive_bus_errors: u32,
+    /// Optional limit on consecutive scan-cycle overruns before tripping to safe state.
+    /// Set to `Some(5)` on real `PREEMPT_RT` production machines; `None` for non-RT dev runs.
+    pub max_consecutive_overruns: Option<u32>,
 }
 
 impl Default for EngineConfig {
@@ -56,6 +62,8 @@ impl Default for EngineConfig {
             telemetry_divider: 50,
             rt: RtConfig::default(),
             overrun_policy: OverrunPolicy::SkipMissedCycles,
+            max_consecutive_bus_errors: 3,
+            max_consecutive_overruns: None,
         }
     }
 }
@@ -74,6 +82,7 @@ pub struct EngineReport {
     pub rt_report: RtApplyReport,
     pub hw_watchdog_armed: bool,
     pub jitter: JitterSnapshot,
+    pub total_bus_errors: u64,
     pub exit_error: Option<PlcError>,
 }
 
@@ -152,6 +161,7 @@ impl CyclicEngine {
                 rt_report,
                 hw_watchdog_armed,
                 jitter: stats.snapshot(),
+                total_bus_errors: 1,
                 exit_error: Some(err),
             };
         }
@@ -160,6 +170,10 @@ impl CyclicEngine {
 
         let mut cycle: u64 = 0;
         let mut prev_overrun = false;
+        let mut consecutive_overruns: u32 = 0;
+        let mut consecutive_bus_errors: u32 = 0;
+        let mut total_bus_errors: u64 = 0;
+        let max_bus_errors = self.cfg.max_consecutive_bus_errors.max(1);
         let mut exit_error: Option<PlcError> = None;
         let mut next_deadline_ns = monotonic_now_ns().saturating_add(period_ns);
         let mut active_forces = 0usize;
@@ -179,16 +193,24 @@ impl CyclicEngine {
 
             if !watchdog.check(scan_start_ns) {
                 program.on_fault(&mut image);
+                image.clear_outputs();
                 let _ = fieldbus.write_outputs(&image);
                 exit_error = Some(PlcError::WatchdogTimeout);
                 break;
             }
 
+            let mut scan_bus_error = false;
             if let Err(err) = fieldbus.read_inputs(&mut image) {
-                program.on_fault(&mut image);
-                let _ = fieldbus.write_outputs(&image);
-                exit_error = Some(err);
-                break;
+                scan_bus_error = true;
+                total_bus_errors = total_bus_errors.saturating_add(1);
+                consecutive_bus_errors = consecutive_bus_errors.saturating_add(1);
+                if err == PlcError::CommunicationLost || consecutive_bus_errors >= max_bus_errors {
+                    program.on_fault(&mut image);
+                    image.clear_outputs();
+                    let _ = fieldbus.write_outputs(&image);
+                    exit_error = Some(err);
+                    break;
+                }
             }
 
             // Apply forced inputs (if any commissioning forces are active).
@@ -220,9 +242,20 @@ impl CyclicEngine {
             }
 
             if let Err(err) = fieldbus.write_outputs(&image) {
-                program.on_fault(&mut image);
-                exit_error = Some(err);
-                break;
+                scan_bus_error = true;
+                total_bus_errors = total_bus_errors.saturating_add(1);
+                consecutive_bus_errors = consecutive_bus_errors.saturating_add(1);
+                if err == PlcError::CommunicationLost || consecutive_bus_errors >= max_bus_errors {
+                    program.on_fault(&mut image);
+                    image.clear_outputs();
+                    let _ = fieldbus.write_outputs(&image);
+                    exit_error = Some(err);
+                    break;
+                }
+            }
+
+            if !scan_bus_error {
+                consecutive_bus_errors = 0;
             }
 
             let scan_end_ns = monotonic_now_ns();
@@ -236,6 +269,23 @@ impl CyclicEngine {
             let planned_next = next_deadline_ns.saturating_add(period_ns);
             let overrun = scan_end_ns > planned_next;
             stats.record(wakeup_jitter_i64, exec_ns, overrun);
+
+            if overrun {
+                consecutive_overruns = consecutive_overruns.saturating_add(1);
+                if let Some(limit) = self.cfg.max_consecutive_overruns {
+                    if limit > 0 && consecutive_overruns >= limit {
+                        program.on_fault(&mut image);
+                        image.clear_outputs();
+                        let _ = fieldbus.write_outputs(&image);
+                        exit_error = Some(PlcError::ScanOverrunLimit {
+                            consecutive: consecutive_overruns,
+                        });
+                        break;
+                    }
+                }
+            } else {
+                consecutive_overruns = 0;
+            }
 
             if let Some(ref mut comm) = commissioning {
                 let sample =
@@ -292,7 +342,208 @@ impl CyclicEngine {
             rt_report,
             hw_watchdog_armed,
             jitter: final_snap,
+            total_bus_errors,
             exit_error,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::triple_buffer::triple_buffer;
+
+    struct FaultInjectBus {
+        cycle: u64,
+        fail_on_cycles: Vec<(u64, PlcError)>,
+        safe_stopped: bool,
+        last_dq0: u8,
+    }
+
+    impl Fieldbus<1, 1, 1, 1, 1> for FaultInjectBus {
+        fn init(&mut self) -> Result<(), PlcError> {
+            Ok(())
+        }
+        fn read_inputs(&mut self, _image: &mut ProcessImage<1, 1, 1, 1, 1>) -> Result<(), PlcError> {
+            let cur = self.cycle;
+            self.cycle += 1;
+            if let Some((_, err)) = self.fail_on_cycles.iter().find(|(c, _)| *c == cur) {
+                return Err(*err);
+            }
+            Ok(())
+        }
+        fn write_outputs(&mut self, image: &ProcessImage<1, 1, 1, 1, 1>) -> Result<(), PlcError> {
+            self.last_dq0 = u8::from(image.dq.get(0, 0));
+            Ok(())
+        }
+        fn is_operational(&self) -> bool {
+            !self.safe_stopped
+        }
+        fn name(&self) -> &str {
+            "FaultInjectBus"
+        }
+        fn safe_stop(&mut self) {
+            self.safe_stopped = true;
+        }
+    }
+
+    struct DummyProgram {
+        faulted: bool,
+        sleep_per_step_us: u64,
+    }
+
+    impl PlcProgram<1, 1, 1, 1, 1> for DummyProgram {
+        fn step(&mut self, _ctx: &ScanContext, image: &mut ProcessImage<1, 1, 1, 1, 1>) {
+            image.dq.set(0, 0, true);
+            if self.sleep_per_step_us > 0 {
+                std::thread::sleep(Duration::from_micros(self.sleep_per_step_us));
+            }
+        }
+        fn on_fault(&mut self, image: &mut ProcessImage<1, 1, 1, 1, 1>) {
+            self.faulted = true;
+            image.clear_outputs();
+        }
+    }
+
+    #[test]
+    fn tolerates_transient_bus_glitch_but_trips_on_consecutive_errors() {
+        // 1 transient glitch on cycle 1 -> tolerated when threshold is 3.
+        let cfg = EngineConfig {
+            period: Duration::from_micros(200),
+            max_cycles: Some(6),
+            rt: RtConfig {
+                cpu_core: None,
+                fifo_priority: None,
+                lock_memory: false,
+                prefault_stack_bytes: 0,
+            },
+            max_consecutive_bus_errors: 3,
+            ..EngineConfig::default()
+        };
+        let mut bus = FaultInjectBus {
+            cycle: 0,
+            fail_on_cycles: vec![(1, PlcError::FieldbusFault)],
+            safe_stopped: false,
+            last_dq0: 0,
+        };
+        let mut prog = DummyProgram {
+            faulted: false,
+            sleep_per_step_us: 0,
+        };
+        let (tx, _rx) = triple_buffer(0u64);
+        let rep = CyclicEngine::new(cfg.clone()).run_with_commissioning(
+            &mut bus,
+            &mut prog,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            None,
+            |c, _, _, _, _| c,
+            |_, _, _, _, _| TraceSample::default(),
+        );
+        assert_eq!(rep.exit_error, None);
+        assert_eq!(rep.total_bus_errors, 1);
+        assert!(!prog.faulted);
+        assert_eq!(bus.last_dq0, 0, "shutdown must de-energize outputs");
+
+        // 3 consecutive errors (cycles 1, 2, 3) -> must trip to safe state.
+        let mut bus2 = FaultInjectBus {
+            cycle: 0,
+            fail_on_cycles: vec![
+                (1, PlcError::FieldbusFault),
+                (2, PlcError::FieldbusFault),
+                (3, PlcError::FieldbusFault),
+            ],
+            safe_stopped: false,
+            last_dq0: 0,
+        };
+        let mut prog2 = DummyProgram {
+            faulted: false,
+            sleep_per_step_us: 0,
+        };
+        let (tx2, _rx2) = triple_buffer(0u64);
+        let rep2 = CyclicEngine::new(cfg).run_with_commissioning(
+            &mut bus2,
+            &mut prog2,
+            Arc::new(AtomicBool::new(false)),
+            tx2,
+            None,
+            |c, _, _, _, _| c,
+            |_, _, _, _, _| TraceSample::default(),
+        );
+        assert_eq!(rep2.exit_error, Some(PlcError::FieldbusFault));
+        assert!(prog2.faulted);
+        assert!(bus2.safe_stopped);
+        assert_eq!(bus2.last_dq0, 0);
+    }
+
+    #[test]
+    fn communication_lost_and_overrun_limit_trip_to_safe_state() {
+        let cfg = EngineConfig {
+            period: Duration::from_micros(200),
+            max_cycles: Some(10),
+            rt: RtConfig {
+                cpu_core: None,
+                fifo_priority: None,
+                lock_memory: false,
+                prefault_stack_bytes: 0,
+            },
+            max_consecutive_bus_errors: 5,
+            max_consecutive_overruns: Some(2),
+            ..EngineConfig::default()
+        };
+
+        // Immediate CommunicationLost trip (ignores threshold of 5).
+        let mut bus = FaultInjectBus {
+            cycle: 0,
+            fail_on_cycles: vec![(1, PlcError::CommunicationLost)],
+            safe_stopped: false,
+            last_dq0: 0,
+        };
+        let mut prog = DummyProgram {
+            faulted: false,
+            sleep_per_step_us: 0,
+        };
+        let (tx, _rx) = triple_buffer(0u64);
+        let rep = CyclicEngine::new(cfg.clone()).run_with_commissioning(
+            &mut bus,
+            &mut prog,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            None,
+            |c, _, _, _, _| c,
+            |_, _, _, _, _| TraceSample::default(),
+        );
+        assert_eq!(rep.exit_error, Some(PlcError::CommunicationLost));
+        assert!(prog.faulted);
+        assert!(bus.safe_stopped);
+
+        // Consecutive overrun trip: step sleeps 500 us inside a 200 us period.
+        let mut bus_ovr = FaultInjectBus {
+            cycle: 0,
+            fail_on_cycles: vec![],
+            safe_stopped: false,
+            last_dq0: 0,
+        };
+        let mut prog_ovr = DummyProgram {
+            faulted: false,
+            sleep_per_step_us: 500,
+        };
+        let (tx2, _rx2) = triple_buffer(0u64);
+        let rep_ovr = CyclicEngine::new(cfg).run_with_commissioning(
+            &mut bus_ovr,
+            &mut prog_ovr,
+            Arc::new(AtomicBool::new(false)),
+            tx2,
+            None,
+            |c, _, _, _, _| c,
+            |_, _, _, _, _| TraceSample::default(),
+        );
+        assert_eq!(
+            rep_ovr.exit_error,
+            Some(PlcError::ScanOverrunLimit { consecutive: 2 })
+        );
+        assert!(prog_ovr.faulted);
+        assert!(bus_ovr.safe_stopped);
+        assert_eq!(bus_ovr.last_dq0, 0);
     }
 }
