@@ -194,7 +194,9 @@ mod tests {
         assert!(has_demo_word("let x = Conveyor::new();"));
         assert!(has_demo_word("examples/PACKAGING-cell"));
         assert!(has_demo_word("heater_on, SealingBar"));
-        assert!(!has_demo_word("let axis = Axis::new(); // seal, heat, pack"));
+        assert!(!has_demo_word(
+            "let axis = Axis::new(); // seal, heat, pack"
+        ));
         assert!(!has_demo_word(""));
     }
 }
