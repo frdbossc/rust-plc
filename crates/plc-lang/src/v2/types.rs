@@ -212,6 +212,11 @@ impl TypeTable {
         &self.types[id.index()]
     }
 
+    /// All types, each behind those that it was made from.
+    pub fn ids(&self) -> impl Iterator<Item = TypeId> + use<> {
+        (0..self.types.len() as u32).map(TypeId)
+    }
+
     /// Sets the start value of a member of a structure.
     pub fn set_start(&mut self, id: TypeId, member: usize, start: Start) {
         if let Type::Structure(structure) = &mut self.types[id.index()] {
@@ -393,12 +398,19 @@ pub fn converts(from: Elementary, to: Elementary) -> bool {
 
 /// The common type of two numbers or two bit strings (R-6.3.1).
 pub fn common(a: Elementary, b: Elementary) -> Option<Elementary> {
+    common_of(&[a, b])
+}
+
+/// The common type of all these numbers or bit strings (R-9.5.8).
+pub fn common_of(all: &[Elementary]) -> Option<Elementary> {
     use Elementary::*;
     const ORDER: [Elementary; 14] = [
         Sint, Usint, Int, Uint, Dint, Udint, Lint, Ulint, Real, Lreal, Byte, Word, Dword, Lword,
     ];
     let fits = |from: Elementary, to| from == to || converts(from, to);
-    ORDER.into_iter().find(|ty| fits(a, *ty) && fits(b, *ty))
+    ORDER
+        .into_iter()
+        .find(|ty| all.iter().all(|from| fits(*from, *ty)))
 }
 
 /// The type in which a number is calculated as a real (R-6.4.9). `None` for LINT and ULINT, and

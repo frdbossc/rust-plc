@@ -1,0 +1,253 @@
+//! Compares the compiler and the VM with a second, very simple interpreter, for random programs
+//! (section 11 of `docs/design/language.md`). Both read `docs/language.md` in their own way, so
+//! a mistake in one of them shows.
+//!
+//! Each statement of a PROGRAM runs alone in a scan of its own, and then all of them in one
+//! scan. After every scan all variables and outputs must be equal, and so must the message when
+//! the program stops.
+
+mod blocks;
+mod coverage;
+mod generator;
+mod interpreter;
+mod numbers;
+mod standard;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use generator::{program, Rng};
+use interpreter::{Interpreter, Stop, V};
+use plc_lang::v2::{analyze, compile, listing, Limits, SourceFile};
+use plc_vm::v2::{Artifact, IoBytes, Machine, Place, Value};
+
+/// A scan time that isn't a whole number of milliseconds.
+const SCAN_NS: u64 = 3_700_001;
+
+/// What was seen over all programs.
+#[derive(Default)]
+struct Seen {
+    done: BTreeMap<String, u64>,
+    ops: BTreeSet<&'static str>,
+    statements: u64,
+    scans: u64,
+    too_long: u64,
+}
+
+impl Seen {
+    fn add(&mut self, other: Seen) {
+        for (what, count) in other.done {
+            *self.done.entry(what).or_default() += count;
+        }
+        self.ops.extend(other.ops);
+        self.statements += other.statements;
+        self.scans += other.scans;
+        self.too_long += other.too_long;
+    }
+}
+
+/// The same value. All NaN are equal, and 0.0 isn't -0.0.
+fn is_same(value: &V, other: &Value) -> bool {
+    match (value, other) {
+        (V::Bool(a), Value::Bool(b)) => a == b,
+        (V::Int(a), Value::Int(b) | Value::Time(b)) => *a == i128::from(*b),
+        (V::Int(a), Value::Uint(b)) => *a == i128::from(*b),
+        (V::Int(a), Value::Enumeration(b)) => *a == i128::from(*b),
+        (V::Real(a), Value::Real(b)) => a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
+        (V::Lreal(a), Value::Lreal(b)) => a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
+        (V::Text(a), Value::Text(b)) => a == b,
+        _ => false,
+    }
+}
+
+struct Pair<'a> {
+    interpreter: Interpreter<'a>,
+    machine: Machine,
+    artifact: &'a Artifact,
+    io: IoBytes,
+}
+
+impl Pair<'_> {
+    /// Runs one scan in both. Gives what is different.
+    fn scan(&mut self, step: i16, inputs: [u8; 96]) -> Result<Option<Stop>, Vec<String>> {
+        let symbols = &self.artifact.symbols;
+        let at = symbols.find("Main.Step").expect("Step");
+        let Place::Byte(at) = at.place else {
+            panic!("Step is no bit");
+        };
+        assert!(self.machine.write(at, &step.to_le_bytes()));
+        self.interpreter.set_main("Step", step.into());
+        self.io.inputs = inputs;
+        self.interpreter.inputs = inputs;
+        // Outputs that the program can't write are off.
+        let expected = self.interpreter.scan();
+        let result = self.machine.scan(SCAN_NS, &mut self.io);
+        self.interpreter.now += i128::from(SCAN_NS);
+        let result = result
+            .map_err(|fault| fault.message(&self.artifact.program, symbols, &self.artifact.lines));
+        let mut different = Vec::new();
+        match (&expected, &result) {
+            (Err(Stop::TooLong), _) => return Ok(Some(Stop::TooLong)),
+            (Ok(()), Ok(())) => {}
+            (Err(Stop::Error(a)), Err(b)) if a == b => {}
+            (a, b) => different.push(format!("expected {a:?}, got {b:?}")),
+        }
+        let leaves = self.interpreter.leaves();
+        let mut count = 0;
+        for (path, leaf) in symbols.leaves("") {
+            let value = symbols.read(&leaf, self.machine.data()).expect("a value");
+            match leaves.get(&path) {
+                Some(expected) if is_same(expected, &value) => {}
+                expected => different.push(format!("{path}: expected {expected:?}, got {value:?}")),
+            }
+            count += 1;
+        }
+        if count != leaves.len() {
+            different.push(format!("{count} variables, expected {}", leaves.len()));
+        }
+        if self.interpreter.outputs != self.io.outputs {
+            different.push(format!(
+                "outputs {:?}, expected {:?}",
+                self.io.outputs, self.interpreter.outputs
+            ));
+        }
+        if different.is_empty() {
+            Ok(expected.err())
+        } else {
+            Err(different)
+        }
+    }
+}
+
+/// Compares one program. Gives the text of the difference.
+fn compare(seed: u64, seen: &mut Seen) -> Result<(), String> {
+    let mut rng = Rng(seed);
+    let program = program(&mut rng);
+    let text = &program.text;
+    let files = [SourceFile {
+        path: "src/a.st".to_string(),
+        text: text.as_bytes().to_vec(),
+    }];
+    let limits = Limits {
+        steps_per_scan: 50_000_000,
+        ..Limits::default()
+    };
+    let output = compile(&files, &limits);
+    let errors: Vec<_> = output
+        .diagnostics
+        .iter()
+        .filter(|d| d.code != "W0102")
+        .collect();
+    let Some(artifact) = output.artifact.filter(|_| errors.is_empty()) else {
+        let lines: Vec<_> = errors
+            .iter()
+            .map(|e| {
+                let line = text.lines().nth(e.line as usize - 1).unwrap_or("");
+                format!(
+                    "{} {}:{} {}\n    {line}",
+                    e.code, e.line, e.column, e.message
+                )
+            })
+            .collect();
+        let code = errors
+            .iter()
+            .any(|e| e.code == "E0901")
+            .then(|| listing(&files, &limits));
+        return Err(format!(
+            "not accepted:\n{}\n{}",
+            lines.join("\n"),
+            code.flatten().unwrap_or_default()
+        ));
+    };
+    let artifact = Artifact::decode(&artifact.encode()).map_err(|e| e.to_string())?;
+    for op in &artifact.program.code {
+        seen.ops.insert(op.name());
+    }
+    let analysis = analyze(&files);
+    let mut pair = Pair {
+        interpreter: Interpreter::new(&analysis.checked, text),
+        machine: Machine::new(artifact.program.clone()),
+        artifact: &artifact,
+        io: IoBytes::default(),
+    };
+    let steps = (1..=program.statements.len() as i16)
+        .chain([0, 0])
+        .chain(1..=program.statements.len() as i16);
+    let mut inputs = [0; 96];
+    for step in steps {
+        for byte in (0..8).chain(64..96) {
+            if rng.below(3) == 0 {
+                inputs[byte] = rng.next() as u8;
+            }
+        }
+        match pair.scan(step, inputs) {
+            Ok(Some(Stop::TooLong)) => {
+                seen.too_long += 1;
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(different) => {
+                let shown = &different[..different.len().min(12)];
+                let statement = match step {
+                    0 => "all statements",
+                    _ => &program.statements[step as usize - 1],
+                };
+                return Err(format!("step {step}: {statement}\n{}", shown.join("\n")));
+            }
+        }
+        seen.scans += 1;
+        seen.statements += u64::from(step > 0);
+    }
+    for (what, count) in std::mem::take(&mut pair.interpreter.seen) {
+        *seen.done.entry(what).or_default() += count;
+    }
+    Ok(())
+}
+
+/// Compares these programs, and gives the first few that differ.
+fn compare_all(seeds: &[u64]) -> (Seen, Vec<String>) {
+    let mut seen = Seen::default();
+    let mut wrong = Vec::new();
+    for seed in seeds {
+        if let Err(why) = compare(*seed, &mut seen) {
+            wrong.push(format!("SEED={seed}: {why}"));
+            if wrong.len() >= 3 {
+                break;
+            }
+        }
+    }
+    (seen, wrong)
+}
+
+fn number(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|number| number.parse().ok())
+}
+
+/// `SEED=7 cargo test -p plc-lang --test compare` shows program 7, and `PROGRAMS=100000` makes
+/// the test longer.
+#[test]
+fn random_programs_do_the_same_in_both() {
+    if let Some(seed) = number("SEED") {
+        println!("{}", program(&mut Rng(seed)).text);
+        let (_, wrong) = compare_all(&[seed]);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+        return;
+    }
+    let seeds: Vec<u64> = (1..=number("PROGRAMS").unwrap_or(1_500)).collect();
+    let mut seen = Seen::default();
+    let mut wrong = Vec::new();
+    std::thread::scope(|scope| {
+        let parts = seeds.chunks(seeds.len().div_ceil(8));
+        let threads: Vec<_> = parts
+            .map(|part| scope.spawn(|| compare_all(part)))
+            .collect();
+        for thread in threads {
+            let (part, different) = thread.join().expect("no panic");
+            seen.add(part);
+            wrong.extend(different);
+        }
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    coverage::check(&seen);
+}

@@ -38,7 +38,7 @@ This is the Structured Text of rust-plc, version 1. It follows IEC 61131-3, edit
 - **R-1.3.3** A name has at most 128 characters (E0306).
 - **R-1.3.4** The SCL forms `#name` and `"name"` are refused (E0108). The message says to write `name`. They are no part of the standard, and one name has one way to write it.
 - **R-1.3.5** A keyword from the table can't be a name (E0303).
-- **R-1.3.6** The names of standard functions and blocks of chapter 9, and of the conversions of chapter 5, can't be the name of a POU, a type or a global variable (E0303). They can be the name of a parameter, a local variable or a member: `Left : BOOL;` in a VAR section is fine, and `LEFT(s, 2)` still calls the function.
+- **R-1.3.6** The names of standard functions and blocks of chapter 9, and of the conversions of chapter 5, can't be the name of a POU or a type (E0303). They can be the name of a variable, a parameter or a member: `Left : BOOL;` is fine, and `LEFT(s, 2)` still calls the function.
 
 | Keywords | |
 |---|---|
@@ -194,7 +194,7 @@ END_TYPE
 - **R-3.3.2** The value converts as in an assignment (chapter 5): `r : REAL := 5;` is fine, `i : INT := 5.0;` is refused (E0401).
 - **R-3.3.3** Arrays take a list: `[1, 2, 3]`. `n(v)` stands for `n` times `v`: `[1, 3(0), 2]` is `[1, 0, 0, 0, 2]`. `n` is an integer literal or the name of a constant, 1 or more. With several dimensions the last index changes fastest: for `ARRAY[1..2, 1..3]` the list is `[1,1] [1,2] [1,3] [2,1] [2,2] [2,3]`.
 - **R-3.3.4** A shorter list leaves the last elements at the start value of the element type. A longer list is refused (E0406).
-- **R-3.3.5** Structures take names: `(Run := TRUE, Actual := 2.0)`. Members that aren't named keep their own start value. An unknown name is E0412, the same name twice E0406.
+- **R-3.3.5** Structures take names: `(Run := TRUE, Actual := 2.0)`. Members that aren't named keep their own start value, which is the one in the declaration of this structure. An unknown name is E0412, the same name twice E0406.
 - **R-3.3.6** An instance takes the same form, only for its `VAR_INPUT`: `t : TON := (PT := T#5s);`. Another name is refused (E0412).
 - **R-3.3.7** Lists and names nest: `[(Run := TRUE), (Actual := 3.0)]`. They can only be used in declarations. In a statement they are refused (E0201).
 - **R-3.3.8** Start values are set once, when the PLC process loads the program, before the first scan. A change from STOP to RUN, and a reset of a fault, keep all values.
@@ -350,7 +350,7 @@ A path is the full name of a variable for the API, scenario files, retained valu
 - **R-5.3.6** `BOOL_TO_Y` gives 0 or 1. `X_TO_BOOL` gives FALSE for 0 and TRUE for everything else: `INT_TO_BOOL(2)` is TRUE.
 - **R-5.3.7** TIME to an integer gives whole milliseconds. The rest is dropped: `TIME_TO_DINT(T#1.9ms)` is 1, and -1 for `T#-1.9ms`. Then R-5.3.1 applies.
 - **R-5.3.8** An integer to TIME counts milliseconds: `INT_TO_TIME(1500)` is `T#1.5s`. For LINT and ULINT a result outside TIME wraps around.
-- **R-5.3.9** TIME to LREAL gives milliseconds with their fraction: `TIME_TO_LREAL(T#1500us)` is 1.5. `TIME_TO_REAL` rounds that result to REAL.
+- **R-5.3.9** TIME to LREAL gives milliseconds with their fraction. It calculates the nanoseconds `/ 1000000.0` in LREAL: `TIME_TO_LREAL(T#1500us)` is 1.5. `TIME_TO_REAL` rounds that result to REAL.
 - **R-5.3.10** REAL or LREAL to TIME takes milliseconds, calculates `v * 1000000.0` in LREAL and makes nanoseconds of it as in R-5.3.4 and R-5.3.5: `REAL_TO_TIME(0.5)` is `T#500us`.
 - **R-5.3.11** `BOOL_TO_STRING` gives `'TRUE'` or `'FALSE'`. An integer gives its decimal digits, with `-` when negative: `INT_TO_STRING(-5)` is `'-5'`.
 - **R-5.3.12** REAL or LREAL to STRING gives the shortest digits that read back as the same value of that type, with at least one digit after the point. From 1.0E-4 up to but not including 1.0E16, and for zero, there is no exponent. Otherwise there is one digit before the point, then `E` and the exponent without `+`. The digits themselves decide this, not the exact value: `REAL#1.0E-4` gives `'0.0001'`, although the nearest REAL lies just below 1.0E-4.
@@ -401,9 +401,10 @@ A number without a type name, such as `5` or `0.1`, is **untyped**. It takes its
 - **R-6.2.5** An untyped number next to a REAL or LREAL gets that type, rounded to the nearest value. Above the range it is refused (E0404). An untyped real has the precision of LREAL before that; `REAL#0.1` is rounded only once.
 - **R-6.2.6** An untyped real next to an operand of an integer type makes both REAL when that type converts to REAL by itself, and otherwise LREAL: `i * 0.5` is REAL for an INT and LREAL for a DINT. LINT and ULINT are refused (E0401).
 - **R-6.2.7** In an assignment, a start value, a parameter, a CASE label or a FOR limit, an untyped number gets the type that is needed there, by R-6.2.4 and R-6.2.5. An untyped real for an integer is refused (E0401).
-- **R-6.2.8** Where no type is given, as in `ABS(-5)` or `LIMIT(0, 5, 9)`, an untyped integer is DINT, or LINT or ULINT when it doesn't fit DINT, in this order. An untyped real is LREAL. For `SHL`, `SHR`, `ROL` and `ROR` it is refused (E0401).
+- **R-6.2.8** A call of a standard function whose result has the common type `T` of its arguments (R-9.5.8) is untyped itself when all arguments for `T` are untyped. It is an untyped real when one of them is a real or when the function always calculates in reals (`SQRT`, `NORM_X`), and otherwise an untyped integer. A type that is needed at its place (R-6.2.4 to R-6.2.7) becomes `T`, also for such a call inside it, and every number must fit it (E0404): with `i : INT`, `i := ABS(MIN(-5, 3));` and `i + SEL(b, 1, 2)` calculate in INT, and `i := MAX(1, 40000);` is refused.
 - **R-6.2.9** Comparing two untyped numbers compares their exact values: `5 > 4` is TRUE, `1 = 1.0` is TRUE.
 - **R-6.2.10** `AND`, `OR`, `XOR` and `NOT` with only untyped numbers are refused (E0401), because the number of bits isn't known: write `BYTE#16#F0 OR 16#0F`.
+- **R-6.2.11** Where no type is needed, such as for an index or in `CASE ABS(-5) OF`, an untyped integer is DINT, or LINT or ULINT when it doesn't fit DINT, in this order. A call takes the first of these that holds all its numbers; without one it is refused (E0401). An untyped real is LREAL. This also holds for a call of R-6.2.8 behind a sign or next to another untyped operand: `SEL(b, 1, 2) * 10` is DINT, so for an INT write `SEL(b, INT#1, 2) * 10`. `SHL`, `SHR`, `ROL` and `ROR` are refused with only untyped numbers (E0401).
 
 A constant with a name has the type of its declaration. It isn't untyped.
 
@@ -475,6 +476,7 @@ A constant with a name has the type of its declaration. It isn't untyped.
 - **R-6.9.1** Operands are evaluated from left to right, and a value is read at that moment. If the function `Up` adds 1 to the global `g` and returns it, and `g` is 1, then `g + Up()` is 1 + 2.
 - **R-6.9.2** Arguments of a call are evaluated in the order in which they are written, all before the call starts.
 - **R-6.9.3** An assignment first evaluates its right side, then the indexes on its left side: with `i = 1` and a function `F` that sets the global `i` to 2, `a[i] := F();` writes `a[2]`.
+- **R-6.9.4** An index is checked as soon as it is evaluated, before the next one: when `i` is outside its bounds, `a[i, F()]` stops the program without a call of `F`.
 
 ## 7. Statements
 
@@ -556,7 +558,7 @@ END_CASE;
 - **R-8.1.3** Without names: `F(a, b)`. This is only for functions. The values fill `VAR_INPUT` and `VAR_IN_OUT` in the order of declaration, and all of them must be there (E0506 for too few, E0507 for too many). `VAR_OUTPUT` can't be reached in this way.
 - **R-8.1.4** A mix of both, and an instance call without names, is refused (E0508).
 - **R-8.1.5** An input converts as in an assignment. An output converts to its target in the same way (E0401).
-- **R-8.1.6** `Q => c` copies the output to a variable after the call, in the order in which it is written. The indexes in `c` are evaluated at that moment. The target must be writable (E0402). Outputs may always be left out.
+- **R-8.1.6** `Q => c` copies the output to a variable after the call, in the order in which it is written. The indexes in `c` are evaluated at that moment. What is copied, and the result of a function, are always those of this call: in `x := F(Q => a[G()], R => b);` they don't change when `G` calls `F` too. The target must be writable (E0402). Outputs may always be left out.
 - **R-8.1.7** Structures, arrays and strings as `VAR_INPUT` are copied. The caller's variable doesn't change.
 
 ### 8.2 VAR_IN_OUT
@@ -685,7 +687,7 @@ To count further than 32767, use a DINT and `R_TRIG`.
 - **R-9.5.5** All arguments are evaluated, also those that aren't chosen. `SEL(i <= 10, 0, a[i])` still stops with F0001 for `i` = 11.
 - **R-9.5.6** `MOVE` gives its input.
 - **R-9.5.7** For strings, `T` is a STRING with the largest length of the arguments.
-- **R-9.5.8** First the typed arguments get a common type as in R-6.3.1. Then every untyped number joins as if it stands next to a value of that type (R-6.2.4 to R-6.2.6). When all are untyped, `T` is LREAL if one of them is a real, and otherwise R-6.2.8 gives the first type that holds all of them. Without a common type the call is refused (E0401). This also holds for `NORM_X` and `SCALE_X`, and for the two arguments of `ATAN2` and `EXPT`.
+- **R-9.5.8** First the typed arguments get a common type: the first in the list of R-6.3.1 to which all of them convert, whatever their order. `MAX(d, ud, lr)` with a DINT, a UDINT and an LREAL is LREAL. Then every untyped number joins as if it stands next to a value of that type (R-6.2.4 to R-6.2.6). When all are untyped, R-6.2.8 and R-6.2.11 give `T`. Without a common type the call is refused (E0401). This also holds for `NORM_X` and `SCALE_X`, and for the two arguments of `ATAN2` and `EXPT`.
 - **R-9.5.9** `MIN`, `MAX`, `MUX` and `CONCAT` take at most 16 inputs, `K` not counted (E0507). Their names are `IN1`, `IN2` and so on, for `MUX` from `IN0`.
 
 ### 9.6 Numbers
@@ -830,6 +832,8 @@ Give these a name with a type with a sign. `%ID80` alone is a DWORD, so `%ID80 >
 F0001: index 11 is outside 1..10, at src/main.st:14 in Main
 F0002: division by zero, at src/mixer.st:31 in Mixer (Main.mixers[2])
 ```
+
+  In a statement of more than one line, it is the line of the operator or index that failed. For F0003 it is the line of the `FOR`.
 
 - **R-11.1.3** After a reset and a start, the next scan begins at the first statement of the PROGRAM, with all variables as they were.
 

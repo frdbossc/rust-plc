@@ -1,12 +1,12 @@
 //! The compiler of phase 3, see `docs/design/language.md`. It stands next to the old one until
 //! the switch, and only tests use it.
-//!
-//! The result of step J1 is `compile(files: &[SourceFile], limits: &Limits) -> Output`.
 
 pub mod ast;
 mod check;
 pub mod consts;
 pub mod diag;
+mod emit;
+mod layout;
 pub mod lexer;
 pub mod literal;
 pub mod names;
@@ -16,7 +16,7 @@ pub mod stdlib;
 pub mod tree;
 pub mod types;
 
-use plc_vm::v2::Artifact;
+use plc_vm::v2::{source_hash, verify, Artifact};
 
 pub use check::check;
 pub use diag::{codes, Diagnostic, Severity};
@@ -80,6 +80,61 @@ pub fn analyze(files: &[SourceFile]) -> Analysis {
     Analysis {
         checked,
         diagnostics: sources.diagnostics(problems),
+    }
+}
+
+/// Makes a program of the source files.
+pub fn compile(files: &[SourceFile], limits: &Limits) -> Output {
+    let (made, mut diagnostics) = make(files, limits);
+    let artifact = made.and_then(|artifact| {
+        // A program that doesn't pass is a mistake in the compiler, never in the source.
+        let refused = verify(&artifact.program).map_err(|e| {
+            let place = e.pc.and_then(|pc| artifact.lines.find(pc));
+            let place = place.map_or(String::new(), |(file, line)| format!(" ({file}:{line})"));
+            format!("{}{place}", e.reason)
+        });
+        match refused.and_then(|_| emit::check_symbols(&artifact)) {
+            Ok(()) => Some(artifact),
+            Err(why) => {
+                let sources = Sources::new(files);
+                diagnostics.extend(sources.diagnostics(vec![emit::internal(None, &why)]));
+                None
+            }
+        }
+    });
+    Output {
+        artifact,
+        diagnostics,
+    }
+}
+
+/// The instructions as text, also of a program that the verifier refuses (E0901). To look for
+/// mistakes in the compiler.
+pub fn listing(files: &[SourceFile], limits: &Limits) -> Option<String> {
+    let (made, _) = make(files, limits);
+    made.map(|artifact| artifact.program.to_string())
+}
+
+/// Everything except the checks of the result.
+fn make(files: &[SourceFile], limits: &Limits) -> (Option<Artifact>, Vec<Diagnostic>) {
+    let Analysis {
+        checked,
+        mut diagnostics,
+    } = analyze(files);
+    if diagnostics.iter().any(|d| d.severity() == Severity::Error) {
+        return (None, diagnostics);
+    }
+    let sources = Sources::new(files);
+    let texts: Vec<_> = files
+        .iter()
+        .map(|file| (file.path.clone(), file.text.clone()))
+        .collect();
+    match emit::emit(checked, &sources, limits, source_hash(&texts)) {
+        Ok(artifact) => (Some(artifact), diagnostics),
+        Err(problem) => {
+            diagnostics.extend(sources.diagnostics(vec![problem]));
+            (None, diagnostics)
+        }
     }
 }
 

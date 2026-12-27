@@ -4,7 +4,7 @@ use plc_lang::v2::stdlib::FUNCTIONS;
 
 use crate::support::*;
 
-const VARIABLES: &str = "i : INT; d : DINT; u : UINT; ul : ULINT; l : LINT; r : REAL; lr : LREAL; t : TIME; w : WORD; bt : BYTE; b : BOOL; s : STRING[5]; s2 : STRING[9]; a : ARRAY[1..2] OF INT;";
+const VARIABLES: &str = "i : INT; d : DINT; ud : UDINT; u : UINT; ul : ULINT; l : LINT; r : REAL; lr : LREAL; t : TIME; w : WORD; bt : BYTE; b : BOOL; s : STRING[5]; s2 : STRING[9]; a : ARRAY[1..2] OF INT;";
 
 // R-9.5.8
 #[test]
@@ -14,7 +14,10 @@ fn the_common_type_of_arguments() {
         ("MAX(i, u)", "DINT"),
         ("MAX(i, r)", "REAL"),
         ("MAX(d, r)", "LREAL"),
-        ("MAX(i, u, r)", "LREAL"),
+        ("MAX(i, u, r)", "REAL"),
+        ("MAX(d, ud, lr)", "LREAL"),
+        ("MAX(lr, ud, d)", "LREAL"),
+        ("MAX(ud, d, i)", "LINT"),
         ("MAX(i, 5)", "INT"),
         ("MAX(5, i)", "INT"),
         ("MAX(i, 0.5)", "REAL"),

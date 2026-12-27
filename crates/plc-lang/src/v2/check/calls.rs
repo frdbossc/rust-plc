@@ -13,7 +13,7 @@ use crate::v2::stdlib::{
     Side, Signature,
 };
 use crate::v2::tree::{Argument, Call, Expression, ExpressionKind, Output, Place};
-use crate::v2::types::{as_real, common, is_bits, is_number, is_real, Type};
+use crate::v2::types::{as_real, common_of, is_bits, is_number, is_real, Type};
 
 /// What stands in front of the brackets (R-8.1.1).
 enum Callee {
@@ -23,6 +23,47 @@ enum Callee {
     Conversion(Side, Side),
     /// `Mode_TO_INT`, with the type `Mode`.
     Enumeration(TypeId),
+}
+
+/// A call of a standard function whose common type isn't known yet.
+#[derive(Clone, Debug)]
+pub(super) struct OpenCall {
+    signature: &'static Signature,
+    /// The arguments that have the common type, with their position and place.
+    commons: Vec<(usize, Operand, Span)>,
+    /// The other ones.
+    values: Vec<(usize, Expression)>,
+    /// The positions in the order of the source.
+    evaluate: Vec<u32>,
+    span: Span,
+}
+
+impl OpenCall {
+    pub fn name(&self) -> &'static str {
+        self.signature.name
+    }
+
+    /// Whether the common type must be REAL or LREAL.
+    pub fn is_real(&self) -> bool {
+        let is_real = |operand: &Operand| match operand {
+            Operand::Untyped(number) => matches!(number, Number::Real(_)),
+            Operand::Open(call) => call.is_real(),
+            Operand::Typed(_) | Operand::Bad => false,
+        };
+        self.signature.allowed == Allowed::AsReal
+            || self.commons.iter().any(|(_, operand, _)| is_real(operand))
+    }
+
+    /// Adds all numbers that get the common type.
+    fn integers(&self, numbers: &mut Vec<i128>) {
+        for (_, operand, _) in &self.commons {
+            match operand {
+                Operand::Untyped(Number::Int(value)) => numbers.push(*value),
+                Operand::Open(call) => call.integers(numbers),
+                _ => {}
+            }
+        }
+    }
 }
 
 /// A parameter of a POU or standard block.
@@ -53,10 +94,11 @@ impl<'a> Checker<'a, '_> {
                 let call = self.function_call(call, pou, span)?;
                 Some(tree::StatementKind::Call(call))
             }
-            other => match self.standard_value(call, other, span) {
-                Operand::Typed(value) => Some(tree::StatementKind::Evaluate(value)),
-                _ => None,
-            },
+            other => {
+                let operand = self.standard_value(call, other, span);
+                self.defaulted(operand, span)
+                    .map(tree::StatementKind::Evaluate)
+            }
         }
     }
 
@@ -107,6 +149,9 @@ impl<'a> Checker<'a, '_> {
         });
         // Something with members or an index can only be an instance.
         if is_instance || !target.steps.is_empty() {
+            if let Some(var) = var.filter(|_| is_instance) {
+                self.no_method(call, self.variable(var).ty)?;
+            }
             let found = self.place(target)?;
             if matches!(
                 self.types.get(found.place.ty),
@@ -172,6 +217,36 @@ impl<'a> Checker<'a, '_> {
             }
         }
         self.not_callable(name, var);
+        None
+    }
+
+    /// Reports `t.TON(...)` and `t.IN()`, which TIA has for its own blocks.
+    fn no_method(&mut self, call: &'a ast::Call, ty: TypeId) -> Option<()> {
+        let [first] = &call.target.steps[..] else {
+            return Some(());
+        };
+        let (ast::Step::Member(member), Type::StandardBlock(block)) =
+            (&first.value, self.types.get(ty))
+        else {
+            return Some(());
+        };
+        let block = *block;
+        let name = &call.target.name.text;
+        let inputs: Vec<_> = self
+            .parameter_names(None, Some(block), false)
+            .iter()
+            .map(|input| format!("{input} := ..."))
+            .collect();
+        let message = format!(
+            "{} has nothing to call named '{}'",
+            block.name(),
+            member.text
+        );
+        self.report(codes::NOT_CALLABLE, member.span, message);
+        self.help(format!("call it as {name}({})", inputs.join(", ")));
+        for argument in &call.arguments {
+            self.check_only(&argument.value);
+        }
         None
     }
 
@@ -848,8 +923,13 @@ impl<'a> Checker<'a, '_> {
             return Operand::Bad;
         };
         // First every value by itself, in the order of the source.
-        let mut commons: Vec<(usize, Operand, Span)> = Vec::new();
-        let mut values: Vec<(usize, Expression)> = Vec::new();
+        let mut open = OpenCall {
+            signature,
+            commons: Vec::new(),
+            values: Vec::new(),
+            evaluate: given.iter().map(|(position, _)| *position as u32).collect(),
+            span,
+        };
         let mut complete = true;
         for (position, node) in &given {
             let operand = self.expression(node);
@@ -859,7 +939,7 @@ impl<'a> Checker<'a, '_> {
             let value = match parameter.ty {
                 ParameterType::Common => {
                     complete &= !matches!(operand, Operand::Bad);
-                    commons.push((*position, operand, node.span));
+                    open.commons.push((*position, operand, node.span));
                     continue;
                 }
                 ParameterType::Bool => self.assigned(operand, TypeId::BOOL, node.span),
@@ -867,152 +947,151 @@ impl<'a> Checker<'a, '_> {
                 ParameterType::Text => self.text(operand, node.span),
             };
             match value {
-                Some(value) => values.push((*position, value)),
+                Some(value) => open.values.push((*position, value)),
                 None => complete = false,
             }
         }
         if !complete {
             return Operand::Bad;
         }
-        let mut ty = TypeId::UNKNOWN;
-        if signature.allowed != Allowed::Nothing {
-            let Some(common) = self.common_type(signature, commons, &mut values, span) else {
-                return Operand::Bad;
-            };
-            ty = common;
-        }
-        let evaluate = values.iter().map(|(position, _)| *position);
-        let evaluate: Vec<u32> = {
-            // The order of the source, which is that of `given`.
-            debug_assert_eq!(evaluate.count(), given.len());
-            given.iter().map(|(position, _)| *position as u32).collect()
+        let closed = if signature.allowed == Allowed::Nothing {
+            Some(self.finished(open, TypeId::UNKNOWN))
+        } else {
+            let typed = open.commons.iter();
+            if typed
+                .clone()
+                .any(|(_, o, _)| matches!(o, Operand::Typed(_)))
+            {
+                self.common_type(&open).and_then(|ty| self.close(open, ty))
+            } else if signature.allowed == Allowed::OnlyBits {
+                let message = format!(
+                    "{} needs a bit string; a number alone has no number of bits",
+                    signature.name
+                );
+                self.report(codes::TYPE_MISMATCH, given[0].1.span, message);
+                self.help("give it a type, such as WORD#1");
+                None
+            } else if signature.result == ResultType::Common {
+                return Operand::Open(Box::new(open));
+            } else {
+                self.close_alone(open)
+            }
         };
-        values.sort_by_key(|(position, _)| *position);
-        let ty = match signature.result {
+        closed.map_or(Operand::Bad, Operand::Typed)
+    }
+
+    /// The common type of the arguments that have one (R-9.5.8), or the real type in which
+    /// they are calculated.
+    fn common_type(&mut self, call: &OpenCall) -> Option<TypeId> {
+        let name = call.name();
+        let mut all: Vec<TypeId> = Vec::new();
+        let mut joined: Result<TypeId, Span> = Err(call.span);
+        for (_, operand, place) in &call.commons {
+            if let Operand::Typed(value) = operand {
+                all.push(value.ty);
+                joined = self.common_of(&all).ok_or(*place);
+            }
+        }
+        let ty = match joined {
+            Ok(ty) => ty,
+            Err(place) => {
+                all.dedup();
+                let names: Vec<_> = all.iter().map(|ty| self.types.name(*ty)).collect();
+                let message = format!(
+                    "{name} can't join {}: no type holds all of them",
+                    names.join(" and ")
+                );
+                self.report(codes::TYPE_MISMATCH, place, message);
+                return None;
+            }
+        };
+        let first = call.commons.first()?.2;
+        self.check_allowed(call.signature, ty, first)?;
+        // An untyped real makes an integer type a real one, and some functions always do.
+        match self.types.elementary(ty) {
+            Some(e) if is_number(e) && call.is_real() => {
+                let Some(real) = as_real(e) else {
+                    let number = e.name();
+                    let message = format!(
+                        "{name} calculates in REAL or LREAL, and {number} doesn't fit in either"
+                    );
+                    self.report(codes::TYPE_MISMATCH, first, message);
+                    self.help(format!("convert it: {number}_TO_LREAL"));
+                    return None;
+                };
+                Some(TypeId::of(real))
+            }
+            _ => Some(ty),
+        }
+    }
+
+    /// The call with this common type. Every number without a type must fit it.
+    pub(super) fn close(&mut self, mut call: OpenCall, ty: TypeId) -> Option<Expression> {
+        self.check_allowed(call.signature, ty, call.commons.first()?.2)?;
+        for (position, operand, place) in std::mem::take(&mut call.commons) {
+            let value = self.assigned(operand, ty, place)?;
+            call.values.push((position, value));
+        }
+        Some(self.finished(call, ty))
+    }
+
+    /// A call with only untyped arguments, at a place that doesn't need a type (R-6.2.11).
+    pub(super) fn close_alone(&mut self, call: OpenCall) -> Option<Expression> {
+        if call.is_real() {
+            return self.close(call, TypeId::LREAL);
+        }
+        let mut numbers = Vec::new();
+        call.integers(&mut numbers);
+        let (low, high) = (*numbers.iter().min()?, *numbers.iter().max()?);
+        let holds = |ty: &Elementary| {
+            range(*ty).is_some_and(|(lowest, highest)| lowest <= low && high <= highest)
+        };
+        let mut types = [Elementary::Dint, Elementary::Lint, Elementary::Ulint].into_iter();
+        let Some(ty) = types.find(holds) else {
+            let message = format!("no type holds both {low} and {high}");
+            self.report(codes::TYPE_MISMATCH, call.span, message);
+            return None;
+        };
+        self.close(call, TypeId::of(ty))
+    }
+
+    /// `ty` is the common type.
+    fn finished(&mut self, mut call: OpenCall, ty: TypeId) -> Expression {
+        call.values.sort_by_key(|(position, _)| *position);
+        let ty = match call.signature.result {
             ResultType::Common => ty,
             ResultType::Dint => TypeId::DINT,
             ResultType::Int => TypeId::INT,
             ResultType::Time => TypeId::TIME,
             ResultType::Text => self.types.text(254),
         };
-        Operand::Typed(Expression {
+        Expression {
             ty,
             kind: ExpressionKind::Standard {
-                function: signature.function,
-                arguments: values.into_iter().map(|(_, value)| value).collect(),
-                evaluate,
+                function: call.signature.function,
+                arguments: call.values.into_iter().map(|(_, value)| value).collect(),
+                evaluate: call.evaluate,
             },
-            span,
-        })
+            span: call.span,
+        }
     }
 
-    /// Finds the common type of `commons` (R-9.5.8) and adds them to `values` in that type.
-    fn common_type(
-        &mut self,
-        signature: &Signature,
-        commons: Vec<(usize, Operand, Span)>,
-        values: &mut Vec<(usize, Expression)>,
-        span: Span,
-    ) -> Option<TypeId> {
-        let mut ty: Option<TypeId> = None;
-        for (_, operand, place) in &commons {
-            let Operand::Typed(value) = operand else {
-                continue;
-            };
-            let next = match ty {
-                None => Some(value.ty),
-                Some(ty) => self.common_of(ty, value.ty),
-            };
-            let Some(next) = next else {
-                let first = ty.map_or(String::new(), |ty| self.types.name(ty));
-                let message = format!(
-                    "{} can't join {first} and {}: no type holds both",
-                    signature.name,
-                    self.types.name(value.ty)
-                );
-                self.report(codes::TYPE_MISMATCH, *place, message);
-                return None;
-            };
-            ty = Some(next);
+    /// The type to which all of them convert (R-9.5.8). The order doesn't matter.
+    fn common_of(&mut self, all: &[TypeId]) -> Option<TypeId> {
+        let first = *all.first()?;
+        if all.iter().all(|ty| *ty == first) {
+            return Some(first);
         }
-        // Then the numbers without a type.
-        let numbers: Vec<Number> = commons
-            .iter()
-            .filter_map(|(_, operand, _)| match operand {
-                Operand::Untyped(number) => Some(*number),
+        if let Type::Text(_) = self.types.get(first) {
+            let lengths = all.iter().map(|ty| match self.types.get(*ty) {
+                Type::Text(max) => Some(*max),
                 _ => None,
-            })
-            .collect();
-        let has_real = numbers.iter().any(|n| matches!(n, Number::Real(_)));
-        let mut ty = match ty {
-            Some(ty) => ty,
-            None if signature.allowed == Allowed::OnlyBits => {
-                let message = format!(
-                    "{} needs a bit string; a number alone has no number of bits",
-                    signature.name
-                );
-                self.report(codes::TYPE_MISMATCH, commons.first()?.2, message);
-                self.help("give it a type, such as WORD#1");
-                return None;
-            }
-            None if has_real => TypeId::LREAL,
-            None => self.common_integer(&numbers, span)?,
-        };
-        self.check_allowed(signature, ty, commons.first()?.2)?;
-        if let Some(e) = self.types.elementary(ty) {
-            // An untyped real makes an integer type a real one, and some functions always do.
-            if (has_real && !is_real(e) && is_number(e)) || signature.allowed == Allowed::AsReal {
-                let Some(real) = as_real(e) else {
-                    let name = e.name();
-                    let message = format!(
-                        "{} calculates in REAL or LREAL, and {name} doesn't fit in either",
-                        signature.name
-                    );
-                    self.report(codes::TYPE_MISMATCH, commons.first()?.2, message);
-                    self.help(format!("convert it: {name}_TO_LREAL"));
-                    return None;
-                };
-                ty = TypeId::of(real);
-            }
+            });
+            let longest = lengths.collect::<Option<Vec<_>>>()?.into_iter().max()?;
+            return Some(self.types.text(longest));
         }
-        for (position, operand, place) in commons {
-            let value = self.assigned(operand, ty, place)?;
-            values.push((position, value));
-        }
-        Some(ty)
-    }
-
-    /// The first type of R-6.2.8 that holds all of these integers.
-    fn common_integer(&mut self, numbers: &[Number], span: Span) -> Option<TypeId> {
-        let values = numbers.iter().filter_map(|number| match number {
-            Number::Int(value) => Some(*value),
-            Number::Real(_) => None,
-        });
-        let (low, high) = (values.clone().min()?, values.max()?);
-        let holds = |ty: &Elementary| {
-            range(*ty).is_some_and(|(lowest, highest)| lowest <= low && high <= highest)
-        };
-        let types = [Elementary::Dint, Elementary::Lint, Elementary::Ulint];
-        let ty = types.into_iter().find(holds);
-        if ty.is_none() {
-            let message = format!("no type holds both {low} and {high}");
-            self.report(codes::TYPE_MISMATCH, span, message);
-        }
-        ty.map(TypeId::of)
-    }
-
-    fn common_of(&mut self, a: TypeId, b: TypeId) -> Option<TypeId> {
-        if a == b {
-            return Some(a);
-        }
-        match (self.types.get(a), self.types.get(b)) {
-            (Type::Elementary(a), Type::Elementary(b)) => common(*a, *b).map(TypeId::of),
-            (Type::Text(a), Type::Text(b)) => {
-                let longest = *a.max(b);
-                Some(self.types.text(longest))
-            }
-            _ => None,
-        }
+        let elementary = all.iter().map(|ty| self.types.elementary(*ty));
+        common_of(&elementary.collect::<Option<Vec<_>>>()?).map(TypeId::of)
     }
 
     fn check_allowed(&mut self, signature: &Signature, ty: TypeId, span: Span) -> Option<()> {

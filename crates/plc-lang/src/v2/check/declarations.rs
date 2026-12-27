@@ -89,9 +89,9 @@ impl<'a> Checker<'a, '_> {
         if name.text.is_empty() {
             return;
         }
-        if is_standard(&name.text) {
+        if is_standard(&name.text) && !matches!(item, Item::Global(_)) {
             let message = format!(
-                "'{}' is a name of the standard library; only a local variable can have it",
+                "'{}' is a name of the standard library; only a variable can have it",
                 name.text
             );
             self.report(codes::RESERVED_NAME, name.span, message);
