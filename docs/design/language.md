@@ -355,7 +355,18 @@ impl Machine {
 }
 pub struct IoBytes { pub inputs: [u8; 96], pub outputs: [u8; 80] }
 pub struct VmFault { pub error: VmError, pub pc: u32, pub this: u32, pub value: i64 }
+
+pub fn verify(program: &Program) -> Result<(), VerifyError>;     // the instruction and the reason
+impl Artifact {
+    pub fn encode(&self) -> Vec<u8>;
+    pub fn decode(file: &[u8]) -> Result<Artifact, ArtifactError>;
+}
+impl VmFault {
+    pub fn message(&self, program: &Program, symbols: &Symbols, lines: &Lines) -> String;   // R-11.1.2
+}
 ```
+
+A `Program` can be printed: one instruction on each line, with what it means.
 
 `Machine::scan`:
 
@@ -560,12 +571,19 @@ pub struct Flags { pub retain: bool, pub input: bool, pub output: bool, pub hidd
 impl Symbols {
     pub fn find(&self, path: &str) -> Option<Leaf>;                        // Leaf: type, place, flags
     pub fn leaves(&self, prefix: &str) -> impl Iterator<Item = (String, Leaf)>;
+    pub fn read(&self, leaf: &Leaf, data: &[u8]) -> Option<Value>;
+}
+pub enum Value { Bool(bool), Int(i64), Uint(u64), Real(f32), Lreal(f64), Time(i64), Text(Vec<u8>), Enumeration(i16) }
+impl Value {
+    pub fn read(ty: &TypeDef, bytes: &[u8]) -> Option<Value>;
+    pub fn to_bytes(&self, ty: &TypeDef) -> Option<Vec<u8>>;               // None: not a value of this type
 }
 ```
 
 - The PROGRAM is a structure at address 0 with size 0, so the places of its members are full addresses.
 - `retain` stands only where RETAIN was declared. It holds for everything inside, without a flag there. Inside other structures, `Byte` counts from the start of the structure.
 - Paths are those of R-3.6.1 to R-3.6.4. Hidden members have no path. They are only there for copying.
+- `find` also finds structures, arrays and instances, and `retain` in a `Leaf` counts what is around it. `leaves` only gives values, one by one.
 - The table has one entry for each declaration, not for each element. An array of 100,000 elements costs one entry.
 
 | User | How it uses the symbols |

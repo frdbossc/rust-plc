@@ -8,7 +8,7 @@
 //! It expects symbols that [`Symbols::check`] accepts.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -93,6 +93,7 @@ pub fn plan(
     let mut planner = Planner {
         old: Side::new(old),
         new: Side::new(new),
+        matching: BTreeMap::new(),
         same: BTreeMap::new(),
         report: ChangeReport::default(),
     };
@@ -161,7 +162,9 @@ struct Members<'a> {
 struct Planner<'a> {
     old: Side<'a>,
     new: Side<'a>,
-    /// For pairs of types: whether all bytes can be copied together.
+    /// For the pairs of types that were compared: the answer of `matches`.
+    matching: BTreeMap<(TypeId, TypeId), bool>,
+    /// And that of `is_same`.
     same: BTreeMap<(TypeId, TypeId), bool>,
     report: ChangeReport,
 }
@@ -252,6 +255,12 @@ fn is_named(symbol: &Symbol, name: &str) -> bool {
     symbol.name.eq_ignore_ascii_case(name)
 }
 
+/// By their names in lower case.
+fn by_name(symbols: &[Symbol]) -> BTreeMap<String, &Symbol> {
+    let lower = |symbol: &Symbol| symbol.name.to_ascii_lowercase();
+    symbols.iter().map(|s| (lower(s), s)).collect()
+}
+
 /// Adds a range, or makes the last one longer.
 fn add(ranges: &mut Vec<CopyRange>, range: CopyRange) -> Result<(), PlanTooLarge> {
     if let Some(last) = ranges.last_mut() {
@@ -287,7 +296,16 @@ impl Planner<'_> {
 
     /// Whether R-14.1.1 calls the types the same on this level. For an array that includes the
     /// type of its elements.
-    fn matches(&self, old: TypeId, new: TypeId) -> bool {
+    fn matches(&mut self, old: TypeId, new: TypeId) -> bool {
+        if let Some(known) = self.matching.get(&(old, new)) {
+            return *known;
+        }
+        let matches = self.compare(old, new);
+        self.matching.insert((old, new), matches);
+        matches
+    }
+
+    fn compare(&mut self, old: TypeId, new: TypeId) -> bool {
         let types = (self.old.symbols.get(old), self.new.symbols.get(new));
         let (Some(old), Some(new)) = types else {
             return false;
@@ -302,12 +320,10 @@ impl Planner<'_> {
                     values: new_values,
                 },
             ) => {
-                let is_kept = |(name, number): &(String, i16)| {
-                    new_values
-                        .iter()
-                        .any(|(n, v)| v == number && n.eq_ignore_ascii_case(name))
-                };
-                name.eq_ignore_ascii_case(new_name) && values.iter().all(is_kept)
+                let lower = |(name, number): &(String, i16)| (name.to_ascii_lowercase(), *number);
+                let there: BTreeSet<_> = new_values.iter().map(lower).collect();
+                name.eq_ignore_ascii_case(new_name)
+                    && values.iter().all(|value| there.contains(&lower(value)))
             }
             (
                 TypeDef::Structure {
@@ -343,13 +359,16 @@ impl Planner<'_> {
 
     /// Hidden members belong together with the others: an `ET` without its hidden time would
     /// jump. So when there are any, all members must be there on both sides.
-    fn hidden_state_fits(&self, old: &[Symbol], new: &[Symbol]) -> bool {
-        let is_same = |old: &Symbol| {
-            let new = new.iter().find(|new| is_named(new, &old.name));
-            new.is_some_and(|new| self.matches(old.ty, new.ty))
-        };
-        let has_hidden = |members: &[Symbol]| members.iter().any(|member| member.flags.hidden);
-        !(has_hidden(old) || has_hidden(new)) || (old.len() == new.len() && old.iter().all(is_same))
+    fn hidden_state_fits(&mut self, old: &[Symbol], new: &[Symbol]) -> bool {
+        if !old.iter().chain(new).any(|member| member.flags.hidden) {
+            return true;
+        }
+        let names = by_name(new);
+        old.len() == new.len()
+            && old.iter().all(|old| {
+                let new = names.get(&old.name.to_ascii_lowercase());
+                new.is_some_and(|new| self.matches(old.ty, new.ty))
+            })
     }
 
     /// Whether the types match on every level and have the same layout, with their hidden
@@ -497,17 +516,13 @@ impl Planner<'_> {
                 times: if member.flags.hidden { 0 } else { at.times },
             }
         };
-        let by_name = |members: &[Symbol]| -> BTreeMap<String, usize> {
-            let names = members.iter().map(|m| m.name.to_ascii_lowercase());
-            names.zip(0..).collect()
-        };
 
         let old_names = by_name(members.old);
         for member in members.new {
             let place = path(member);
             let old_part = old_names
                 .get(&member.name.to_ascii_lowercase())
-                .and_then(|number| part(old, &members.old[*number], symbols));
+                .and_then(|member| part(old, member, symbols));
             match (old_part, part(new, member, new_symbols)) {
                 (Some(old), Some(new)) => self.variable(old, new, &place, ranges)?,
                 (Some(old), None) if self.old.matters(old) => self.is_lost(place.path),

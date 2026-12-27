@@ -596,6 +596,33 @@ fn hidden_state_is_kept_completely_or_not_at_all() {
     assert_eq!(change(&[], &["$TIME"]), (0, 0, 1));
 }
 
+/// The same members in the same order and size, at other places: as from another version of the
+/// compiler, in a file with retained variables.
+#[test]
+fn another_layout_of_the_same_type_is_copied_by_member() {
+    let make = |places: [u32; 2]| {
+        let mut n = Names::new();
+        let int = n.elementary(Elementary::Int);
+        let s = n.structure("S", Kind::Structure, &[("a", int, NONE), ("b", int, NONE)]);
+        n.var("x", s, RETAIN);
+        let end = n.end;
+        let mut symbols = n.build();
+        if let TypeDef::Structure { members, .. } = &mut symbols.types[s.0 as usize] {
+            for (member, at) in members.iter_mut().zip(places) {
+                member.place = Place::Byte(at);
+            }
+        }
+        assert_eq!(symbols.check(end), Ok(()));
+        symbols
+    };
+    for only in [Filter::All, Filter::Retained] {
+        let (plan, report) = plan(&make([0, 2]), &make([2, 0]), only).unwrap();
+        let ranges: Vec<_> = plan.ranges.iter().map(|r| (r.from, r.to, r.len)).collect();
+        assert_eq!(ranges, [(192, 194, 2), (194, 192, 2)]);
+        assert_eq!(report.kept, 2);
+    }
+}
+
 #[test]
 fn an_unchanged_array_or_structure_is_one_range() {
     let mut n = Names::new();
