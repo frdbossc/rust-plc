@@ -1,0 +1,63 @@
+# rust-plc Machine & Hardware Rack Specification (100% Plain Text / Git-Native)
+
+[plc]
+name = "Packaging_Cell_1"
+model = "Linux PREEMPT_RT Soft-PLC (x86_64)"
+scan_period_us = 1000
+fieldbus = "ethercat"
+interface = "enp2s0"
+dc_sync0 = true
+
+[[rack.slots]]
+slot = 0
+module = "IPC-CPU"
+part_number = "Linux-RT-x64"
+role = "CPU / EtherCAT Master"
+description = "Main deterministic cyclic scan core + non-RT supervisory web/MCP plane"
+
+[[rack.slots]]
+slot = 1
+module = "EK1100"
+part_number = "EtherCAT Coupler"
+role = "Bus Coupler"
+description = "100BASE-TX EtherCAT junction and E-bus power feed"
+
+[[rack.slots]]
+slot = 2
+module = "EL1008"
+part_number = "8x DI 24VDC"
+role = "Digital Input"
+address_range = "%IX0.0 .. %IX0.7"
+description = "E-Stop, Pushbuttons, Home/Limit Sensors, Part Eye, 24V Power-Good"
+
+[[rack.slots]]
+slot = 3
+module = "EL2008"
+part_number = "8x DO 24VDC"
+role = "Digital Output"
+address_range = "%QX0.0 .. %QX0.7"
+description = "Stack Light Green/Red, Pneumatic Clamp Solenoid, Spare"
+
+[[rack.slots]]
+slot = 4
+module = "EL3004 / EL4004"
+part_number = "Analog I/O"
+role = "Analog Process"
+address_range = "%IW0 / %QW0"
+description = "Sealing Bar RTD Temperature (0..200 C) & Heater SSR Command (0..100%)"
+
+[[rack.slots]]
+slot = 5
+module = "CiA402-Axis0"
+part_number = "Servo Drive CSP"
+role = "Motion Axis 0"
+address_range = "EtherCAT.Slave3"
+description = "Indexing Conveyor (40,000 cts/pitch, S-curve max 200k cts/s)"
+
+[[rack.slots]]
+slot = 6
+module = "CiA402-Axis1"
+part_number = "Servo Drive CSP"
+role = "Motion Axis 1"
+address_range = "EtherCAT.Slave4"
+description = "Sealing Press (20,000 cts stroke, S-curve max 160k cts/s)"

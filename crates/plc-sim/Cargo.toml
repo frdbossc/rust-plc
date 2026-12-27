@@ -1,0 +1,8 @@
+[package]
+name = "plc-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+plc-core = { path = "../plc-core" }

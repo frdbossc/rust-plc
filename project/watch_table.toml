@@ -1,0 +1,18 @@
+# Default Watch & Force Table for Commissioning Engineers
+
+name = "Watch_Table_1"
+
+entries = [
+  "Safety.EStopHealthy",
+  "Conveyor.PartPresentEye",
+  "Press.UpperLimitSensor",
+  "StackLight.RunGreen",
+  "StackLight.FaultRed",
+  "Press.ClampSolenoid",
+  "Heater.TemperaturePV",
+  "Heater.PowerCV",
+  "Axis0.Conveyor",
+  "Axis1.SealingPress",
+  "Retain.TotalPartsProduced",
+  "Retain.HeaterSetpointC",
+]

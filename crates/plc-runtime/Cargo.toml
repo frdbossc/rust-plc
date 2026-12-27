@@ -1,0 +1,20 @@
+[package]
+name = "plc-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "plc_runtime"
+path = "src/lib.rs"
+
+[[bin]]
+name = "plc-runtime"
+path = "src/main.rs"
+
+[dependencies]
+plc-core = { path = "../plc-core" }
+plc-rt = { path = "../plc-rt" }
+plc-sim = { path = "../plc-sim" }
+plc-fieldbus = { path = "../plc-fieldbus" }
+plc-testing = { path = "../plc-testing" }

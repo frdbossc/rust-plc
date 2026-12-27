@@ -1,0 +1,12 @@
+[package]
+name = "plc-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "plcctl"
+path = "src/main.rs"
+
+[dependencies]
+plc-runtime = { path = "../plc-runtime" }

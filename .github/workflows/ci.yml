@@ -1,0 +1,39 @@
+name: rust-plc CI & Virtual Commissioning
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Lint, EtherCAT/Modbus Drivers, Digital-Twin S-Curve Proofs & RT Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Strict static analysis (default zero-dep workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Strict static analysis (with ethercrab io_uring EtherCAT driver)
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+
+      - name: Unit, Modbus TCP wire-protocol, and Digital-Twin S-curve safety invariant tests
+        run: cargo test --workspace --all-features
+
+      - name: Build optimized RT release binary
+        run: cargo build --release --bin plc-runtime
+
+      - name: Execute 2-second 1 ms cyclic RT runtime smoke benchmark
+        run: ./target/release/plc-runtime --headless --no-rt --period-us 1000 --duration-s 2 --retain-path /tmp/ci_retain.bin

@@ -1,0 +1,39 @@
+//! Execution context and trait implemented by PLC user control programs.
+
+use crate::types::ProcessImage;
+
+/// Per-cycle timing metadata supplied to the PLC program.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ScanContext {
+    /// Monotonically increasing scan cycle counter.
+    pub cycle: u64,
+    /// Configured nominal cycle period in nanoseconds.
+    pub period_ns: u64,
+    /// Monotonic clock timestamp at start of scan in nanoseconds.
+    pub monotonic_ns: u64,
+    /// Nominal timestep in seconds (`period_ns / 1e9`).
+    pub dt_secs: f64,
+    /// `true` if the previous cycle exceeded its deadline.
+    pub overrun: bool,
+}
+
+/// Deterministic cyclic control program interface.
+pub trait PlcProgram<
+    const DI: usize,
+    const DO: usize,
+    const AI: usize,
+    const AO: usize,
+    const AXES: usize,
+>
+{
+    /// Called once before the first cyclic scan.
+    fn init(&mut self) {}
+
+    /// Executed strictly once per scan cycle after `read_inputs` and before `write_outputs`.
+    fn step(&mut self, ctx: &ScanContext, io: &mut ProcessImage<DI, DO, AI, AO, AXES>);
+
+    /// Called when the runtime encounters a fieldbus or watchdog fault.
+    fn on_fault(&mut self, io: &mut ProcessImage<DI, DO, AI, AO, AXES>) {
+        io.clear_outputs();
+    }
+}

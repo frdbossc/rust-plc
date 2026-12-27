@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="tia-light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenPLC Workbench | Packaging_Cell_1</title>
+  <link rel="stylesheet" href="/workbench.css" />
+</head>
+<body>
+  <!-- TOP ENGINEERING TOOLBAR -->
+  <header id="topBar" class="topbar online">
+    <div class="tb-group">
+      <div class="tb-brand">
+        <span class="brand-mark">PLC</span>
+        <span class="brand-title">OpenPLC Workbench</span>
+        <span class="brand-proj">Packaging_Cell_1</span>
+      </div>
+      <div class="tb-sep"></div>
+      <button class="tb-btn" onclick="verifyTwin()" title="Run Fast-Time Digital Twin Safety Verification">
+        &#9881; Verify Twin
+      </button>
+      <button id="btnOnline" class="tb-btn active-online" onclick="toggleOnline()" title="Connect / Disconnect Online View">
+        &#9679; Online
+      </button>
+      <button id="btnMonitor" class="tb-btn active-monitor" onclick="toggleMonitor()" title="Toggle Live Glasses-On Online Values">
+        &#128083; Monitor ON
+      </button>
+      <div class="tb-sep"></div>
+      <button class="tb-btn btn-run" onclick="sendCmd('start')">&#9654; RUN</button>
+      <button class="tb-btn btn-stop" onclick="sendCmd('stop')">&#9632; STOP</button>
+      <button class="tb-btn" onclick="sendCmd('reset')">&#8634; RESET</button>
+    </div>
+
+    <div class="tb-group">
+      <!-- HARDWARE CPU LED STRIP -->
+      <div class="cpu-leds" title="PLC CPU Status LEDs">
+        <span class="led-item"><i id="ledRun" class="cpu-led"></i>RUN</span>
+        <span class="led-item"><i id="ledStop" class="cpu-led"></i>STOP</span>
+        <span class="led-item"><i id="ledErr" class="cpu-led"></i>ERR</span>
+        <span class="led-item"><i id="ledForce" class="cpu-led"></i>FORCE</span>
+      </div>
+      <div class="tb-sep"></div>
+      <select id="themeSelect" class="tb-select" onchange="setTheme(this.value)" title="UI Theme">
+        <option value="tia-light">TIA Classic Light</option>
+        <option value="slate-dark">Modern Slate Dark</option>
+        <option value="shop-floor">High-Contrast Shop Floor</option>
+      </select>
+      <button class="tb-btn icon-only" onclick="togglePane('inspector')" title="Toggle Right Inspector">Inspector</button>
+      <button class="tb-btn icon-only" onclick="togglePane('bottom')" title="Toggle Diagnostics Drawer">Diag</button>
+    </div>
+  </header>
+
+  <!-- CLASSIC TIA ORANGE ONLINE STATUS STRIP -->
+  <div id="onlineStripe" class="online-stripe">
+    <span id="onlineStripText">ONLINE — Connected to Packaging_Cell_1 (127.0.0.1) | Scan: 1000 us | Monitor: ON</span>
+    <span id="onlineStripRight">Cycle: 0 | Parts: 0 | E-Stop: OK</span>
+  </div>
+
+  <!-- MAIN 4-PANE WORKBENCH SHELL -->
+  <div id="workbenchShell" class="workbench-shell">
+    <!-- LEFT PANE: PROJECT TREE -->
+    <aside class="pane pane-tree">
+      <div class="pane-header">Project Tree</div>
+      <div class="tree-body">
+        <div class="tree-root">
+          <div class="tree-folder-title">&#9662; <strong>Packaging_Cell_1</strong> <span class="muted">[Linux RT]</span></div>
+          <div class="tree-children">
+            <div class="tree-item" data-tab="device-config" onclick="openTab('device-config')">
+              <span class="ti-icon">&#9635;</span> Device Configuration
+            </div>
+            <div class="tree-item" data-tab="online-diag" onclick="openTab('online-diag')">
+              <span class="ti-icon">&#9888;</span> Online &amp; Diagnostics
+            </div>
+
+            <div class="tree-group-label">&#9662; Program Blocks</div>
+            <div class="tree-sub">
+              <div class="tree-item" data-tab="ob1" onclick="openTab('ob1')">
+                <span class="block-pill ob">OB1</span> Main_Cyclic
+              </div>
+              <div class="tree-item active" data-tab="fb1" onclick="openTab('fb1')">
+                <span class="block-pill fb">FB1</span> Packaging_Sequence
+              </div>
+              <div class="tree-item" data-tab="fb2" onclick="openTab('fb2')">
+                <span class="block-pill fb">FB2</span> Heater_PID
+              </div>
+              <div class="tree-item" data-tab="db1" onclick="openTab('db1')">
+                <span class="block-pill db">DB1</span> Retain_Counters
+              </div>
+            </div>
+
+            <div class="tree-group-label">&#9662; PLC Tags &amp; Tables</div>
+            <div class="tree-sub">
+              <div class="tree-item" data-tab="plc-tags" onclick="openTab('plc-tags')">
+                <span class="ti-icon">&#9776;</span> Default Tag Table
+              </div>
+              <div class="tree-item" data-tab="watch-table" onclick="openTab('watch-table')">
+                <span class="ti-icon">&#128083;</span> Watch &amp; Force Table 1
+              </div>
+            </div>
+
+            <div class="tree-group-label">&#9662; Technology Objects</div>
+            <div class="tree-sub">
+              <div class="tree-item" data-tab="axis0" onclick="openTab('axis0')">
+                <span class="block-pill to">TO</span> Axis0_Conveyor
+              </div>
+              <div class="tree-item" data-tab="axis1" onclick="openTab('axis1')">
+                <span class="block-pill to">TO</span> Axis1_SealingPress
+              </div>
+            </div>
+
+            <div class="tree-group-label">&#9662; Traces</div>
+            <div class="tree-sub">
+              <div class="tree-item" data-tab="trace-1khz" onclick="openTab('trace-1khz')">
+                <span class="ti-icon">&#8767;</span> Trace_1kHz (Scope)
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- CENTER PANE: MULTI-TAB WORKSPACE -->
+    <main class="pane pane-center">
+      <div id="tabBar" class="tab-bar"></div>
+      <div id="workspaceView" class="workspace-view"></div>
+    </main>
+
+    <!-- RIGHT PANE: INSPECTOR & CABINET OPERATOR PANEL -->
+    <aside id="paneInspector" class="pane pane-inspector">
+      <div class="pane-header">Inspector &amp; Operator</div>
+      <div class="inspector-body">
+        <div class="insp-section">
+          <div class="insp-title">Cabinet Controls</div>
+          <div class="btn-grid-2">
+            <button class="btn btn-run" onclick="sendCmd('start')">START</button>
+            <button class="btn btn-stop" onclick="sendCmd('stop')">PAUSE / STOP</button>
+            <button class="btn btn-primary" onclick="sendCmd('reset')">RESET FAULT</button>
+            <button class="btn" onclick="clearForces()">CLEAR FORCES</button>
+          </div>
+          <div class="btn-grid-2" style="margin-top:6px;">
+            <button class="btn btn-danger" onclick="sendCmd('sim_trip_estop')">TRIP E-STOP</button>
+            <button class="btn" onclick="sendCmd('sim_clear_estop')">CLEAR E-STOP</button>
+          </div>
+          <button class="btn btn-danger btn-block" style="margin-top:6px;" onclick="sendCmd('sim_inject_drive_fault', 8976)">
+            INJECT 0x2310 DRIVE FAULT
+          </button>
+        </div>
+
+        <div class="insp-section">
+          <div class="insp-title">Active Fault / Status</div>
+          <div id="inspDiagCard" class="insp-diag">Connecting...</div>
+        </div>
+
+        <div class="insp-section">
+          <div class="insp-title">Selected Properties</div>
+          <div id="inspProps" class="insp-props">
+            Click any hardware module in Device Configuration or block in the Project Tree.
+          </div>
+        </div>
+
+        <div class="insp-section">
+          <div class="insp-title">Agent &amp; CLI (`plcctl`)</div>
+          <div class="cli-box">
+            <div><code>plcctl status</code></div>
+            <div><code>plcctl logic</code></div>
+            <div><code>plcctl watch %IX0.0 Axis0</code></div>
+            <div><code>plcctl verify</code></div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- BOTTOM PANE: DIAGNOSTICS BUFFER & LOGS -->
+    <section id="paneBottom" class="pane pane-bottom">
+      <div class="bottom-tabs">
+        <button class="btab active" data-btab="events" onclick="setBottomTab('events')">Diagnostics Buffer</button>
+        <button class="btab" data-btab="console" onclick="setBottomTab('console')">Compile &amp; Twin Log</button>
+        <button class="btab" data-btab="safety" onclick="setBottomTab('safety')">Safety Rules (SR-01..03)</button>
+        <span id="bottomStatus" class="bottom-status">Ready</span>
+      </div>
+      <div id="bottomContent" class="bottom-content"></div>
+    </section>
+  </div>
+
+  <script src="/workbench.js"></script>
+</body>
+</html>

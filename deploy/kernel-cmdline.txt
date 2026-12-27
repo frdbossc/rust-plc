@@ -1,0 +1,5 @@
+# Example Linux PREEMPT_RT kernel boot parameters (adjust CPU core index).
+# Assumes a 4-core CPU (cores 0-1: OS/HMI/network, core 2-3: isolated RT PLC).
+# Add to GRUB_CMDLINE_LINUX in /etc/default/grub, then run `update-grub`.
+
+isolcpus=managed_irq,domain,2,3 nohz_full=2,3 rcu_nocbs=2,3 irqaffinity=0,1 intel_idle.max_cstate=0 processor.max_cstate=1 idle=poll skew_tick=1 nosoftlockup nowatchdog

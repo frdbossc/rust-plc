@@ -1,0 +1,298 @@
+//! Deterministic cyclic scan engine combining RT thread setup, absolute
+//! monotonic timing, Distributed Clocks (DC) phase-lock steering, IO forcing,
+//! software + hardware `/dev/watchdog` supervision, 1 kHz fault trace recording,
+//! jitter histograms, and safe shutdown.
+
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use plc_core::{
+    Fieldbus, ForceTable, PlcError, PlcProgram, ProcessImage, ScanContext, SoftwareWatchdog,
+};
+
+use crate::clock::{monotonic_now_ns, sleep_until_ns};
+use crate::hw_watchdog::HardwareWatchdog;
+use crate::jitter::{JitterSnapshot, JitterStats};
+use crate::linux::{apply_rt_settings, RtApplyReport, RtConfig};
+use crate::trace::{TraceCapture, TraceRecorder, TraceSample};
+use crate::triple_buffer::{Reader as TripleBufferReader, Writer as TripleBufferWriter};
+
+/// Policy when a scan cycle finishes past its next scheduled deadline.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OverrunPolicy {
+    /// Reset the next deadline to `now + period` (prevents burst catch-up storms).
+    SkipMissedCycles,
+    /// Keep advancing `next_deadline += period` to preserve long-term phase.
+    CatchUp,
+}
+
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    /// Nominal scan cycle duration (e.g., 1 ms = `1_000_000` ns).
+    pub period: Duration,
+    /// Software scan watchdog timeout (should be several cycle periods).
+    pub watchdog_timeout: Duration,
+    /// Optional Linux hardware watchdog device (e.g., `/dev/watchdog`) and timeout in seconds.
+    pub hw_watchdog_device: Option<(PathBuf, u32)>,
+    /// Optional stop after N cycles (useful for automated benchmarks).
+    pub max_cycles: Option<u64>,
+    /// Publish a telemetry snapshot every `telemetry_divider` cycles.
+    pub telemetry_divider: u64,
+    /// Linux RT scheduling/affinity/memory policy.
+    pub rt: RtConfig,
+    /// Behavior on cycle overrun.
+    pub overrun_policy: OverrunPolicy,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            period: Duration::from_micros(1_000),
+            watchdog_timeout: Duration::from_millis(20),
+            hw_watchdog_device: None,
+            max_cycles: None,
+            telemetry_divider: 50,
+            rt: RtConfig::default(),
+            overrun_policy: OverrunPolicy::SkipMissedCycles,
+        }
+    }
+}
+
+/// Optional commissioning channels attached to the cyclic RT loop.
+pub struct CommissioningChannels<const DI: usize, const DO: usize, const AI: usize, const AO: usize>
+{
+    pub force_reader: TripleBufferReader<ForceTable<DI, DO, AI, AO>>,
+    pub trace_writer: TripleBufferWriter<TraceCapture>,
+    pub trace_rearm_flag: Arc<AtomicBool>,
+}
+
+/// Summary returned when the cyclic engine exits.
+#[derive(Clone, Debug)]
+pub struct EngineReport {
+    pub rt_report: RtApplyReport,
+    pub hw_watchdog_armed: bool,
+    pub jitter: JitterSnapshot,
+    pub exit_error: Option<PlcError>,
+}
+
+/// Fixed-period cyclic PLC runtime loop.
+pub struct CyclicEngine {
+    cfg: EngineConfig,
+}
+
+impl CyclicEngine {
+    pub fn new(cfg: EngineConfig) -> Self {
+        Self { cfg }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_commissioning<
+        const DI: usize,
+        const DO: usize,
+        const AI: usize,
+        const AO: usize,
+        const AXES: usize,
+        F,
+        P,
+        T,
+        S,
+        Tr,
+    >(
+        &self,
+        fieldbus: &mut F,
+        program: &mut P,
+        stop_flag: Arc<AtomicBool>,
+        mut telemetry_writer: TripleBufferWriter<T>,
+        mut commissioning: Option<CommissioningChannels<DI, DO, AI, AO>>,
+        mut build_telemetry: S,
+        mut extract_trace_sample: Tr,
+    ) -> EngineReport
+    where
+        F: Fieldbus<DI, DO, AI, AO, AXES>,
+        P: PlcProgram<DI, DO, AI, AO, AXES>,
+        T: Copy,
+        S: FnMut(u64, &ProcessImage<DI, DO, AI, AO, AXES>, &P, &JitterSnapshot, usize) -> T,
+        Tr: FnMut(u64, &ProcessImage<DI, DO, AI, AO, AXES>, &P, i64, u64) -> TraceSample,
+    {
+        let mut rt_report = apply_rt_settings(&self.cfg.rt);
+
+        let mut hw_wdt = match &self.cfg.hw_watchdog_device {
+            Some((path, timeout_s)) => match HardwareWatchdog::open_device(path, *timeout_s) {
+                Ok(w) => w,
+                Err(warn) => {
+                    rt_report
+                        .warnings
+                        .push(format!("hardware watchdog disabled ({warn})"));
+                    HardwareWatchdog::disabled()
+                }
+            },
+            None => HardwareWatchdog::disabled(),
+        };
+        let hw_watchdog_armed = hw_wdt.is_active();
+
+        let period_ns = self.cfg.period.as_nanos().max(1) as u64;
+        let max_dc_steer_ns = (period_ns / 10).max(1_000) as i64;
+        let dt_secs = period_ns as f64 / 1_000_000_000.0;
+        let watchdog_ns = self.cfg.watchdog_timeout.as_nanos().max(period_ns as u128) as u64;
+        let divider = self.cfg.telemetry_divider.max(1);
+        let hw_wdt_divider =
+            ((Duration::from_millis(250).as_nanos() / period_ns as u128).max(1)) as u64;
+
+        let mut image = ProcessImage::<DI, DO, AI, AO, AXES>::new();
+        let mut stats = JitterStats::new();
+        let mut watchdog = SoftwareWatchdog::new(watchdog_ns);
+        let mut trace_recorder = TraceRecorder::new();
+
+        if let Err(err) = fieldbus.init() {
+            fieldbus.safe_stop();
+            hw_wdt.disarm_and_close();
+            return EngineReport {
+                rt_report,
+                hw_watchdog_armed,
+                jitter: stats.snapshot(),
+                exit_error: Some(err),
+            };
+        }
+
+        program.init();
+
+        let mut cycle: u64 = 0;
+        let mut prev_overrun = false;
+        let mut exit_error: Option<PlcError> = None;
+        let mut next_deadline_ns = monotonic_now_ns().saturating_add(period_ns);
+        let mut active_forces = 0usize;
+
+        while !stop_flag.load(Ordering::Relaxed) {
+            if let Some(limit) = self.cfg.max_cycles {
+                if cycle >= limit {
+                    break;
+                }
+            }
+
+            sleep_until_ns(next_deadline_ns);
+            let scan_start_ns = monotonic_now_ns();
+            let wakeup_jitter_ns = scan_start_ns as i128 - next_deadline_ns as i128;
+            let wakeup_jitter_i64 =
+                wakeup_jitter_ns.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+
+            if !watchdog.check(scan_start_ns) {
+                program.on_fault(&mut image);
+                let _ = fieldbus.write_outputs(&image);
+                exit_error = Some(PlcError::WatchdogTimeout);
+                break;
+            }
+
+            if let Err(err) = fieldbus.read_inputs(&mut image) {
+                program.on_fault(&mut image);
+                let _ = fieldbus.write_outputs(&image);
+                exit_error = Some(err);
+                break;
+            }
+
+            // Apply forced inputs (if any commissioning forces are active).
+            if let Some(ref mut comm) = commissioning {
+                if comm.trace_rearm_flag.swap(false, Ordering::AcqRel) {
+                    trace_recorder.rearm();
+                }
+                let forces = comm.force_reader.read();
+                active_forces = forces.active_count();
+                if active_forces > 0 {
+                    forces.apply_inputs(&mut image);
+                }
+            }
+
+            let ctx = ScanContext {
+                cycle,
+                period_ns,
+                monotonic_ns: scan_start_ns,
+                dt_secs,
+                overrun: prev_overrun,
+            };
+            program.step(&ctx, &mut image);
+
+            // Apply forced outputs before transmitting to fieldbus.
+            if let Some(ref mut comm) = commissioning {
+                if active_forces > 0 {
+                    comm.force_reader.read().apply_outputs(&mut image);
+                }
+            }
+
+            if let Err(err) = fieldbus.write_outputs(&image) {
+                program.on_fault(&mut image);
+                exit_error = Some(err);
+                break;
+            }
+
+            let scan_end_ns = monotonic_now_ns();
+            let exec_ns = scan_end_ns.saturating_sub(scan_start_ns);
+            watchdog.kick(scan_end_ns);
+
+            if cycle.is_multiple_of(hw_wdt_divider) {
+                hw_wdt.keepalive();
+            }
+
+            let planned_next = next_deadline_ns.saturating_add(period_ns);
+            let overrun = scan_end_ns > planned_next;
+            stats.record(wakeup_jitter_i64, exec_ns, overrun);
+
+            if let Some(ref mut comm) = commissioning {
+                let sample =
+                    extract_trace_sample(cycle, &image, program, wakeup_jitter_i64, exec_ns);
+                let newly_frozen = trace_recorder.record(sample);
+                if newly_frozen || cycle.is_multiple_of(divider) {
+                    comm.trace_writer.publish(trace_recorder.snapshot());
+                }
+            }
+
+            if cycle.is_multiple_of(divider) {
+                let snap = stats.snapshot();
+                let frame = build_telemetry(cycle, &image, program, &snap, active_forces);
+                telemetry_writer.publish(frame);
+            }
+
+            // Apply bounded Distributed Clocks (DC) phase correction when synchronized.
+            let dc_adj = fieldbus
+                .clock_sync_offset()
+                .adjust_ns
+                .clamp(-max_dc_steer_ns, max_dc_steer_ns);
+            let steered_next = if dc_adj >= 0 {
+                planned_next.saturating_add(dc_adj as u64)
+            } else {
+                planned_next.saturating_sub(dc_adj.unsigned_abs())
+            };
+
+            next_deadline_ns = match (overrun, self.cfg.overrun_policy) {
+                (true, OverrunPolicy::SkipMissedCycles) => scan_end_ns.saturating_add(period_ns),
+                _ => steered_next,
+            };
+            prev_overrun = overrun;
+            cycle = cycle.saturating_add(1);
+        }
+
+        // Always leave physical outputs and drives in a safe de-energized state on exit
+        // (clear_outputs deliberately overrides any commissioning output forces on shutdown).
+        image.clear_outputs();
+        let _ = fieldbus.write_outputs(&image);
+        fieldbus.safe_stop();
+
+        if exit_error != Some(PlcError::WatchdogTimeout) {
+            hw_wdt.disarm_and_close();
+        }
+
+        let final_snap = stats.snapshot();
+        if let Some(ref mut comm) = commissioning {
+            comm.trace_writer.publish(trace_recorder.snapshot());
+        }
+        let final_frame = build_telemetry(cycle, &image, program, &final_snap, active_forces);
+        telemetry_writer.publish(final_frame);
+
+        EngineReport {
+            rt_report,
+            hw_watchdog_armed,
+            jitter: final_snap,
+            exit_error,
+        }
+    }
+}

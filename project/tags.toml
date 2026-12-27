@@ -1,0 +1,110 @@
+# Symbolic PLC Tag Table (Plain Text — Git-Diffable & Agent-Readable)
+
+[[tags]]
+name = "Safety.EStopHealthy"
+address = "%IX0.0"
+type = "BOOL"
+safety = true
+comment = "Hardwired E-Stop circuit feedback (1 = healthy, 0 = tripped)"
+
+[[tags]]
+name = "Operator.StartBtn"
+address = "%IX0.1"
+type = "BOOL"
+safety = false
+comment = "Momentary cycle start pushbutton"
+
+[[tags]]
+name = "Operator.StopBtn"
+address = "%IX0.2"
+type = "BOOL"
+safety = false
+comment = "Momentary cycle pause/stop pushbutton"
+
+[[tags]]
+name = "Operator.ResetBtn"
+address = "%IX0.3"
+type = "BOOL"
+safety = false
+comment = "Fault acknowledge & CiA 402 drive reset"
+
+[[tags]]
+name = "Conveyor.HomeSensor"
+address = "%IX0.4"
+type = "BOOL"
+safety = false
+comment = "Axis 0 home proximity sensor"
+
+[[tags]]
+name = "Press.UpperLimitSensor"
+address = "%IX0.5"
+type = "BOOL"
+safety = true
+comment = "Axis 1 retracted upper limit switch"
+
+[[tags]]
+name = "Conveyor.PartPresentEye"
+address = "%IX0.6"
+type = "BOOL"
+safety = false
+comment = "Infeed photoeye detecting package in pocket"
+
+[[tags]]
+name = "System.PowerGood24V"
+address = "%IX0.7"
+type = "BOOL"
+safety = true
+comment = "24V UPS power-good input (triggers instant retain flush on drop)"
+
+[[tags]]
+name = "StackLight.RunGreen"
+address = "%QX0.0"
+type = "BOOL"
+safety = false
+comment = "Green stack-light beacon (AUTO_RUNNING)"
+
+[[tags]]
+name = "StackLight.FaultRed"
+address = "%QX0.1"
+type = "BOOL"
+safety = false
+comment = "Red stack-light fault beacon"
+
+[[tags]]
+name = "Press.ClampSolenoid"
+address = "%QX0.2"
+type = "BOOL"
+safety = true
+comment = "Pneumatic product clamp valve energized during press dwell"
+
+[[tags]]
+name = "Heater.TemperaturePV"
+address = "%IW0"
+type = "REAL"
+unit = "degC"
+safety = true
+comment = "Sealing bar RTD temperature (0..200 C)"
+
+[[tags]]
+name = "Heater.PowerCV"
+address = "%QW0"
+type = "REAL"
+unit = "%"
+safety = true
+comment = "Sealing bar SSR output (forced 0% on E-Stop/Fault)"
+
+[[tags]]
+name = "Retain.TotalPartsProduced"
+address = "%MR0"
+type = "ULINT"
+unit = "parts"
+safety = false
+comment = "CRC32-protected retentive lifetime part counter"
+
+[[tags]]
+name = "Retain.HeaterSetpointC"
+address = "%MR16"
+type = "LREAL"
+unit = "degC"
+safety = false
+comment = "CRC32-protected retentive heater setpoint (0..180 C)"

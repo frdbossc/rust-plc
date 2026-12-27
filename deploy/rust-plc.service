@@ -1,0 +1,23 @@
+[Unit]
+Description=Rust PREEMPT_RT Soft-PLC Runtime
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/plc-runtime --headless --period-us 1000 --cpu 2 --priority 80 --retain-path /var/lib/rust-plc/retain.bin
+Restart=on-failure
+RestartSec=2s
+
+# Real-time capabilities without running everything as full root
+AmbientCapabilities=CAP_SYS_NICE CAP_IPC_LOCK CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_SYS_NICE CAP_IPC_LOCK CAP_NET_RAW CAP_NET_ADMIN
+LimitMEMLOCK=infinity
+LimitRTPRIO=99
+CPUAffinity=0 1 2 3
+
+# Ensure /var/lib/rust-plc exists and is writable
+StateDirectory=rust-plc
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

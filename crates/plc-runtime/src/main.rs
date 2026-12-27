@@ -1,0 +1,545 @@
+//! Entry point for `plc-runtime`: launches the deterministic RT scan thread
+//! alongside the non-RT supervisory plane (CLI, Web HMI, 1 kHz Scope, IO Forcing,
+//! REST, Prometheus, and MCP).
+
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use plc_rt::{
+    spsc_channel, triple_buffer, CommissioningChannels, CyclicEngine, EngineConfig, JitterSnapshot,
+    OverrunPolicy, RtConfig, TraceCapture,
+};
+use plc_runtime::app::{OperatorCmd, PackagingCellProgram, TelemetryFrame};
+use plc_runtime::http::spawn_http_server;
+use plc_runtime::mcp::run_stdio_loop;
+use plc_runtime::retentive::{load_verified, save_atomic, RetainData};
+use plc_runtime::supervisory::{CellForceTable, SupervisoryPlane};
+use plc_sim::{SimControls, SimulatedFieldbus};
+
+static GLOBAL_STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+mod signals {
+    use core::ffi::c_int;
+    use core::sync::atomic::Ordering;
+
+    const SIGINT: c_int = 2;
+    const SIGTERM: c_int = 15;
+
+    extern "C" {
+        fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
+    }
+
+    extern "C" fn on_signal(_sig: c_int) {
+        super::GLOBAL_STOP.store(true, Ordering::Release);
+    }
+
+    pub fn install() {
+        unsafe {
+            signal(SIGINT, on_signal);
+            signal(SIGTERM, on_signal);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod signals {
+    pub fn install() {}
+}
+
+struct CliArgs {
+    period_us: u64,
+    cpu_core: Option<usize>,
+    priority: Option<i32>,
+    lock_memory: bool,
+    hw_watchdog: Option<(PathBuf, u32)>,
+    duration_s: Option<u64>,
+    headless: bool,
+    mcp_stdio: bool,
+    http_addr: Option<String>,
+    retain_path: PathBuf,
+}
+
+impl Default for CliArgs {
+    fn default() -> Self {
+        Self {
+            period_us: 1_000,
+            cpu_core: None,
+            priority: Some(80),
+            lock_memory: true,
+            hw_watchdog: None,
+            duration_s: None,
+            headless: false,
+            mcp_stdio: false,
+            http_addr: None,
+            retain_path: PathBuf::from("plc_retain.bin"),
+        }
+    }
+}
+
+fn parse_args() -> Result<Option<CliArgs>, String> {
+    let mut cfg = CliArgs::default();
+    let mut args = std::env::args().skip(1);
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--period-us" => {
+                let v = args.next().ok_or("missing value for --period-us")?;
+                cfg.period_us = v.parse::<u64>().map_err(|_| "invalid --period-us")?;
+                if cfg.period_us < 50 {
+                    return Err("--period-us must be >= 50".into());
+                }
+            }
+            "--cpu" => {
+                let v = args.next().ok_or("missing value for --cpu")?;
+                cfg.cpu_core = Some(v.parse::<usize>().map_err(|_| "invalid --cpu")?);
+            }
+            "--priority" => {
+                let v = args.next().ok_or("missing value for --priority")?;
+                cfg.priority = Some(v.parse::<i32>().map_err(|_| "invalid --priority")?);
+            }
+            "--watchdog" => {
+                let v = args
+                    .next()
+                    .ok_or("missing device path for --watchdog (e.g. /dev/watchdog)")?;
+                cfg.hw_watchdog = Some((PathBuf::from(v), 5));
+            }
+            "--no-rt" => {
+                cfg.priority = None;
+                cfg.lock_memory = false;
+            }
+            "--no-mlock" => {
+                cfg.lock_memory = false;
+            }
+            "--duration-s" => {
+                let v = args.next().ok_or("missing value for --duration-s")?;
+                cfg.duration_s = Some(v.parse::<u64>().map_err(|_| "invalid --duration-s")?);
+            }
+            "--headless" => {
+                cfg.headless = true;
+            }
+            "--mcp-stdio" => {
+                cfg.mcp_stdio = true;
+            }
+            "--http" => {
+                let v = args
+                    .next()
+                    .ok_or("missing bind address for --http (e.g. 127.0.0.1:8080)")?;
+                cfg.http_addr = Some(v);
+            }
+            "--retain-path" => {
+                let v = args.next().ok_or("missing value for --retain-path")?;
+                cfg.retain_path = PathBuf::from(v);
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(None);
+            }
+            other => {
+                return Err(format!("unknown argument: {other}"));
+            }
+        }
+    }
+
+    Ok(Some(cfg))
+}
+
+fn print_usage() {
+    println!(
+        "rust-plc runtime (Open-Source Linux PREEMPT_RT Soft-PLC)
+
+OPTIONS:
+  --period-us <N>      Scan cycle period in microseconds (default: 1000)
+  --cpu <CORE>         Pin RT scan thread to logical CPU core
+  --priority <1..99>   SCHED_FIFO priority for RT thread (default: 80)
+  --watchdog <DEV>     Arm Linux hardware watchdog device (e.g. /dev/watchdog)
+  --no-rt              Skip SCHED_FIFO and mlockall
+  --no-mlock           Skip mlockall
+  --http <HOST:PORT>   Serve Web HMI, 1 kHz Scope, IO Force API, Prometheus /metrics & /mcp
+  --mcp-stdio          Run as a Model Context Protocol (MCP) stdio JSON-RPC 2.0 server
+  --duration-s <N>     Stop automatically after N seconds (benchmark/CI mode)
+  --headless           Non-interactive logging mode
+  --retain-path <PATH> Retentive state file path (default: plc_retain.bin)
+  -h, --help           Show this help"
+    );
+}
+
+fn unix_now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn print_status(frame: &TelemetryFrame) {
+    println!(
+        "[cyc {:>7}] {:<12} estop={} forces={} fault=0x{:04X} | AX0: {:<17} pos={:>8} vel={:>7} err={:>4} | AX1: pos={:>6} | T={:>5.1}/{:>5.1}C ({:>5.1}%) | parts={} | jit avg/p99/max={:.1}/{}/{:.1} us ovr={}",
+        frame.cycle,
+        frame.machine_state.as_str(),
+        if frame.estop_ok { "OK" } else { "TRIP" },
+        frame.active_forces,
+        frame.fault_code,
+        frame.ax0_state.as_str(),
+        frame.ax0_pos,
+        frame.ax0_vel,
+        frame.ax0_following_err,
+        frame.ax1_pos,
+        frame.heater_pv_c,
+        frame.heater_sp_c,
+        frame.heater_cv_pct,
+        frame.total_parts,
+        frame.jitter.avg_abs_jitter_ns as f64 / 1000.0,
+        frame.jitter.p99_abs_jitter_us,
+        frame.jitter.max_abs_jitter_ns as f64 / 1000.0,
+        frame.jitter.overruns,
+    );
+}
+
+fn print_jitter_histogram(j: &JitterSnapshot) {
+    println!("\n=== Jitter Summary ===");
+    println!(
+        "cycles={}  overruns={}  exec avg/max={:.2}/{:.2} us",
+        j.cycles,
+        j.overruns,
+        j.avg_exec_ns as f64 / 1000.0,
+        j.max_exec_ns as f64 / 1000.0
+    );
+    println!(
+        "abs wakeup jitter: avg={:.2} us  p50<={} us  p95<={} us  p99<={} us  p99.9<={} us  max={:.2} us",
+        j.avg_abs_jitter_ns as f64 / 1000.0,
+        j.p50_abs_jitter_us,
+        j.p95_abs_jitter_us,
+        j.p99_abs_jitter_us,
+        j.p999_abs_jitter_us,
+        j.max_abs_jitter_ns as f64 / 1000.0
+    );
+    println!("Histogram (|wakeup_jitter| <= bound_us):");
+    let bounds = JitterSnapshot::bucket_bounds();
+    for (i, &count) in j.buckets.iter().enumerate() {
+        if count > 0 {
+            let label = if bounds[i] == u64::MAX {
+                ">100000 us".to_string()
+            } else {
+                format!("<= {:>6} us", bounds[i])
+            };
+            println!("  {label}: {count}");
+        }
+    }
+}
+
+macro_rules! log_info {
+    ($mcp:expr, $($arg:tt)*) => {
+        if $mcp {
+            eprintln!($($arg)*);
+        } else {
+            println!($($arg)*);
+        }
+    };
+}
+
+fn main() {
+    let args = match parse_args() {
+        Ok(Some(c)) => c,
+        Ok(None) => return,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            std::process::exit(2);
+        }
+    };
+
+    signals::install();
+
+    let retain = match load_verified(&args.retain_path) {
+        Some(r) => {
+            log_info!(
+                args.mcp_stdio,
+                "Loaded retentive state from {} (parts={}, cycles={}, setpoint={:.1} C)",
+                args.retain_path.display(),
+                r.total_parts_produced,
+                r.total_runtime_cycles,
+                r.heater_setpoint_c
+            );
+            r
+        }
+        None => {
+            log_info!(
+                args.mcp_stdio,
+                "Starting with default retentive state ({})",
+                args.retain_path.display()
+            );
+            RetainData::default()
+        }
+    };
+
+    let period = Duration::from_micros(args.period_us);
+    let dt_secs = period.as_secs_f64();
+    let max_cycles = args
+        .duration_s
+        .map(|s| ((s as f64) / dt_secs).round().max(1.0) as u64);
+
+    let (cmd_tx, cmd_rx) = spsc_channel::<OperatorCmd, 64>();
+    let (tel_tx, tel_rx) = triple_buffer(TelemetryFrame::default());
+    let (force_tx, force_rx) = triple_buffer(CellForceTable::new());
+    let (trace_tx, trace_rx) = triple_buffer(TraceCapture::default());
+    let trace_rearm = Arc::new(AtomicBool::new(false));
+
+    let sim_controls = SimControls::new();
+    let mut fieldbus = SimulatedFieldbus::new(dt_secs, sim_controls.clone());
+    let mut program = PackagingCellProgram::new(cmd_rx, retain);
+
+    let plane = Arc::new(SupervisoryPlane::new(
+        args.period_us,
+        tel_rx,
+        cmd_tx,
+        force_tx,
+        trace_rx,
+        Arc::clone(&trace_rearm),
+        Some(sim_controls),
+    ));
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let rt_stop = Arc::clone(&stop_flag);
+
+    let engine_cfg = EngineConfig {
+        period,
+        watchdog_timeout: (period * 20).max(Duration::from_millis(20)),
+        hw_watchdog_device: args.hw_watchdog.clone(),
+        max_cycles,
+        telemetry_divider: (Duration::from_millis(50).as_nanos() / period.as_nanos().max(1)).max(1)
+            as u64,
+        rt: RtConfig {
+            cpu_core: args.cpu_core,
+            fifo_priority: args.priority,
+            lock_memory: args.lock_memory,
+            prefault_stack_bytes: 128 * 1024,
+        },
+        overrun_policy: OverrunPolicy::SkipMissedCycles,
+    };
+
+    log_info!(
+        args.mcp_stdio,
+        "Launching rust-plc RT scan thread (period={} us, cpu={:?}, SCHED_FIFO={:?}, mlock={}, wdt={:?})",
+        args.period_us,
+        args.cpu_core,
+        args.priority,
+        args.lock_memory,
+        args.hw_watchdog
+    );
+
+    let commissioning = CommissioningChannels {
+        force_reader: force_rx,
+        trace_writer: trace_tx,
+        trace_rearm_flag: trace_rearm,
+    };
+
+    let rt_handle = thread::Builder::new()
+        .name("plc-rt-scan".into())
+        .stack_size(4 * 1024 * 1024)
+        .spawn(move || {
+            let engine = CyclicEngine::new(engine_cfg);
+            let report = engine.run_with_commissioning(
+                &mut fieldbus,
+                &mut program,
+                rt_stop,
+                tel_tx,
+                Some(commissioning),
+                |cycle, io, prog, jit, forces| prog.build_telemetry(cycle, io, jit, forces),
+                |cycle, io, prog, jit_ns, exec_ns| {
+                    prog.extract_trace_sample(cycle, io, jit_ns, exec_ns)
+                },
+            );
+            (report, program.retain_snapshot(unix_now_s()))
+        })
+        .expect("failed to spawn RT scan thread");
+
+    let http_handle = if let Some(ref addr) = args.http_addr {
+        match spawn_http_server(addr, Arc::clone(&plane), Arc::clone(&stop_flag)) {
+            Ok(h) => {
+                log_info!(
+                    args.mcp_stdio,
+                    "Web HMI, 1 kHz Scope, Force API, Prometheus /metrics, and /mcp listening on http://{addr}"
+                );
+                Some(h)
+            }
+            Err(e) => {
+                eprintln!("error: failed to bind HTTP server on {addr}: {e}");
+                stop_flag.store(true, Ordering::Release);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if args.mcp_stdio {
+        run_stdio_loop(Arc::clone(&plane), Arc::clone(&stop_flag));
+    } else {
+        run_cli_supervisor(&args, &plane, &stop_flag, &rt_handle);
+    }
+
+    stop_flag.store(true, Ordering::Release);
+    if let Some(h) = http_handle {
+        let _ = h.join();
+    }
+
+    match rt_handle.join() {
+        Ok((report, final_retain)) => {
+            if !report.rt_report.warnings.is_empty() {
+                log_info!(args.mcp_stdio, "\nRT setup notes:");
+                for w in &report.rt_report.warnings {
+                    log_info!(args.mcp_stdio, "  - {w}");
+                }
+            }
+            if let Some(err) = report.exit_error {
+                eprintln!("\nRT engine exited with error: {err:?}");
+            }
+            if let Err(e) = save_atomic(&args.retain_path, &final_retain) {
+                eprintln!("warning: failed to save final retentive state: {e}");
+            } else {
+                log_info!(
+                    args.mcp_stdio,
+                    "\nSaved retentive state to {} (parts={}, cycles={})",
+                    args.retain_path.display(),
+                    final_retain.total_parts_produced,
+                    final_retain.total_runtime_cycles
+                );
+            }
+            if !args.mcp_stdio {
+                print_jitter_histogram(&report.jitter);
+            }
+        }
+        Err(_) => {
+            eprintln!("RT scan thread panicked!");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_cli_supervisor<T>(
+    args: &CliArgs,
+    plane: &Arc<SupervisoryPlane>,
+    stop_flag: &Arc<AtomicBool>,
+    rt_handle: &thread::JoinHandle<T>,
+) {
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    if !args.headless && args.duration_s.is_none() {
+        println!(
+            "Commands: start | stop | reset | estop | clear | fault | temp <C> | unforce | rearm | diag | status | jitter | quit"
+        );
+        let _ = thread::Builder::new()
+            .name("plc-cli".into())
+            .spawn(move || {
+                let stdin = io::stdin();
+                let mut reader = stdin.lock();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if line_tx.send(line.trim().to_string()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+    }
+
+    let mut last_status = Instant::now();
+    let mut last_retain_save = Instant::now();
+    let mut prev_power_good = true;
+
+    while !rt_handle.is_finished() && !stop_flag.load(Ordering::Acquire) {
+        if GLOBAL_STOP.load(Ordering::Acquire) {
+            stop_flag.store(true, Ordering::Release);
+            break;
+        }
+
+        while let Ok(cmd) = line_rx.try_recv() {
+            let parts: Vec<&str> = cmd.split_whitespace().collect();
+            match parts.first().copied().unwrap_or("") {
+                "start" | "stop" | "reset" | "estop" | "clear" | "fault" => {
+                    let action = parts[0];
+                    match plane.execute_command(action, None) {
+                        Ok(msg) => println!("> {msg}"),
+                        Err(err) => println!("> {err}"),
+                    }
+                }
+                "unforce" => {
+                    println!("> {}", plane.clear_all_forces());
+                }
+                "rearm" => {
+                    plane.rearm_trace();
+                    println!("> re-armed 1 kHz scope trigger");
+                }
+                "temp" => {
+                    if let Some(val) = parts.get(1).and_then(|s| s.parse::<f64>().ok()) {
+                        match plane.execute_command("set_heater_setpoint", Some(val)) {
+                            Ok(msg) => println!("> {msg}"),
+                            Err(err) => println!("> {err}"),
+                        }
+                    } else {
+                        println!("> usage: temp <degrees_c>");
+                    }
+                }
+                "diag" => {
+                    println!("{}", plane.diagnostics_json());
+                }
+                "status" => {
+                    print_status(&plane.latest_telemetry());
+                }
+                "jitter" => {
+                    print_jitter_histogram(&plane.latest_telemetry().jitter);
+                }
+                "quit" | "exit" | "q" => {
+                    stop_flag.store(true, Ordering::Release);
+                    break;
+                }
+                "" => {}
+                other => {
+                    println!("> unknown command: {other}");
+                }
+            }
+            let _ = io::stdout().flush();
+        }
+
+        let frame = plane.latest_telemetry();
+
+        // Immediate emergency retentive flush on 24 V UPS power-good falling edge (%IX0.7).
+        if prev_power_good && !frame.power_good {
+            let snap = RetainData {
+                total_parts_produced: frame.total_parts,
+                total_runtime_cycles: frame.total_runtime_cycles,
+                heater_setpoint_c: frame.heater_sp_c,
+                last_saved_unix_s: unix_now_s(),
+            };
+            let _ = save_atomic(&args.retain_path, &snap);
+        }
+        prev_power_good = frame.power_good;
+
+        if last_status.elapsed() >= Duration::from_secs(1) {
+            print_status(&frame);
+            last_status = Instant::now();
+        }
+
+        if last_retain_save.elapsed() >= Duration::from_secs(5) {
+            let snap = RetainData {
+                total_parts_produced: frame.total_parts,
+                total_runtime_cycles: frame.total_runtime_cycles,
+                heater_setpoint_c: frame.heater_sp_c,
+                last_saved_unix_s: unix_now_s(),
+            };
+            if let Err(e) = save_atomic(&args.retain_path, &snap) {
+                eprintln!("warning: failed to persist retentive state: {e}");
+            }
+            last_retain_save = Instant::now();
+        }
+
+        thread::sleep(Duration::from_millis(25));
+    }
+}

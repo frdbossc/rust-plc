@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "rust-plc": {
+      "command": "cargo",
+      "args": [
+        "run",
+        "--quiet",
+        "--release",
+        "--bin",
+        "plc-runtime",
+        "--",
+        "--no-rt",
+        "--period-us",
+        "1000",
+        "--mcp-stdio"
+      ]
+    }
+  }
+}

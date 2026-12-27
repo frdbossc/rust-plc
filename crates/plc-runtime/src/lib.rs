@@ -1,0 +1,12 @@
+//! Open-source Linux `PREEMPT_RT` soft-PLC supervisory & application library.
+
+pub mod app;
+pub mod diagnostics;
+pub mod events;
+pub mod http;
+pub mod json;
+pub mod mcp;
+pub mod retentive;
+pub mod sequence_spec;
+pub mod supervisory;
+pub mod tags;
