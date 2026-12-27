@@ -100,6 +100,8 @@ fn fmt(root: &Path) -> Result<(), String> {
 }
 
 fn clippy(root: &Path) -> Result<(), String> {
+    // Default features first: code behind `not(feature = ...)` is only checked here.
+    cargo(root, "clippy --workspace --all-targets -- -D warnings")?;
     cargo(
         root,
         "clippy --workspace --all-features --all-targets -- -D warnings",
