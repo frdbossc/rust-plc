@@ -1,0 +1,426 @@
+//! The `.plcb` file, and the message of an error in a program.
+
+use std::sync::Arc;
+
+use allocation_counter::measure;
+use plc_vm::v2::memory::DATA_START;
+use plc_vm::v2::{
+    plan, verify, Artifact, ArtifactError, Block, Elementary, Filter, Flags, IntType, IoBytes,
+    Kind, LineEntry, Lines, Machine, MemType, Op, Place, Program, Symbols, TypeDef, VmError,
+    VmFault,
+};
+
+use crate::builder::{load, Builder};
+use crate::names::{Names, RETAIN};
+use crate::random::{random_program, run};
+use crate::Rng;
+
+/// Symbols with every kind of type.
+fn symbols() -> (Symbols, u32) {
+    let mut n = Names::new();
+    let bool = n.elementary(Elementary::Bool);
+    let dint = n.elementary(Elementary::Dint);
+    let text = n.text(20);
+    let mode = n.enumeration("Mode", &[("Off", 0), ("Auto", 10)]);
+    let ton = n.standard(Block::Ton);
+    let motor = n.structure(
+        "Motor",
+        Kind::Block,
+        &[
+            ("On", bool, Flags::INPUT),
+            ("Busy", bool, Flags::OUTPUT),
+            ("Delay", ton, Flags::NONE),
+            ("Mode", mode, RETAIN),
+        ],
+    );
+    let motors = n.array(&[(1, 2), (-1, 0)], motor);
+    n.global("Name", text, RETAIN);
+    n.var("Count", dint, RETAIN);
+    n.var("Motors", motors, Flags::NONE);
+    n.at("Start", bool, Place::Bit(3, 7));
+    let end = n.end;
+    (n.build(), end)
+}
+
+fn entry(pc: u32, file: u16, line: u32) -> LineEntry {
+    LineEntry { pc, file, line }
+}
+
+/// A random program with room for the symbols.
+fn artifact(rng: &mut Rng) -> Artifact {
+    let (symbols, end) = symbols();
+    let mut program = random_program(rng);
+    while program.data_end < end {
+        program = random_program(rng);
+    }
+    let last = program.code.len() as u32 - 1;
+    let mut source_hash = [0; 32];
+    rng.fill(&mut source_hash);
+    Artifact {
+        program: Arc::new(program),
+        symbols: Arc::new(symbols),
+        lines: Arc::new(Lines {
+            files: vec!["src/a.st".to_string(), "src/sub/é.st".to_string()],
+            entries: vec![entry(0, 1, 3), entry(last, 0, 70_000)],
+        }),
+        source_hash,
+    }
+}
+
+/// Bit by bit, as in the definition.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+/// Makes the CRC right again.
+fn sealed(mut parts: Vec<u8>) -> Vec<u8> {
+    parts.extend(crc32(&parts).to_le_bytes());
+    parts
+}
+
+fn without_crc(file: &[u8]) -> Vec<u8> {
+    file[..file.len() - 4].to_vec()
+}
+
+#[test]
+fn a_file_goes_out_and_in_unchanged() {
+    assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    let mut rng = Rng(1);
+    for _ in 0..200 {
+        let mut artifact = artifact(&mut rng);
+        let file = artifact.encode();
+        assert_eq!(sealed(without_crc(&file)), file);
+        let read = Artifact::decode(&file).unwrap();
+        // The number of the program comes from the file.
+        let id = crc32(&without_crc(&file));
+        assert_eq!(read.program.id, id);
+        Arc::make_mut(&mut artifact.program).id = id;
+        assert_eq!(read, artifact);
+        assert_eq!(read.encode(), file);
+    }
+}
+
+/// These bytes are in files. They may only change together with the version.
+#[test]
+fn the_bytes_of_a_small_file() {
+    let mut b = Builder::new();
+    b.op(Op::Ret);
+    let artifact = Artifact {
+        program: Arc::new(Program {
+            memory_len: 200,
+            written: [7; 80],
+            ..b.build()
+        }),
+        symbols: Arc::new(Names::new().build()),
+        lines: Arc::new(Lines {
+            files: vec!["a".to_string()],
+            entries: vec![entry(0, 0, 9)],
+        }),
+        source_hash: [5; 32],
+    };
+    let mut expected = b"PLCB\x02\x00".to_vec();
+    expected.extend([5; 32]);
+    let name = [4, 0, 0, 0, b'M', b'a', b'i', b'n'];
+    for number in [100_000u32, 200, 192, 1] {
+        expected.extend(number.to_le_bytes());
+    }
+    expected.push(0); // RET
+    expected.extend([1, 0, 0, 0]);
+    expected.extend(name);
+    expected.extend([0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+    expected.extend([0; 5 * 4]); // numbers, indexes, cases, refs and image
+    expected.extend([7; 80]);
+    expected.extend([1, 0, 0, 0, 3]); // one type, a structure
+    expected.extend(name);
+    expected.extend([2, 0, 0, 0, 0, 0, 0, 0, 0]);
+    expected.extend([1, 0, 0, 0]);
+    expected.extend(name);
+    expected.extend([0; 4 + 5 + 1]);
+    expected.extend([1, 0, 0, 0, 1, 0, 0, 0, b'a']);
+    expected.extend([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0]);
+    assert_eq!(artifact.encode(), sealed(expected));
+}
+
+#[test]
+fn other_files_are_refused() {
+    let file = artifact(&mut Rng(2)).encode();
+    let error = |bytes: &[u8]| Artifact::decode(bytes).unwrap_err();
+    assert_eq!(error(b""), ArtifactError::NotPlcb);
+    assert_eq!(error(b"PK\x03\x04 and so on"), ArtifactError::NotPlcb);
+    let mut old = file.clone();
+    old[4] = 1;
+    assert_eq!(error(&old), ArtifactError::Version(1));
+    let text = "the file has format 1 and this PLC needs 2: build the project again with the \
+                plcctl of this PLC";
+    assert_eq!(error(&old).to_string(), text);
+
+    // One byte is wrong, or the end is missing.
+    for at in 6..file.len() {
+        let mut bytes = file.clone();
+        bytes[at] ^= 0x10;
+        assert_eq!(error(&bytes), ArtifactError::Checksum, "{at}");
+    }
+    for len in 0..file.len() {
+        let expected = match len {
+            0..4 => ArtifactError::NotPlcb,
+            _ => ArtifactError::Checksum,
+        };
+        assert_eq!(error(&file[..len]), expected, "{len}");
+    }
+
+    // The same with a CRC that is right.
+    let parts = without_crc(&file);
+    for len in 6..parts.len() {
+        let cut = sealed(parts[..len].to_vec());
+        assert_eq!(error(&cut), ArtifactError::Malformed, "{len}");
+    }
+    let longer = sealed([&parts[..], &[0]].concat());
+    assert_eq!(error(&longer), ArtifactError::Malformed);
+}
+
+#[test]
+fn the_table_of_lines_is_checked() {
+    let artifact = artifact(&mut Rng(3));
+    let len = artifact.program.code.len() as u32;
+    let files = || vec!["a.st".to_string(), "b.st".to_string()];
+    let with = |files, entries: &[LineEntry]| {
+        let lines = Lines {
+            files,
+            entries: entries.to_vec(),
+        };
+        let artifact = Artifact {
+            lines: Arc::new(lines),
+            ..artifact.clone()
+        };
+        Artifact::decode(&artifact.encode()).err()
+    };
+    let last = entry(len - 1, 1, 2);
+    assert_eq!(with(files(), &[entry(0, 0, 1), last]), None);
+    for entries in [
+        &[][..],
+        &[entry(1, 0, 1)],
+        &[entry(0, 0, 1), entry(len, 1, 2)],
+        &[entry(0, 0, 0)],
+        &[entry(0, 2, 1)],
+        &[entry(0, 0, 1), entry(0, 0, 2)],
+        &[entry(0, 0, 1), entry(2, 0, 2), entry(1, 0, 3)],
+    ] {
+        assert_eq!(
+            with(files(), entries),
+            Some(ArtifactError::Lines),
+            "{entries:?}"
+        );
+    }
+    for name in ["", "a\n.st"] {
+        let files = vec![name.to_string()];
+        assert_eq!(with(files, &[entry(0, 0, 1)]), Some(ArtifactError::Lines));
+    }
+}
+
+/// A number of items that is wrong doesn't make `decode` reserve memory for it.
+#[test]
+fn memory_for_decode_is_limited_by_the_file() {
+    let parts = without_crc(&artifact(&mut Rng(4)).encode());
+    for at in 6..parts.len() - 4 {
+        for number in [u32::MAX, parts.len() as u32] {
+            let mut parts = parts.clone();
+            parts[at..at + 4].copy_from_slice(&number.to_le_bytes());
+            let file = sealed(parts);
+            let work = measure(|| drop(std::hint::black_box(Artifact::decode(&file))));
+            let limit = 200 * file.len() as u64;
+            assert!(work.bytes_max < limit, "{at}: {} bytes", work.bytes_max);
+        }
+    }
+}
+
+/// Changed bytes with a CRC that is right. What `decode` accepts must run, and its symbols must
+/// be safe to use.
+#[test]
+fn changed_files_are_refused_or_run() {
+    let mut rng = Rng(5);
+    let mut accepted = 0;
+    let mut refused = [0; 4];
+    for _ in 0..12_000 {
+        let artifact = artifact(&mut rng);
+        let mut parts = without_crc(&artifact.encode());
+        for _ in 0..1 + rng.below(3) {
+            let at = 6 + 32 + rng.below(parts.len() - 6 - 32);
+            let old = parts[at];
+            let random = rng.next() as u8;
+            parts[at] = *rng.pick(&[random, old ^ 1, old.wrapping_add(1), old.wrapping_sub(1), 0]);
+        }
+        match Artifact::decode(&sealed(parts)) {
+            Ok(changed) => {
+                accepted += 1;
+                let mut program = changed.program.clone();
+                let steps = program.steps_per_scan.min(3_000);
+                Arc::make_mut(&mut program).steps_per_scan = steps;
+                let ends = run(&mut rng, &program);
+                assert!(!ends.contains(&Some(VmError::Internal)), "{program}");
+                use_symbols(&changed, &artifact);
+            }
+            Err(ArtifactError::Malformed) => refused[0] += 1,
+            Err(ArtifactError::Program(_)) => refused[1] += 1,
+            Err(ArtifactError::Symbols(_)) => refused[2] += 1,
+            Err(ArtifactError::Lines) => refused[3] += 1,
+            Err(other) => panic!("{other}"),
+        }
+    }
+    println!("{accepted} accepted, refused: {refused:?}");
+    assert!(accepted > 2_000 && refused.iter().all(|count| *count > 50));
+}
+
+/// Everything that uses symbols from a file.
+fn use_symbols(changed: &Artifact, original: &Artifact) {
+    let mut machine = Machine::new(changed.program.clone());
+    let old = Machine::new(original.program.clone());
+    for only in [Filter::All, Filter::Retained] {
+        let (there, _) = plan(&original.symbols, &changed.symbols, only).unwrap();
+        machine.take_over(&old, &there);
+        let ends = there.ranges.iter().map(|range| range.to + range.len);
+        assert!(ends.max().unwrap_or(0) <= changed.program.data_end);
+        plan(&changed.symbols, &original.symbols, only).unwrap();
+    }
+    for (path, leaf) in changed.symbols.leaves("") {
+        assert_eq!(changed.symbols.find(&path), Some(leaf), "{path}");
+        assert!(
+            changed.symbols.read(&leaf, machine.data()).is_some(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn random_bytes_are_refused() {
+    let mut rng = Rng(6);
+    for _ in 0..20_000 {
+        let mut bytes = b"PLCB\x02\x00".to_vec();
+        bytes.resize(6 + 32 + rng.below(300), 0);
+        rng.fill(&mut bytes[6..]);
+        if rng.one_in(2) {
+            // Small numbers get further.
+            bytes[38..].iter_mut().for_each(|byte| *byte %= 3);
+        }
+        assert!(Artifact::decode(&sealed(bytes)).is_err());
+    }
+}
+
+/// The two examples of R-11.1.2, and the other errors.
+#[test]
+fn messages_of_errors_in_a_program() {
+    let mut n = Names::new();
+    let bool = n.elementary(Elementary::Bool);
+    let dint = n.elementary(Elementary::Dint);
+    let trigger = n.standard(Block::RTrig);
+    // The first member has the same address as the block around it.
+    let inner = n.structure("Inner", Kind::Block, &[("n", dint, Flags::NONE)]);
+    let mixer = n.structure(
+        "Mixer",
+        Kind::Block,
+        &[
+            ("inner", inner, Flags::NONE),
+            ("edge", trigger, Flags::NONE),
+        ],
+    );
+    let mixers = n.array(&[(1, 3)], mixer);
+    let grid = n.array(&[(0, 1), (-1, 1)], mixer);
+    n.global("g", bool, Flags::NONE);
+    let grid = n.global("Grid", grid, Flags::NONE);
+    let mixers = n.var("mixers", mixers, Flags::NONE);
+    let data_end = n.end;
+    let symbols = n.build();
+    assert_eq!(symbols.check(data_end), Ok(()));
+    let size = match &symbols.types[mixer.0 as usize] {
+        TypeDef::Structure { size, .. } => *size,
+        _ => unreachable!(),
+    };
+
+    let ty = IntType::I32;
+    let push = |value| Op::PushI { value };
+    let mut b = Builder::new();
+    b.var(&vec![0; (data_end - DATA_START) as usize]);
+    let index = b.var(&11i32.to_le_bytes());
+    b.ops([push(1), push(0), Op::Div { ty }, Op::Drop, Op::Ret]);
+    let inner = b.function("Inner", 4);
+    b.op(Op::AddrThis { offset: 0 });
+    b.op(Op::CallFb { function: inner }).op(Op::Ret);
+    let mixer = b.function("Mixer", size);
+    b.op(Op::Addr { at: mixers + size });
+    b.op(Op::CallFb { function: mixer });
+    let element = b.index(1, 10, 1);
+    b.op(Op::Addr { at: DATA_START })
+        .op(load(MemType::I32, index));
+    b.op(element).op(Op::Zero { len: 1 }).op(Op::Ret);
+    let program = b.build();
+    verify(&program).unwrap();
+    let file = |name: &str| format!("src/{name}.st");
+    let lines = Lines {
+        files: ["inner", "main", "mixer"].map(file).to_vec(),
+        entries: vec![entry(0, 0, 4), entry(5, 2, 31), entry(8, 1, 14)],
+    };
+
+    // As it comes from a scan.
+    let mut machine = Machine::new(Arc::new(program.clone()));
+    let fault = machine.scan(0, &mut IoBytes::default()).unwrap_err();
+    assert_eq!(
+        fault.message(&program, &symbols, &lines),
+        "F0002: division by zero, at src/inner.st:4 in Inner (Main.mixers[2].inner)"
+    );
+
+    for (error, pc, this, value, expected) in [
+        (
+            VmError::IndexOutOfBounds,
+            12,
+            0,
+            11,
+            "F0001: index 11 is outside 1..10, at src/main.st:14 in Main",
+        ),
+        (
+            VmError::DivisionByZero,
+            6,
+            mixers + size,
+            0,
+            "F0002: division by zero, at src/mixer.st:31 in Mixer (Main.mixers[2])",
+        ),
+        (
+            VmError::LoopStepIsZero,
+            5,
+            grid + 3 * size,
+            0,
+            "F0003: the step of a FOR is 0, at src/mixer.st:31 in Mixer (Grid[1,-1])",
+        ),
+        (
+            VmError::TooManySteps,
+            14,
+            0,
+            0,
+            "F0004: the program took too many steps in one scan, at src/main.st:14 in Main",
+        ),
+        // Inside an instance but not at its start: no path is better than a wrong one.
+        (
+            VmError::Internal,
+            7,
+            mixers + 1,
+            0,
+            "F0005: internal error in the PLC, at src/mixer.st:31 in Mixer",
+        ),
+    ] {
+        let fault = VmFault {
+            error,
+            pc,
+            this,
+            value,
+        };
+        assert_eq!(fault.message(&program, &symbols, &lines), expected);
+    }
+    let text = fault.message(&program, &symbols, &Lines::default());
+    let expected = "F0002: division by zero, at instruction 2 in Inner (Main.mixers[2].inner)";
+    assert_eq!(text, expected);
+}

@@ -353,7 +353,7 @@ A path is the full name of a variable for the API, scenario files, retained valu
 - **R-5.3.9** TIME to LREAL gives milliseconds with their fraction: `TIME_TO_LREAL(T#1500us)` is 1.5. `TIME_TO_REAL` rounds that result to REAL.
 - **R-5.3.10** REAL or LREAL to TIME takes milliseconds, calculates `v * 1000000.0` in LREAL and makes nanoseconds of it as in R-5.3.4 and R-5.3.5: `REAL_TO_TIME(0.5)` is `T#500us`.
 - **R-5.3.11** `BOOL_TO_STRING` gives `'TRUE'` or `'FALSE'`. An integer gives its decimal digits, with `-` when negative: `INT_TO_STRING(-5)` is `'-5'`.
-- **R-5.3.12** REAL or LREAL to STRING gives the shortest digits that read back as the same value of that type, with at least one digit after the point. From 1.0E-4 up to but not including 1.0E16, and for zero, there is no exponent. Otherwise there is one digit before the point, then `E` and the exponent without `+`.
+- **R-5.3.12** REAL or LREAL to STRING gives the shortest digits that read back as the same value of that type, with at least one digit after the point. From 1.0E-4 up to but not including 1.0E16, and for zero, there is no exponent. Otherwise there is one digit before the point, then `E` and the exponent without `+`. The digits themselves decide this, not the exact value: `REAL#1.0E-4` gives `'0.0001'`, although the nearest REAL lies just below 1.0E-4.
 
 | Value | Text |
 |---|---|
@@ -364,7 +364,7 @@ A path is the full name of a variable for the API, scenario files, retained valu
 | 0.00005 | `'5.0E-5'` |
 | infinity, minus infinity, NaN | `'INF'`, `'-INF'`, `'NAN'` |
 
-- **R-5.3.13** STRING to a number ignores spaces at the start and the end. The rest must be, for an integer, an optional `+` or `-` and digits; for a real, also an optional point with digits after it and an optional `E` or `e` with an optional sign and digits. A text in another form, and a number outside the range of Y, gives 0: `STRING_TO_INT(' -12 ')` is -12, `STRING_TO_INT('12x')`, `STRING_TO_INT('')` and `STRING_TO_INT('40000')` are 0.
+- **R-5.3.13** STRING to a number ignores spaces at the start and the end. The rest must be, for an integer, an optional `+` or `-` and digits; for a real, also an optional point with digits after it and an optional `E` or `e` with an optional sign and digits. A text in another form, and a number outside the range of Y, gives 0: `STRING_TO_INT(' -12 ')` is -12, `STRING_TO_INT('12x')`, `STRING_TO_INT('')` and `STRING_TO_INT('40000')` are 0. `'INF'` and `'NAN'` have another form too, so `STRING_TO_REAL('INF')` is 0.0.
 - **R-5.3.14** `STRING_TO_BOOL` gives TRUE for `'TRUE'` in any case and for `'1'`, also with spaces around it. Everything else gives FALSE.
 
 ## 6. Expressions
@@ -703,7 +703,7 @@ To count further than 32767, use a DINT and `R_TRIG`.
 | `ATAN2(Y, X)` | angle of the point (X, Y) in radians, between -pi and pi |
 
 - **R-9.6.2** The results are the same on every PC. `SQRT` is rounded exactly. The others differ from the exact result by at most 2 units in the last place of their type.
-- **R-9.6.3** `EXPT(IN1, IN2)` is `IN1 ** IN2`. `x ** 0.0` is 1.0 for every `x`. A negative base with a whole exponent gives the right sign, and otherwise NaN: `(-2.0) ** 3.0` is -8.0.
+- **R-9.6.3** `EXPT(IN1, IN2)` is `IN1 ** IN2`. `x ** 0.0` is 1.0 for every `x`. A negative base with a whole exponent gives the right sign, and otherwise NaN: `(-2.0) ** 3.0` is -8.0. Infinity isn't a whole exponent: with `inf : LREAL` holding infinity, `(-2.0) ** inf` and `(-1.0) ** inf` are NaN.
 - **R-9.6.4** `ABS(IN)` works on all numbers and keeps their type. The lowest signed integer stays itself: `ABS(INT#-32768)` is -32768.
 - **R-9.6.5** `TRUNC(IN)` takes a REAL or LREAL, drops the fraction and gives a DINT: 2.7 gives 2, -2.7 gives -2. Outside DINT and for NaN, R-5.3.5 applies.
 
@@ -951,8 +951,8 @@ An online change puts a new program in the place of the running one, between two
 - **R-14.1.1** A variable of the old and one of the new program are the same when their paths are equal, ignoring case, and their types are equal, on every level of the path:
   - elementary types: the same type, after replacing other names (R-4.6.1)
   - STRING: the same maximum length
-  - structures and blocks: the same name of the type. The members are then compared one by one.
-  - arrays: the same number of dimensions. The elements are then compared one by one, by index.
+  - structures and blocks: the same name of the type. The members are then compared one by one. A structure and a block are never the same, also with the same name.
+  - arrays: the same number of dimensions, and elements of the same type. The elements are then compared one by one, by index.
   - enumerations: the same name of the type, and every value of the old one still exists with the same number
 - **R-14.1.2** The order of declarations, the file, the section and RETAIN don't matter. Moving a variable from the PROGRAM to `VAR_GLOBAL` changes its path.
 - **R-14.1.3** A variable with `AT` has no value of its own. It shows its address, before and after the change, also when the address in its declaration is another one. For outputs R-14.2.6 applies.
