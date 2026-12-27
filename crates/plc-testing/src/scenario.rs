@@ -108,14 +108,18 @@ fn walk(
     for entry in entries {
         let path = entry.path();
         let child = name.join(entry.file_name());
-        if path.is_dir() {
-            if walk(&path, &child, above, found).is_err() {
-                found.push(child);
-            }
-        } else if path
+        let is_toml = path
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
-        {
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+        // A broken link may have been a folder of tests, so it counts whatever its name.
+        let listed = match fs::metadata(&path) {
+            Ok(entry) if entry.is_dir() => {
+                walk(&path, &child, above, found).is_err() || is_toml
+            }
+            Ok(_) => is_toml,
+            Err(_) => true,
+        };
+        if listed {
             found.push(child);
         }
     }

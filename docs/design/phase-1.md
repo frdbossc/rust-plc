@@ -174,6 +174,8 @@ After 1 a `reset` is possible. After the others the scan has ended.
 
 The project chooses the fieldbus, `--fieldbus sim|ethercat|modbus` overrides it. The rack is checked when the project is loaded (see `plc-project`), with every fieldbus, also the simulator. A problem stops the start with exit code 2. So does an override that the rack doesn't fit: EtherCAT modules can't be used with the fieldbus `modbus`, nor a Modbus device with `ethercat`.
 
+The command line can supply two things, so `check` accepts a project without them and the runtime may still refuse it: the `interface` for EtherCAT (`--interface`) and the Modbus device of a `modbus` project (`--modbus-addr`).
+
 ### HTTP API (`axum`, non-real-time threads)
 
 On `127.0.0.1:8080` unless `--http HOST:PORT` or `--http off` is given. All bodies are JSON unless noted; the content type of a request doesn't matter. Every error has the body `{"error": "text"}`, also for an unknown path (404) or method (405).
@@ -235,7 +237,7 @@ With `--opcua-port PORT`, on `127.0.0.1` only, read-only, updated every 50 ms. N
 
 ## Test files
 
-Every `.toml` file under `tests/` of a project, run by `plcctl test` against the project's own compiled program in simulated time. The extension may be in any case. Files in subfolders and linked folders run too, all in path order. A `.toml` entry or a subfolder that can't be read is a failure.
+Every `.toml` file under `tests/` of a project, run by `plcctl test` against the project's own compiled program in simulated time. The extension may be in any case. Files in subfolders and linked folders run too, all in path order. A `.toml` entry or a subfolder that can't be read is a failure, and so are a broken link and a folder whose name ends in `.toml`.
 
 ```toml
 name = "A part is counted once"

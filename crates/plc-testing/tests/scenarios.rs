@@ -138,23 +138,35 @@ fn every_toml_file_under_tests_is_found() {
     {
         std::os::unix::fs::symlink("nowhere", dir.join("tests/d.toml")).unwrap();
         std::os::unix::fs::symlink(".", dir.join("tests/sub/loop")).unwrap();
+        std::os::unix::fs::symlink("nowhere", dir.join("tests/z-folder")).unwrap();
     }
+    fs::create_dir(dir.join("tests/empty.toml")).unwrap();
     let found = files(&dir).unwrap();
-    let broken = load(&dir, "tests/d.toml", &program()).unwrap_err();
+    let broken: Vec<_> = ["tests/d.toml", "tests/empty.toml"]
+        .iter()
+        .map(|file| load(&dir, file, &program()).unwrap_err())
+        .collect();
     fs::remove_dir_all(&dir).unwrap();
 
     let mut expected = vec![
         "tests/B.TOML",
         "tests/a.toml",
+        "tests/empty.toml",
         "tests/sub/c.Toml",
         "tests/sub/deeper/e.toml",
         "tests/sub-x.toml",
     ];
     if cfg!(unix) {
         expected.insert(2, "tests/d.toml");
+        expected.push("tests/z-folder");
     }
     assert_eq!(found, expected);
-    assert!(broken[0].message.starts_with("cannot read"), "{broken:?}");
+    for problems in broken {
+        assert!(
+            problems[0].message.starts_with("cannot read"),
+            "{problems:?}"
+        );
+    }
 }
 
 #[test]
