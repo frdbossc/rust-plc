@@ -120,6 +120,21 @@ For the two agents after step 0. Read [language.md](../language.md) and the [des
 
 ## J1 and J2
 
+What A leaves for J1:
+
+- `plc_lang::v2::analyze(files)` gives the checked tree and the diagnostics. Without errors the tree is complete.
+- `TypeTable::layout(ty)` gives size, alignment and depth of every type, also of blocks, after `check`. `types::Packer` gives the offsets of members in the same way, so the emitter must use it for structures and blocks. The members of a block are its variables of class `Var`, `Input` and `Output`, in the order of `Pou::variables`.
+- `consts::evaluate(types, expression)` gives the value of a constant expression, or says why there is none. `integer_value` is the short form for a divisor or index.
+- `Standard::evaluate` has the order of the source for arguments with names (R-6.9.2). `arguments` is in the order of the parameters.
+- An address in `Base::Io` and in `Variable::at` has its bit in the `Address`, not in `Place::bit`.
+- Inputs that a call of a FUNCTION leaves out aren't in `Call::arguments`. The emitter writes their start values.
+- Not checked yet, because only the emitter knows the numbers: E0601, E0602 and E0603 for the sum of all variables. A single variable that is too large has E0603 already.
+- `tests/programs/all_statements.st` has every kind of statement, and `tests/rules/support.rs` the helpers of the rule tests. `main_with(variables, statements)` puts the statements on line 5.
+- Rules that are half proven by an error are still pending, with the test of that half in place: look for tests without a rule above them in `tests/rules/`.
+
+For B: `Symbols` has the PROGRAM as a structure around everything. So a limit on the depth of types in a file must be higher than `MAX_TYPE_DEPTH`, which counts from the variable.
+
+
 - `compile` runs `verify` on its result in every build, not only in tests.
 - The helper for tests of rules (`compile a text, run scans, read by path`) goes to `crates/plc-lang/tests/rules/` and is the first thing in J1, with one test: `x := 1;`.
 - `cargo xtask rules` reads the codes from `crates/plc-lang/src/v2/diag.rs`. The path is a constant in `xtask/src/rules.rs`, and the switch moves the file.

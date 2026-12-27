@@ -29,15 +29,17 @@ Main choices:
 
 | Module | Job |
 |---|---|
-| `source` | files, `FileId`, `Span`, line and column of a position |
+| `source` | `Sources` with all files, `FileId`, `Span`, line and column of a position, `Problem` |
 | `lexer` | text to tokens, with blanks and comments (chapter 1) |
+| `literal` | values of numbers, times, strings and addresses |
 | `ast` | the syntax tree |
 | `parser` | tokens to syntax tree, goes on after an error |
 | `names` | the list of names of the project, keywords |
 | `types` | type table, common types, conversions by itself (chapters 4 to 6) |
-| `consts` | values of constant expressions |
+| `consts` | values of constant expressions, with `libm` for `**` as in the VM |
 | `stdlib` | table with the functions and conversions of chapters 5 and 9 |
-| `check` | syntax trees to checked tree (declarations, statements, expressions, calls) |
+| `check` | syntax trees to checked tree (declarations, constants, expressions, places, calls, statements) |
+| `tree` | the checked tree |
 | `layout` | sizes, alignment and addresses |
 | `emit` | checked tree to instructions, line table and symbols |
 | `diag` | `Diagnostic`, the codes, and the long text for `plcctl explain` |
@@ -56,17 +58,18 @@ pub struct Diagnostic {
 
 // The steps, for the formatter and the language server
 pub fn parse(file: FileId, text: &str) -> Parsed;                   // depends on this file only
-pub struct Parsed { pub tokens: Vec<Token>, pub parts: Vec<ast::Part>, pub diagnostics: Vec<Diagnostic> }
-pub fn check(files: &[&Parsed]) -> Checked;
+pub struct Parsed { pub file: FileId, pub tokens: Vec<Token>, pub parts: Vec<ast::Part>, pub problems: Vec<Problem> }
+pub fn check(sources: &Sources, parsed: &[Parsed]) -> (Checked, Vec<Problem>);
+pub fn analyze(files: &[SourceFile]) -> Analysis;                   // all of it: Checked and the diagnostics
 ```
 
 ### Tokens and syntax tree
 
 ```rust
 pub struct Token { pub kind: TokenKind, pub start: u32, pub len: u32 }   // text comes from the file
-pub enum TokenKind { Blank, LineEnd, Comment, Word, Number, Time, Text, Address, Symbol(Sym), Bad, End }
+pub enum TokenKind { Blank, LineEnd, Comment, Unknown, Word, Number, Time, Text, Address, Partial, Symbol(Sym), Bad, End }
 
-pub struct Node<T> { pub value: T, pub first: u32, pub last: u32 }       // token numbers
+pub struct Node<T> { pub value: T, pub span: Span }                      // bytes in the file
 pub enum Expr {
     Literal(Literal), Address(Address), EnumValue(Name, Name),
     Variable { name: Name, steps: Vec<Node<Step>> },                    // Step: Member(Name), Bit(u8), Index(Vec<Node<Expr>>)
@@ -77,11 +80,12 @@ pub enum Expr {
 pub enum Stmt { Assign, Call, If, Case, For, While, Repeat, Exit, Continue, Return, Empty, Bad }  // each with its parts
 ```
 
-- The tokens together are exactly the text of the file. Nothing is thrown away, so the formatter can write everything back. A comment belongs to the tree node whose token range is around it.
+- The tokens together are exactly the text of the file. Nothing is thrown away, so the formatter can write everything back. A comment belongs to the tree node whose span is around it.
 - A chain such as `a + b - c`, and the steps of `a.b[1].c`, are lists and not trees. A file of 1 MiB can hold one expression with 500,000 operands, and as a tree, walking or dropping it would overflow the stack. The checked tree keeps this form.
 - The parser is written by hand, with one function per rule of the grammar and one level counter for R-12.1.1. Its recursion is therefore limited.
 - After an error, the parser puts a `Bad` node in the tree and skips to the next `;`, or to a word that ends or starts a statement, section or part. The checker gives no errors about `Bad` nodes, and about names whose declaration is `Bad`.
 - `Mode.Auto` is parsed as a variable with a member. Only the checker knows whether `Mode` is a variable or a type.
+- A `Problem` is a `Diagnostic` that still has a `FileId` and a `Span` in place of path, line and column. `Sources::diagnostics` sorts them, looks up the lines and keeps the first 100.
 - `parse` is a pure function. A language server keeps `Parsed` for each file by the hash of its text and parses only what changed. `check` always runs over the whole project; for 10,000 statements that takes milliseconds.
 
 ### Checker
@@ -94,20 +98,27 @@ It works in this order, and collects all errors:
 4. Statements of each POU.
 5. The call graph: recursion, depth, the order of the functions, instances that are never called.
 
-The result has no names and no untyped numbers left:
+The result has no names and no untyped numbers left. It is in `tree`; this is the outline:
 
 ```rust
 pub struct Checked { pub types: TypeTable, pub globals: Vec<Variable>, pub pous: Vec<Pou>, pub order: Vec<PouId> }
-pub struct TExpr { pub ty: TypeId, pub kind: TExprKind, pub at: Pos }     // Pos: file, line
-pub enum TExprKind { Const(Value), Load(Place), Convert(Conversion, Box<TExpr>), Op(TypedOp, Vec<TExpr>), Chain(..), And(..), Or(..), Call(..), Bit(..) }
-pub struct Place { pub base: Base, pub steps: Vec<Step> }
-pub enum Base { Variable(VarId), Io(Address), Member(VarId), InOut(VarId) }
-pub enum Step { Field(MemberId), Index(Vec<TExpr>) }
+pub struct Variable { name, ty: TypeId, class: Class, retain: bool, start: Start, at: Option<Address>, file, span }
+pub enum Class { Var, Temp, Input, Output, InOut, Result, Constant }
+pub struct Expression { pub ty: TypeId, pub kind: ExpressionKind, pub span: Span }        // in the file of the POU
+pub enum ExpressionKind { Const(Value), Load(Place), Negate(..), Not(..), Chain { first, rest: Vec<Link> },
+    Convert(..), ConvertTo(..), Call(..), Standard { function, arguments, evaluate } }
+pub struct Link { pub op: Operation, pub right: Expression, pub ty: TypeId, pub span: Span }
+pub struct Place { pub base: Base, pub steps: Vec<Step>, pub bit: Option<u8>, pub ty: TypeId }
+pub enum Base { Global(u32), Local(u32), Io(Address) }
+pub enum Step { Member(u32), Index(Vec<Expression>) }                                      // each index is a LINT
 ```
 
-Every conversion, also one by itself, is a node. So the emitter never decides about types.
-
-`TypeId`s are equal exactly when R-4.6.1 and R-4.6.2 call the types the same.
+- Every conversion, also one by itself, is a node: `Convert` when it happens by itself, `ConvertTo` for a function such as `DINT_TO_INT`. The types of the value and of the node say which one. So the emitter never decides about types.
+- Both sides of an operation have the same type. Only TIME with a number has operations of its own.
+- A constant with a single value is a `Const`, so it needs no memory. Structures and arrays that are constant are loaded from the constants.
+- `TypeId`s are equal exactly when R-4.6.1 and R-4.6.2 call the types the same. An own start value of a type (R-2.5.1) isn't in the `TypeId`, but in the `Start` of each variable.
+- Something with an error has the type `TypeId::UNKNOWN` and stays silent from then on. When there is no error, it doesn't occur.
+- `analyze(files)` does everything up to here. `compile` starts from its result when there is no error.
 
 ### Emitter
 

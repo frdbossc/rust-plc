@@ -101,7 +101,7 @@ A minus sign in front of a number is an operator, except straight after `#`. R-6
 
 - **R-2.1.1** All files with the extension `.st` (in any case) in the folder `src` of the project and its subfolders form one program. Other files are ignored.
 - **R-2.1.2** The order of files, and of parts inside a file, has no influence. Something may be used before it is declared, except a local variable, which stands above the code anyway.
-- **R-2.1.3** A file holds any number of `PROGRAM`, `FUNCTION_BLOCK`, `FUNCTION`, `TYPE` and `VAR_GLOBAL` parts. Statements or `VAR` outside a POU are refused (E0201). An empty file, or one with only comments, is fine.
+- **R-2.1.3** A file holds any number of `PROGRAM`, `FUNCTION_BLOCK`, `FUNCTION`, `TYPE` and `VAR_GLOBAL` parts. Statements outside a POU are refused (E0201), and so are sections other than `VAR_GLOBAL` (E0309, R-3.1.1), and a `;` between two parts (E0201). An empty file, or one with only comments, is fine.
 - **R-2.1.4** A project without `.st` files in `src` is refused (E0001). When there is a `main.st` next to `machine.toml`, the message says to move it into `src`.
 
 This replaces the single `main.st` of phase 1. The old text goes inside a PROGRAM:
@@ -182,7 +182,7 @@ END_TYPE
 
 ### 3.2 Constants
 
-- **R-3.2.1** A variable in a CONSTANT section never changes. Writing it is refused (E0402). It must have a start value (E0403), except where its type gives one.
+- **R-3.2.1** A variable in a CONSTANT section never changes. Writing it is refused (E0402). It must have a start value (E0403), except where its type was declared with one, such as `TYPE Speed : REAL := 1.5; END_TYPE`.
 - **R-3.2.2** A **constant expression** has only literals, constants of an elementary type, STRING or enumeration, enumeration values, operators and brackets. It is needed for start values, array bounds, string lengths, enumeration values and CASE labels. Anything else there is refused (E0403), also a function call.
 - **R-3.2.3** In a constant expression a result outside its type is refused (E0404), where the same calculation in a statement would wrap around: `VAR CONSTANT c : INT := INT#32767 + INT#1; END_VAR` is an error. A REAL or LREAL that would be infinite or NaN is refused too (E0404): `LREAL#1.0 / LREAL#0.0`.
 - **R-3.2.4** Constants may refer to each other in any order. A circle is refused (E0308).
@@ -192,7 +192,7 @@ END_TYPE
 
 - **R-3.3.1** Without a start value, a variable has the start value of its type. For the types of chapter 4 this is 0, 0.0, FALSE, `T#0s` or `''`, for an enumeration its first value in the list, and for a structure or array the start values of its members or elements. A type with its own start value gives that one.
 - **R-3.3.2** The value converts as in an assignment (chapter 5): `r : REAL := 5;` is fine, `i : INT := 5.0;` is refused (E0401).
-- **R-3.3.3** Arrays take a list: `[1, 2, 3]`. `n(v)` stands for `n` times `v`: `[1, 3(0), 2]` is `[1, 0, 0, 0, 2]`. `n` is a constant expression of 1 or more. With several dimensions the last index changes fastest: for `ARRAY[1..2, 1..3]` the list is `[1,1] [1,2] [1,3] [2,1] [2,2] [2,3]`.
+- **R-3.3.3** Arrays take a list: `[1, 2, 3]`. `n(v)` stands for `n` times `v`: `[1, 3(0), 2]` is `[1, 0, 0, 0, 2]`. `n` is an integer literal or the name of a constant, 1 or more. With several dimensions the last index changes fastest: for `ARRAY[1..2, 1..3]` the list is `[1,1] [1,2] [1,3] [2,1] [2,2] [2,3]`.
 - **R-3.3.4** A shorter list leaves the last elements at the start value of the element type. A longer list is refused (E0406).
 - **R-3.3.5** Structures take names: `(Run := TRUE, Actual := 2.0)`. Members that aren't named keep their own start value. An unknown name is E0412, the same name twice E0406.
 - **R-3.3.6** An instance takes the same form, only for its `VAR_INPUT`: `t : TON := (PT := T#5s);`. Another name is refused (E0412).
@@ -482,7 +482,7 @@ A constant with a name has the type of its declaration. It isn't untyped.
 
 - **R-7.1.1** An assignment, a call, `EXIT`, `CONTINUE` and `RETURN` end with `;` (E0201). After `END_IF`, `END_CASE`, `END_FOR`, `END_WHILE` and `END_REPEAT` it may be left out.
 - **R-7.1.2** A `;` alone is an empty statement and does nothing. A body may have no statements.
-- **R-7.1.3** The compiler reports all errors it finds, in the order of file name and place, up to 100. After an error it goes on with the next statement.
+- **R-7.1.3** The compiler reports all errors it finds, in the order of file name and place, up to 100. After an error it goes on with the next statement. A name that isn't declared is reported once in each POU, and errors that only follow from another one aren't reported.
 
 ### 7.2 Assignment
 
@@ -564,7 +564,7 @@ END_CASE;
 - **R-8.2.1** The POU works directly on the variable of the caller. A change is visible there at once.
 - **R-8.2.2** A `VAR_IN_OUT` must always be given (E0506).
 - **R-8.2.3** The argument is a variable of exactly the same type (R-4.6.2), otherwise E0509. That includes the length of a STRING. An instance may be passed too.
-- **R-8.2.4** These can't be passed (E0509): expressions, constants, `VAR_INPUT` of the calling POU, inputs `%I`, and single bits such as `w.3` and `%QX0.0`, also with a name by `AT`.
+- **R-8.2.4** These can't be passed (E0509): expressions, constants, `VAR_INPUT` of the calling POU, outputs of an instance such as `t.Q`, inputs `%I`, and single bits such as `w.3` and `%QX0.0`, also with a name by `AT`.
 - **R-8.2.5** An index in the argument is evaluated once, before the call: with `Swap(a[i], b)`, a change of `i` during the call has no influence.
 - **R-8.2.6** The same variable may be passed twice. Then both names are the same place.
 - **R-8.2.7** From outside, `inst.IO` can't be used (E0412).
@@ -851,9 +851,9 @@ F0005 is an internal error: the PLC found something that its own checks should h
 | Rule | What | Limit | Error |
 |---|---|---|---|
 | **R-12.1.1** | statements, brackets, one-operand operators, calls and indexes inside each other, counted together | 64 levels | E0203 |
-| **R-12.1.2** | types inside types, and constants that need other constants | 32 levels | E0203 |
+| **R-12.1.2** | structures, arrays, blocks and other names for types inside each other; constants that need other constants | 32 levels | E0203 |
 | **R-12.1.3** | values that one expression holds at the same time | 64 | E0602 |
-| **R-12.1.4** | POUs that call each other, with the PROGRAM as the first | 32 levels | E0604 |
+| **R-12.1.4** | POUs that call each other, with the PROGRAM as the first; reported once | 32 levels | E0604 |
 | **R-12.1.5** | instructions of the compiled program | 1,000,000 | E0601 |
 | **R-12.1.6** | one source file | 1 MiB | E0605 |
 | **R-12.1.7** | all source files together | 1,000 files, 16 MiB | E0605 |

@@ -1439,6 +1439,7 @@ dependencies = [
 name = "plc-lang"
 version = "0.1.0"
 dependencies = [
+ "libm",
  "plc-core",
  "plc-vm",
 ]
