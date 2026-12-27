@@ -406,6 +406,10 @@ impl<'a> Parser<'a> {
             (Keyword::EndVar, "VAR"),
         ];
         let start = end_of.iter().find(|(end, _)| token.keyword == Some(*end));
+        if token.kind == TokenKind::Symbol(Sym::Semicolon) {
+            self.report(codes::SYNTAX, token.span, "no ';' behind the end of a part");
+            return;
+        }
         let text = self.describe(token);
         if let Some((_, start)) = start {
             let message = format!("this {text} has no {start} in front of it");
@@ -433,13 +437,20 @@ impl<'a> Parser<'a> {
             self.advance();
             self.type_expr();
         }
-        if let Some(Keyword::Unsupported(feature)) = self.cur().keyword {
-            // `EXTENDS Base IMPLEMENTS IThing`
-            self.unsupported(feature, self.cur().span);
-            self.advance();
-            while !self.cur().starts_line && self.cur().kind != TokenKind::End {
+        let word = self.slice(self.cur().span);
+        let inherits = ["EXTENDS", "IMPLEMENTS"]
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case(word));
+        if inherits {
+            self.unsupported("a class or interface", self.cur().span);
+            // `EXTENDS Base IMPLEMENTS IFirst, ISecond`
+            while self.is_name(self.at(1)) && !self.at(1).starts_line
+                || matches!(self.at(1).keyword, Some(Keyword::Unsupported(_)))
+                || self.at(1).kind == TokenKind::Symbol(Sym::Comma)
+            {
                 self.advance();
             }
+            self.advance();
         }
         if self.is_symbol(Sym::Semicolon) && !self.cur().starts_line {
             self.fail("no ';' behind the first line of a POU");

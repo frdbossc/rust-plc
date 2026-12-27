@@ -513,7 +513,9 @@ impl<'a> Lexer<'a> {
             && !name.starts_with(|c: char| c.is_ascii_digit());
         if self.reported.insert(NoCase(&rest[..len])) {
             let message = if simple {
-                format!("write {name} without quotes")
+                format!(
+                    "write {name} without quotes; a string stands between single quotes: '{name}'"
+                )
             } else {
                 format!(
                     "\"{name}\" is not a name here: use letters, digits and _, without quotes; \

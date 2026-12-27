@@ -98,14 +98,19 @@ pub struct Diagnostic {
     pub help: Option<String>,
 }
 
+/// `W` codes are warnings, all others errors.
+pub(super) fn severity(code: &str) -> Severity {
+    if code.starts_with('W') {
+        Severity::Warning
+    } else {
+        Severity::Error
+    }
+}
+
 impl Diagnostic {
-    /// `W` codes are warnings, all others errors.
+    /// Follows from the code.
     pub fn severity(&self) -> Severity {
-        if self.code.starts_with('W') {
-            Severity::Warning
-        } else {
-            Severity::Error
-        }
+        severity(self.code)
     }
 }
 

@@ -3,8 +3,8 @@
 use std::ops::Range;
 
 use super::{
-    codes, parse, Diagnostic, Parsed, Severity, SourceFile, MAX_ERRORS, MAX_FILES, MAX_FILE_BYTES,
-    MAX_SOURCE_BYTES,
+    codes, diag::severity, parse, Diagnostic, Parsed, Severity, SourceFile, MAX_ERRORS, MAX_FILES,
+    MAX_FILE_BYTES, MAX_SOURCE_BYTES,
 };
 
 /// Number of a file, in the order of the paths.
@@ -159,6 +159,21 @@ impl<'a> Sources<'a> {
             .collect()
     }
 
+    /// Path and line of a byte.
+    pub fn place(&self, file: FileId, offset: u32) -> (&str, u32) {
+        match self.files.get(usize::from(file.0)) {
+            Some((file, lines)) => (&file.path, lines.line(offset)),
+            None => ("src", 1),
+        }
+    }
+
+    /// A piece of a file. Empty when it isn't UTF-8.
+    pub fn text(&self, file: FileId, span: Span) -> &str {
+        let bytes = self.files.get(usize::from(file.0));
+        let bytes = bytes.and_then(|(file, _)| file.text.get(span.range()));
+        std::str::from_utf8(bytes.unwrap_or_default()).unwrap_or_default()
+    }
+
     /// The problems by file and place, at most [`MAX_ERRORS`] errors and as many warnings.
     pub fn diagnostics(&self, mut problems: Vec<Problem>) -> Vec<Diagnostic> {
         problems.sort_by(|a, b| (a.file, a.span, a.code).cmp(&(b.file, b.span, b.code)));
@@ -166,6 +181,14 @@ impl<'a> Sources<'a> {
         let (mut errors, mut warnings) = (0, 0);
         let mut diagnostics = Vec::new();
         for problem in problems {
+            let count = match severity(problem.code) {
+                Severity::Error => &mut errors,
+                Severity::Warning => &mut warnings,
+            };
+            *count += 1;
+            if *count > MAX_ERRORS {
+                continue;
+            }
             // Without any file there is still something to report.
             let (file, line, column) = match self.files.get(usize::from(problem.file.0)) {
                 Some((file, lines)) => {
@@ -174,7 +197,7 @@ impl<'a> Sources<'a> {
                 }
                 None => ("src".to_string(), 1, 1),
             };
-            let diagnostic = Diagnostic {
+            diagnostics.push(Diagnostic {
                 code: problem.code,
                 file,
                 line,
@@ -182,15 +205,7 @@ impl<'a> Sources<'a> {
                 span: problem.span.start..problem.span.end,
                 message: problem.message,
                 help: problem.help,
-            };
-            let count = match diagnostic.severity() {
-                Severity::Error => &mut errors,
-                Severity::Warning => &mut warnings,
-            };
-            *count += 1;
-            if *count <= MAX_ERRORS {
-                diagnostics.push(diagnostic);
-            }
+            });
         }
         diagnostics
     }

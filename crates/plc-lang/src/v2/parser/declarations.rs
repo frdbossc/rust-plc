@@ -53,12 +53,13 @@ impl Parser<'_> {
             keyword: keyword.span,
             span: keyword.span,
         };
-        loop {
+        // `CONSTANT : INT;` is a declaration with a wrong name.
+        while !self.starts_declaration() {
             let token = self.cur();
             match token.keyword {
                 Some(Keyword::Constant) => section.constant = Some(token.span),
                 Some(Keyword::Retain) => section.retain = Some(token.span),
-                Some(Keyword::Unsupported(feature)) if !self.starts_declaration() => {
+                Some(Keyword::Unsupported(feature)) => {
                     self.unsupported(feature, token.span);
                 }
                 _ => break,
@@ -66,7 +67,7 @@ impl Parser<'_> {
             self.advance();
         }
         loop {
-            if self.take_keyword(Keyword::EndVar) {
+            if !self.starts_declaration() && self.take_keyword(Keyword::EndVar) {
                 break;
             }
             if self.leaves_section() {
@@ -339,7 +340,7 @@ impl Parser<'_> {
             }
             return Err(failed);
         }
-        if self.is_name(token) {
+        if token.keyword.is_none() {
             self.advance();
             return Ok(TypeExpr::Name(self.name_of(token)));
         }
@@ -432,7 +433,7 @@ impl Parser<'_> {
         let keyword = self.advance().span;
         let mut types = Vec::new();
         loop {
-            if self.take_keyword(Keyword::EndType) {
+            if !self.starts_declaration() && self.take_keyword(Keyword::EndType) {
                 self.take_symbol(Sym::Semicolon);
                 return types;
             }
@@ -541,7 +542,7 @@ impl Parser<'_> {
         let keyword = self.advance().span;
         let mut members = Vec::new();
         loop {
-            if self.take_keyword(Keyword::EndStruct) {
+            if !self.starts_declaration() && self.take_keyword(Keyword::EndStruct) {
                 self.take_symbol(Sym::Semicolon);
                 return Ok(TypeBody::Structure { members });
             }

@@ -4,18 +4,23 @@
 //! The result of step J1 is `compile(files: &[SourceFile], limits: &Limits) -> Output`.
 
 pub mod ast;
+pub mod consts;
 pub mod diag;
 pub mod lexer;
 pub mod literal;
 pub mod names;
 pub mod parser;
 pub mod source;
+pub mod stdlib;
+pub mod tree;
+pub mod types;
 
 use plc_vm::v2::Artifact;
 
 pub use diag::{codes, Diagnostic, Severity};
 pub use parser::{parse, Parsed};
 pub use source::{FileId, LineIndex, Problem, Sources, Span};
+pub use tree::Checked;
 
 /// One `.st` file.
 #[derive(Clone, Debug, PartialEq, Eq)]

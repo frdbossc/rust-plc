@@ -1,5 +1,6 @@
 //! Keywords, and names that ignore case.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
@@ -186,7 +187,14 @@ pub fn similar<'a>(wrong: &str, names: impl Iterator<Item = &'a str>) -> Option<
         _ => 2,
     };
     let distances = names.filter_map(|name| Some((distance(wrong, name, limit)?, name)));
-    distances.min_by_key(|(d, _)| *d).map(|(_, name)| name)
+    // With the same distance, the one that starts most like it.
+    let same_start = |name: &str| {
+        let pairs = wrong.bytes().zip(name.bytes());
+        pairs.take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count()
+    };
+    distances
+        .min_by_key(|(d, name)| (*d, Reverse(same_start(name))))
+        .map(|(_, name)| name)
 }
 
 /// How many letters must be added, removed, changed or swapped with their neighbour. `None` when
