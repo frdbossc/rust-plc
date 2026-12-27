@@ -81,8 +81,9 @@ impl Outcome {
         } else {
             self.stdout
         };
-        let _ = io::stderr().write_all(self.stderr.as_bytes());
+        // The results first, so that a closing error line ends up below them.
         let _ = io::stdout().write_all(stdout.as_bytes());
+        let _ = io::stderr().write_all(self.stderr.as_bytes());
         ExitCode::from(self.code)
     }
 }

@@ -1,0 +1,14 @@
+name = "Safety relay off: pump and output off"
+
+[[step]]
+set = { "%IX0.0" = true, "%IW0" = 3277 }
+run_ms = 100
+expect = { "%QX0.0" = true, "%QW0" = 32767 }
+
+[[step]]
+set = { "%IX0.0" = false }
+expect = { "%QX0.0" = false, "HeaterCV" = 0.0, "%QW0" = 0 }
+
+[[step]]
+run_ms = 1000
+expect = { "%QX0.0" = false, "%QW0" = 0, "TempC" = 20.002 }

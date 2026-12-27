@@ -20,7 +20,7 @@ An open-source, Linux-native Rust soft-PLC stack built to replace proprietary ve
 - **100% Plain-Text Project Files (`project/`)**
   - `project/machine.toml`, `project/tags.toml`, `project/watch_table.toml`, and `project/preferences.json` — clean Git diffs, zero binary blobs.
 - **Agent & CI/CD Native (`plcctl`, MCP, `plc-testing`)**
-  - **`plcctl` CLI** with `--json` on every command (`status`, `logic`, `tags`, `diag`, `events`, `cmd`, `force`, `trace export`, `verify`, `watch`, `project check`).
+  - **`plcctl` CLI** with `--json` on every command (`check`, `build`, `test`, `deploy`, `status`, `vars`, `set`, `io`, `start`, `stop`, `reset`, `force`, `unforce`, `events`, `trace`).
   - **Built-in MCP JSON-RPC 2.0 server** (`--mcp-stdio` via `.mcp.json` and `POST /mcp`).
   - **Fast-time Digital Twin CI (`plc-testing`)** verifies thousands of 1 ms S-curve + E-stop + interlock cycles in ~3 ms on every push via GitHub Actions.
 
@@ -63,10 +63,9 @@ Open **`http://127.0.0.1:8080`** in your browser, or drive it from the terminal 
 
 ```bash
 cargo build --release
-./target/release/plcctl project check
-./target/release/plcctl verify
-./target/release/plcctl cmd start
+./target/release/plcctl test examples/thermal-skid
+./target/release/plcctl start
 ./target/release/plcctl status
-./target/release/plcctl logic
+./target/release/plcctl vars
 ./target/release/plcctl events
 ```

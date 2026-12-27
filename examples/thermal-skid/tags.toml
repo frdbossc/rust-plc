@@ -19,7 +19,7 @@ name = "Heater.TempRaw"
 address = "%IW0"
 type = "INT"
 safety = false
-comment = "Process temperature analog input"
+comment = "Temperature transmitter, 0..10 V = 0..200 C, raw 32767 at 10 V"
 
 [[tags]]
 name = "Heater.SsrCmd"
