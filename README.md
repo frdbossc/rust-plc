@@ -1,69 +1,88 @@
-# rust-plc — Open-Source, Agent-Native Linux `PREEMPT_RT` Soft-PLC & Engineering Workbench
+# rust-plc
 
-An open-source, Linux-native Rust soft-PLC stack built to replace proprietary vendor PLCs (like a Siemens S7-1500) with **deterministic real-time execution, a web page for any project, plain-text project files, a scriptable `plcctl` CLI, scenario tests in simulated time, and a built-in Model Context Protocol (MCP) server for AI agents**.
+An open-source PLC for Linux, written in Rust. A machine is a folder of text files: hardware, program, tags and tests. You check, test, build and deploy it from the command line, by hand, by an AI agent or in CI.
 
-> **Functional Safety Notice:** A Linux `PREEMPT_RT` soft-PLC is **not** SIL/PLe safety-certified. Always wire E-stops, Safe Torque Off (STO), and hard safety interlocks through certified safety relays, a safety PLC, or an FSoE slave device.
+**Status: early development.** It runs Structured Text programs on a built-in simulator. EtherCAT and Modbus TCP drivers exist, but have not been tested on real hardware since the runtime was rebuilt. Don't use it on a machine yet. [PLAN.md](PLAN.md) shows what is done and what comes next.
 
----
+> **Safety:** this is not a safety PLC. Wire emergency stops, guards and Safe Torque Off through certified safety devices, never through this program.
 
-## Highlights
+## Try it
 
-- **Web page**
-  - State, variables, I/O with forces, tags, hardware, trace and events of any project, on `http://127.0.0.1:8080`.
-- **Deterministic Zero-Allocation RT Core (`plc-core` + `plc-rt`)**
-  - `#![no_std]` zero-alloc process image, IEC 61131-3 function blocks (`RTrig`, `FTrig`, `Ton`, `Tof`, `Tp`, `Sr`, `Rs`, `Pid`), jerk-limited S-curve motion kernel & PLCopen blocks (`McPower`, `McHome`, `McMoveAbsolute`, `McMoveVelocity`, `McStop`), CiA 402 drive state machine, and IO `ForceTable`.
-  - Linux `PREEMPT_RT` engine with `SCHED_FIFO`, CPU pinning, `mlockall`, `TIMER_ABSTIME`, `/dev/watchdog`, 1 kHz black-box oscilloscope trace (`TraceRecorder`), wait-free SPSC/TripleBuffer IPC, and 32-bucket jitter histograms.
-- **Real Industrial Fieldbus Stack (`plc-fieldbus`)**
-  - **EtherCAT** (`--features plc-runtime/ethercat`): `ethercrab 0.7.1` + Linux `io_uring` raw sockets, CoE SDO CiA 402 PDO auto-mapping, Distributed Clocks (`DC SYNC0`), and a PI phase-lock drift controller (`DcClockPi`).
-  - **Modbus TCP**: RFC-compliant MBAP client (`FC 01..06, 0F, 10`) on a `TCP_NODELAY` worker bridged to the RT loop via wait-free `TripleBuffer`s.
-- **Plain-text project folders**
-  - `machine.toml`, `main.st`, `tags.toml` and `tests/*.toml`; see `examples/`.
-- **Agent & CI/CD Native (`plcctl`, MCP, `plc-testing`)**
-  - **`plcctl` CLI** with `--json` on every command (`check`, `build`, `test`, `deploy`, `status`, `vars`, `set`, `io`, `start`, `stop`, `reset`, `force`, `unforce`, `events`, `trace`).
-  - **Built-in MCP JSON-RPC 2.0 server** (`--mcp-stdio` via `.mcp.json` and `POST /mcp`).
-  - **Scenario tests (`plc-testing`)** run a project's own program in simulated time.
-
----
-
-## Workspace Layout
-
-```text
-rust-plc/
-├── examples/                # Projects: hardware, program, tags and tests as text
-├── crates/
-│   ├── plc-core/            # #![no_std] process image, IEC FBs, S-curve PLCopen motion, CiA 402, ForceTable
-│   ├── plc-vm/              # #![no_std] bytecode verifier and VM, `.plcb` file format
-│   ├── plc-lang/            # Structured Text compiler
-│   ├── plc-rt/              # Linux PREEMPT_RT engine, /dev/watchdog, 1 kHz trace scope, jitter stats, wait-free IPC
-│   ├── plc-sim/             # Simulated I/O and 2 servo drives
-│   ├── plc-fieldbus/        # ethercrab io_uring EtherCAT + DC PI sync + wait-free Modbus TCP driver
-│   ├── plc-testing/         # Runs the scenario files of a project
-│   ├── plc-runtime/         # The PLC process: scan, web page, HTTP API, MCP, OPC UA
-│   └── plc-cli/             # `plcctl` engineering & AI-agent CLI
-├── deploy/                  # Linux PREEMPT_RT kernel-cmdline.txt, sysctl-rt.conf, systemd service
-├── .github/workflows/ci.yml # Automated fmt, clippy (--all-features), tests, smoke run
-├── AGENTS.md                # Guide for AI coding & operations agents
-└── .mcp.json                # Zero-config MCP server manifest
-```
-
----
-
-## Quickstart
-
-```bash
-# Everything CI checks
-make check
-
-# Build an example project and run it on the simulator
-make run PROJECT=examples/conveyor-sorter
-```
-
-Open **`http://127.0.0.1:8080`** in your browser, or use `plcctl` in another terminal:
+You need Rust; `rust-toolchain.toml` picks the version. The simulator also runs without a real-time kernel.
 
 ```bash
 cargo build --release
-./target/release/plcctl test examples/thermal-skid
-./target/release/plcctl status
-./target/release/plcctl vars
-./target/release/plcctl events
+export PATH="$PWD/target/release:$PATH"
+
+plcctl test examples/conveyor-sorter      # run the project's tests, no PLC needed
+plcctl build examples/conveyor-sorter     # compile to build/program.plcb
+plc-runtime --project examples/conveyor-sorter --fieldbus sim --no-rt
 ```
+
+Then open <http://127.0.0.1:8080>, or use another terminal:
+
+```bash
+plcctl status
+plcctl vars
+plcctl deploy examples/conveyor-sorter    # test, then change the running program
+```
+
+## A project
+
+```text
+my-machine/
+├── machine.toml      # name, scan time, fieldbus and terminals
+├── main.st           # the program, in Structured Text
+├── tags.toml         # names for inputs and outputs
+└── tests/*.toml      # what the program must do
+```
+
+A test sets inputs, lets time pass and checks the result:
+
+```toml
+name = "A part is counted once"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.1" = true }
+run_ms = 25
+expect = { "%QX0.0" = true, "SortedParts" = 1 }
+```
+
+It runs in simulated time against your own compiled program. When a check fails, `plcctl` names the file, line, step and value, and exits with code 1, so CI can use it directly.
+
+## What you get
+
+- **Checked programs.** The compiler reports mistakes with file and line. The runtime checks the compiled program completely before it runs it.
+- **Clear states.** `STOP`, `RUN` and `FAULT`. Outputs are off in STOP and FAULT, also when they are forced.
+- **Online change.** A new program takes over between two scans and keeps all values. If the list of variables changed, the PLC refuses it.
+- **A web page for any project:** variables, inputs and outputs with forcing, tags, hardware, trace and events.
+- **The same functions everywhere:** `plcctl` with `--json`, an HTTP API, and MCP for AI agents. OPC UA shows values, read-only.
+- **Real-time scan** that doesn't allocate memory or wait for locks, with SCHED_FIFO, a fixed CPU core and locked memory on Linux.
+
+## Not there yet
+
+- The language is a small part of Structured Text: `IF`, expressions, and built-in timers, edges and PID.
+- Programs can't move servo axes.
+- The API has no login. It listens on this computer only, unless you change that. Don't open it to a network.
+
+## In this repository
+
+| Folder | Content |
+|---|---|
+| `examples/` | Two complete projects |
+| `crates/plc-lang` | Compiler |
+| `crates/plc-vm` | Checks and runs compiled programs |
+| `crates/plc-project` | Reads the project files |
+| `crates/plc-testing` | Runs the test files |
+| `crates/plc-cli` | `plcctl` |
+| `crates/plc-runtime` | The PLC process: scan, web page, API |
+| `crates/plc-rt` | Real-time scan loop and buffers between threads |
+| `crates/plc-core` | Inputs and outputs, function blocks, motion |
+| `crates/plc-fieldbus`, `crates/plc-sim` | EtherCAT and Modbus TCP; simulated I/O |
+| `deploy/` | systemd service and kernel settings |
+
+`cargo xtask ci` runs every check that CI runs; it needs Node 18 or newer for the web page tests. The design is in [docs/design/](docs/design/), and [AGENTS.md](AGENTS.md) has the rules for working here.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).
