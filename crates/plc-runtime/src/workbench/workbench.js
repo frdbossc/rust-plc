@@ -560,8 +560,8 @@ function main() {
         });
         valueCell.append(input);
       }
-      const retain = el("td");
-      row.node.append(el("td", { class: "name mono" }, name), el("td", null, type), valueCell, retain);
+      const retain = el("td", { class: "nowrap" });
+      row.node.append(el("td", { class: "name mono" }, name), el("td", { class: "nowrap" }, type), valueCell, retain);
       row.retain = retain;
       return row;
     }
@@ -668,7 +668,7 @@ function main() {
       detail.replaceChildren(
         el("h3", { class: "mono" }, "%" + address),
         el("dl", null, el("dt", null, "Tag"), tags, el("dt", null, "Value"), actual, el("dt", null, "Force"), forced),
-        el("p", { class: "note" }, "Force"),
+        el("p", { class: "note" }, "Set a force"),
         valueControls(address, kind, "Force", (value) => send("PUT", "/api/forces/" + address, { value })),
         el("div", { class: "row" }, unforce),
         simRow || "",
@@ -716,16 +716,10 @@ function main() {
 
     root.append(el("div", { class: "io-layout" }, column, side));
     return {
-      paths() {
-        const paths = { io: "/api/io", forces: "/api/forces" };
-        if (!tagNames) paths.tags = "/api/tags";
-        return paths;
-      },
+      paths: () => ({ io: "/api/io", forces: "/api/forces", tags: "/api/tags" }),
       update(data) {
         io = data.io;
-        if (data.tags) {
-          tagNames = new Map(data.tags.filter((t) => t.address).map((t) => [normAddress(t.address), t.name]));
-        }
+        tagNames = new Map(data.tags.filter((t) => t.address).map((t) => [normAddress(t.address), t.name]));
         forces = new Map(data.forces.map((f) => [normAddress(f.address), f.value]));
         noForces.hidden = data.forces.length > 0;
         syncForces(data.forces, (f) => normAddress(f.address), createForce, (row, f) => {
@@ -760,9 +754,9 @@ function main() {
         sync(tags, (t) => t.name, (tag) => {
           const cells = {
             address: el("td", { class: "mono nowrap" }),
-            type: el("td"),
-            value: el("td", { class: "mono" }),
-            safety: el("td"),
+            type: el("td", { class: "nowrap" }),
+            value: el("td", { class: "mono nowrap" }),
+            safety: el("td", { class: "nowrap" }),
             comment: el("td"),
           };
           const node = el("tr", null, el("td", { class: "name mono" }, tag.name), ...Object.values(cells));
@@ -816,10 +810,10 @@ function main() {
       sync(list, (e) => `${e.seq}/${e.unix_ms}`, (e) => {
         const rank = eventRank(e.severity);
         const node = el("tr", null,
-          el("td", null, e.seq),
+          el("td", { class: "nowrap" }, e.seq),
           el("td", { class: "nowrap" }, new Date(e.unix_ms).toLocaleString()),
-          el("td", null, e.cycle),
-          el("td", null, el("span", { class: "tag " + ["", "tag-warn", "tag-err"][rank] }, e.severity)),
+          el("td", { class: "nowrap" }, e.cycle),
+          el("td", { class: "nowrap" }, el("span", { class: "tag " + ["", "tag-warn", "tag-err"][rank] }, e.severity)),
           el("td", null, e.source),
           el("td", null, e.message));
         return { node };
