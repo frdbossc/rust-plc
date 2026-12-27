@@ -179,8 +179,10 @@ pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
         }
         if let Some(module) = &slot.module {
             let name = module.get_ref();
-            let upper = name.trim().to_ascii_uppercase();
-            if SAFETY_PREFIXES.iter().any(|p| upper.starts_with(p)) {
+            let upper = name.to_ascii_uppercase();
+            // One slot may name several terminals, such as "EL1008 / EL1904".
+            let mut words = upper.split(|c: char| !c.is_ascii_alphanumeric());
+            if words.any(|w| SAFETY_PREFIXES.iter().any(|p| w.starts_with(p))) {
                 let message = format!(
                     "slot {number}: module {name:?} is a safety terminal. Safety terminals are \
                      not supported and must not be read as ordinary I/O"

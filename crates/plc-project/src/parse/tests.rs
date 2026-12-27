@@ -212,7 +212,14 @@ fn safety_terminals_are_refused() {
     for module in ["EL1008", "EL2008", "EL6001", "EK1100", "XEL1904"] {
         assert!(machine(&(plc("") + &slot(1, module))).is_ok(), "{module}");
     }
-    for module in ["EL1904", "el2904", "El6900", " EL1918"] {
+    for module in [
+        "EL1904",
+        "el2904",
+        "El6900",
+        " EL1918",
+        "EL1008 / EL1904",
+        "EL1008+EL6910",
+    ] {
         let error = machine_error(&(plc("") + &slot(1, module)));
         assert!(error.contains("is a safety terminal"), "{error}");
     }
