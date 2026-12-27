@@ -3,70 +3,164 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>PLC workbench</title>
+  <title>PLC Workbench IDE</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/workbench.css">
 </head>
 <body>
   <a class="skip" href="#content" id="skipLink">Skip to content</a>
 
+  <!-- SINGLE-ROW TIA-STYLE ENGINEERING TOOLBAR -->
   <header class="topbar">
-    <h1 id="projectName" title="Project">PLC</h1>
-    <span id="stateBadge" class="state" role="status">No connection</span>
-    <div class="commands" role="group" aria-label="PLC commands">
-      <button type="button" id="cmdStart" aria-disabled="true"><span aria-hidden="true">&#9654;</span> Start</button>
-      <button type="button" id="cmdStop" aria-disabled="true"><span aria-hidden="true">&#9632;</span> Stop</button>
-      <button type="button" id="cmdReset" aria-disabled="true"><span aria-hidden="true">&#8634;</span> Reset</button>
+    <div class="tb-left">
+      <button type="button" id="btnTreeMobile" class="tb-btn tb-icon-only" title="Toggle Project Tree" aria-label="Toggle Project Tree">&#9776;</button>
+      <h1 id="projectName" class="brand" title="Project">PLC</h1>
+      <span id="stateBadge" class="state state-offline" role="status">No connection</span>
+      <span id="outputsBadge" class="pill-safe" hidden>Outputs off</span>
+      <div class="tb-sep" aria-hidden="true"></div>
+
+      <div class="commands" role="group" aria-label="PLC commands">
+        <button type="button" id="cmdStart" class="tb-btn" aria-disabled="true" title="Start CPU (F5)"><span class="ic-ok" aria-hidden="true">&#9654;</span><span>Start</span></button>
+        <button type="button" id="cmdStop" class="tb-btn" aria-disabled="true" title="Stop CPU (Shift+F5)"><span class="ic-warn" aria-hidden="true">&#9632;</span><span>Stop</span></button>
+        <button type="button" id="cmdReset" class="tb-btn" aria-disabled="true" title="Reset Fault"><span aria-hidden="true">&#8634;</span><span>Reset</span></button>
+      </div>
+      <div class="tb-sep" aria-hidden="true"></div>
+
+      <button type="button" id="btnOnline" class="tb-btn is-online" title="Pause/Resume Live Polling (F7)"><span aria-hidden="true">&#9679;</span><span>Online</span></button>
+      <button type="button" id="btnMonitor" class="tb-btn is-monitor" title="Toggle Online Value Monitoring (F8)"><span aria-hidden="true">&#9673;</span><span>Monitor</span></button>
+      <button type="button" id="btnDownload" class="tb-btn" title="Open ST Editor &amp; Download (Ctrl+D)"><span aria-hidden="true">&#8595;</span><span>Download</span></button>
     </div>
-    <label class="theme">Theme
-      <select id="themeSelect">
-        <option value="tia-light">Light</option>
-        <option value="slate-dark">Dark</option>
-        <option value="high-contrast">High contrast</option>
-      </select>
-    </label>
+
+    <div class="tb-right">
+      <div class="cpu-leds" aria-label="CPU status indicators">
+        <span class="led-item"><i id="ledRun" class="led"></i>RUN</span>
+        <span class="led-item"><i id="ledStop" class="led"></i>STOP</span>
+        <span class="led-item"><i id="ledFault" class="led"></i>FAULT</span>
+        <span class="led-item"><i id="ledForce" class="led"></i>FORCE</span>
+      </div>
+      <button type="button" id="btnSim" class="tb-btn" hidden title="Toggle Simulator Inputs (PLCSIM)">PLCSIM</button>
+      <button type="button" id="btnPalette" class="tb-btn" title="Quick Jump (Ctrl+K)">Ctrl+K</button>
+      <label class="theme">
+        <span class="sr-only">Theme</span>
+        <select id="themeSelect" aria-label="Theme">
+          <option value="tia-light">Light</option>
+          <option value="slate-dark">Dark</option>
+          <option value="high-contrast">High contrast</option>
+        </select>
+      </label>
+    </div>
   </header>
 
+  <!-- CRITICAL SAFETY & DIAGNOSTIC BANNERS -->
   <div class="banners">
     <div id="offlineBanner" class="banner banner-err" role="alert" hidden></div>
+    <div id="outputsWarnBanner" class="banner banner-err" role="alert" hidden>
+      <span aria-hidden="true">&#9888;</span>
+      <strong id="outputsWarnText">Outputs off is not confirmed by all devices.</strong>
+    </div>
     <div id="forceBanner" class="banner banner-warn" role="alert" hidden>
       <span aria-hidden="true">&#9888;</span>
       <strong id="forceText"></strong>
-      <a href="#io">Show I/O</a>
-      <button type="button" id="forceClear">Unforce all</button>
+      <a href="#io" id="forceShowLink">Show I/O</a>
+      <button type="button" id="forceClear" class="sbtn">Unforce all</button>
     </div>
     <div id="errorBanner" class="banner banner-err" role="alert" hidden>
       <span id="errorText"></span>
-      <button type="button" id="errorClose">Dismiss</button>
+      <button type="button" id="errorClose" class="sbtn">Dismiss</button>
     </div>
   </div>
 
+  <!-- MAIN IDE SHELL -->
   <div class="shell">
-    <nav class="tree" aria-label="Pages">
-      <div class="tree-head">Project tree</div>
-      <ul>
-        <li><a href="#overview" data-page="overview">Overview</a></li>
-        <li><a href="#variables" data-page="variables">Variables</a></li>
-        <li><a href="#io" data-page="io">I/O</a></li>
-        <li><a href="#tags" data-page="tags">Tags</a></li>
-        <li><a href="#hardware" data-page="hardware">Hardware</a></li>
-        <li><a href="#trace" data-page="trace">Trace</a></li>
-        <li><a href="#events" data-page="events">Events</a></li>
-      </ul>
-    </nav>
+    <aside id="paneTree" class="tree" aria-label="Project tree">
+      <div class="tree-head">
+        <span class="tree-title">Project tree</span>
+        <button type="button" id="btnCollapseTree" class="icon-btn" title="Collapse Project Tree" aria-label="Collapse Project Tree">&#171;</button>
+      </div>
+      <div class="tree-body">
+        <div class="t-group">Controller</div>
+        <ul>
+          <li><a href="#overview" data-page="overview"><span class="t-tag">CPU</span><span>Overview &amp; health</span></a></li>
+          <li><a href="#hardware" data-page="hardware"><span class="t-tag">HW</span><span>Device configuration</span></a></li>
+        </ul>
 
-    <main id="content" tabindex="-1">
-      <div class="page-bar"><h2 id="pageTitle">Overview</h2></div>
-      <div id="pollError" class="poll-error" role="status" hidden></div>
-      <div id="page" class="page"></div>
-    </main>
+        <div class="t-group">Program</div>
+        <ul>
+          <li><a href="#program" data-page="program"><span class="t-tag t-st">ST</span><span>Program [main.st]</span></a></li>
+        </ul>
+
+        <div class="t-group">Data &amp; I/O</div>
+        <ul>
+          <li><a href="#variables" data-page="variables"><span class="t-tag t-db">DB</span><span>Variables</span></a></li>
+          <li><a href="#io" data-page="io"><span class="t-tag t-io">IO</span><span>I/O &amp; force table</span></a></li>
+          <li><a href="#tags" data-page="tags"><span class="t-tag">TG</span><span>PLC tags</span></a></li>
+        </ul>
+
+        <div class="t-group">Commissioning</div>
+        <ul>
+          <li><a href="#trace" data-page="trace"><span class="t-tag t-tr">TR</span><span>Trace (1 kHz)</span></a></li>
+          <li><a href="#events" data-page="events"><span class="t-tag">EV</span><span>Diagnostics buffer</span></a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <div id="splitLeft" class="split-v" role="separator" aria-orientation="vertical" aria-label="Resize project tree"></div>
+
+    <div class="main-col">
+      <!-- MULTI-TAB WORKSPACE -->
+      <main id="content" class="editor-area" tabindex="-1">
+        <div id="tabBar" class="tab-bar" role="tablist" aria-label="Open views"></div>
+        <div id="onlineBar" class="page-bar">
+          <h2 id="pageTitle">Overview</h2>
+          <span id="onlineMeta" class="mono bar-meta"></span>
+        </div>
+        <div id="pollError" class="poll-error" role="status" hidden></div>
+        <div id="page" class="page"></div>
+      </main>
+
+      <div id="splitBottom" class="split-h" role="separator" aria-orientation="horizontal" aria-label="Resize diagnostics panel"></div>
+
+      <!-- COLLAPSIBLE BOTTOM DIAGNOSTICS DRAWER (COLLAPSED BY DEFAULT) -->
+      <section id="bottomDrawer" class="bottom-drawer collapsed" aria-label="Diagnostics and log">
+        <div class="drawer-bar">
+          <button type="button" id="dTabEvents" class="dtab active">Diagnostics buffer</button>
+          <button type="button" id="dTabConsole" class="dtab">Console log</button>
+          <span id="drawerHint" class="drawer-hint">Ready</span>
+          <button type="button" id="btnDrawerToggle" class="icon-btn" title="Expand/Collapse Diagnostics" aria-label="Expand or collapse diagnostics">&#9650;</button>
+        </div>
+        <div id="drawerBody" class="drawer-body"></div>
+      </section>
+    </div>
   </div>
 
+  <!-- STATUS FOOTER -->
   <footer class="statusbar">
     <span id="sbLink">Connecting</span>
     <span id="sbCycle"></span>
     <span id="sbScan"></span>
+    <span id="sbCrc" class="mono"></span>
+    <span class="sb-right">F5 Start &middot; Shift+F5 Stop &middot; F7 Online &middot; Ctrl+K Jump</span>
   </footer>
+
+  <!-- FLOATING PLCSIM INPUT SIMULATOR (SHOWN ONLY IN SIM MODE) -->
+  <div id="simPanel" class="floating-panel" hidden role="dialog" aria-label="PLCSIM Input Simulator">
+    <div class="floating-head">
+      <strong>PLCSIM &mdash; Simulated Inputs</strong>
+      <button type="button" id="btnSimClose" class="icon-btn" aria-label="Close PLCSIM">&times;</button>
+    </div>
+    <div id="simBody" class="floating-body"></div>
+  </div>
+
+  <!-- CTRL+K QUICK JUMP COMMAND PALETTE -->
+  <div id="paletteBg" class="modal-bg" hidden role="dialog" aria-modal="true" aria-label="Quick Jump">
+    <div class="modal">
+      <div class="modal-head">
+        <input id="paletteInput" type="search" class="palette-in" placeholder="Jump to view, variable, tag, or command..." autocomplete="off" spellcheck="false">
+        <button type="button" id="btnPaletteClose" class="icon-btn" aria-label="Close Quick Jump">&times;</button>
+      </div>
+      <div id="paletteList" class="palette-list"></div>
+    </div>
+  </div>
 
   <noscript>This page needs JavaScript.</noscript>
   <script src="/workbench.js"></script>
