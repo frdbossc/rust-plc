@@ -1,0 +1,258 @@
+//! The commands that need no PLC, run through the real binary.
+
+mod common;
+
+use std::fs;
+use std::path::Path;
+
+use common::{plcctl, Folder, FAILING, PASSING, SOURCE};
+
+#[test]
+fn check_accepts_a_good_project() {
+    let project = Folder::project();
+    let run = plcctl(&["check", project.arg()]);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""));
+    assert!(run.stdout.starts_with("ok: Demo: "), "{}", run.stdout);
+    let json = plcctl(&["check", project.arg(), "--json"]).json();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["problems"], serde_json::json!([]));
+}
+
+#[test]
+fn check_names_file_line_and_code() {
+    let project = Folder::project();
+    project.write("main.st", "%QX0.0 := TRUE;\nNope := 1;\n");
+    let run = plcctl(&["check", project.arg()]);
+    assert_eq!((run.code, run.stdout.as_str()), (1, ""));
+    assert!(
+        run.stderr.starts_with("main.st:2: [E0301] "),
+        "{}",
+        run.stderr
+    );
+
+    let run = plcctl(&["--json", "check", project.arg()]);
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["ok"], false);
+    assert!(json["error"].as_str().unwrap().contains("has errors"));
+    let problem = &json["problems"][0];
+    assert_eq!(problem["severity"], "error");
+    assert_eq!(problem["file"], "main.st");
+    assert_eq!(problem["line"], 2);
+    assert_eq!(problem["code"], "E0301");
+}
+
+#[test]
+fn check_reports_project_files_and_a_missing_folder() {
+    let project = Folder::project();
+    project.write("machine.toml", "[plc]\nname = \"a\"\nspeed = 1\n");
+    let run = plcctl(&["check", project.arg()]);
+    assert_eq!(run.code, 1);
+    assert!(
+        run.stderr.starts_with("machine.toml:3: [E0001] "),
+        "{}",
+        run.stderr
+    );
+
+    let nowhere = project.path().join("nowhere");
+    let run = plcctl(&["check", nowhere.to_str().unwrap()]);
+    assert_eq!(run.code, 1);
+    assert!(run.stderr.contains("machine.toml: [E0001] file not found"));
+}
+
+#[test]
+fn a_shared_tag_address_is_a_warning() {
+    let project = Folder::project();
+    let tag = |name: &str, address: &str| {
+        format!("[[tags]]\nname = \"{name}\"\naddress = \"{address}\"\ntype = \"BOOL\"\n")
+    };
+    project.write(
+        "tags.toml",
+        &(tag("A", "%IX0.0") + &tag("B", "ix0.0") + &tag("C", "")),
+    );
+    let run = plcctl(&["check", project.arg()]);
+    assert_eq!(run.code, 0);
+    assert_eq!(
+        run.stderr,
+        "tags.toml: [W0001] warning: tags \"A\" and \"B\" both use %IX0.0\n"
+    );
+    let json = plcctl(&["check", project.arg(), "--json"]).json();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["problems"][0]["severity"], "warning");
+    assert_eq!(json["problems"][0]["line"], serde_json::Value::Null);
+}
+
+fn files_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn building_twice_gives_the_same_bytes() {
+    let project = Folder::project();
+    let artifact = project.path().join("build").join("program.plcb");
+    let run = plcctl(&["build", project.arg(), "--json"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let first = fs::read(&artifact).unwrap();
+    assert_eq!(run.json()["bytes"], first.len());
+    assert_eq!(plcctl(&["build", project.arg()]).code, 0);
+    assert_eq!(fs::read(&artifact).unwrap(), first);
+    assert!(first.starts_with(b"PLCB"));
+    // No temporary file stays behind.
+    assert_eq!(files_in(&project.path().join("build")), ["program.plcb"]);
+}
+
+#[test]
+fn a_failed_build_writes_nothing() {
+    let project = Folder::project();
+    project.write("main.st", "oops");
+    assert_eq!(plcctl(&["build", project.arg()]).code, 1);
+    assert!(!project.path().join("build").exists());
+
+    // `build` is a file, so the folder can't be made.
+    project.write("main.st", SOURCE);
+    project.write("build", "");
+    let run = plcctl(&["build", project.arg(), "--json"]);
+    assert_eq!(run.code, 1);
+    assert!(run.json()["error"]
+        .as_str()
+        .unwrap()
+        .contains("cannot write"));
+}
+
+#[test]
+fn test_runs_the_files_in_name_order() {
+    let project = Folder::project();
+    project.write("tests/b.toml", PASSING);
+    project.write("tests/a.toml", PASSING);
+    project.write("tests/notes.txt", "not a test");
+    let run = plcctl(&["test", project.arg()]);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{}", run.stdout);
+    assert_eq!(
+        run.stdout,
+        "PASS  tests/a.toml: follows the input (1 ms)\n\
+         PASS  tests/b.toml: follows the input (1 ms)\n\
+         2 passed, 0 failed\n"
+    );
+}
+
+#[test]
+fn test_shows_what_failed_and_runs_the_other_files() {
+    let project = Folder::tested();
+    project.write("tests/a.toml", FAILING);
+    project.write("tests/b.toml", "name = \"x\"\n[[step]]\nrun_ms = -1\n");
+    let run = plcctl(&["test", project.arg()]);
+    assert_eq!(run.code, 1);
+    let expected = "FAIL  tests/a.toml: wrong on purpose (5 ms)\n      \
+                    tests/a.toml:4: step 1: %QX0.0 is false, expected true\n\
+                    FAIL  tests/b.toml: not run\n      \
+                    tests/b.toml:3: [E0002] run_ms is -1, it must be 0 to 3600000\n\
+                    PASS  tests/follow.toml: follows the input (1 ms)\n\
+                    1 passed, 2 failed\n";
+    assert_eq!(run.stdout, expected);
+    assert!(run.stderr.contains("2 of 3 scenario files failed"));
+
+    let json = plcctl(&["test", project.arg(), "--json"]).json();
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["problems"][0]["file"], "tests/b.toml");
+    let failed = &json["scenarios"][0];
+    assert_eq!(failed["passed"], false);
+    assert_eq!(failed["simulated_ms"], 5.0);
+    assert_eq!(
+        failed["failures"][0],
+        serde_json::json!({
+            "step": 1, "line": 4, "target": "%QX0.0", "expected": true, "actual": false
+        })
+    );
+    assert_eq!(json["scenarios"][1]["passed"], true);
+}
+
+#[test]
+fn test_without_tests_fails() {
+    let project = Folder::project();
+    for folder_exists in [false, true] {
+        if folder_exists {
+            project.write("tests/readme.md", "");
+        }
+        let run = plcctl(&["test", project.arg()]);
+        assert_eq!(run.code, 1);
+        assert!(run.stderr.contains("no tests: "), "{}", run.stderr);
+        assert_eq!(
+            plcctl(&["test", project.arg(), "--json"]).json()["ok"],
+            false
+        );
+    }
+}
+
+#[test]
+fn test_stops_on_a_project_that_does_not_compile() {
+    let project = Folder::tested();
+    project.write("main.st", "oops");
+    let run = plcctl(&["test", project.arg(), "--json"]);
+    assert_eq!(run.code, 1);
+    assert_eq!(run.json()["problems"][0]["file"], "main.st");
+}
+
+#[test]
+fn wrong_usage_is_exit_code_2() {
+    let cases: [&[&str]; 9] = [
+        &[],
+        &["nothing"],
+        &["check"],
+        &["set", "Count"],
+        &["unforce"],
+        &["unforce", "IX0.0", "--all"],
+        &["force", "IX9.0", "1"],
+        &["trace", "--csv", "--rearm"],
+        &["status", "--port", "1"],
+    ];
+    for args in cases {
+        let run = plcctl(args);
+        assert_eq!((run.code, run.stdout.as_str()), (2, ""), "{args:?}");
+        assert!(!run.stderr.is_empty(), "{args:?}");
+
+        let mut with_json = args.to_vec();
+        with_json.push("--json");
+        let run = plcctl(&with_json);
+        assert_eq!(run.code, 2, "{args:?}");
+        assert_eq!(run.json()["ok"], false, "{args:?}");
+    }
+}
+
+#[test]
+fn help_and_version() {
+    let run = plcctl(&["--help"]);
+    assert_eq!(run.code, 0);
+    assert!(run.stdout.contains("deploy"));
+    let run = plcctl(&["--version", "--json"]);
+    assert_eq!(run.code, 0);
+    assert!(run.json()["help"].as_str().unwrap().starts_with("plcctl "));
+}
+
+#[test]
+fn the_examples_pass_their_tests() {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let mut tested = 0;
+    for entry in fs::read_dir(examples).unwrap() {
+        let dir = entry.unwrap().path();
+        if !dir.join("main.st").is_file() {
+            continue;
+        }
+        let run = plcctl(&["test", dir.to_str().unwrap()]);
+        assert_eq!(
+            run.code,
+            0,
+            "{}\n{}{}",
+            dir.display(),
+            run.stdout,
+            run.stderr
+        );
+        assert_eq!(run.stderr, "", "{}", dir.display());
+        tested += 1;
+    }
+    assert!(tested >= 2);
+}

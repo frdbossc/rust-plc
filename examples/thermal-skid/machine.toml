@@ -41,10 +41,10 @@ description = "Circulation pump enable, overtemp alarm lamp"
 [[rack.slots]]
 slot = 4
 module = "EL3004"
-part_number = "4x AI +/-10V / RTD"
+part_number = "4x AI +/-10V 12 bit"
 role = "Analog Input"
 address_range = "%IW0 .. %IW3"
-description = "Process temperature sensor"
+description = "Temperature transmitter, 0..10 V = 0..200 C"
 
 [[rack.slots]]
 slot = 5

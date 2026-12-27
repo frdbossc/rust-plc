@@ -6,3 +6,10 @@ license.workspace = true
 
 [dependencies]
 plc-core = { path = "../plc-core" }
+plc-project = { path = "../plc-project" }
+plc-vm = { path = "../plc-vm" }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+
+[dev-dependencies]
+plc-lang = { path = "../plc-lang" }

@@ -4,6 +4,10 @@
 //! 1 ms cycles in a few milliseconds) while checking machine safety invariants
 //! on **every single scan cycle** in CI/CD.
 
+pub mod report;
+pub mod runner;
+pub mod scenario;
+
 use plc_core::{Fieldbus, PlcError, PlcProgram, ProcessImage, ScanContext};
 
 /// Per-cycle safety/correctness invariant function.
