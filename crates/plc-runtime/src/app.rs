@@ -4,17 +4,17 @@
 
 use plc_core::{
     scale_eng_to_raw, scale_raw_to_eng, AxisMotionKernel, DriveState, LogicMonitorSnapshot, McHome,
-    McMoveAbsolute, McPower, McStop, MotionLimits, Pid, PidConfig, PlcProgram, ProcessImage, RTrig,
-    ScanContext, Ton, TransitionCond,
+    McMoveAbsolute, McPower, McStop, Pid, PidConfig, PlcProgram, ProcessImage, RTrig, ScanContext,
+    Ton, TransitionCond,
 };
 use plc_rt::spsc::Consumer as SpscConsumer;
-use plc_rt::{JitterSnapshot, TraceSample};
+use plc_rt::{JitterSnapshot, TraceSample, TripleBufferReader};
 
+use crate::program_spec::CompiledProgram;
 use crate::retentive::RetainData;
 use crate::sequence_spec::{
-    CONVEYOR_PITCH_COUNTS, IN_POSITION_WINDOW_COUNTS, PRESS_STROKE_COUNTS, SEAL_DWELL_MS,
-    STANDSTILL_WINDOW_CTS_PER_S, STEP_FAULT, STEP_HOMING, STEP_IDLE, STEP_INDEX_CONVEYOR,
-    STEP_PAUSED, STEP_PRESS_DOWN, STEP_PRESS_DWELL, STEP_PRESS_UP,
+    IN_POSITION_WINDOW_COUNTS, STANDSTILL_WINDOW_CTS_PER_S, STEP_FAULT, STEP_HOMING, STEP_IDLE,
+    STEP_INDEX_CONVEYOR, STEP_PAUSED, STEP_PRESS_DOWN, STEP_PRESS_DWELL, STEP_PRESS_UP,
 };
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -70,12 +70,15 @@ pub struct TelemetryFrame {
     pub heater_cv_pct: f64,
     pub total_parts: u64,
     pub total_runtime_cycles: u64,
+    pub program_rev: u32,
+    pub program_crc: u32,
     pub jitter: JitterSnapshot,
     pub logic: LogicMonitorSnapshot,
 }
 
 impl Default for TelemetryFrame {
     fn default() -> Self {
+        let def_prog = CompiledProgram::default();
         Self {
             cycle: 0,
             machine_state: MachineState::Idle,
@@ -99,6 +102,8 @@ impl Default for TelemetryFrame {
             heater_cv_pct: 0.0,
             total_parts: 0,
             total_runtime_cycles: 0,
+            program_rev: def_prog.revision,
+            program_crc: def_prog.crc32,
             jitter: JitterSnapshot::default(),
             logic: LogicMonitorSnapshot::default(),
         }
@@ -112,20 +117,6 @@ enum CellStep {
     PressDwell,
     PressUp,
 }
-
-const AX0_LIMITS: MotionLimits = MotionLimits {
-    max_velocity: 200_000.0,
-    max_accel: 850_000.0,
-    max_decel: 850_000.0,
-    max_jerk: 18_000_000.0,
-};
-
-const AX1_LIMITS: MotionLimits = MotionLimits {
-    max_velocity: 160_000.0,
-    max_accel: 950_000.0,
-    max_decel: 950_000.0,
-    max_jerk: 20_000_000.0,
-};
 
 pub struct PackagingCellProgram {
     cmd_rx: SpscConsumer<OperatorCmd, 64>,
@@ -166,10 +157,23 @@ pub struct PackagingCellProgram {
     heater_cv_pct: f64,
     total_parts: u64,
     total_runtime_cycles: u64,
+
+    // Wait-free bumpless hot-reload channel (Online Change)
+    active_program: CompiledProgram,
+    program_rx: Option<TripleBufferReader<CompiledProgram>>,
 }
 
 impl PackagingCellProgram {
     pub fn new(cmd_rx: SpscConsumer<OperatorCmd, 64>, retain: RetainData) -> Self {
+        Self::with_hot_reload(cmd_rx, retain, CompiledProgram::default(), None)
+    }
+
+    pub fn with_hot_reload(
+        cmd_rx: SpscConsumer<OperatorCmd, 64>,
+        retain: RetainData,
+        initial_program: CompiledProgram,
+        program_rx: Option<TripleBufferReader<CompiledProgram>>,
+    ) -> Self {
         Self {
             cmd_rx,
             state: MachineState::Idle,
@@ -184,9 +188,9 @@ impl PackagingCellProgram {
             start_trig: RTrig::new(),
             stop_trig: RTrig::new(),
             reset_trig: RTrig::new(),
-            dwell_timer: Ton::new(u64::from(SEAL_DWELL_MS) * 1_000_000),
+            dwell_timer: Ton::new(initial_program.press_dwell_ms * 1_000_000),
 
-            ax0_axis: AxisMotionKernel::new(AX0_LIMITS),
+            ax0_axis: AxisMotionKernel::new(initial_program.ax0_limits),
             ax0_power: McPower::new(),
             ax0_home: McHome::new(),
             ax0_move: McMoveAbsolute::new(),
@@ -194,7 +198,7 @@ impl PackagingCellProgram {
             ax0_goal: 0.0,
             ax0_move_exec: false,
 
-            ax1_axis: AxisMotionKernel::new(AX1_LIMITS),
+            ax1_axis: AxisMotionKernel::new(initial_program.ax1_limits),
             ax1_power: McPower::new(),
             ax1_home: McHome::new(),
             ax1_move: McMoveAbsolute::new(),
@@ -203,9 +207,9 @@ impl PackagingCellProgram {
             ax1_move_exec: false,
 
             heater_pid: Pid::new(PidConfig {
-                kp: 4.0,
-                ki: 0.45,
-                kd: 0.5,
+                kp: initial_program.heater_kp,
+                ki: initial_program.heater_ki,
+                kd: initial_program.heater_kd,
                 out_min: 0.0,
                 out_max: 100.0,
             }),
@@ -214,7 +218,29 @@ impl PackagingCellProgram {
             heater_cv_pct: 0.0,
             total_parts: retain.total_parts_produced,
             total_runtime_cycles: retain.total_runtime_cycles,
+            active_program: initial_program,
+            program_rx,
         }
+    }
+
+    /// Wait-free O(1) bumpless check for a newly downloaded `CompiledProgram`.
+    /// Preserves live retentive counters, active state, and PID integral state.
+    #[inline]
+    fn poll_hot_reload(&mut self) {
+        if let Some(ref mut rx) = self.program_rx {
+            let incoming = *rx.read();
+            if incoming.revision != self.active_program.revision {
+                self.active_program = incoming;
+                self.dwell_timer.pt_ns = incoming.press_dwell_ms.saturating_mul(1_000_000);
+                self.heater_pid.cfg.kp = incoming.heater_kp;
+                self.heater_pid.cfg.ki = incoming.heater_ki;
+                self.heater_pid.cfg.kd = incoming.heater_kd;
+            }
+        }
+    }
+
+    pub fn active_program(&self) -> CompiledProgram {
+        self.active_program
     }
 
     #[inline]
@@ -265,6 +291,8 @@ impl PackagingCellProgram {
             heater_cv_pct: self.heater_cv_pct,
             total_parts: self.total_parts,
             total_runtime_cycles: self.total_runtime_cycles,
+            program_rev: self.active_program.revision,
+            program_crc: self.active_program.crc32,
             jitter: *jitter,
             logic: self.logic_snapshot,
         }
@@ -457,7 +485,7 @@ impl PackagingCellProgram {
                 snap.active_action = "Heat-sealing bar dwell at 20,000 cts | Clamp ON";
                 snap.waiting_on = "Waiting for TON Seal Dwell timer (200 ms)";
                 snap.timer_elapsed_ms = dwell_ms;
-                snap.timer_preset_ms = SEAL_DWELL_MS;
+                snap.timer_preset_ms = self.active_program.press_dwell_ms as u32;
                 snap.push_cond(TransitionCond::bool_cond(
                     "Clamp Solenoid ON",
                     "%QX0.2",
@@ -468,7 +496,7 @@ impl PackagingCellProgram {
                     "TON.ET / PT",
                     self.dwell_timer.q,
                     dwell_ms as i32,
-                    SEAL_DWELL_MS as i32,
+                    self.active_program.press_dwell_ms as i32,
                     "ms",
                 ));
             }
@@ -556,6 +584,7 @@ impl PackagingCellProgram {
 impl PlcProgram<8, 8, 8, 8, 2> for PackagingCellProgram {
     fn step(&mut self, ctx: &ScanContext, io: &mut ProcessImage<8, 8, 8, 8, 2>) {
         self.total_runtime_cycles = self.total_runtime_cycles.saturating_add(1);
+        self.poll_hot_reload();
 
         let mut cmd_start = false;
         let mut cmd_stop = false;
@@ -631,8 +660,8 @@ impl PlcProgram<8, 8, 8, 8, 2> for PackagingCellProgram {
                         home_exec = false;
                         self.state = MachineState::AutoRunning;
                         self.step = CellStep::IndexConveyor;
-                        self.ax0_goal =
-                            (io.axes_in[0].actual_position as f64) + CONVEYOR_PITCH_COUNTS;
+                        self.ax0_goal = (io.axes_in[0].actual_position as f64)
+                            + f64::from(self.active_program.conveyor_pitch_counts);
                         self.ax0_move = McMoveAbsolute::new();
                         self.ax0_move_exec = true;
                         self.ax1_move_exec = false;
@@ -655,7 +684,7 @@ impl PlcProgram<8, 8, 8, 8, 2> for PackagingCellProgram {
                                 && io.axes_in[0].actual_velocity.abs() < STANDSTILL_WINDOW_CTS_PER_S
                             {
                                 self.ax0_move_exec = false;
-                                self.ax1_goal = PRESS_STROKE_COUNTS;
+                                self.ax1_goal = f64::from(self.active_program.press_stroke_counts);
                                 self.ax1_move = McMoveAbsolute::new();
                                 self.ax1_move_exec = true;
                                 self.step = CellStep::PressDown;
@@ -664,7 +693,8 @@ impl PlcProgram<8, 8, 8, 8, 2> for PackagingCellProgram {
                         CellStep::PressDown => {
                             self.ax1_move_exec = true;
                             if self.ax1_move.done
-                                && (io.axes_in[1].actual_position - PRESS_STROKE_COUNTS as i32)
+                                && (io.axes_in[1].actual_position
+                                    - self.active_program.press_stroke_counts)
                                     .abs()
                                     < IN_POSITION_WINDOW_COUNTS
                                 && io.axes_in[1].actual_velocity.abs() < STANDSTILL_WINDOW_CTS_PER_S
@@ -690,7 +720,8 @@ impl PlcProgram<8, 8, 8, 8, 2> for PackagingCellProgram {
                             {
                                 self.ax1_move_exec = false;
                                 self.total_parts = self.total_parts.saturating_add(1);
-                                self.ax0_goal += CONVEYOR_PITCH_COUNTS;
+                                self.ax0_goal +=
+                                    f64::from(self.active_program.conveyor_pitch_counts);
                                 self.ax0_move = McMoveAbsolute::new();
                                 self.ax0_move_exec = true;
                                 self.step = CellStep::IndexConveyor;
@@ -731,22 +762,30 @@ impl PlcProgram<8, 8, 8, 8, 2> for PackagingCellProgram {
         self.ax1_stop
             .call(&mut self.ax1_axis, stop_axes_exec, 800_000.0, 6_000_000.0);
 
-        self.ax0_home
-            .call(&mut self.ax0_axis, home_exec, 0.0, AX0_LIMITS);
-        self.ax1_home
-            .call(&mut self.ax1_axis, home_exec, 0.0, AX1_LIMITS);
+        self.ax0_home.call(
+            &mut self.ax0_axis,
+            home_exec,
+            0.0,
+            self.active_program.ax0_limits,
+        );
+        self.ax1_home.call(
+            &mut self.ax1_axis,
+            home_exec,
+            0.0,
+            self.active_program.ax1_limits,
+        );
 
         self.ax0_move.call(
             &mut self.ax0_axis,
             self.ax0_move_exec,
             self.ax0_goal,
-            AX0_LIMITS,
+            self.active_program.ax0_limits,
         );
         self.ax1_move.call(
             &mut self.ax1_axis,
             self.ax1_move_exec,
             self.ax1_goal,
-            AX1_LIMITS,
+            self.active_program.ax1_limits,
         );
 
         io.axes_out[0] = self.ax0_power.call(

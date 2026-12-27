@@ -13,6 +13,7 @@ use plc_fieldbus::{DriveSlaveMapping, EtherCatConfig, IoSlaveMapping, ModbusTcpC
 use crate::json::{escape_json, JsonValue};
 
 const ALLOWED_FILES: &[&str] = &[
+    "program.toml",
     "machine.toml",
     "tags.toml",
     "watch_table.toml",
@@ -479,6 +480,14 @@ fn resolve_project_dir() -> PathBuf {
         return cwd_proj;
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../project")
+}
+
+pub fn read_project_file(name: &str) -> Result<String, String> {
+    if !ALLOWED_FILES.contains(&name) {
+        return Err(format!("file '{name}' is not in allowlist"));
+    }
+    let dir = resolve_project_dir();
+    fs::read_to_string(dir.join(name)).map_err(|e| format!("cannot read project/{name}: {e}"))
 }
 
 pub fn list_and_read_files_json() -> String {

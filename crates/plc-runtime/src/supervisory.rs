@@ -15,10 +15,18 @@ use crate::app::{MachineState, OperatorCmd, TelemetryFrame};
 use crate::diagnostics::{analyze_telemetry, DiagnosticReport};
 use crate::events::{EventBuffer, EventSeverity};
 use crate::json::escape_json;
+use crate::program_spec::{parse_program_toml, CompiledProgram, DEFAULT_PROGRAM_TOML};
+use crate::project_store::{load_machine_config, read_project_file, save_project_file};
 use crate::sequence_spec::{CELL_SFC_STEPS, SAFETY_RULES};
 use crate::tags::{reference_ethercat_config, CELL_TAGS};
 
 pub type CellForceTable = ForceTable<8, 8, 8, 8>;
+
+struct ActiveProgramSlot {
+    compiled: CompiledProgram,
+    source_toml: String,
+    tx: Option<TripleBufferWriter<CompiledProgram>>,
+}
 
 pub struct SupervisoryPlane {
     period_us: u64,
@@ -30,6 +38,7 @@ pub struct SupervisoryPlane {
     events: Mutex<EventBuffer>,
     last_observed_state: Mutex<(MachineState, u16, bool)>,
     sim_controls: Option<SimControls>,
+    program_slot: Mutex<ActiveProgramSlot>,
 }
 
 impl SupervisoryPlane {
@@ -42,6 +51,33 @@ impl SupervisoryPlane {
         trace_rearm: Arc<AtomicBool>,
         sim_controls: Option<SimControls>,
     ) -> Self {
+        Self::with_hot_reload(
+            period_us,
+            tel_rx,
+            cmd_tx,
+            force_tx,
+            trace_rx,
+            trace_rearm,
+            sim_controls,
+            CompiledProgram::default(),
+            DEFAULT_PROGRAM_TOML.to_string(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_hot_reload(
+        period_us: u64,
+        tel_rx: TripleBufferReader<TelemetryFrame>,
+        cmd_tx: SpscProducer<OperatorCmd, 64>,
+        force_tx: TripleBufferWriter<CellForceTable>,
+        trace_rx: TripleBufferReader<TraceCapture>,
+        trace_rearm: Arc<AtomicBool>,
+        sim_controls: Option<SimControls>,
+        initial_program: CompiledProgram,
+        initial_source_toml: String,
+        program_tx: Option<TripleBufferWriter<CompiledProgram>>,
+    ) -> Self {
         Self {
             period_us,
             tel_rx: Mutex::new(tel_rx),
@@ -52,7 +88,105 @@ impl SupervisoryPlane {
             events: Mutex::new(EventBuffer::new()),
             last_observed_state: Mutex::new((MachineState::Idle, 0, true)),
             sim_controls,
+            program_slot: Mutex::new(ActiveProgramSlot {
+                compiled: initial_program,
+                source_toml: initial_source_toml,
+                tx: program_tx,
+            }),
         }
+    }
+
+    /// Compiles, validates, persists, and bumplessly hot-reloads `program.toml`
+    /// onto the live 1 kHz RT scan thread via a wait-free `TripleBuffer`.
+    pub fn hot_reload_program(&self, new_toml: Option<&str>) -> Result<String, String> {
+        let source = match new_toml {
+            Some(s) if !s.trim().is_empty() => s.to_string(),
+            _ => read_project_file("program.toml")?,
+        };
+
+        let mut slot = self.program_slot.lock().unwrap_or_else(|e| e.into_inner());
+        let next_rev = slot.compiled.revision.saturating_add(1);
+        let compiled = parse_program_toml(&source, next_rev)?;
+
+        // Persist atomically to project/program.toml before activating in RT memory.
+        let _ = save_project_file("program.toml", &source);
+
+        if let Some(ref mut tx) = slot.tx {
+            tx.publish(compiled);
+        }
+        slot.compiled = compiled;
+        slot.source_toml = source;
+        drop(slot);
+
+        let cyc = self.latest_telemetry().cycle;
+        let msg = format!(
+            "Hot-reloaded program rev #{} (CRC 0x{:08X}, pitch={} cts, stroke={} cts, dwell={} ms) bumplessly",
+            compiled.revision,
+            compiled.crc32,
+            compiled.conveyor_pitch_counts,
+            compiled.press_stroke_counts,
+            compiled.press_dwell_ms
+        );
+        self.record_event(cyc, EventSeverity::Info, "HotReload", &msg);
+
+        Ok(format!(
+            "{{\"ok\":true,\"revision\":{},\"crc32\":\"0x{:08X}\",\"pitch_counts\":{},\"stroke_counts\":{},\"dwell_ms\":{},\"message\":\"{}\"}}",
+            compiled.revision,
+            compiled.crc32,
+            compiled.conveyor_pitch_counts,
+            compiled.press_stroke_counts,
+            compiled.press_dwell_ms,
+            escape_json(&msg)
+        ))
+    }
+
+    /// TIA-style "Upload from PLC": returns the complete active running project
+    /// (program source, hardware config, tags, watch table, revision, CRC32, and
+    /// live retentive data) straight from the running controller.
+    pub fn upload_bundle_json(&self) -> String {
+        let tel = self.latest_telemetry();
+        let machine_cfg = load_machine_config();
+        let slot = self.program_slot.lock().unwrap_or_else(|e| e.into_inner());
+        let active_program_toml = slot.source_toml.clone();
+        let rev = slot.compiled.revision;
+        let crc = slot.compiled.crc32;
+        drop(slot);
+
+        let machine_toml = read_project_file("machine.toml").unwrap_or_default();
+        let tags_toml = read_project_file("tags.toml").unwrap_or_default();
+        let watch_toml = read_project_file("watch_table.toml").unwrap_or_default();
+
+        format!(
+            concat!(
+                "{{",
+                "\"ok\":true,",
+                "\"plc_name\":\"{}\",",
+                "\"period_us\":{},",
+                "\"program_rev\":{},",
+                "\"program_crc\":\"0x{:08X}\",",
+                "\"machine_state\":\"{}\",",
+                "\"retain\":{{\"total_parts\":{},\"total_runtime_cycles\":{},\"heater_setpoint_c\":{:.2}}},",
+                "\"files\":{{",
+                "\"program.toml\":\"{}\",",
+                "\"machine.toml\":\"{}\",",
+                "\"tags.toml\":\"{}\",",
+                "\"watch_table.toml\":\"{}\"",
+                "}}",
+                "}}"
+            ),
+            escape_json(&machine_cfg.plc.name),
+            self.period_us,
+            rev,
+            crc,
+            tel.machine_state.as_str(),
+            tel.total_parts,
+            tel.total_runtime_cycles,
+            tel.heater_sp_c,
+            escape_json(&active_program_toml),
+            escape_json(&machine_toml),
+            escape_json(&tags_toml),
+            escape_json(&watch_toml),
+        )
     }
 
     pub fn record_event(&self, cycle: u64, severity: EventSeverity, source: &str, msg: &str) {
@@ -455,6 +589,7 @@ impl SupervisoryPlane {
                 "],",
                 "\"heater\":{{\"pv_c\":{:.2},\"sp_c\":{:.2},\"cv_pct\":{:.2}}},",
                 "\"counters\":{{\"total_parts\":{},\"total_runtime_cycles\":{}}},",
+                "\"program\":{{\"rev\":{},\"crc32\":\"0x{:08X}\"}},",
                 "\"jitter\":{{",
                 "\"cycles\":{},\"overruns\":{},",
                 "\"avg_abs_us\":{:.2},\"p50_us\":{},\"p95_us\":{},\"p99_us\":{},\"p999_us\":{},",
@@ -490,6 +625,8 @@ impl SupervisoryPlane {
             f.heater_cv_pct,
             f.total_parts,
             f.total_runtime_cycles,
+            f.program_rev,
+            f.program_crc,
             f.jitter.cycles,
             f.jitter.overruns,
             f.jitter.avg_abs_jitter_ns as f64 / 1000.0,

@@ -12,6 +12,7 @@ const TAB_META = {
   "axis0": { title: "Axis0_Conveyor" },
   "axis1": { title: "Axis1_SealingPress" },
   "trace-1khz": { title: "Trace_1kHz" },
+  "file-program": { title: "project/program.toml", file: "program.toml" },
   "file-machine": { title: "project/machine.toml", file: "machine.toml" },
   "file-tags": { title: "project/tags.toml", file: "tags.toml" },
 };
@@ -216,6 +217,21 @@ async function downloadToPlc() {
   const res = await fetch(api("/api/project/download"), { method: "POST", body: "{}" });
   const d = await res.json();
   logMsg(d.ok ? d.message : `Download blocked: ${d.error}`);
+  poll();
+}
+
+async function uploadFromPlc() {
+  openDrawerTab("console");
+  logMsg("Uploading active project bundle from PLC...");
+  const res = await fetch(api("/api/plc/upload"));
+  const d = await res.json();
+  if (!d.ok) { logMsg(`Upload failed: ${d.error || "unknown"}`); return; }
+  if (d.files) {
+    Object.keys(d.files).forEach((name) => { state.files[name] = d.files[name]; });
+  }
+  await reloadHardwareConfig();
+  logMsg(`Uploaded '${d.plc_name}' rev #${d.program_rev} (CRC ${d.program_crc}, parts=${d.retain ? d.retain.total_parts : 0})`);
+  if (TAB_META[state.activeTab] && TAB_META[state.activeTab].file) mountActiveTab(true);
   poll();
 }
 
@@ -1044,7 +1060,8 @@ async function poll() {
     setClass("ledErr", "led" + (err ? " red" : ""));
     setClass("ledForce", "led" + (t.active_forces > 0 ? " amber" : ""));
 
-    setText("edLiveMeta", `Mode: ${t.machine_state}  |  Parts: ${t.counters.total_parts}  |  E-Stop: ${t.estop_ok ? "OK" : "TRIPPED"}  |  Forces: ${t.active_forces}`);
+    const revStr = t.program ? `  |  Rev #${t.program.rev} (${t.program.crc32})` : "";
+    setText("edLiveMeta", `Mode: ${t.machine_state}  |  Parts: ${t.counters.total_parts}  |  E-Stop: ${t.estop_ok ? "OK" : "TRIPPED"}  |  Forces: ${t.active_forces}${revStr}`);
     setText("sbCycle", `Cycle: ${t.cycle}`);
     setText("sbScan", `Scan: ${(t.period_us / 1000).toFixed(2)} ms (Exec ${t.jitter.avg_exec_us} us)`);
     setText("sbFault", `Status: ${d.title}`);

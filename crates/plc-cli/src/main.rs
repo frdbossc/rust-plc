@@ -10,7 +10,7 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use plc_runtime::json::{parse_json, JsonValue};
+use plc_runtime::json::{escape_json, parse_json, JsonValue};
 
 struct GlobalOpts {
     host: String,
@@ -81,6 +81,8 @@ fn dispatch(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
         "verify" => cmd_verify(opts, rest),
         "watch" => cmd_watch(opts, rest),
         "project" => cmd_project(opts, rest),
+        "download" => cmd_download(opts, rest),
+        "upload" => cmd_upload(opts, rest),
         other => Err(format!(
             "unknown subcommand '{other}' (run `plcctl --help`)"
         )),
@@ -576,6 +578,96 @@ pub fn validate_project_dir(dir: &Path) -> Result<String, String> {
     ))
 }
 
+fn cmd_download(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
+    let path = args
+        .first()
+        .map(String::as_str)
+        .unwrap_or("project/program.toml");
+    let source = fs::read_to_string(path)
+        .map_err(|e| format!("cannot read program file '{path}': {e}"))?;
+    let payload = format!("{{\"program_toml\":\"{}\"}}", escape_json(&source));
+    let (status, body) = http_request(&opts.host, "POST", "/api/plc/hot-reload", Some(&payload))?;
+    if opts.json {
+        println!("{body}");
+        return if status == 200 { Ok(()) } else { Err(body) };
+    }
+    let v = parse_json(&body)?;
+    if status != 200 || !b(&v, "ok") {
+        return Err(s(&v, "error").to_string());
+    }
+    println!(
+        "Hot-Reload OK: rev #{}  CRC={}  pitch={} cts  stroke={} cts  dwell={} ms",
+        n(&v, "revision") as u64,
+        s(&v, "crc32"),
+        n(&v, "pitch_counts") as i64,
+        n(&v, "stroke_counts") as i64,
+        n(&v, "dwell_ms") as u64,
+    );
+    Ok(())
+}
+
+fn cmd_upload(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
+    let mut out_dir = "uploaded_project".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--out" {
+            if let Some(d) = args.get(i + 1) {
+                out_dir = d.clone();
+                i += 2;
+                continue;
+            }
+            return Err("missing directory after --out".into());
+        }
+        i += 1;
+    }
+
+    let (status, body) = http_request(&opts.host, "GET", "/api/plc/upload", None)?;
+    if status != 200 {
+        return Err(format!("upload failed (HTTP {status}): {body}"));
+    }
+    let v = parse_json(&body)?;
+    let out_path = Path::new(&out_dir);
+    fs::create_dir_all(out_path)
+        .map_err(|e| format!("cannot create output directory '{out_dir}': {e}"))?;
+
+    let mut written = Vec::new();
+    if let Some(files) = v.get("files").and_then(|f| f.as_object()) {
+        for (name, content_val) in files {
+            if let Some(content) = content_val.as_str() {
+                if !content.is_empty() {
+                    fs::write(out_path.join(name), content)
+                        .map_err(|e| format!("cannot write {out_dir}/{name}: {e}"))?;
+                    written.push(name.clone());
+                }
+            }
+        }
+    }
+    fs::write(out_path.join("plc_upload_manifest.json"), &body)
+        .map_err(|e| format!("cannot write manifest: {e}"))?;
+
+    if opts.json {
+        println!("{body}");
+    } else {
+        println!(
+            "Uploaded from PLC '{}' (rev #{}, CRC={}) -> {}/",
+            s(&v, "plc_name"),
+            n(&v, "program_rev") as u64,
+            s(&v, "program_crc"),
+            out_dir
+        );
+        println!("  Files: {}", written.join(", "));
+        if let Some(ret) = v.get("retain") {
+            println!(
+                "  Retain snapshot: parts={}  cycles={}  heater_sp={:.1} C",
+                n(ret, "total_parts") as u64,
+                n(ret, "total_runtime_cycles") as u64,
+                n(ret, "heater_setpoint_c")
+            );
+        }
+    }
+    Ok(())
+}
+
 fn http_request(
     host: &str,
     method: &str,
@@ -650,7 +742,9 @@ COMMANDS:
   verify [--scenario all]        Run fast-time Digital Twin safety proofs (works offline!)
   watch [--interval-ms N --count K]
                                  Live terminal watch snapshots
-  project check [--dir project]  Validate plain-text project/*.toml & preferences.json"
+  project check [--dir project]  Validate plain-text project/*.toml & preferences.json
+  download [program.toml]        Bumplessly hot-reload program.toml onto the running PLC
+  upload [--out <dir>]           Upload active project + retain snapshot from the running PLC"
     );
 }
 

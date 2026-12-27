@@ -18,8 +18,9 @@ use plc_rt::{
 use plc_runtime::app::{OperatorCmd, PackagingCellProgram, TelemetryFrame};
 use plc_runtime::http::spawn_http_server;
 use plc_runtime::mcp::run_stdio_loop;
+use plc_runtime::program_spec::{parse_program_toml, CompiledProgram, DEFAULT_PROGRAM_TOML};
 use plc_runtime::project_store::{
-    build_ethercat_config, build_modbus_config, load_machine_config,
+    build_ethercat_config, build_modbus_config, load_machine_config, read_project_file,
 };
 use plc_runtime::retentive::{load_verified, save_atomic, RetainData};
 use plc_runtime::supervisory::{CellForceTable, SupervisoryPlane};
@@ -463,9 +464,22 @@ fn main() {
         }
     };
 
-    let mut program = PackagingCellProgram::new(cmd_rx, retain);
+    let (initial_program_toml, initial_program) = match read_project_file("program.toml") {
+        Ok(src) => match parse_program_toml(&src, 1) {
+            Ok(compiled) => (src, compiled),
+            Err(err) => {
+                eprintln!("warning: invalid project/program.toml ({err}); using built-in default");
+                (DEFAULT_PROGRAM_TOML.to_string(), CompiledProgram::default())
+            }
+        },
+        Err(_) => (DEFAULT_PROGRAM_TOML.to_string(), CompiledProgram::default()),
+    };
+    let (prog_tx, prog_rx) = triple_buffer(initial_program);
 
-    let plane = Arc::new(SupervisoryPlane::new(
+    let mut program =
+        PackagingCellProgram::with_hot_reload(cmd_rx, retain, initial_program, Some(prog_rx));
+
+    let plane = Arc::new(SupervisoryPlane::with_hot_reload(
         args.period_us,
         tel_rx,
         cmd_tx,
@@ -473,6 +487,9 @@ fn main() {
         trace_rx,
         Arc::clone(&trace_rearm),
         sim_controls_opt,
+        initial_program,
+        initial_program_toml,
+        Some(prog_tx),
     ));
 
     let stop_flag = Arc::new(AtomicBool::new(false));

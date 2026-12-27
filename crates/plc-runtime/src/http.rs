@@ -213,6 +213,31 @@ fn handle_connection(mut stream: TcpStream, plane: &SupervisoryPlane) -> io::Res
                 }
             }
         }
+        ("GET", "/api/plc/upload") => {
+            let cyc = plane.latest_telemetry().cycle;
+            plane.record_event(
+                cyc,
+                EventSeverity::Info,
+                "Upload",
+                "Uploaded active project bundle from PLC",
+            );
+            let json = plane.upload_bundle_json();
+            write_response(&mut stream, 200, "application/json", &json, None)
+        }
+        ("POST", "/api/plc/hot-reload") => {
+            let source_opt = parse_json(&body_str).ok().and_then(|v| {
+                v.get("program_toml")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string)
+            });
+            match plane.hot_reload_program(source_opt.as_deref()) {
+                Ok(resp) => write_response(&mut stream, 200, "application/json", &resp, None),
+                Err(err) => {
+                    let resp = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&err));
+                    write_response(&mut stream, 400, "application/json", &resp, None)
+                }
+            }
+        }
         ("POST", "/api/project/download") => {
             let check = match validate_all_project_files() {
                 Ok(m) => m,
@@ -222,20 +247,29 @@ fn handle_connection(mut stream: TcpStream, plane: &SupervisoryPlane) -> io::Res
                 }
             };
             match run_virtual_commissioning_scenario("all") {
-                Ok(twin_json) => {
-                    let cyc = plane.latest_telemetry().cycle;
-                    plane.record_event(
-                        cyc,
-                        EventSeverity::Info,
-                        "Download",
-                        &format!("Downloaded verified project to PLC ({check})"),
-                    );
-                    let resp = format!(
-                        "{{\"ok\":true,\"message\":\"Project compiled, verified, and downloaded ({})\",\"twin\":{twin_json}}}",
-                        escape_json(&check)
-                    );
-                    write_response(&mut stream, 200, "application/json", &resp, None)
-                }
+                Ok(twin_json) => match plane.hot_reload_program(None) {
+                    Ok(hr_json) => {
+                        let cyc = plane.latest_telemetry().cycle;
+                        plane.record_event(
+                            cyc,
+                            EventSeverity::Info,
+                            "Download",
+                            &format!("Downloaded & hot-reloaded verified project ({check})"),
+                        );
+                        let resp = format!(
+                            "{{\"ok\":true,\"message\":\"Project verified & hot-reloaded ({})\",\"hot_reload\":{hr_json},\"twin\":{twin_json}}}",
+                            escape_json(&check)
+                        );
+                        write_response(&mut stream, 200, "application/json", &resp, None)
+                    }
+                    Err(err) => {
+                        let resp = format!(
+                            "{{\"ok\":false,\"error\":\"Hot-reload validation failed: {}\"}}",
+                            escape_json(&err)
+                        );
+                        write_response(&mut stream, 400, "application/json", &resp, None)
+                    }
+                },
                 Err(err) => {
                     let resp = format!(
                         "{{\"ok\":false,\"error\":\"Digital Twin safety gate blocked download: {}\"}}",
