@@ -3,6 +3,7 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use super::*;
 use crate::bus::{BusKind, BusOptions};
@@ -83,6 +84,13 @@ fn a_panic_in_a_request_leaves_scan_and_server_running() {
         )
         .with_state(Arc::clone(&service));
     let server = HttpServer::serve("127.0.0.1:0", protect(router, "127.0.0.1")).unwrap();
+
+    // On a busy PC the bus may still be starting, and then `start` is refused.
+    let start = Instant::now();
+    while service.frame().state != PlcState::Run {
+        assert!(start.elapsed() < Duration::from_secs(30), "it doesn't start");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     let before = service.frame().cycle;
     let answer = get(&server, "/work");
