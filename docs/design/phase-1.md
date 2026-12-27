@@ -126,6 +126,19 @@ All bodies are JSON unless noted. Errors: status 4xx with `{"error": "text"}`.
 | `POST /mcp` | MCP JSON-RPC, same functions as above |
 | `GET /`, `/workbench.css`, `/workbench.js` | web page |
 
+Shapes the web page and its mock (`tests/web/mock.mjs`) rely on:
+
+- Success is any 2xx; the page ignores the body of a `PUT`, `POST` or `DELETE`.
+- `status.fault.code` and `status.program.crc` are a number or a string; the page shows either. `program.layout_symbols` is shown as a count. `fieldbus` is `"sim"` when the simulator is in use, and only then the page offers to set inputs.
+- A `REAL` that JSON can't carry (NaN, infinity) is `null`.
+- Bit `n` of byte `b` in `di` and `dq` is `%IXb.n` / `%QXb.n`.
+- `/api/tags`: `[{name, address, type, safety, comment, value}]`, `address` as in `tags.toml` (may be empty).
+- `/api/hardware`: a bare list, `[{slot, module, part_number, role, address_range, description}]`.
+- Forces: `address` without `%`; `value` is a boolean for `IX`/`QX` and an integer otherwise. `active_forces` counts the entries of `/api/forces`.
+- `/api/sim/inputs`: booleans for `%IX`, integers for `%IW` and `%ENC`.
+- Events: `severity` is `"INFO"`, `"WARN"` or `"FAULT"`.
+- Trace: `samples` oldest first, each `{cycle, di: [8 bytes], dq: [8 bytes], ai: [8], aq: [8], fault_code, wakeup_jitter_us, exec_us}`; `trigger_cycle` is a cycle number or `null`.
+
 Limits: body 1 MiB. A request with an `Origin` header that isn't this server is refused with 403, and so is a `Host` header that isn't an IP address, `localhost` or the bind address. No `Access-Control-Allow-*` headers.
 
 ## Test files
