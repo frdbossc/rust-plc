@@ -27,6 +27,7 @@ mod error;
 mod op;
 mod program;
 mod state;
+pub mod v2;
 
 pub use artifact::{source_hash, Artifact, ArtifactError, Symbol, FORMAT_VERSION, MAX_SYMBOL_NAME};
 pub use error::{VmError, VmFault};
