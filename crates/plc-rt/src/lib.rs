@@ -22,5 +22,5 @@ pub use pulse::{Pulse, PulseWatch};
 pub use spsc::{channel as spsc_channel, Consumer as SpscConsumer, Producer as SpscProducer};
 pub use trace::{TraceCapture, TraceRecorder, TraceSample, POST_TRIGGER_SAMPLES, TRACE_CAPACITY};
 pub use triple_buffer::{
-    triple_buffer, Reader as TripleBufferReader, Writer as TripleBufferWriter,
+    triple_buffer, triple_buffer_of, Reader as TripleBufferReader, Writer as TripleBufferWriter,
 };
