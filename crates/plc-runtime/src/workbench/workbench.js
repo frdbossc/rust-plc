@@ -250,6 +250,70 @@ function extractLadderNetworks(code) {
   return nets;
 }
 
+/** Line-by-line LCS diff for Online vs Offline ST comparison. */
+function diffLines(oldText, newText) {
+  const a = String(oldText || "").split(/\r?\n/);
+  const b = String(newText || "").split(/\r?\n/);
+  const n = a.length;
+  const m = b.length;
+  const dp = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const out = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      out.push({ type: "eq", oldLine: i + 1, newLine: j + 1, text: a[i] });
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      out.push({ type: "del", oldLine: i + 1, newLine: null, text: a[i] });
+      i++;
+    } else {
+      out.push({ type: "add", oldLine: null, newLine: j + 1, text: b[j] });
+      j++;
+    }
+  }
+  while (i < n) { out.push({ type: "del", oldLine: i + 1, newLine: null, text: a[i] }); i++; }
+  while (j < m) { out.push({ type: "add", oldLine: null, newLine: j + 1, text: b[j] }); j++; }
+  return out;
+}
+
+/** Summarizes Safety and physical I/O impact of an ST diff (for AI agent review). */
+function analyzeDiffImpact(ops, tags) {
+  const safetyAddrs = new Set(["IX0.0"]);
+  const safetyNames = new Set();
+  for (const t of tags || []) {
+    if (t.safety) {
+      safetyAddrs.add(normAddress(t.address));
+      safetyNames.add(String(t.name).toLowerCase());
+    }
+  }
+  const outputs = new Set();
+  const safety = new Set();
+  let added = 0;
+  let removed = 0;
+  for (const op of ops || []) {
+    if (op.type === "eq") continue;
+    if (op.type === "add") added++;
+    if (op.type === "del") removed++;
+    const code = String(op.text).split("//")[0];
+    for (const m of code.match(/%[A-Za-z0-9_.]+/g) || []) {
+      const addr = normAddress(m);
+      if (addr.startsWith("QX") || addr.startsWith("QW")) outputs.add("%" + addr);
+      if (safetyAddrs.has(addr)) safety.add("%" + addr);
+    }
+    for (const w of code.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) || []) {
+      if (safetyNames.has(w.toLowerCase()) || /safety|estop/i.test(w)) safety.add(w);
+    }
+  }
+  return { added, removed, outputsTouched: [...outputs], safetyTouched: [...safety] };
+}
+
 // ---------------------------------------------------------------- IDE application
 
 function main() {
@@ -377,8 +441,11 @@ function main() {
     simAi0: 0,
     simEnc0: 0,
     programFolders: loadProgramTree(),
+    onlineFoldersSnapshot: null,
+    onlineBaselineSource: "",
+    onlineBaselineCrc: null,
     activeBlockId: "b-ob1",
-    stViewMode: "edit", // "edit" | "monitor" | "ladder" | "linked"
+    stViewMode: "edit", // "edit" | "monitor" | "ladder" | "compare" | "linked"
     stErrorLine: null,
     stStatus: { kind: "", text: "" },
     watchTables: loadWatchTables(),
@@ -386,6 +453,37 @@ function main() {
     tagsDraft: null,
     tagsDirty: false,
   };
+
+  function captureOnlineBaseline(crc) {
+    const linked = linkProgramBlocks(state.programFolders);
+    state.onlineFoldersSnapshot = JSON.parse(JSON.stringify(state.programFolders));
+    state.onlineBaselineSource = linked.ok ? linked.source : "";
+    if (crc !== undefined && crc !== null) state.onlineBaselineCrc = crc;
+  }
+  captureOnlineBaseline(null);
+
+  function updateSyncBadge() {
+    const linked = linkProgramBlocks(state.programFolders);
+    const curSource = linked.ok ? linked.source : "";
+    const localChanged = curSource !== state.onlineBaselineSource;
+    const plcCrc = state.status && state.status.program ? state.status.program.crc : null;
+    const remoteChanged = state.onlineBaselineCrc !== null && plcCrc !== null && plcCrc !== state.onlineBaselineCrc;
+    const btn = $("btnSync");
+    if (!btn) return;
+    if (remoteChanged) {
+      setClass(btn, "tb-btn sync-diff");
+      setText($("syncDot"), "\u25d0");
+      setText($("syncLabel"), "PLC changed");
+    } else if (localChanged) {
+      setClass(btn, "tb-btn sync-diff");
+      setText($("syncDot"), "\u25d0");
+      setText($("syncLabel"), "Offline differs");
+    } else {
+      setClass(btn, "tb-btn sync-ok");
+      setText($("syncDot"), "\u25cf");
+      setText($("syncLabel"), "In sync");
+    }
+  }
 
   function loadWatchTables() {
     try {
@@ -666,6 +764,10 @@ function main() {
     setText($("sbCycle"), "Cycle " + status.cycle);
     setText($("sbScan"), `Scan ${status.period_us} \u00b5s (p99 ${status.timing.p99_jitter_us} \u00b5s)`);
     setText($("sbCrc"), `CRC ${crcText}`);
+    if (state.onlineBaselineCrc === null && status.program && status.program.crc !== undefined) {
+      state.onlineBaselineCrc = status.program.crc;
+    }
+    updateSyncBadge();
     showCommands();
   }
 
@@ -1002,11 +1104,14 @@ function main() {
       state.revision++;
       try {
         const res = await request("PUT", "/api/program", { source: linked.source });
-        const crc = res && res.program ? formatCrc(res.program.crc) : formatCrc(res && res.crc);
-        const msg = `Hot-reload active (${linked.blockCount} blocks linked, CRC ${crc}).`;
+        const newCrc = res && res.program ? res.program.crc : (res && res.crc);
+        captureOnlineBaseline(newCrc);
+        updateSyncBadge();
+        const msg = `Hot-reload active (${linked.blockCount} blocks linked, CRC ${formatCrc(newCrc)}).`;
         setStStatus("ok", msg);
         addLog(msg);
         showError("");
+        if (state.stViewMode === "compare") remountProgram();
       } catch (e) {
         const lm = String(e.message).match(/line\s+(\d+)/i);
         state.stErrorLine = lm ? Number(lm[1]) : null;
@@ -1054,7 +1159,7 @@ function main() {
     });
 
     const modeSeg = el("div", { class: "seg" },
-      ...[["edit", "Edit"], ["monitor", "Online monitor"], ["ladder", "Ladder (LAD)"], ["linked", "Linked"]].map(([m, lbl]) =>
+      ...[["edit", "Edit"], ["monitor", "Online monitor"], ["ladder", "Ladder (LAD)"], ["compare", "Compare (Diff)"], ["linked", "Linked"]].map(([m, lbl]) =>
         el("button", {
           type: "button",
           class: state.stViewMode === m ? "active" : "",
@@ -1210,6 +1315,61 @@ function main() {
       };
     }
 
+    // MODE 2B: ONLINE VS OFFLINE COMPARE & SAFETY IMPACT REVIEW GATE
+    if (state.stViewMode === "compare") {
+      const linked = linkProgramBlocks(state.programFolders);
+      const proposed = linked.ok ? linked.source : "";
+      const ops = diffLines(state.onlineBaselineSource, proposed);
+      const impact = analyzeDiffImpact(ops, state.lastTags);
+      const hasChanges = impact.added > 0 || impact.removed > 0;
+
+      const impactBox = el("div", { class: "impact-box" + (impact.safetyTouched.length ? " has-safety" : "") },
+        el("div", { class: "impact-row" },
+          el("strong", null, hasChanges ? `Online vs. Offline Diff: +${impact.added} added, -${impact.removed} removed` : "Online and Offline programs are identical (0 differences)."),
+          el("button", { type: "button", class: "sbtn sbtn-primary", onclick: downloadProgram }, "Approve & Download (Hot-Reload)"),
+          el("button", {
+            type: "button",
+            class: "sbtn",
+            onclick: () => {
+              if (!state.onlineFoldersSnapshot) return;
+              state.programFolders = JSON.parse(JSON.stringify(state.onlineFoldersSnapshot));
+              saveProgramTree();
+              updateSyncBadge();
+              remountProgram();
+              addLog("Reverted offline edits to Online baseline");
+            },
+          }, "Revert to Online"),
+        ),
+        impact.safetyTouched.length
+          ? el("div", null, `SAFETY REVIEW REQUIRED: Touches safety-related signal(s): ${impact.safetyTouched.join(", ")}`)
+          : el("div", { class: "muted" }, "Safety check: No safety-tagged inputs modified in this diff."),
+        el("div", { class: "muted mono" },
+          impact.outputsTouched.length
+            ? `Physical outputs touched: ${impact.outputsTouched.join(", ")}`
+            : "Physical outputs touched: None",
+        ),
+      );
+
+      const diffWrap = el("div", { class: "diff-wrap" },
+        el("div", { class: "diff-head" }, el("div", null, "On#"), el("div", null, "Off#"), el("div", null, ""), el("div", null, "Online (Running) vs. Offline (Proposed / AI Agent)")),
+      );
+      for (const op of ops) {
+        const cls = op.type === "add" ? "diff-row d-add" : op.type === "del" ? "diff-row d-del" : "diff-row";
+        const sig = op.type === "add" ? "+" : op.type === "del" ? "-" : " ";
+        diffWrap.append(el("div", { class: cls },
+          el("div", { class: "diff-ln" }, op.oldLine ? String(op.oldLine) : ""),
+          el("div", { class: "diff-ln" }, op.newLine ? String(op.newLine) : ""),
+          el("div", { class: "diff-sig" }, sig),
+          el("div", { class: "diff-code" }, op.text),
+        ));
+      }
+      root.append(impactBox, diffWrap, statusBanner);
+      return {
+        paths: () => ({ tags: "/api/tags" }),
+        update() {},
+      };
+    }
+
     // MODE 3 & 4: EDIT (LINE-NUMBERED) OR LINKED PREVIEW
     const gutter = el("div", { class: "st-gutter" });
     const textarea = el("textarea", {
@@ -1241,6 +1401,7 @@ function main() {
       activeBlock.code = textarea.value;
       saveProgramTree();
       renderGutter();
+      updateSyncBadge();
     });
     textarea.addEventListener("scroll", () => { gutter.scrollTop = textarea.scrollTop; });
 
@@ -2584,6 +2745,17 @@ function main() {
     $("btnMonitor").classList.toggle("is-monitor", state.monitor);
     if (state.monitor) poll();
   });
+  $("btnSync").addEventListener("click", () => {
+    state.stViewMode = "compare";
+    if (state.page === "program") {
+      const p = $("page");
+      p.replaceChildren();
+      state.view = programPage(p);
+      poll();
+    } else {
+      openPage("program", true);
+    }
+  });
   $("btnDownload").addEventListener("click", () => openPage("program", true));
   $("btnSim").addEventListener("click", () => toggleSimPanel());
   $("btnSimClose").addEventListener("click", () => toggleSimPanel(false));
@@ -2646,7 +2818,7 @@ if (typeof module !== "undefined" && module.exports) {
     THEMES, SEVERITIES, KINDS, themeName, formatValue, parseValue, formatDuration, formatCrc,
     commandsFor, matchesFilter, normAddress, pointAddress, bitOf, ioValue, eventRank,
     filterEvents, signalInfo, allSignalIds, signalValue, defaultSignals, laneRange, cyclePosition,
-    linkProgramBlocks, extractLadderNetworks,
+    linkProgramBlocks, extractLadderNetworks, diffLines, analyzeDiffImpact,
   };
 }
 if (typeof document !== "undefined") main();
