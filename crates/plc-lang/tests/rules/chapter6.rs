@@ -231,8 +231,79 @@ fn a_number_takes_the_type_that_is_needed() {
 
 // R-6.2.8
 #[test]
-fn a_number_where_no_type_is_given() {
+fn a_call_with_only_untyped_numbers() {
     for (expression, ty) in [
+        ("i + ABS(-5)", "INT"),
+        ("ABS(-5) + i", "INT"),
+        ("i + SEL(b, 1, 2)", "INT"),
+        ("i + ABS(MIN(-5, 3))", "INT"),
+        ("i + SQRT(2)", "REAL"),
+        ("d * MAX(1, 2.5)", "LREAL"),
+        ("r + MAX(1, 2)", "REAL"),
+        ("r + SQRT(2)", "REAL"),
+        ("w AND MUX(i, 1, 2)", "WORD"),
+        ("t * MAX(1, 2)", "TIME"),
+        ("t * SQRT(2)", "TIME"),
+        ("MAX(i, ABS(-5))", "INT"),
+        ("MAX(ABS(-5), r)", "REAL"),
+        ("MAX(us, SEL(b, 1, 2), 3)", "USINT"),
+        ("TRUNC(SQRT(2))", "DINT"),
+    ] {
+        assert_eq!(type_of(&all(), expression), ty, "{expression}");
+    }
+    accepted_all(&[
+        "i := ABS(-5);",
+        "i := ABS(MIN(-5, 3));",
+        "us := LIMIT(0, 5, 255);",
+        "bt := SEL(b, 1, MOVE(16#FF));",
+        "r := MAX(1, 0.5);",
+        "r := SQRT(2);",
+        "r := NORM_X(0, 5, 10);",
+        "lr := SCALE_X(0.0, 0.5, ABS(-5));",
+        "ul := MAX(1, 18446744073709551615);",
+        "l := INT_TO_LINT(ABS(-5));",
+        "b := i > ABS(-5);",
+        "FOR i := MIN(1, 2) TO MAX(3, 4) BY ABS(-1) DO END_FOR",
+    ]);
+    refused_all(
+        "E0404",
+        &[
+            "i := MAX(1, 40000);",
+            "i := ABS(MIN(-5, 40000));",
+            "us := MAX(1, -1);",
+            "b := i > ABS(40000);",
+            "i := i + SEL(b, 1, 40000);",
+            "r := MAX(1, 1.0E300);",
+            "ul := ABS(-1);",
+        ],
+    );
+    refused_all(
+        "E0401",
+        &[
+            "i := SQRT(4);",
+            "i := MAX(1, 2.0);",
+            "b := SEL(b, 1, 0);",
+            "t := ABS(5);",
+            "s := MOVE(5);",
+            // An operator alone would be fine, but this isn't a number for ABS.
+            "bt := ABS(5);",
+            "w := w AND MAX(1, 2);",
+        ],
+    );
+}
+
+// R-6.2.11
+#[test]
+fn a_number_where_no_type_is_needed() {
+    for (expression, ty) in [
+        ("MAX(5, 3000000000)", "LINT"),
+        ("MAX(5, ABS(9223372036854775808))", "ULINT"),
+        ("SEL(b, 1, 2) * 10", "DINT"),
+        ("10 * SEL(b, 1, 2)", "DINT"),
+        ("-ABS(5)", "DINT"),
+        ("ABS(5) > 3", "BOOL"),
+        ("ABS(5) + ABS(3000000000)", "LINT"),
+        ("ABS(5) * 0.5", "LREAL"),
         ("5", "DINT"),
         ("-5", "DINT"),
         ("ABS(-5)", "DINT"),
@@ -250,6 +321,22 @@ fn a_number_where_no_type_is_given() {
         let statement = format!("w := {function}(1, 2);");
         refused_all("E0401", &[&statement]);
     }
+    accepted_all(&[
+        "CASE ABS(-5) OF 5: ; END_CASE",
+        "ABS(-5);",
+        "i := SEL(b, INT#1, 2) * 10;",
+    ]);
+    refused_all(
+        "E0401",
+        &[
+            "i := SEL(b, 1, 2) * 10;",
+            "b := MAX(-1, 18446744073709551615) > 0;",
+        ],
+    );
+    refused_all("E0404", &["b := ABS(5) > 3000000000;"]);
+    let found = check(&main_with(&all(), "i := SEL(b, 1, 2) * 10;"));
+    let help = "give one of the numbers this type: INT#2";
+    assert_eq!(found[0].help.as_deref(), Some(help));
 }
 
 // R-6.2.9

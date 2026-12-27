@@ -161,11 +161,13 @@ fn names_of_the_standard_library() {
                 format!("FUNCTION {name} END_FUNCTION PROGRAM P END_PROGRAM"),
                 format!("FUNCTION_BLOCK {name} END_FUNCTION_BLOCK PROGRAM P END_PROGRAM"),
                 format!("TYPE {name} : INT; END_TYPE PROGRAM P END_PROGRAM"),
-                format!("VAR_GLOBAL {name} : INT; END_VAR PROGRAM P END_PROGRAM"),
             ] {
                 assert_eq!(errors(&text), [("E0303", 1)], "{text}");
             }
-            // As a parameter, a local variable or a member it is fine.
+            // As a variable, a parameter or a member it is fine.
+            accepted(&format!(
+                "VAR_GLOBAL {name} : INT; END_VAR PROGRAM P {name} := {name} + 1; END_PROGRAM"
+            ));
             accepted(&format!(
                 "TYPE S : STRUCT {name} : INT; END_STRUCT; END_TYPE
                 FUNCTION F : INT VAR_INPUT {name} : INT; END_VAR F := {name}; END_FUNCTION
@@ -178,6 +180,11 @@ fn names_of_the_standard_library() {
     accepted_in(
         "Left : BOOL; s : STRING;",
         &["s := LEFT(s, 2);", "Left := LEFT(s, 1) = s;"],
+    );
+    accepted(
+        "VAR_GLOBAL Left : BOOL; Ton : INT; END_VAR
+        PROGRAM P VAR s : STRING; t : TON; END_VAR
+        s := LEFT(s, 2); Left := LEFT(s, 1) = s; t(IN := Left); Ton := Ton + 1; END_PROGRAM",
     );
     // This conversion doesn't exist, so the name is free.
     accepted("FUNCTION REAL_TO_WORD END_FUNCTION PROGRAM P REAL_TO_WORD(); END_PROGRAM");

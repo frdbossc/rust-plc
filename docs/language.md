@@ -38,7 +38,7 @@ This is the Structured Text of rust-plc, version 1. It follows IEC 61131-3, edit
 - **R-1.3.3** A name has at most 128 characters (E0306).
 - **R-1.3.4** The SCL forms `#name` and `"name"` are refused (E0108). The message says to write `name`. They are no part of the standard, and one name has one way to write it.
 - **R-1.3.5** A keyword from the table can't be a name (E0303).
-- **R-1.3.6** The names of standard functions and blocks of chapter 9, and of the conversions of chapter 5, can't be the name of a POU, a type or a global variable (E0303). They can be the name of a parameter, a local variable or a member: `Left : BOOL;` in a VAR section is fine, and `LEFT(s, 2)` still calls the function.
+- **R-1.3.6** The names of standard functions and blocks of chapter 9, and of the conversions of chapter 5, can't be the name of a POU or a type (E0303). They can be the name of a variable, a parameter or a member: `Left : BOOL;` is fine, and `LEFT(s, 2)` still calls the function.
 
 | Keywords | |
 |---|---|
@@ -401,9 +401,10 @@ A number without a type name, such as `5` or `0.1`, is **untyped**. It takes its
 - **R-6.2.5** An untyped number next to a REAL or LREAL gets that type, rounded to the nearest value. Above the range it is refused (E0404). An untyped real has the precision of LREAL before that; `REAL#0.1` is rounded only once.
 - **R-6.2.6** An untyped real next to an operand of an integer type makes both REAL when that type converts to REAL by itself, and otherwise LREAL: `i * 0.5` is REAL for an INT and LREAL for a DINT. LINT and ULINT are refused (E0401).
 - **R-6.2.7** In an assignment, a start value, a parameter, a CASE label or a FOR limit, an untyped number gets the type that is needed there, by R-6.2.4 and R-6.2.5. An untyped real for an integer is refused (E0401).
-- **R-6.2.8** Where no type is given, as in `ABS(-5)` or `LIMIT(0, 5, 9)`, an untyped integer is DINT, or LINT or ULINT when it doesn't fit DINT, in this order. An untyped real is LREAL. For `SHL`, `SHR`, `ROL` and `ROR` it is refused (E0401).
+- **R-6.2.8** A call of a standard function whose result has the common type `T` of its arguments (R-9.5.8) is untyped itself when all arguments for `T` are untyped. It is an untyped real when one of them is a real or when the function always calculates in reals (`SQRT`, `NORM_X`), and otherwise an untyped integer. A type that is needed at its place (R-6.2.4 to R-6.2.7) becomes `T`, also for such a call inside it, and every number must fit it (E0404): with `i : INT`, `i := ABS(MIN(-5, 3));` and `i + SEL(b, 1, 2)` calculate in INT, and `i := MAX(1, 40000);` is refused.
 - **R-6.2.9** Comparing two untyped numbers compares their exact values: `5 > 4` is TRUE, `1 = 1.0` is TRUE.
 - **R-6.2.10** `AND`, `OR`, `XOR` and `NOT` with only untyped numbers are refused (E0401), because the number of bits isn't known: write `BYTE#16#F0 OR 16#0F`.
+- **R-6.2.11** Where no type is needed, such as for an index or in `CASE ABS(-5) OF`, an untyped integer is DINT, or LINT or ULINT when it doesn't fit DINT, in this order. A call takes the first of these that holds all its numbers; without one it is refused (E0401). An untyped real is LREAL. This also holds for a call of R-6.2.8 behind a sign or next to another untyped operand: `SEL(b, 1, 2) * 10` is DINT, so for an INT write `SEL(b, INT#1, 2) * 10`. `SHL`, `SHR`, `ROL` and `ROR` are refused with only untyped numbers (E0401).
 
 A constant with a name has the type of its declaration. It isn't untyped.
 
@@ -685,7 +686,7 @@ To count further than 32767, use a DINT and `R_TRIG`.
 - **R-9.5.5** All arguments are evaluated, also those that aren't chosen. `SEL(i <= 10, 0, a[i])` still stops with F0001 for `i` = 11.
 - **R-9.5.6** `MOVE` gives its input.
 - **R-9.5.7** For strings, `T` is a STRING with the largest length of the arguments.
-- **R-9.5.8** First the typed arguments get a common type as in R-6.3.1. Then every untyped number joins as if it stands next to a value of that type (R-6.2.4 to R-6.2.6). When all are untyped, `T` is LREAL if one of them is a real, and otherwise R-6.2.8 gives the first type that holds all of them. Without a common type the call is refused (E0401). This also holds for `NORM_X` and `SCALE_X`, and for the two arguments of `ATAN2` and `EXPT`.
+- **R-9.5.8** First the typed arguments get a common type as in R-6.3.1. Then every untyped number joins as if it stands next to a value of that type (R-6.2.4 to R-6.2.6). When all are untyped, R-6.2.8 and R-6.2.11 give `T`. Without a common type the call is refused (E0401). This also holds for `NORM_X` and `SCALE_X`, and for the two arguments of `ATAN2` and `EXPT`.
 - **R-9.5.9** `MIN`, `MAX`, `MUX` and `CONCAT` take at most 16 inputs, `K` not counted (E0507). Their names are `IN1`, `IN2` and so on, for `MUX` from `IN0`.
 
 ### 9.6 Numbers

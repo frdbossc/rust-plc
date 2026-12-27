@@ -2,6 +2,7 @@
 
 use plc_vm::v2::Elementary;
 
+use super::calls::OpenCall;
 use super::places::{Found, Reason};
 use super::*;
 use crate::v2::ast::{BinaryOp, Expr, Literal, UnaryOp};
@@ -16,9 +17,22 @@ use crate::v2::types::{as_real, common, converts, is_bits, is_integer, is_number
 pub(super) enum Operand {
     /// It takes its type from what stands next to it.
     Untyped(Number),
+    /// A call of a standard function that takes its type in the same way (R-6.2.8).
+    Open(Box<OpenCall>),
     Typed(Expression),
     /// With an error that is already reported.
     Bad,
+}
+
+impl Operand {
+    /// For something without a type: whether it is a real.
+    fn is_untyped_real(&self) -> Option<bool> {
+        match self {
+            Self::Untyped(number) => Some(matches!(number, Number::Real(_))),
+            Self::Open(call) => Some(call.is_real()),
+            Self::Typed(_) | Self::Bad => None,
+        }
+    }
 }
 
 /// What a message calls an untyped number.
@@ -225,8 +239,9 @@ impl<'a> Checker<'a, '_> {
 
     fn unary(&mut self, op: &Node<UnaryOp>, operand: Operand, span: Span) -> Operand {
         let sign = op.value.text();
+        let operand = self.closed(operand);
         let value = match (operand, op.value) {
-            (Operand::Bad, _) => return Operand::Bad,
+            (Operand::Bad | Operand::Open(_), _) => return Operand::Bad,
             (Operand::Untyped(number), UnaryOp::Not) => {
                 let number = untyped_text(number);
                 let message =
@@ -295,6 +310,13 @@ impl<'a> Checker<'a, '_> {
         right: Operand,
         right_span: Span,
     ) -> Operand {
+        let has_type = |operand: &Operand| matches!(operand, Operand::Typed(_));
+        let (left, right) = if has_type(&left) || has_type(&right) {
+            (left, right)
+        } else {
+            // Nothing here gives a call its type.
+            (self.closed(left), self.closed(right))
+        };
         match (left, right) {
             (Operand::Bad, _) | (_, Operand::Bad) => Operand::Bad,
             (Operand::Untyped(left), Operand::Untyped(right)) => {
@@ -380,8 +402,7 @@ impl<'a> Checker<'a, '_> {
         }
         let fits = |c: &Self, operand: &Operand| match operand {
             Operand::Typed(value) => c.types.elementary(value.ty).is_some_and(is_bits),
-            Operand::Untyped(Number::Int(_)) => true,
-            _ => false,
+            other => other.is_untyped_real() == Some(false),
         };
         if fits(self, &left) && fits(self, &right) {
             let Some((left, right, ty)) = self.unified(left, op, right, right_span) else {
@@ -573,15 +594,17 @@ impl<'a> Checker<'a, '_> {
             Other,
         }
         let side = |c: &Self, operand: &Operand| match operand {
-            Operand::Untyped(Number::Int(_)) => Side::Integer,
-            Operand::Untyped(Number::Real(_)) => Side::Real,
             Operand::Typed(value) => match c.types.elementary(value.ty) {
                 Some(Elementary::Time) => Side::Time,
                 Some(e) if e == Elementary::Lint || converts(e, Elementary::Lint) => Side::Integer,
                 Some(e) if is_real(e) => Side::Real,
                 _ => Side::Other,
             },
-            Operand::Bad => Side::Other,
+            other => match other.is_untyped_real() {
+                Some(true) => Side::Real,
+                Some(false) => Side::Integer,
+                None => Side::Other,
+            },
         };
         let (a, b) = (side(self, &left), side(self, &right));
         let operation = match (a, op.value, b) {
@@ -611,16 +634,11 @@ impl<'a> Checker<'a, '_> {
             }
         };
         let number = |c: &mut Self, operand: Operand, side: Side, span| match (operand, side) {
-            (Operand::Untyped(Number::Int(value)), _) => {
-                c.fitted(Number::Int(value), Elementary::Lint, span)
-            }
-            (Operand::Untyped(Number::Real(value)), _) => {
-                Some(constant(Value::Lreal(value), TypeId::LREAL, span))
-            }
             (Operand::Typed(value), Side::Integer) => Some(c.converted(value, TypeId::LINT)),
             (Operand::Typed(value), Side::Real) => Some(c.converted(value, TypeId::LREAL)),
             (Operand::Typed(value), _) => Some(value),
-            (Operand::Bad, _) => None,
+            (untyped, Side::Integer) => c.given(untyped, Elementary::Lint, span),
+            (untyped, _) => c.given(untyped, Elementary::Lreal, span),
         };
         let left = number(self, left, a, op.span);
         let right = number(self, right, b, right_span);
@@ -665,12 +683,12 @@ impl<'a> Checker<'a, '_> {
                 let ty = TypeId::of(common);
                 Some((self.converted(left, ty), self.converted(right, ty), ty))
             }
-            (Operand::Typed(left), Operand::Untyped(number)) => {
+            (Operand::Typed(left), number) => {
                 let (left, number) = self.joined(left, number, right_span)?;
                 let ty = left.ty;
                 Some((left, number, ty))
             }
-            (Operand::Untyped(number), Operand::Typed(right)) => {
+            (number, Operand::Typed(right)) => {
                 let (right, number) = self.joined(right, number, op.span)?;
                 let ty = right.ty;
                 Some((number, right, ty))
@@ -689,18 +707,19 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
-    /// A value and an untyped number next to it, both in the type of the operation.
-    pub(super) fn joined(
+    /// A value and something untyped next to it, both in the type of the operation.
+    fn joined(
         &mut self,
         value: Expression,
-        number: Number,
+        number: Operand,
         span: Span,
     ) -> Option<(Expression, Expression)> {
         let elementary = self.types.elementary(value.ty);
-        let text = untyped_text(number);
-        match (elementary, number) {
-            (Some(e), Number::Real(_)) if is_integer(e) => {
+        let is_real_number = number.is_untyped_real()?;
+        match elementary {
+            Some(e) if is_real_number && is_integer(e) => {
                 let Some(real) = as_real(e) else {
+                    let text = self.operand_name(&number);
                     let name = e.name();
                     let message =
                         format!("{name} and {text} can't be joined: {name} doesn't fit in LREAL");
@@ -708,16 +727,17 @@ impl<'a> Checker<'a, '_> {
                     self.help(format!("convert it: {name}_TO_LREAL"));
                     return None;
                 };
-                let number = self.fitted(number, real, span)?;
+                let number = self.given(number, real, span)?;
                 Some((self.converted(value, TypeId::of(real)), number))
             }
-            (Some(e), _) if is_number(e) || (is_bits(e) && matches!(number, Number::Int(_))) => {
-                let number = self.fitted(number, e, span)?;
+            Some(e) if is_number(e) || (is_bits(e) && !is_real_number) => {
+                let number = self.given(number, e, span)?;
                 Some((value, number))
             }
             _ => {
                 let name = self.types.name(value.ty);
-                let message = format!("{name} and the number {text} can't be used together");
+                let text = self.operand_name(&number);
+                let message = format!("{name} and {text} can't be used together");
                 self.report(codes::TYPE_MISMATCH, span, message);
                 if elementary == Some(Elementary::Bool) {
                     self.help("the values of BOOL are TRUE and FALSE");
@@ -727,13 +747,25 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
+    /// Something untyped as a value of `ty`.
+    fn given(&mut self, operand: Operand, ty: Elementary, span: Span) -> Option<Expression> {
+        match operand {
+            Operand::Untyped(number) => self.fitted(number, ty, span),
+            Operand::Open(call) => self.close(*call, TypeId::of(ty)),
+            Operand::Typed(_) | Operand::Bad => None,
+        }
+    }
+
+    /// Gives a call its own type, where nothing else does (R-6.2.11).
+    fn closed(&mut self, operand: Operand) -> Operand {
+        match operand {
+            Operand::Open(call) => self.close_alone(*call).map_or(Operand::Bad, Operand::Typed),
+            other => other,
+        }
+    }
+
     /// An untyped number as a value of `ty`. It must fit; an untyped real only fits a real.
-    pub(super) fn fitted(
-        &mut self,
-        number: Number,
-        ty: Elementary,
-        span: Span,
-    ) -> Option<Expression> {
+    fn fitted(&mut self, number: Number, ty: Elementary, span: Span) -> Option<Expression> {
         let value = match (number, ty) {
             (Number::Int(value), Elementary::Real) => Some(Value::Real(value as f32)),
             (Number::Int(value), Elementary::Lreal) => Some(Value::Lreal(value as f64)),
@@ -837,6 +869,7 @@ impl<'a> Checker<'a, '_> {
         match operand {
             Operand::Typed(value) => self.types.name(value.ty),
             Operand::Untyped(number) => format!("the number {}", untyped_text(*number)),
+            Operand::Open(call) => format!("a number from {}", call.name()),
             Operand::Bad => "a value with an error".to_string(),
         }
     }
@@ -856,17 +889,24 @@ impl<'a> Checker<'a, '_> {
         let elementary = self.types.elementary(ty);
         match operand {
             Operand::Bad => None,
-            Operand::Untyped(number) => {
-                let fits = elementary.is_some_and(|e| match number {
-                    Number::Int(_) => is_number(e) || is_bits(e),
-                    Number::Real(_) => is_real(e),
+            Operand::Untyped(_) | Operand::Open(_) => {
+                let is_real_number = operand.is_untyped_real() == Some(true);
+                let fits = elementary.is_some_and(|e| {
+                    is_real(e) || (!is_real_number && (is_number(e) || is_bits(e)))
                 });
                 if let (true, Some(e)) = (fits, elementary) {
-                    return self.fitted(number, e, span);
+                    return self.given(operand, e, span);
                 }
-                let (text, name) = (untyped_text(number), self.types.name(ty));
-                let message = format!("expected {name}, got the number {text}");
-                self.report(codes::TYPE_MISMATCH, span, message);
+                let (got, name) = (self.operand_name(&operand), self.types.name(ty));
+                self.report(
+                    codes::TYPE_MISMATCH,
+                    span,
+                    format!("expected {name}, got {got}"),
+                );
+                let Operand::Untyped(number) = operand else {
+                    return None;
+                };
+                let text = untyped_text(number);
                 match (elementary, self.types.get(ty), number) {
                     (Some(Elementary::Bool), ..) => self.help("write TRUE or FALSE"),
                     (Some(Elementary::Time), ..) => {
@@ -897,7 +937,7 @@ impl<'a> Checker<'a, '_> {
                 let message = format!("{from} doesn't convert to {to} by itself");
                 self.report(codes::TYPE_MISMATCH, span, message);
                 match self.untyped_argument(&value) {
-                    // `i := SEL(b, 1, 2)` with an INT.
+                    // `i := SEL(b, 1, 2) * 10` with an INT.
                     Some(number) if self.types.converts(ty, value.ty) => {
                         self.help(format!("give one of the numbers this type: {to}#{number}"));
                     }
@@ -910,8 +950,11 @@ impl<'a> Checker<'a, '_> {
 
     /// A number in the arguments of a standard function that gave the function its type.
     fn untyped_argument(&self, value: &Expression) -> Option<i128> {
-        let ExpressionKind::Standard { arguments, .. } = &value.kind else {
-            return None;
+        let arguments = match &value.kind {
+            ExpressionKind::Standard { arguments, .. } => arguments,
+            ExpressionKind::Negate(inner) => return self.untyped_argument(inner),
+            ExpressionKind::Chain { first, .. } => return self.untyped_argument(first),
+            _ => return None,
         };
         arguments
             .iter()
@@ -952,11 +995,12 @@ impl<'a> Checker<'a, '_> {
         self.help(help);
     }
 
-    /// A value where no type is given (R-6.2.8).
+    /// A value where no type is needed (R-6.2.11).
     pub(super) fn defaulted(&mut self, operand: Operand, span: Span) -> Option<Expression> {
         match operand {
             Operand::Bad => None,
             Operand::Typed(value) => Some(value),
+            Operand::Open(call) => self.close_alone(*call),
             Operand::Untyped(Number::Real(value)) => {
                 Some(constant(Value::Lreal(value), TypeId::LREAL, span))
             }
@@ -990,9 +1034,7 @@ impl<'a> Checker<'a, '_> {
         };
         let message = format!("{word} needs a BOOL, got {name}");
         self.report(codes::TYPE_MISMATCH, node.span, message);
-        if let Operand::Typed(_) | Operand::Untyped(_) = operand {
-            self.help("compare it, as in x > 0");
-        }
+        self.help("compare it, as in x > 0");
         None
     }
 
@@ -1046,7 +1088,7 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
-/// DINT, or the first type in which the number fits (R-6.2.8).
+/// DINT, or the first type in which the number fits (R-6.2.11).
 pub(super) fn default_integer(value: i128) -> Elementary {
     let fits =
         |ty: &Elementary| range(*ty).is_some_and(|(low, high)| (low..=high).contains(&value));

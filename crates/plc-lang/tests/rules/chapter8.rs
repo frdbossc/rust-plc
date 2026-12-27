@@ -335,3 +335,17 @@ END_VAR
 a[2](); F(c); d(); IF h.Q THEN END_IF; g(); END_PROGRAM";
     assert_eq!(errors(text), [("W0102", 4), ("W0102", 8), ("W0102", 13)]);
 }
+
+#[test]
+fn a_call_of_a_timer_as_in_tia() {
+    for statement in [
+        "t.TON(IN := b, PT := T#5s);",
+        "t.IN();",
+        "t.TON(IN := b, PT := T#5s, Q => b, ET => p);",
+    ] {
+        let found = check(&main_with("t : TON; b : BOOL; p : TIME;", statement));
+        assert_eq!(short(&found), [("E0501", 5)], "{found:#?}");
+        let help = "call it as t(IN := ..., PT := ...)";
+        assert_eq!(found[0].help.as_deref(), Some(help));
+    }
+}
