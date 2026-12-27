@@ -184,7 +184,7 @@ END_TYPE
 
 - **R-3.2.1** A variable in a CONSTANT section never changes. Writing it is refused (E0402). It must have a start value (E0403), except where its type gives one.
 - **R-3.2.2** A **constant expression** has only literals, constants of an elementary type, STRING or enumeration, enumeration values, operators and brackets. It is needed for start values, array bounds, string lengths, enumeration values and CASE labels. Anything else there is refused (E0403), also a function call.
-- **R-3.2.3** In a constant expression a result outside its type is refused (E0404), where the same calculation in a statement would wrap around: `VAR CONSTANT c : INT := INT#32767 + INT#1; END_VAR` is an error.
+- **R-3.2.3** In a constant expression a result outside its type is refused (E0404), where the same calculation in a statement would wrap around: `VAR CONSTANT c : INT := INT#32767 + INT#1; END_VAR` is an error. A REAL or LREAL that would be infinite or NaN is refused too (E0404): `LREAL#1.0 / LREAL#0.0`.
 - **R-3.2.4** Constants may refer to each other in any order. A circle is refused (E0308).
 - **R-3.2.5** A constant can't be an instance (E0305). It may be a structure, array or string.
 
@@ -209,7 +209,7 @@ END_TYPE
 
 - **R-3.5.1** `RETAIN` variables keep their value when the PLC process stops and starts again. All others get their start value.
 - **R-3.5.2** A retained instance, structure or array is retained completely, also the hidden state of a timer. In a block, `VAR RETAIN` retains these variables of every instance, also when the instance itself isn't in a RETAIN section.
-- **R-3.5.3** At the start, a saved value is used when R-14.1.1 says that it is the same variable. Otherwise the variable gets its start value.
+- **R-3.5.3** At the start, a saved value is used when R-14.1.1 says that it is the same variable, and it is RETAIN in both programs. Otherwise the variable gets its start value.
 - **R-3.5.4** The program time (R-9.1.1) is saved with the retained variables. A retained timer that was running goes on with the time it had. The time without power doesn't count.
 
 When the values are saved is part of the runtime, see `docs/design/phase-1.md`.
@@ -288,6 +288,7 @@ A path is the full name of a variable for the API, scenario files, retained valu
 
 - **R-4.6.1** `TYPE Speed : REAL; END_TYPE` is another name for REAL. Both are the same type.
 - **R-4.6.2** Two arrays have the same type when their bounds are equal in every dimension and their element types are the same. Two `STRING[n]` are the same type when `n` is equal. Structures, enumerations and blocks are the same type only when they have the same name.
+- **R-4.6.3** A block, and an array of blocks, can be the type of a variable in `VAR` of a PROGRAM or FUNCTION_BLOCK, `VAR_GLOBAL`, `VAR_EXTERNAL` and `VAR_IN_OUT`. Everywhere else it is refused (E0305): in `VAR_INPUT`, `VAR_OUTPUT`, `VAR_TEMP`, constants, structures, and as a result or in `VAR` of a FUNCTION. It is never copied: an assignment is refused (E0401).
 
 ## 5. Conversions
 
@@ -393,15 +394,16 @@ A path is the full name of a variable for the API, scenario files, retained valu
 
 A number without a type name, such as `5` or `0.1`, is **untyped**. It takes its type from what stands next to it.
 
-- **R-6.2.1** The operators `+ - * / MOD`, with one or two untyped operands, give an untyped result that the compiler calculates. With only integers the result is an exact integer, and `/` drops the fraction: `7 / 2` is 3. When one of them is a real, it calculates in LREAL. `MOD` needs integers (E0401). `**` always calculates in LREAL.
+- **R-6.2.1** When all operands of `+ - * / MOD **` are untyped, the compiler calculates the result, and the result is untyped too. With only integers it is an exact integer, and `/` drops the fraction: `7 / 2` is 3. When one of them is a real, it calculates in LREAL. `MOD` needs integers (E0401). `**` always calculates in LREAL and gives an untyped real: `r : REAL := 2.0 ** 3.0;` is 8.0, and `i : INT := 2 ** 3;` is refused (E0401).
 - **R-6.2.2** So `-32768` is one untyped number that fits INT, and `100 * 1000` is 100000 in a DINT.
-- **R-6.2.3** An untyped integer result must lie between -9223372036854775808 and 18446744073709551615 (E0404). Dividing by zero is E0410.
+- **R-6.2.3** An untyped integer result must lie between -9223372036854775808 and 18446744073709551615 (E0404), and an untyped real result must be finite (E0404). Dividing an untyped number by an untyped zero is E0410, also `1.0 / 0.0`.
 - **R-6.2.4** An untyped integer next to an operand of an integer or bit string type gets that type. It must fit (E0404): with `i : INT`, `i + 1` is INT, and `i + 40000` and `i > 40000` are refused. The message suggests `DINT#40000`.
 - **R-6.2.5** An untyped number next to a REAL or LREAL gets that type, rounded to the nearest value. Above the range it is refused (E0404).
 - **R-6.2.6** An untyped real next to an operand of an integer type makes both REAL when that type converts to REAL by itself, and otherwise LREAL: `i * 0.5` is REAL for an INT and LREAL for a DINT. LINT and ULINT are refused (E0401).
 - **R-6.2.7** In an assignment, a start value, a parameter, a CASE label or a FOR limit, an untyped number gets the type that is needed there, by R-6.2.4 and R-6.2.5. An untyped real for an integer is refused (E0401).
 - **R-6.2.8** Where no type is given, as in `ABS(-5)` or `LIMIT(0, 5, 9)`, an untyped integer is DINT, or LINT or ULINT when it doesn't fit DINT, in this order. An untyped real is LREAL. For `SHL`, `SHR`, `ROL` and `ROR` it is refused (E0401).
 - **R-6.2.9** Comparing two untyped numbers compares their exact values: `5 > 4` is TRUE, `1 = 1.0` is TRUE.
+- **R-6.2.10** `AND`, `OR`, `XOR` and `NOT` with only untyped numbers are refused (E0401), because the number of bits isn't known: write `BYTE#16#F0 OR 16#0F`.
 
 A constant with a name has the type of its declaration. It isn't untyped.
 
@@ -433,7 +435,7 @@ A constant with a name has the type of its declaration. It isn't untyped.
 - **R-6.4.4** `MOD` has the sign of the left operand: `-7 MOD 3` is -1, `7 MOD -3` is 1. So `(a / b) * b + (a MOD b)` is `a`.
 - **R-6.4.5** The lowest value divided by -1 wraps around to itself: -32768 / -1 is -32768 in INT. `MOD -1` is 0.
 - **R-6.4.6** Integer `/` and `MOD` by zero stop the program with F0002. When the divisor is a constant expression, it is refused (E0410).
-- **R-6.4.7** Reals follow IEEE 754, each operation rounded to the nearest value of its own type and halves to even. They never stop the program: 1.0 / 0.0 is infinity, 0.0 / 0.0 is NaN. For reals, E0410 doesn't apply to typed operands.
+- **R-6.4.7** Reals follow IEEE 754, each operation rounded to the nearest value of its own type and halves to even. They never stop the program: with `a : REAL := 1.0;` and `z : REAL;`, `a / z` and `a / 0.0` are infinity and `z / z` is NaN.
 - **R-6.4.8** `-` with one operand works on signed integers, reals and TIME. The lowest integer stays itself. For unsigned types it is refused (E0401). `+` with one operand works on all numbers and TIME and changes nothing.
 - **R-6.4.9** `**` takes the common type of its operands. An integer type then becomes REAL when it converts to REAL by itself, LREAL when it converts to LREAL, and is otherwise refused (E0401). The result has that type: with `i : INT := 3;`, `i ** 2` is the REAL 9.0. It is the function `EXPT` (R-9.6.3).
 
@@ -485,7 +487,7 @@ A constant with a name has the type of its declaration. It isn't untyped.
 ### 7.2 Assignment
 
 - **R-7.2.1** `variable := expression;`. The value converts by itself to the type of the variable (chapter 5), otherwise E0401.
-- **R-7.2.2** Whole structures and arrays are copied when both sides have the same type (R-4.6.2), otherwise E0401.
+- **R-7.2.2** Whole structures and arrays, except arrays of instances (R-4.6.3), are copied when both sides have the same type (R-4.6.2), otherwise E0401.
 - **R-7.2.3** Instances can't be assigned (E0401).
 - **R-7.2.4** These can't be written (E0402): constants, inputs `%I`, `VAR_INPUT` inside its own POU, and from outside an instance everything except its `VAR_INPUT`. TIA and TwinCAT allow a POU to write its own inputs.
 - **R-7.2.5** `a := b := 5;`, `a += 1;` and `S=` are refused (E0201).
@@ -632,8 +634,8 @@ With `PT := T#20ms` and 10 ms scans:
 | `TP` IN | TRUE | FALSE | FALSE | TRUE | TRUE |
 | Q, ET in ms | TRUE, 0 | TRUE, 10 | FALSE, 0 | TRUE, 0 | TRUE, 10 |
 
-- **R-9.2.5** `ET` never goes above `PT`: with `PT := T#15ms` it is 0, 10 and then 15 ms.
-- **R-9.2.6** `PT` is read at each call. A shorter `PT` counts at once. A longer `PT` while the timer runs, or after `TON` has come on, lets `ET` go on from where it is.
+- **R-9.2.5** `ET` stops at `PT`: with `PT := T#15ms` it is 0, 10 and then 15 ms.
+- **R-9.2.6** `PT` is read at each call. A shorter `PT` counts at once. A longer `PT` while the timer runs, or after `TON` has come on, lets `ET` go on from where it is. After a `TOF` or a pulse of `TP` has ended, another `PT` changes nothing: `ET` keeps the value it had at the end.
 - **R-9.2.7** A negative `PT` counts as 0.
 
 ### 9.3 Edges and latches
@@ -813,9 +815,11 @@ This table is **provisional**. In phase 4 the project sets the addresses, and th
 
 | Until phase 3 | Now |
 |---|---|
-| `%IW2`, analog channel 2 | `%IW68` |
-| `%QW0` | `%QW64` |
-| `%ENC0` | `%ID80` |
+| `%IW2`, analog channel 2 | `Raw AT %IW68 : INT;` |
+| `%QW0` | `Valve AT %QW64 : INT;` |
+| `%ENC0` | `Position AT %ID80 : DINT;` |
+
+Give these a name with a type with a sign. `%ID80` alone is a DWORD, so `%ID80 >= 10000` compiles, but it is also TRUE for a negative position.
 
 ## 11. Errors while the program runs
 
@@ -951,6 +955,7 @@ An online change puts a new program in the place of the running one, between two
   - arrays: the same number of dimensions. The elements are then compared one by one, by index.
   - enumerations: the same name of the type, and every value of the old one still exists with the same number
 - **R-14.1.2** The order of declarations, the file, the section and RETAIN don't matter. Moving a variable from the PROGRAM to `VAR_GLOBAL` changes its path.
+- **R-14.1.3** A variable with `AT` has no value of its own. It shows its address, before and after the change, also when the address in its declaration is another one. For outputs R-14.2.6 applies.
 
 ### 14.2 What happens
 
@@ -1006,10 +1011,10 @@ The keywords of these give E0204 (R-1.3.7).
 | Real to integer, outside the range | nearest limit, NaN gives 0 | reported in ENO | not defined |
 | Integer division by zero | FAULT | reported in ENO, the program goes on | the program stops |
 | Array index outside the bounds | FAULT | programming error, STOP without OB 121 | only checked with `CheckBounds` |
-| `a AND b` with BOOL | `b` only when needed | not checked | both, `AND_THEN` when needed |
+| `a AND b` with BOOL | `b` only when needed | not known to us | both, `AND_THEN` when needed |
 | Own inputs | read-only | can be written | can be written |
 | FOR variable in the body | read-only | can be written | can be written |
-| Inputs of a FUNCTION left out | start value | not allowed | not checked |
+| Inputs of a FUNCTION left out | start value | not allowed | not known to us |
 | STOP to RUN | values stay | not retained values get their start value | values stay |
 | Enumeration values | `Mode#Auto`, `Mode.Auto` | named value types | `Mode.Auto`, `Auto` |
 | Enumeration to number | `Mode_TO_INT(m)` | | automatic |

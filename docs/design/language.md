@@ -116,6 +116,7 @@ Every conversion, also one by itself, is a node. So the emitter never decides ab
 - Arguments are evaluated onto the stack and then stored from last to first. An argument is stored at once when all arguments after it are plain and don't use this instance. So a call with 100 simple inputs doesn't need 100 places on the stack.
 - For an instance or `VAR_IN_OUT` behind a variable index, the address goes into a reference of the caller first (R-8.2.5, R-8.4.8).
 - A string or structure that a function gives back is copied from the work area of the function to a temporary variable of the caller, straight after the call.
+- A string, structure or array that is used as a value (so not for `VAR_IN_OUT`) is an address on the stack, so its value would be read later than R-6.9.1 to R-6.9.3 say. When something that is evaluated after it, and before it is used, has a call of a user function, the emitter first copies it to a hidden temporary variable. Example: in `CONCAT(s, G())`, where `G` writes the global `s`, the old `s` counts. The same holds for `s = G()`, `F(st, G())` and `a[G()] := st`.
 - `SEL` and `MUX` with strings evaluate all arguments to temporary variables and then copy one.
 - `CASE` uses one `CASE` instruction, whatever the labels.
 - FOR keeps `limit` and `step` in hidden temporary variables:
@@ -280,7 +281,7 @@ pub struct CaseTable { pub ranges: Vec<(i64, i64, u32)>, pub other: u32, pub uns
 
 `INDEX` checks `low <= index < low + count` in 64 bits with sign, and adds `(index - low) * stride`. An index is never ULINT (R-4.5.3), so this is enough.
 
-In the file an instruction is its code (1 byte) and its operands without gaps: `t`, `w`, `c`, `u`, `m`, `n`, `b`, `d`, `s`, `x`, `y` and a BOOL take 1 byte, `k`, `f` and `r` 2 bytes, except the table number of `PUSH_I64` and `PUSH_D`, which takes 4, as do `a`, `o`, `len`, `to` and the values of `PUSH_I` and `PUSH_F`. `to` is the number of an instruction, not a byte.
+In the file an instruction is its code (1 byte) and its operands without gaps: `t`, `w`, `c`, `u`, `m`, `n`, `b`, `d`, `s`, `x`, `y` and a BOOL take 1 byte, `k`, `f` and `r` 2 bytes, except the table number of `PUSH_I64` and `PUSH_D`, which takes 4, as do `a`, `o`, `len`, `to` and the values of `PUSH_I` and `PUSH_F`. `to` is the number of an instruction, not a byte. A program that needs more than 65,536 functions, references or entries in the tables of `INDEX` or `CASE` is refused with E0601.
 
 ### Calls
 
@@ -353,7 +354,7 @@ pub struct VmFault { pub error: VmError, pub pc: u32, pub this: u32, pub value: 
 
 `plc-runtime` turns the process image into `IoBytes` and back, with the map of R-10.4.2 and the limits of R-10.4.3. This is the only place with that map, together with the table of existing addresses in `plc-project::address`, and phase 4 replaces both.
 
-**Timers** use `plc_core::fb` as it is. The block keeps `IN` of the last call, `ET`, `Q` and the program time of the last call with `IN` TRUE (for `TOF` and `TP`: of the last call while they run or see an edge). It passes the difference as `dt_ns`. A timer that rests doesn't write a new time, so a retained one doesn't cause a save every 5 s. `plc-core` needs a way to make a timer from its stored parts.
+**Timers** use `plc_core::fb` as it is. The block keeps `IN` of the last call, `ET`, `Q` and the program time of the last call with `IN` TRUE (for `TOF` and `TP`: of the last call while they run or see an edge). It passes the difference as `dt_ns`. A timer that rests doesn't write a new time. `plc-core` needs a way to make a timer from its stored parts.
 
 ### Where an error happened
 
@@ -413,14 +414,14 @@ Symbols are checked too: every place lies in the data area or is an address of a
 | `BLOCK` | 4 |
 
 - The cost only depends on the instruction, not on the data. The verifier calculates none of it.
-- The default of 1,000,000 steps takes about 3 ms. So an endless loop ends in FAULT before the watchdog, which waits at least 20 ms.
+- The default of 1,000,000 steps takes about 3 ms. So with the default an endless loop ends in FAULT before the watchdog, which waits at least 20 ms. A project that allows many more steps can't count on that: 100,000,000 steps take about 0.3 s, and then the watchdog ends the scan.
 - Around the program, the scan has fixed work: 176 bytes of inputs and outputs, at most 16 requests, at most one online change (section 9) and at most one copy of the data for readers (section 10).
 
 ## 8. Speed
 
 **Target:** 10,000 statements in 500 microseconds on a normal PC, so 50 ns for a statement (gate 3).
 
-A mix of assignments, IF and calls takes about 8 instructions for a statement. An instruction takes about 2 to 3 ns. That gives about 25 ns for a statement, half of the target.
+These numbers are estimates until step B5 measures them. A mix of assignments, IF and calls takes about 8 instructions for a statement. An instruction takes about 2 to 3 ns. That gives about 25 ns for a statement, half of the target.
 
 | Choice | Effect |
 |---|---|
@@ -462,7 +463,7 @@ Outside the scan, in `Service::change_program`, one at a time:
 In the scan, at its start, after the requests and before the program:
 
 5. Take the `Box`, if there is one. When `from` isn't the active generation, send it back as refused.
-6. `new.take_over(&old, &plan)`: copy each range from the old memory to the new, and the program time.
+6. `new.take_over(&old, &plan)`: copy each range from the old memory to the new, and with them the program time and `started`. Without `started`, the first scan of the new program would not add its scan time, and every running timer would lose one scan (R-14.2.4).
 7. Exchange the machine and the `DataWriter` in the `Box` with the active ones, and set the active generation.
 8. Send the `Box`, now with the old machine, back.
 9. In RUN, run the new program in this same scan.
@@ -491,7 +492,7 @@ pub fn plan(old: &Symbols, new: &Symbols, only: Filter) -> Result<(CopyPlan, Cha
 - The report names the highest level that is new or lost: `Main.pump`, not each member.
 - At most 16,384 ranges. Above that, the change is refused with 409 and the advice to restart.
 
-**Time in the scan.** The limits are the memory limit and the number of ranges. With the default of 1 MiB the copy takes at most about 0.3 ms, and for a normal project of 50 KB about 10 microseconds. A project that sets a higher limit gets a longer copy: about 0.2 ms for each MiB. That scan may be too long. It counts as an overrun and nothing else.
+**Time in the scan** (estimated, measured in step B5)**.** The limits are the memory limit and the number of ranges. With the default of 1 MiB the copy takes at most about 0.3 ms, and for a normal project of 50 KB about 10 microseconds. A project that sets a higher limit gets a longer copy: about 0.2 ms for each MiB. That scan may be too long. It counts as an overrun and nothing else.
 
 ### Requests with an old address
 
@@ -505,7 +506,7 @@ Command::Write { generation: u32, offset: u32, len: u8, bytes: [u8; 255] }    //
 
 ### Retained variables
 
-The retain file, version 2, holds the symbols of the program that wrote it, the program time, and the bytes of the retained ranges. At start, `plan` with `Filter::Retained` on both sides gives the ranges to copy into the new machine. So a restart and an online change follow the same rules (R-3.5.3), with one piece of code. Files of version 1 are refused with a `WARN` event, and start values are used.
+The retain file, version 2, holds the symbols of the program that wrote it, the program time, and the bytes of the retained ranges. At start, `plan` with `Filter::Retained` on both sides gives the ranges to copy into the new machine. So a restart and an online change follow the same rules (R-3.5.3), with one piece of code. The program time and the hidden times in timers change in every scan. So the comparison "did something change since the last save" leaves both out: these members have the flag `clock`. When something else changed, everything is written together, so the times in one file always belong to each other. Files of version 1 are refused with a `WARN` event, and start values are used.
 
 ## 10. Symbols and values
 
@@ -520,7 +521,7 @@ pub enum TypeDef {
     Structure { name: String, kind: Kind, size: u32, members: Vec<Symbol> },   // Kind: Structure, Block, Program
     Array { bounds: Vec<(i32, i32)>, element: TypeId, stride: u32 },
 }
-pub struct Flags { pub retain: bool, pub input: bool, pub output: bool, pub hidden: bool }
+pub struct Flags { pub retain: bool, pub input: bool, pub output: bool, pub hidden: bool, pub clock: bool }
 impl Symbols {
     pub fn find(&self, path: &str) -> Option<Leaf>;                        // Leaf: type, place, flags
     pub fn leaves(&self, prefix: &str) -> impl Iterator<Item = (String, Leaf)>;
@@ -576,6 +577,18 @@ GET /api/variables?prefix=Main.pumps&offset=0&limit=1000
 | enumeration | text, the name of the value: `"Auto"`. Another name is refused with 400 |
 
 Scenario files use the same paths and the same forms of values.
+
+### Addresses outside the program
+
+Forces, simulated inputs, scenario files and `tags.toml` don't know types. They accept exactly the points of R-10.4.2, and nothing else:
+
+| Address | Value |
+|---|---|
+| `%IX0.0` to `%IX7.7`, `%QX0.0` to `%QX7.7` | `true`, `false` |
+| `%IW64`, `%IW66` to `%IW78`, and the same for `%QW` | whole number from -32768 to 32767 |
+| `%ID80`, `%ID84`, `%ID88`, `%ID92` | whole number from -2147483648 to 2147483647 |
+
+So words have a sign here, although `%IW64` in a program is a WORD. Another address, such as `%IB0` or `%IW65`, gives 404 or an error in the file.
 
 ## 11. Tests and rules
 
