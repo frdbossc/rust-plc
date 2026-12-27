@@ -8,7 +8,10 @@ pub mod ethercat;
 pub mod modbus;
 pub mod pdo;
 
-pub use config::{DriveSlaveMapping, EtherCatConfig, IoSlaveMapping};
+pub use config::{
+    AnalogChannelFormat, AnalogSlaveMapping, DriveSlaveMapping, EncoderFormat, EncoderSlaveMapping,
+    EtherCatConfig, IoSlaveMapping,
+};
 pub use dc_sync::DcClockPi;
 pub use ethercat::EtherCatAdapter;
 pub use modbus::{ModbusError, ModbusTcpClient, ModbusTcpConfig, ModbusTcpFieldbus};

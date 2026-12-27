@@ -4,10 +4,107 @@
 //! `io_uring` frame exchange, CoE SDO CiA 402 PDO configuration, Distributed
 //! Clocks (`DC SYNC0`) system-time alignment, and PI phase-lock steering.
 
-use plc_core::{ClockSyncOffset, Fieldbus, PlcError, ProcessImage};
+use plc_core::{
+    ClockSyncOffset, EncoderCommand, EncoderInput, Fieldbus, PlcError, ProcessImage,
+};
 
-use crate::config::EtherCatConfig;
+use crate::config::{AnalogSlaveMapping, EncoderFormat, EncoderSlaveMapping, EtherCatConfig};
 use crate::dc_sync::DcClockPi;
+
+/// Zero-allocation unpack of Beckhoff `EL5101` (incremental ABZ / HSC) or `EL5001` (SSI) TxPDO bytes.
+#[inline]
+pub fn unpack_encoder_input(raw: &[u8], map: &EncoderSlaveMapping) -> EncoderInput {
+    match map.format {
+        EncoderFormat::BeckhoffEl5101 => {
+            if raw.len() < 10 {
+                return EncoderInput {
+                    error: true,
+                    ..EncoderInput::default()
+                };
+            }
+            let status = u16::from_le_bytes([raw[0], raw[1]]);
+            let position = i32::from_le_bytes([raw[2], raw[3], raw[4], raw[5]]);
+            let latch_value = i32::from_le_bytes([raw[6], raw[7], raw[8], raw[9]]);
+            let error = (status & 0x0080) != 0; // open-circuit / error bit
+            EncoderInput {
+                position,
+                latch_value,
+                status,
+                error,
+            }
+        }
+        EncoderFormat::BeckhoffEl5001 => {
+            if raw.len() < 6 {
+                return EncoderInput {
+                    error: true,
+                    ..EncoderInput::default()
+                };
+            }
+            let status = u16::from_le_bytes([raw[0], raw[1]]);
+            let position = i32::from_le_bytes([raw[2], raw[3], raw[4], raw[5]]);
+            let error = (status & 0x0003) != 0; // data error / frame error bits
+            EncoderInput {
+                position,
+                latch_value: 0,
+                status,
+                error,
+            }
+        }
+    }
+}
+
+/// Zero-allocation pack of `EncoderCommand` into Beckhoff `EL5101` 6-byte RxPDO.
+#[inline]
+pub fn pack_encoder_output(cmd: &EncoderCommand, map: &EncoderSlaveMapping, dst_raw: &mut [u8]) {
+    if map.format != EncoderFormat::BeckhoffEl5101 || dst_raw.len() < 6 {
+        return;
+    }
+    let mut ctrl: u16 = 0;
+    if cmd.enable_latch_c {
+        ctrl |= 0x0001;
+    }
+    if cmd.enable_latch_ext_pos {
+        ctrl |= 0x0002;
+    }
+    if cmd.set_counter {
+        ctrl |= 0x0004;
+    }
+    dst_raw[0..2].copy_from_slice(&ctrl.to_le_bytes());
+    dst_raw[2..6].copy_from_slice(&cmd.set_value.to_le_bytes());
+}
+
+/// Zero-allocation unpack of Beckhoff `EL3xxx` analog input TxPDO bytes into `ProcessImage::ai`.
+#[inline]
+pub fn unpack_analog_inputs(raw: &[u8], map: &AnalogSlaveMapping, dst_ai: &mut [i32]) {
+    let stride = map.ai_format.stride_bytes();
+    let voff = map.ai_format.value_offset();
+    for ch in 0..map.ai_channels {
+        let base = ch * stride + voff;
+        if let (Some(&lo), Some(&hi)) = (raw.get(base), raw.get(base + 1)) {
+            if let Some(slot) = dst_ai.get_mut(map.ai_offset + ch) {
+                *slot = i32::from(i16::from_le_bytes([lo, hi]));
+            }
+        }
+    }
+}
+
+/// Zero-allocation pack of `ProcessImage::aq` values into Beckhoff `EL4xxx` analog output RxPDO bytes.
+#[inline]
+pub fn pack_analog_outputs(src_aq: &[i32], map: &AnalogSlaveMapping, dst_raw: &mut [u8]) {
+    let stride = map.aq_format.stride_bytes();
+    let voff = map.aq_format.value_offset();
+    for ch in 0..map.aq_channels {
+        let base = ch * stride + voff;
+        if let Some(&val) = src_aq.get(map.aq_offset + ch) {
+            let clamped = val.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            let bytes = clamped.to_le_bytes();
+            if base + 1 < dst_raw.len() {
+                dst_raw[base] = bytes[0];
+                dst_raw[base + 1] = bytes[1];
+            }
+        }
+    }
+}
 
 #[cfg(all(feature = "ethercat", target_os = "linux"))]
 mod live {
@@ -327,6 +424,23 @@ mod live {
             })?;
         }
 
+        for an in &config.analog_slaves {
+            if an.ai_channels == 0 {
+                continue;
+            }
+            with_subdevice_inputs(active, md, usize::from(an.position), |raw| {
+                super::unpack_analog_inputs(raw, an, &mut image.ai);
+            })?;
+        }
+
+        for enc in &config.encoder_slaves {
+            with_subdevice_inputs(active, md, usize::from(enc.position), |raw| {
+                if enc.encoder_index < image.encoders_in.len() {
+                    image.encoders_in[enc.encoder_index] = super::unpack_encoder_input(raw, enc);
+                }
+            })?;
+        }
+
         for drv in &config.drives {
             with_subdevice_inputs(active, md, usize::from(drv.position), |raw| {
                 if let Some(slice) = raw.get(..CIA402_TX_PDO_LEN) {
@@ -362,6 +476,26 @@ mod live {
                 dst[..copy_len].copy_from_slice(
                     &image.dq.as_bytes()[io_map.dq_offset..io_map.dq_offset + copy_len],
                 );
+            })?;
+        }
+
+        for an in &config.analog_slaves {
+            if an.aq_channels == 0 {
+                continue;
+            }
+            with_subdevice_outputs_mut(active, md, usize::from(an.position), |dst| {
+                super::pack_analog_outputs(&image.aq, an, dst);
+            })?;
+        }
+
+        for enc in &config.encoder_slaves {
+            if enc.format == crate::config::EncoderFormat::BeckhoffEl5001 {
+                continue;
+            }
+            with_subdevice_outputs_mut(active, md, usize::from(enc.position), |dst| {
+                if enc.encoder_index < image.encoders_out.len() {
+                    super::pack_encoder_output(&image.encoders_out[enc.encoder_index], enc, dst);
+                }
             })?;
         }
 
@@ -596,5 +730,88 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
 
     fn name(&self) -> &str {
         "ethercat"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AnalogChannelFormat;
+
+    #[test]
+    fn beckhoff_el3004_and_el4004_analog_pdo_pack_unpack() {
+        // EL3004 standard TxPDO: 4 channels x [status: u16 LE, value: i16 LE] = 16 bytes
+        let mut raw_in = [0u8; 16];
+        let vals_in: [i16; 4] = [13_926, -1_250, 27_648, 0];
+        for (ch, &v) in vals_in.iter().enumerate() {
+            raw_in[ch * 4..ch * 4 + 2].copy_from_slice(&0x0000u16.to_le_bytes()); // status OK
+            raw_in[ch * 4 + 2..ch * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+
+        let map = AnalogSlaveMapping {
+            position: 3,
+            ai_offset: 0,
+            ai_channels: 4,
+            ai_format: AnalogChannelFormat::StatusAndI16,
+            aq_offset: 0,
+            aq_channels: 4,
+            aq_format: AnalogChannelFormat::CompactI16,
+        };
+
+        let mut ai = [0i32; 8];
+        unpack_analog_inputs(&raw_in, &map, &mut ai);
+        assert_eq!(&ai[0..4], &[13_926, -1_250, 27_648, 0]);
+
+        // EL4004 RxPDO: 4 channels x [value: i16 LE] = 8 bytes (clamps out-of-range i32 safely)
+        let aq = [27_648, -500, 99_999, -99_999, 0, 0, 0, 0];
+        let mut raw_out = [0u8; 8];
+        pack_analog_outputs(&aq, &map, &mut raw_out);
+        assert_eq!(i16::from_le_bytes([raw_out[0], raw_out[1]]), 27_648);
+        assert_eq!(i16::from_le_bytes([raw_out[2], raw_out[3]]), -500);
+        assert_eq!(i16::from_le_bytes([raw_out[4], raw_out[5]]), i16::MAX);
+        assert_eq!(i16::from_le_bytes([raw_out[6], raw_out[7]]), i16::MIN);
+    }
+
+    #[test]
+    fn beckhoff_el5101_and_el5001_encoder_pdo_pack_unpack() {
+        let map5101 = EncoderSlaveMapping {
+            position: 4,
+            encoder_index: 0,
+            format: EncoderFormat::BeckhoffEl5101,
+        };
+        let mut raw_in = [0u8; 10];
+        raw_in[0..2].copy_from_slice(&0x0001u16.to_le_bytes()); // latch valid, no error
+        raw_in[2..6].copy_from_slice(&123_456i32.to_le_bytes());
+        raw_in[6..10].copy_from_slice(&120_000i32.to_le_bytes());
+        let enc = unpack_encoder_input(&raw_in, &map5101);
+        assert_eq!(enc.position, 123_456);
+        assert_eq!(enc.latch_value, 120_000);
+        assert!(!enc.error);
+
+        let cmd = EncoderCommand {
+            set_counter: true,
+            enable_latch_c: true,
+            enable_latch_ext_pos: false,
+            set_value: 50_000,
+        };
+        let mut raw_out = [0u8; 6];
+        pack_encoder_output(&cmd, &map5101, &mut raw_out);
+        assert_eq!(u16::from_le_bytes([raw_out[0], raw_out[1]]), 0x0005);
+        assert_eq!(
+            i32::from_le_bytes([raw_out[2], raw_out[3], raw_out[4], raw_out[5]]),
+            50_000
+        );
+
+        let map5001 = EncoderSlaveMapping {
+            position: 5,
+            encoder_index: 1,
+            format: EncoderFormat::BeckhoffEl5001,
+        };
+        let mut ssi_in = [0u8; 6];
+        ssi_in[0..2].copy_from_slice(&0x0001u16.to_le_bytes()); // SSI data error bit
+        ssi_in[2..6].copy_from_slice(&88_888i32.to_le_bytes());
+        let ssi = unpack_encoder_input(&ssi_in, &map5001);
+        assert_eq!(ssi.position, 88_888);
+        assert!(ssi.error);
     }
 }

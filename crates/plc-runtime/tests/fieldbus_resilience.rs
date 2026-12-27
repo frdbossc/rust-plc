@@ -31,10 +31,13 @@ fn machine_toml_derives_valid_ethercat_and_modbus_configs() {
 
     let ecat = build_ethercat_config(&cfg, None, Some(1), 3);
     assert!(
-        ecat.validate::<8, 8, 2>().is_ok(),
+        ecat.validate_full::<8, 8, 8, 8, 2>().is_ok(),
         "EtherCatConfig derived from machine.toml must validate against ProcessImage<8,8,8,8,2>"
     );
     assert_eq!(ecat.io_slaves.len(), 2, "EL1008 DI + EL2008 DO");
+    assert_eq!(ecat.analog_slaves.len(), 1, "EL3004/EL4004 Analog I/O");
+    assert_eq!(ecat.analog_slaves[0].ai_channels, 4);
+    assert_eq!(ecat.analog_slaves[0].aq_channels, 4);
     assert_eq!(ecat.drives.len(), 2, "CiA402-Axis0 + CiA402-Axis1");
     assert!(ecat.uses_dc_sync0());
     assert_eq!(ecat.drives[0].axis_index, 0);

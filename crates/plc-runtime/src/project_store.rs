@@ -8,7 +8,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use plc_fieldbus::{DriveSlaveMapping, EtherCatConfig, IoSlaveMapping, ModbusTcpConfig};
+use plc_fieldbus::{
+    AnalogChannelFormat, AnalogSlaveMapping, DriveSlaveMapping, EncoderFormat, EncoderSlaveMapping,
+    EtherCatConfig, IoSlaveMapping, ModbusTcpConfig,
+};
 
 use crate::json::{escape_json, JsonValue};
 
@@ -207,6 +210,8 @@ const HARDWARE_CATALOG_JSON: &str = concat!(
     "{\"module\":\"EL2008\",\"part_number\":\"8x DO 24VDC\",\"role\":\"Digital Output\",\"category\":\"Digital I/O\",\"default_addr\":\"%QX1.0 .. %QX1.7\",\"description\":\"8-channel 24VDC 0.5A digital output terminal\"},",
     "{\"module\":\"EL3004\",\"part_number\":\"4x AI +/-10V / RTD\",\"role\":\"Analog Input\",\"category\":\"Analog I/O\",\"default_addr\":\"%IW2 .. %IW5\",\"description\":\"4-channel 16-bit analog input terminal\"},",
     "{\"module\":\"EL4004\",\"part_number\":\"4x AO 0..10V\",\"role\":\"Analog Output\",\"category\":\"Analog I/O\",\"default_addr\":\"%QW2 .. %QW5\",\"description\":\"4-channel 12-bit analog output terminal\"},",
+    "{\"module\":\"EL5101\",\"part_number\":\"Incremental Encoder / HSC\",\"role\":\"Encoder / Counter\",\"category\":\"Encoders & HSC\",\"default_addr\":\"Encoder0 (32-bit ABZ)\",\"description\":\"32-bit incremental ABZ encoder & high-speed counter with hardware latch\"},",
+    "{\"module\":\"EL5001\",\"part_number\":\"SSI Absolute Encoder\",\"role\":\"Encoder / Counter\",\"category\":\"Encoders & HSC\",\"default_addr\":\"Encoder1 (SSI)\",\"description\":\"1-channel SSI absolute encoder interface terminal\"},",
     "{\"module\":\"EL1904\",\"part_number\":\"4x FSoE Safety DI\",\"role\":\"Safety Input\",\"category\":\"Safety (FSoE)\",\"default_addr\":\"%IX_SAFE0..3\",\"description\":\"TwinSAFE / FSoE fail-safe 4-channel digital input\"},",
     "{\"module\":\"CiA402-Axis\",\"part_number\":\"Servo Drive CSP\",\"role\":\"Motion Axis\",\"category\":\"Drives & Motion\",\"default_addr\":\"EtherCAT.Slave5\",\"description\":\"EtherCAT CiA 402 Cyclic Synchronous Position servo drive\"},",
     "{\"module\":\"ModbusTCP-IO\",\"part_number\":\"Modbus TCP Coupler\",\"role\":\"Remote I/O\",\"category\":\"Fieldbus\",\"default_addr\":\"192.168.1.50:502\",\"description\":\"Remote Modbus TCP I/O coupler (FC01-FC16)\"}",
@@ -270,9 +275,14 @@ pub fn build_ethercat_config(
     let cycle_period_ns = cfg.plc.scan_period_us.max(50) * 1_000;
 
     let mut io_slaves = Vec::new();
+    let mut analog_slaves = Vec::new();
+    let mut encoder_slaves = Vec::new();
     let mut drives = Vec::new();
     let mut next_di_byte = 0usize;
     let mut next_dq_byte = 0usize;
+    let mut next_ai_ch = 0usize;
+    let mut next_aq_ch = 0usize;
+    let mut next_enc = 0usize;
     let mut next_axis = 0usize;
 
     for s in cfg.slots.iter().skip(1) {
@@ -291,18 +301,51 @@ pub fn build_ethercat_config(
                 product_code: None,
             });
             next_axis += 1;
+        } else if mod_up.starts_with("EL5")
+            || role_lo.contains("encoder")
+            || role_lo.contains("counter")
+        {
+            let format = if mod_up.starts_with("EL50") {
+                EncoderFormat::BeckhoffEl5001
+            } else {
+                EncoderFormat::BeckhoffEl5101
+            };
+            encoder_slaves.push(EncoderSlaveMapping {
+                position: pos,
+                encoder_index: next_enc,
+                format,
+            });
+            next_enc += 1;
+        } else if mod_up.contains("EL3") || mod_up.contains("EL4") || role_lo.contains("analog") {
+            let has_ai = mod_up.contains("EL3") || role_lo.contains("analog input") || role_lo.contains("analog process");
+            let has_aq = mod_up.contains("EL4") || role_lo.contains("analog output") || role_lo.contains("analog process");
+            let ai_ch = if has_ai { 4 } else { 0 };
+            let aq_ch = if has_aq { 4 } else { 0 };
+            analog_slaves.push(AnalogSlaveMapping {
+                position: pos,
+                ai_offset: next_ai_ch,
+                ai_channels: ai_ch,
+                ai_format: AnalogChannelFormat::StatusAndI16,
+                aq_offset: next_aq_ch,
+                aq_channels: aq_ch,
+                aq_format: AnalogChannelFormat::CompactI16,
+            });
+            next_ai_ch += ai_ch;
+            next_aq_ch += aq_ch;
         } else if mod_up.starts_with("EL1") || role_lo.contains("digital input") {
+            let len = if mod_up.starts_with("EL18") { 2 } else { 1 };
             io_slaves.push(IoSlaveMapping {
                 position: pos,
                 vendor_id: None,
                 product_code: None,
                 di_offset: next_di_byte,
-                di_len: 1,
+                di_len: len,
                 dq_offset: 0,
                 dq_len: 0,
             });
-            next_di_byte += 1;
+            next_di_byte += len;
         } else if mod_up.starts_with("EL2") || role_lo.contains("digital output") {
+            let len = if mod_up.starts_with("EL28") { 2 } else { 1 };
             io_slaves.push(IoSlaveMapping {
                 position: pos,
                 vendor_id: None,
@@ -310,9 +353,9 @@ pub fn build_ethercat_config(
                 di_offset: 0,
                 di_len: 0,
                 dq_offset: next_dq_byte,
-                dq_len: 1,
+                dq_len: len,
             });
-            next_dq_byte += 1;
+            next_dq_byte += len;
         }
     }
 
@@ -322,6 +365,8 @@ pub fn build_ethercat_config(
         cycle_period_ns,
         max_wkc_errors: max_wkc_errors.max(1),
         io_slaves,
+        analog_slaves,
+        encoder_slaves,
         drives,
     }
 }

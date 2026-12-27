@@ -3,7 +3,9 @@
 //! Replaces proprietary binary PLC project databases with human- and
 //! agent-readable open metadata exposed over REST (`/api/tags`) and MCP.
 
-use plc_fieldbus::{DriveSlaveMapping, EtherCatConfig, IoSlaveMapping};
+use plc_fieldbus::{
+    AnalogChannelFormat, AnalogSlaveMapping, DriveSlaveMapping, EtherCatConfig, IoSlaveMapping,
+};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TagDirection {
@@ -211,6 +213,16 @@ pub fn reference_ethercat_config(period_ns: u64) -> EtherCatConfig {
                 dq_len: 1,
             },
         ],
+        analog_slaves: vec![AnalogSlaveMapping {
+            position: 3, // EL3004 / EL4004 Analog Process I/O
+            ai_offset: 0,
+            ai_channels: 4,
+            ai_format: AnalogChannelFormat::StatusAndI16,
+            aq_offset: 0,
+            aq_channels: 4,
+            aq_format: AnalogChannelFormat::CompactI16,
+        }],
+        encoder_slaves: vec![],
         drives: vec![
             DriveSlaveMapping {
                 position: 3,

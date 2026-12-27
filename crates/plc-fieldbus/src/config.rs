@@ -16,6 +16,66 @@ pub struct IoSlaveMapping {
     pub dq_len: usize,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AnalogChannelFormat {
+    /// 2 bytes/channel (`[value: i16 LE]`), e.g. Beckhoff `EL4004`/`EL4104` outputs or compact `EL3xxx`.
+    CompactI16,
+    /// 4 bytes/channel (`[status: u16 LE, value: i16 LE]`), standard Beckhoff `EL3004`/`EL3104`/`EL3204` inputs.
+    StatusAndI16,
+}
+
+impl AnalogChannelFormat {
+    #[inline]
+    pub const fn stride_bytes(self) -> usize {
+        match self {
+            Self::CompactI16 => 2,
+            Self::StatusAndI16 => 4,
+        }
+    }
+
+    #[inline]
+    pub const fn value_offset(self) -> usize {
+        match self {
+            Self::CompactI16 => 0,
+            Self::StatusAndI16 => 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AnalogSlaveMapping {
+    /// Expected EtherCAT slave ring position (0-based).
+    pub position: u16,
+    /// Starting channel index in `ProcessImage::ai` and channel count (0 if output-only).
+    pub ai_offset: usize,
+    pub ai_channels: usize,
+    pub ai_format: AnalogChannelFormat,
+    /// Starting channel index in `ProcessImage::aq` and channel count (0 if input-only).
+    pub aq_offset: usize,
+    pub aq_channels: usize,
+    pub aq_format: AnalogChannelFormat,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EncoderFormat {
+    /// Beckhoff `EL5101` 32-bit incremental ABZ encoder / high-speed counter.
+    /// TxPDO (10 bytes): `[status: u16, counter: u32, latch: u32]`.
+    /// RxPDO (6 bytes): `[control: u16, set_value: u32]`.
+    BeckhoffEl5101,
+    /// Beckhoff `EL5001` SSI absolute encoder (read-only).
+    /// TxPDO (6 bytes): `[status: u16, value: u32]`.
+    BeckhoffEl5001,
+}
+
+#[derive(Clone, Debug)]
+pub struct EncoderSlaveMapping {
+    /// Expected EtherCAT slave ring position (0-based).
+    pub position: u16,
+    /// Channel index in `ProcessImage::encoders_in` / `encoders_out` (`0..4`).
+    pub encoder_index: usize,
+    pub format: EncoderFormat,
+}
+
 #[derive(Clone, Debug)]
 pub struct DriveSlaveMapping {
     /// Expected EtherCAT slave ring position (0-based).
@@ -44,6 +104,8 @@ pub struct EtherCatConfig {
     /// Maximum allowed consecutive working-counter (WKC) mismatches before fault.
     pub max_wkc_errors: u32,
     pub io_slaves: Vec<IoSlaveMapping>,
+    pub analog_slaves: Vec<AnalogSlaveMapping>,
+    pub encoder_slaves: Vec<EncoderSlaveMapping>,
     pub drives: Vec<DriveSlaveMapping>,
 }
 
@@ -53,8 +115,21 @@ impl EtherCatConfig {
         self.drives.iter().any(|d| d.use_dc_sync0)
     }
 
-    /// Validates offsets and axis indices against the compiled `ProcessImage` bounds.
+    /// Validates digital IO and axis indices against `ProcessImage` bounds.
     pub fn validate<const DI: usize, const DO: usize, const AXES: usize>(
+        &self,
+    ) -> Result<(), PlcError> {
+        self.validate_full::<DI, DO, 64, 64, AXES>()
+    }
+
+    /// Validates digital IO, analog IO, and axis indices against `ProcessImage` bounds.
+    pub fn validate_full<
+        const DI: usize,
+        const DO: usize,
+        const AI: usize,
+        const AO: usize,
+        const AXES: usize,
+    >(
         &self,
     ) -> Result<(), PlcError> {
         if self.interface.trim().is_empty() || self.cycle_period_ns == 0 {
@@ -66,6 +141,21 @@ impl EtherCatConfig {
                 return Err(PlcError::InvalidConfig);
             }
             if io.dq_offset.saturating_add(io.dq_len) > DO {
+                return Err(PlcError::InvalidConfig);
+            }
+        }
+
+        for an in &self.analog_slaves {
+            if an.ai_offset.saturating_add(an.ai_channels) > AI {
+                return Err(PlcError::InvalidConfig);
+            }
+            if an.aq_offset.saturating_add(an.aq_channels) > AO {
+                return Err(PlcError::InvalidConfig);
+            }
+        }
+
+        for enc in &self.encoder_slaves {
+            if enc.encoder_index >= 4 {
                 return Err(PlcError::InvalidConfig);
             }
         }
@@ -102,6 +192,20 @@ mod tests {
                 di_len: 2,
                 dq_offset: 0,
                 dq_len: 2,
+            }],
+            analog_slaves: vec![AnalogSlaveMapping {
+                position: 2,
+                ai_offset: 0,
+                ai_channels: 4,
+                ai_format: AnalogChannelFormat::StatusAndI16,
+                aq_offset: 0,
+                aq_channels: 4,
+                aq_format: AnalogChannelFormat::CompactI16,
+            }],
+            encoder_slaves: vec![EncoderSlaveMapping {
+                position: 3,
+                encoder_index: 0,
+                format: EncoderFormat::BeckhoffEl5101,
             }],
             drives: vec![DriveSlaveMapping {
                 position: 1,

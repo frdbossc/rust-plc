@@ -28,7 +28,7 @@ pub use motion::{
 pub use program::{PlcProgram, ScanContext};
 pub use sfc::{LogicMonitorSnapshot, SfcStepDef, TransitionCond, MAX_TRANSITION_CONDS};
 pub use types::{
-    scale_eng_to_raw, scale_raw_to_eng, AxisCommand, AxisFeedback, DigitalIo, DriveMode, PlcError,
-    ProcessImage,
+    scale_eng_to_raw, scale_raw_to_eng, AxisCommand, AxisFeedback, DigitalIo, DriveMode,
+    EncoderCommand, EncoderInput, PlcError, ProcessImage,
 };
 pub use watchdog::SoftwareWatchdog;

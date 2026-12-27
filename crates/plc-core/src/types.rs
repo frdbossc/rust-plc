@@ -146,6 +146,25 @@ pub struct AxisCommand {
     pub target_torque: i16,
 }
 
+/// Fixed-size feedback from an EtherCAT encoder or high-speed counter terminal
+/// (e.g., Beckhoff `EL5101` incremental ABZ or `EL5001` SSI absolute).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct EncoderInput {
+    pub position: i32,
+    pub latch_value: i32,
+    pub status: u16,
+    pub error: bool,
+}
+
+/// Command to an EtherCAT encoder / high-speed counter terminal (`EL5101`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct EncoderCommand {
+    pub set_counter: bool,
+    pub enable_latch_c: bool,
+    pub enable_latch_ext_pos: bool,
+    pub set_value: i32,
+}
+
 /// Complete fixed-size cyclic process image exchanged every scan cycle.
 ///
 /// Template parameters:
@@ -168,6 +187,8 @@ pub struct ProcessImage<
     pub aq: [i32; AO],
     pub axes_in: [AxisFeedback; AXES],
     pub axes_out: [AxisCommand; AXES],
+    pub encoders_in: [EncoderInput; 4],
+    pub encoders_out: [EncoderCommand; 4],
 }
 
 impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const AXES: usize> Default
@@ -189,6 +210,8 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
             aq: [0; AO],
             axes_in: [AxisFeedback::default(); AXES],
             axes_out: [AxisCommand::default(); AXES],
+            encoders_in: [EncoderInput::default(); 4],
+            encoders_out: [EncoderCommand::default(); 4],
         }
     }
 
@@ -197,6 +220,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
         self.dq.clear();
         self.aq = [0; AO];
         self.axes_out = [AxisCommand::default(); AXES];
+        self.encoders_out = [EncoderCommand::default(); 4];
     }
 }
 

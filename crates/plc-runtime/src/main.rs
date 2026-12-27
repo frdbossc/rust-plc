@@ -426,10 +426,12 @@ fn main() {
                 args.max_bus_errors,
             );
             let banner = format!(
-                "EtherCatFieldbus (nic={}, dc_sync0={}, io_slaves={}, drives={}, max_wkc_err={})",
+                "EtherCatFieldbus (nic={}, dc_sync0={}, io_slaves={}, analog_slaves={}, encoders={}, drives={}, max_wkc_err={})",
                 ecat_cfg.interface,
                 ecat_cfg.uses_dc_sync0(),
                 ecat_cfg.io_slaves.len(),
+                ecat_cfg.analog_slaves.len(),
+                ecat_cfg.encoder_slaves.len(),
                 ecat_cfg.drives.len(),
                 ecat_cfg.max_wkc_errors
             );
