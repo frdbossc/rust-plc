@@ -21,6 +21,9 @@ const DINT: MemType = MemType::I32;
 const REAL: MemType = MemType::F32;
 const I32: IntType = IntType::I32;
 
+/// Writes a program without its last `RET`.
+type Write = fn(&mut Builder);
+
 fn main() {
     println!(
         "{:<12} {:>10} {:>10}  for 10,000 statements",
@@ -30,7 +33,7 @@ fn main() {
         "{:<12} {:>10} {:>10} {:>12} {:>12}",
         "", "us", "us", "steps each", "ns per step"
     );
-    let programs: [(&str, fn(&mut Builder)); 9] = [
+    let programs: [(&str, Write); 9] = [
         ("integers", integers),
         ("booleans", booleans),
         ("reals", reals),
