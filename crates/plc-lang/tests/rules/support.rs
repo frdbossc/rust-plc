@@ -133,14 +133,21 @@ pub fn accepted_in(variables: &str, statements: &[&str]) {
 
 /// Type of an expression, and its value when it is constant.
 pub fn typed(variables: &str, expression: &str) -> (String, Option<Value>) {
-    let text = main_with(variables, &format!("MOVE({expression});"));
+    typed_with("", variables, expression)
+}
+
+/// As [`typed`], with other parts in front of the PROGRAM.
+pub fn typed_with(parts: &str, variables: &str, expression: &str) -> (String, Option<Value>) {
+    let main = main_with(variables, &format!("MOVE({expression});"));
+    let text = format!("{parts}\n{main}");
     let analysis = analyze(&[source("src/a.st", &text)]);
     let found = analysis.diagnostics;
     assert!(
         found.iter().all(|d| d.code == "W0102"),
         "{expression}: {found:#?}"
     );
-    let StatementKind::Evaluate(value) = &analysis.checked.pous[0].body[0].kind else {
+    let StatementKind::Evaluate(value) = &analysis.checked.pous.last().expect("Main").body[0].kind
+    else {
         panic!("a standard function");
     };
     let ExpressionKind::Standard { arguments, .. } = &value.kind else {

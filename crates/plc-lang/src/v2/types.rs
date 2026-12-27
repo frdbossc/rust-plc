@@ -212,6 +212,11 @@ impl TypeTable {
         &self.types[id.index()]
     }
 
+    /// All types, each behind those that it was made from.
+    pub fn ids(&self) -> impl Iterator<Item = TypeId> + use<> {
+        (0..self.types.len() as u32).map(TypeId)
+    }
+
     /// Sets the start value of a member of a structure.
     pub fn set_start(&mut self, id: TypeId, member: usize, start: Start) {
         if let Type::Structure(structure) = &mut self.types[id.index()] {

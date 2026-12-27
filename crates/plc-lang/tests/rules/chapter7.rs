@@ -62,6 +62,7 @@ fn a_value_converts_to_its_variable() {
     assert_eq!(found[0].help.as_deref(), Some("use DINT_TO_INT"));
 }
 
+// R-7.2.2
 #[test]
 fn whole_structures_and_arrays() {
     let types = "TYPE S : STRUCT m : INT; END_STRUCT T : STRUCT m : INT; END_STRUCT END_TYPE ";
@@ -144,6 +145,7 @@ f(); t(); END_PROGRAM";
     }
 }
 
+// R-7.3.1, R-7.6.3
 #[test]
 fn conditions_are_boolean() {
     let variables = "i : INT; b : BOOL; w : WORD;";
@@ -168,6 +170,7 @@ fn conditions_are_boolean() {
     );
 }
 
+// R-7.4.1
 #[test]
 fn the_selector_of_a_case() {
     let variables = "i : INT; b : BOOL; w : WORD; r : REAL; s : STRING; t : TIME; u : ULINT;";
@@ -311,6 +314,7 @@ fn types_of_the_limits() {
     );
 }
 
+// R-7.5.6
 #[test]
 fn a_step_of_zero() {
     refused_in(

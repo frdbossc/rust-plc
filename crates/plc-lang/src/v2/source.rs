@@ -159,6 +159,11 @@ impl<'a> Sources<'a> {
             .collect()
     }
 
+    /// The path of each file, by its number.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.files.iter().map(|(file, _)| file.path.as_str())
+    }
+
     /// Path and line of a byte.
     pub fn place(&self, file: FileId, offset: u32) -> (&str, u32) {
         match self.files.get(usize::from(file.0)) {

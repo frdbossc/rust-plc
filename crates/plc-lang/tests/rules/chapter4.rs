@@ -181,6 +181,7 @@ fn how_a_value_is_written() {
     accepted(&text);
 }
 
+// R-4.3.4
 #[test]
 fn the_start_value_of_an_enumeration() {
     let start = |list: &str| {
@@ -229,6 +230,7 @@ fn what_an_enumeration_can_do() {
     }
 }
 
+// R-4.3.6
 #[test]
 fn the_number_of_an_enumeration() {
     let variables = "m : Mode; i : INT; d : DINT;";
@@ -351,6 +353,7 @@ fn dimensions() {
     );
 }
 
+// R-4.5.3
 #[test]
 fn an_index() {
     let variables = "a : ARRAY[1..10] OF INT; m : ARRAY[0..1, -2..2] OF INT; x : INT; u : UINT; l : LINT; q : ULINT; r : REAL; b : BOOL; w : WORD;";

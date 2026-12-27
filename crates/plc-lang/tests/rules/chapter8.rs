@@ -199,6 +199,7 @@ fn arguments_convert_like_an_assignment() {
     wrong("E0404", &["a := Add(40000, 1, 1);"]);
 }
 
+// R-8.1.6
 #[test]
 fn the_target_of_an_output() {
     ok(&[
@@ -299,6 +300,7 @@ fn an_in_out_only_exists_during_the_call() {
     );
 }
 
+// R-8.4.4
 #[test]
 fn inputs_and_outputs_of_an_instance() {
     ok(&[

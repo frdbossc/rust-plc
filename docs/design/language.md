@@ -40,8 +40,8 @@ Main choices:
 | `stdlib` | table with the functions and conversions of chapters 5 and 9 |
 | `check` | syntax trees to checked tree (declarations, constants, expressions, places, calls, statements) |
 | `tree` | the checked tree |
-| `layout` | sizes, alignment and addresses |
-| `emit` | checked tree to instructions, line table and symbols |
+| `layout` | sizes, addresses, and start values as bytes |
+| `emit` | checked tree to instructions, line table and symbols (code, places, values, texts, calls, symbols) |
 | `diag` | `Diagnostic`, the codes, and the long text for `plcctl explain` |
 
 ```rust
@@ -49,6 +49,7 @@ pub struct SourceFile { pub path: String, pub text: Vec<u8> }      // path relat
 pub struct Limits { pub memory: u32, pub steps_per_scan: u32 }     // from machine.toml
 pub struct Output { pub artifact: Option<Artifact>, pub diagnostics: Vec<Diagnostic> }
 pub fn compile(files: &[SourceFile], limits: &Limits) -> Output;    // artifact is None when there is an error
+pub fn listing(files: &[SourceFile], limits: &Limits) -> Option<String>;   // the instructions as text, also when the verifier refuses them
 
 pub struct Diagnostic {
     pub code: &'static str,                                        // severity() follows from the first letter
@@ -126,13 +127,18 @@ pub enum Step { Member(u32), Index(Vec<Expression>) }                           
 - The emitter leaves out code that can't be reached, for example after `RETURN`, because the verifier refuses it. It keeps one flag for this, with the same meaning as in point 12 of section 6. The end of a loop is left out too when nothing leads to it.
 - An expression is **plain** when it has no call of a user function and nothing that can fail: no variable index, and no integer division by something that isn't a constant.
 - `AND` and `OR` on BOOL use `AND_B` and `OR_B` when the right side is plain, because nobody can see the difference. Otherwise they use `AND_JUMP` and `OR_JUMP`.
-- Arguments are evaluated onto the stack and then stored from last to first. An argument is stored at once when all arguments after it are plain and don't use this instance. So a call with 100 simple inputs doesn't need 100 places on the stack.
+- Arguments are evaluated onto the stack and then stored from last to first. An argument is stored at once when all arguments after it are plain and don't read this instance. So a call with 100 simple inputs doesn't need 100 places on the stack. A `VAR_IN_OUT` can be another name for the instance or for one of its inputs. So when the instance or the variable that is read is one, the answer is "may read it".
+- A string or structure that comes from the instance itself is copied to a hidden temporary variable first: in `b(p := b.q, q := b.p)` both get the old value of the other.
+- Outputs and the result of a function stand in its work area. When an index behind `=>` has a call of a user function, all of them are copied to hidden temporary variables straight after the call, because that function may call this one again (R-8.1.6).
+- Arguments of a standard function are evaluated in the order of the parameters when all are plain. Otherwise, with names in another order, they go to hidden temporary variables in the order of the source first.
 - For an instance or `VAR_IN_OUT` behind a variable index, the address goes into a reference of the caller first (R-8.2.5, R-8.4.8).
-- A string or structure that a function gives back is copied from the work area of the function to a temporary variable of the caller, straight after the call.
-- A string, structure or array that is used as a value (so not for `VAR_IN_OUT`) is an address on the stack, so its value would be read later than R-6.9.1 to R-6.9.3 say. When something that is evaluated after it, and before it is used, has a call of a user function, the emitter first copies it to a hidden temporary variable. Example: in `CONCAT(s, G())`, where `G` writes the global `s`, the old `s` counts. The same holds for `s = G()`, `F(st, G())` and `a[G()] := st`.
-- `SEL` and `MUX` with strings evaluate all arguments to temporary variables and then copy one.
+- A string, structure or array that a function gives back is used where it stands, in the work area of the function. A string, structure or array that is used as a value (so not for `VAR_IN_OUT`) is an address on the stack, so its value would be read later than R-6.9.1 to R-6.9.3 say. When something that is evaluated after it, and before it is used, has a call of a user function, the emitter first copies it to a hidden temporary variable. Example: in `CONCAT(s, G())`, where `G` writes the global `s`, the old `s` counts. The same holds for `s = G()`, `F(st, G())`, `a[G()] := st`, and for the result of a function.
+- `SEL` and `MUX` with strings copy all arguments to a hidden array, and the number is its index. So there is no jump.
+- Bits of an element with a variable index need the address twice. It goes into a hidden reference.
+- Each statement gives its hidden temporary variables and references back, and a value does so when it is on the stack. A FOR keeps its own during its body. No two POUs share hidden ones, because one can call the other.
+- Addresses in the work area count from 2^31 while the instructions are made. The area starts behind the constants, and how many there are is only known at the end.
 - `CASE` uses one `CASE` instruction, whatever the labels.
-- FOR keeps `limit` and `step` in hidden temporary variables:
+- FOR keeps `limit` and `step` in hidden temporary variables, or in the instructions when they are constant:
 
 ```text
     start, limit, step                all three on the stack first (R-7.5.3)
@@ -307,7 +313,7 @@ pub struct Function { pub name: String, pub start: u32, pub end: u32, pub this_s
 - `CALL` saves the next instruction and the current instance in a list of 32, and goes to `start`. `RET` takes them back.
 - Arguments don't stay on the stack during a call. The caller writes inputs of a function into its work area, inputs of a block into the instance, and `VAR_IN_OUT` into the references. It reads the result and outputs after the call from the same places.
 - A block reaches its variables with `LOAD_THIS` and `STORE_THIS`, a `VAR_IN_OUT` with `REF_GET`, everything else with fixed addresses.
-- The code of a function starts with setting its result, outputs and temporary variables to their start values: `COPY` from the constants, or `ZERO`. Inputs that a call leaves out are written by the caller.
+- The code of a function starts with setting its result, outputs and temporary variables to their start values: one `ZERO` for all of them when any starts with 0, and then the others, with `COPY` from the constants or `PUSH` and `STORE`. Inputs that a call leaves out are written by the caller.
 
 Example, with `m : ARRAY[1..4] OF Motor;` in the PROGRAM at address 200, `Motor` 24 bytes, its input `On` at offset 0 and output `Busy` at 1, and `i : INT` at 192. `m[i](On := %IX0.2);` becomes:
 

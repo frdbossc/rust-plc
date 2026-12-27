@@ -448,6 +448,7 @@ fn the_common_type_of_two_operands() {
     }
 }
 
+// R-6.3.3
 #[test]
 fn the_target_does_not_change_the_calculation() {
     // Without a conversion of the operands this is a product in INT.
@@ -482,6 +483,7 @@ fn arithmetic_is_for_numbers() {
     assert!(found[0].help.as_ref().unwrap().contains("CONCAT"));
 }
 
+// R-6.4.6
 #[test]
 fn dividing_by_a_constant_zero() {
     refused_all(
@@ -501,6 +503,7 @@ fn dividing_by_a_constant_zero() {
     accepted_all(&["r := r / 0.0;", "i := i / i2;", "i := 0 / i;"]);
 }
 
+// R-6.4.8
 #[test]
 fn one_operand() {
     accepted_all(&[
@@ -532,6 +535,7 @@ fn one_operand() {
     );
 }
 
+// R-6.4.9
 #[test]
 fn a_power_is_a_real() {
     for (expression, ty) in [

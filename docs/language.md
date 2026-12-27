@@ -194,7 +194,7 @@ END_TYPE
 - **R-3.3.2** The value converts as in an assignment (chapter 5): `r : REAL := 5;` is fine, `i : INT := 5.0;` is refused (E0401).
 - **R-3.3.3** Arrays take a list: `[1, 2, 3]`. `n(v)` stands for `n` times `v`: `[1, 3(0), 2]` is `[1, 0, 0, 0, 2]`. `n` is an integer literal or the name of a constant, 1 or more. With several dimensions the last index changes fastest: for `ARRAY[1..2, 1..3]` the list is `[1,1] [1,2] [1,3] [2,1] [2,2] [2,3]`.
 - **R-3.3.4** A shorter list leaves the last elements at the start value of the element type. A longer list is refused (E0406).
-- **R-3.3.5** Structures take names: `(Run := TRUE, Actual := 2.0)`. Members that aren't named keep their own start value. An unknown name is E0412, the same name twice E0406.
+- **R-3.3.5** Structures take names: `(Run := TRUE, Actual := 2.0)`. Members that aren't named keep their own start value, which is the one in the declaration of this structure. An unknown name is E0412, the same name twice E0406.
 - **R-3.3.6** An instance takes the same form, only for its `VAR_INPUT`: `t : TON := (PT := T#5s);`. Another name is refused (E0412).
 - **R-3.3.7** Lists and names nest: `[(Run := TRUE), (Actual := 3.0)]`. They can only be used in declarations. In a statement they are refused (E0201).
 - **R-3.3.8** Start values are set once, when the PLC process loads the program, before the first scan. A change from STOP to RUN, and a reset of a fault, keep all values.
@@ -350,7 +350,7 @@ A path is the full name of a variable for the API, scenario files, retained valu
 - **R-5.3.6** `BOOL_TO_Y` gives 0 or 1. `X_TO_BOOL` gives FALSE for 0 and TRUE for everything else: `INT_TO_BOOL(2)` is TRUE.
 - **R-5.3.7** TIME to an integer gives whole milliseconds. The rest is dropped: `TIME_TO_DINT(T#1.9ms)` is 1, and -1 for `T#-1.9ms`. Then R-5.3.1 applies.
 - **R-5.3.8** An integer to TIME counts milliseconds: `INT_TO_TIME(1500)` is `T#1.5s`. For LINT and ULINT a result outside TIME wraps around.
-- **R-5.3.9** TIME to LREAL gives milliseconds with their fraction: `TIME_TO_LREAL(T#1500us)` is 1.5. `TIME_TO_REAL` rounds that result to REAL.
+- **R-5.3.9** TIME to LREAL gives milliseconds with their fraction. It calculates the nanoseconds `/ 1000000.0` in LREAL: `TIME_TO_LREAL(T#1500us)` is 1.5. `TIME_TO_REAL` rounds that result to REAL.
 - **R-5.3.10** REAL or LREAL to TIME takes milliseconds, calculates `v * 1000000.0` in LREAL and makes nanoseconds of it as in R-5.3.4 and R-5.3.5: `REAL_TO_TIME(0.5)` is `T#500us`.
 - **R-5.3.11** `BOOL_TO_STRING` gives `'TRUE'` or `'FALSE'`. An integer gives its decimal digits, with `-` when negative: `INT_TO_STRING(-5)` is `'-5'`.
 - **R-5.3.12** REAL or LREAL to STRING gives the shortest digits that read back as the same value of that type, with at least one digit after the point. From 1.0E-4 up to but not including 1.0E16, and for zero, there is no exponent. Otherwise there is one digit before the point, then `E` and the exponent without `+`. The digits themselves decide this, not the exact value: `REAL#1.0E-4` gives `'0.0001'`, although the nearest REAL lies just below 1.0E-4.
@@ -476,6 +476,7 @@ A constant with a name has the type of its declaration. It isn't untyped.
 - **R-6.9.1** Operands are evaluated from left to right, and a value is read at that moment. If the function `Up` adds 1 to the global `g` and returns it, and `g` is 1, then `g + Up()` is 1 + 2.
 - **R-6.9.2** Arguments of a call are evaluated in the order in which they are written, all before the call starts.
 - **R-6.9.3** An assignment first evaluates its right side, then the indexes on its left side: with `i = 1` and a function `F` that sets the global `i` to 2, `a[i] := F();` writes `a[2]`.
+- **R-6.9.4** An index is checked as soon as it is evaluated, before the next one: when `i` is outside its bounds, `a[i, F()]` stops the program without a call of `F`.
 
 ## 7. Statements
 
@@ -557,7 +558,7 @@ END_CASE;
 - **R-8.1.3** Without names: `F(a, b)`. This is only for functions. The values fill `VAR_INPUT` and `VAR_IN_OUT` in the order of declaration, and all of them must be there (E0506 for too few, E0507 for too many). `VAR_OUTPUT` can't be reached in this way.
 - **R-8.1.4** A mix of both, and an instance call without names, is refused (E0508).
 - **R-8.1.5** An input converts as in an assignment. An output converts to its target in the same way (E0401).
-- **R-8.1.6** `Q => c` copies the output to a variable after the call, in the order in which it is written. The indexes in `c` are evaluated at that moment. The target must be writable (E0402). Outputs may always be left out.
+- **R-8.1.6** `Q => c` copies the output to a variable after the call, in the order in which it is written. The indexes in `c` are evaluated at that moment. What is copied, and the result of a function, are always those of this call: in `x := F(Q => a[G()], R => b);` they don't change when `G` calls `F` too. The target must be writable (E0402). Outputs may always be left out.
 - **R-8.1.7** Structures, arrays and strings as `VAR_INPUT` are copied. The caller's variable doesn't change.
 
 ### 8.2 VAR_IN_OUT
@@ -831,6 +832,8 @@ Give these a name with a type with a sign. `%ID80` alone is a DWORD, so `%ID80 >
 F0001: index 11 is outside 1..10, at src/main.st:14 in Main
 F0002: division by zero, at src/mixer.st:31 in Mixer (Main.mixers[2])
 ```
+
+  In a statement of more than one line, it is the line of the operator or index that failed. For F0003 it is the line of the `FOR`.
 
 - **R-11.1.3** After a reset and a start, the next scan begins at the first statement of the PROGRAM, with all variables as they were.
 
