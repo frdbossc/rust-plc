@@ -1,52 +1,42 @@
-//! The file with the retained variables.
+//! The file with the retained variables, version 2.
 //!
-//! Little-endian: magic `PLCR`, format version (2), number of values (4), the values, CRC-32 of
-//! everything before it (4). One value: type (1), name length (1), name, value (8, a REAL as its
-//! bits).
+//! Little-endian: `PLCR`, the version (2 bytes), `data_end` of the program that wrote it (4), its
+//! program time (8), the length of its symbols (4) and the symbols as in a `.plcb` file, the bytes
+//! of [`Symbols::retained`] one after the other, and a CRC-32 of everything before it (4).
 
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use plc_vm::{Artifact, Value, VarImage, VmState};
+use plc_vm::v2::memory::MAX_MEMORY_LEN;
+use plc_vm::v2::{crc32, plan, Artifact, ChangeReport, Filter, Machine, Symbols};
+
+use crate::desk::Values;
 
 const MAGIC: [u8; 4] = *b"PLCR";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 
-/// CRC-32 as in Ethernet and zlib.
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
-        }
-    }
-    !crc
+/// What a file holds, checked.
+struct Saved {
+    symbols: Symbols,
+    now_ns: i64,
+    /// The memory of the program that wrote it, with 0 where nothing was retained.
+    data: Vec<u8>,
 }
 
-fn encode(artifact: &Artifact, vars: &VarImage) -> Vec<u8> {
-    let mut values = Vec::new();
-    let mut count: u32 = 0;
-    for symbol in artifact.symbols.iter().filter(|s| s.retain) {
-        let Some(value) = vars.read(symbol.ty, symbol.index) else {
-            continue;
-        };
-        let (ty, bits) = match value {
-            Value::Bool(v) => (0, u64::from(v)),
-            Value::Int(v) => (1, i64::from(v) as u64),
-            Value::Real(v) => (2, v.to_bits()),
-        };
-        // `plc_vm::MAX_SYMBOL_NAME` keeps names below 256 bytes.
-        values.extend_from_slice(&[ty, symbol.name.len() as u8]);
-        values.extend_from_slice(symbol.name.as_bytes());
-        values.extend_from_slice(&bits.to_le_bytes());
-        count += 1;
-    }
+fn encode(values: &Values) -> Vec<u8> {
+    let symbols = values.artifact.symbols.encode();
     let mut out = Vec::from(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&values);
+    out.extend_from_slice(&(values.data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&values.now_ns.to_le_bytes());
+    out.extend_from_slice(&(symbols.len() as u32).to_le_bytes());
+    out.extend_from_slice(&symbols);
+    for piece in values.artifact.symbols.retained() {
+        let bytes = values.data.get(piece.at as usize..);
+        let bytes = bytes.and_then(|rest| rest.get(..piece.len as usize));
+        out.extend_from_slice(bytes.unwrap_or_default());
+    }
     out.extend_from_slice(&crc32(&out).to_le_bytes());
     out
 }
@@ -57,35 +47,72 @@ fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
     Some(*head)
 }
 
-/// `None` when the file is damaged or not ours.
-fn decode(bytes: &[u8]) -> Option<Vec<(String, Value)>> {
-    let (mut body, crc) = bytes.split_last_chunk()?;
-    if crc32(body) != u32::from_le_bytes(*crc)
-        || take(&mut body)? != MAGIC
-        || u16::from_le_bytes(take(&mut body)?) != VERSION
-    {
+/// The error is the end of a sentence that starts with the name of the file.
+fn decode(file: &[u8]) -> Result<Saved, String> {
+    let damaged = || "is damaged".to_string();
+    let mut head = file;
+    if take(&mut head) != Some(MAGIC) {
+        return Err(damaged());
+    }
+    // Before the CRC, so that an older file gets the right message.
+    match take(&mut head).map(u16::from_le_bytes) {
+        Some(VERSION) => {}
+        Some(1) => {
+            return Err(
+                "is from a version of the PLC before the paths of variables, and can't \
+                        be used any more"
+                    .to_string(),
+            );
+        }
+        Some(other) => return Err(format!("has version {other}, which this PLC doesn't know")),
+        None => return Err(damaged()),
+    }
+    read(file).ok_or_else(damaged)
+}
+
+fn read(file: &[u8]) -> Option<Saved> {
+    let (body, crc) = file.split_last_chunk()?;
+    if crc32(body) != u32::from_le_bytes(*crc) {
         return None;
     }
-    let count = u32::from_le_bytes(take(&mut body)?);
-    let mut values = Vec::new();
-    for _ in 0..count {
-        let [ty, name_len] = take(&mut body)?;
-        let (name, rest) = body.split_at_checked(usize::from(name_len))?;
-        body = rest;
-        let bits = u64::from_le_bytes(take(&mut body)?);
-        let value = match ty {
-            0 => Value::Bool(bits != 0),
-            1 => Value::Int(bits as i32),
-            2 => Value::Real(f64::from_bits(bits)),
-            _ => return None,
-        };
-        values.push((String::from_utf8(name.to_vec()).ok()?, value));
+    let mut body = body.get(MAGIC.len() + 2..)?;
+    let data_end = u32::from_le_bytes(take(&mut body)?);
+    let now_ns = i64::from_le_bytes(take(&mut body)?);
+    let len = u32::from_le_bytes(take(&mut body)?) as usize;
+    let (symbols, mut bytes) = body.split_at_checked(len)?;
+    let symbols = Symbols::decode(symbols)?;
+    if data_end > MAX_MEMORY_LEN || now_ns < 0 || symbols.check(data_end).is_err() {
+        return None;
     }
-    body.is_empty().then_some(values)
+    let mut data = vec![0; data_end as usize];
+    for piece in symbols.retained() {
+        let (value, rest) = bytes.split_at_checked(piece.len as usize)?;
+        bytes = rest;
+        let place = data.get_mut(piece.at as usize..)?;
+        place.get_mut(..value.len())?.copy_from_slice(value);
+    }
+    bytes.is_empty().then_some(Saved {
+        symbols,
+        now_ns,
+        data,
+    })
+}
+
+/// What decides whether there is something new to save: everything except the times that change
+/// in every scan.
+fn without_clocks(values: &Values) -> Vec<u8> {
+    let mut key = values.artifact.symbols.encode();
+    let pieces = values.artifact.symbols.retained().into_iter();
+    for piece in pieces.filter(|piece| !piece.clock) {
+        let bytes = values.data.get(piece.at as usize..);
+        let bytes = bytes.and_then(|rest| rest.get(..piece.len as usize));
+        key.extend_from_slice(bytes.unwrap_or_default());
+    }
+    key
 }
 
 /// Writes through a temporary file, so there is always one complete file.
-pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
@@ -107,7 +134,7 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 pub struct RetainFile {
     path: PathBuf,
-    /// What the last save wrote.
+    /// What the last save wrote, see [`without_clocks`].
     written: Vec<u8>,
     failing: bool,
 }
@@ -121,48 +148,52 @@ impl RetainFile {
         }
     }
 
-    /// Puts the saved values into `vm`, for retained variables with the same name and type.
-    /// Returns how many. A missing file is not an error; the error text is for the user.
-    pub fn restore(&self, artifact: &Artifact, vm: &mut VmState) -> Result<usize, String> {
+    /// Puts the saved values into `machine`, which runs the program of `artifact` and has not
+    /// started yet. The rules are those of an online change (R-3.5.3). `None` when there is no
+    /// file. The error text is for the user, and `machine` has its start values then.
+    pub fn restore(
+        &self,
+        artifact: &Artifact,
+        machine: &mut Machine,
+    ) -> Result<Option<ChangeReport>, String> {
         let shown = self.path.display();
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        let file = match fs::read(&self.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("cannot read {shown}: {e}")),
         };
-        let values = decode(&bytes).ok_or_else(|| format!("{shown} is damaged"))?;
-        let mut restored = 0;
-        for (name, value) in values {
-            let symbol = artifact.find(&name).filter(|s| s.retain);
-            if symbol.is_some_and(|s| vm.write(s.ty, s.index, value).is_ok()) {
-                restored += 1;
-            }
-        }
-        Ok(restored)
+        let saved = decode(&file).map_err(|e| format!("{shown} {e}"))?;
+        let (plan, report) = plan(&saved.symbols, &artifact.symbols, Filter::Retained)
+            .map_err(|e| format!("{shown}: {e}"))?;
+        machine.restore(&saved.data, saved.now_ns, &plan);
+        Ok(Some(report))
     }
 
     /// Saves the retained variables when they changed. Returns an error text only for the first
     /// failure in a row.
-    pub fn save(&mut self, artifact: &Artifact, vars: &VarImage) -> Result<(), String> {
-        if !artifact.symbols.iter().any(|s| s.retain) {
+    pub fn save(&mut self, values: &Values) -> Result<(), String> {
+        if values.artifact.symbols.retained().is_empty() {
             return Ok(());
         }
-        let bytes = encode(artifact, vars);
-        if bytes == self.written {
+        let key = without_clocks(values);
+        if key == self.written {
             return Ok(());
         }
-        let result = replace(&self.path, &bytes);
-        let was_failing = std::mem::replace(&mut self.failing, result.is_err());
-        match result {
-            Ok(()) => self.written = bytes,
-            Err(e) if !was_failing => {
-                return Err(format!("cannot write {}: {e}", self.path.display()));
+        match replace(&self.path, &encode(values)) {
+            Ok(()) => {
+                self.written = key;
+                self.failing = false;
+                Ok(())
             }
-            Err(_) => {}
+            Err(e) => self.fail(format!("cannot write {}: {e}", self.path.display())),
         }
-        Ok(())
+    }
+
+    /// Notes that saving isn't possible. Gives the text back only for the first failure in a row.
+    pub fn fail(&mut self, text: String) -> Result<(), String> {
+        match std::mem::replace(&mut self.failing, true) {
+            false => Err(text),
+            true => Ok(()),
+        }
     }
 }
-
-#[cfg(test)]
-mod tests;

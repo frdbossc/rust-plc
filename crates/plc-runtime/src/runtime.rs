@@ -110,7 +110,7 @@ impl Runtime {
             "{} starts in {} with program 0x{:08X}, a scan every {} us, fieldbus {}",
             project.config.plc.name,
             options.start,
-            artifact.program.crc32,
+            artifact.program.id,
             period.as_micros(),
             kind.as_str()
         );

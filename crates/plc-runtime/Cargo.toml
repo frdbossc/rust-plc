@@ -18,7 +18,7 @@ ethercat = ["plc-fieldbus/ethercat"]
 opcua = ["dep:opcua-kit"]
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 hyper = { version = "1", features = ["http1", "server"] }

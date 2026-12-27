@@ -9,11 +9,10 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use plc_core::PlcError;
+use plc_core::{PlcError, PlcProgram};
 use plc_rt::{
     apply_rt_settings, CyclicEngine, EngineConfig, HardwareWatchdog, Pulse, RtConfig, ScanChannels,
 };
-use plc_vm::{AI_CHANNELS, AQ_CHANNELS, DI_BYTES, DQ_BYTES};
 
 use crate::bus::Bus;
 use crate::events::Severity;
@@ -21,7 +20,7 @@ use crate::fault::Cause;
 use crate::host::{Frame, ProgramHost};
 use crate::service::{ScanSide, Service};
 use crate::state::State;
-use crate::AXES;
+use crate::{AI_CHANNELS, AQ_CHANNELS, AXES, DI_BYTES, DQ_BYTES};
 
 const STACK_BYTES: usize = 4 * 1024 * 1024;
 const HW_WATCHDOG_TIMEOUT_S: u32 = 5;
@@ -87,10 +86,17 @@ pub fn spawn(
             if catch_unwind(AssertUnwindSafe(|| scan.run())).is_err() {
                 // The engine didn't get to turn the outputs off.
                 let _ = catch_unwind(AssertUnwindSafe(|| scan.bus.safe_stop()));
+                // Nor to give out the last values.
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    let mut image = *scan.engine.image();
+                    image.clear_outputs();
+                    scan.host.on_engine_end(&image);
+                }));
                 scan.service.scan_died(Cause::Panic);
                 let text = "The scan thread is gone. plc-runtime must be restarted";
                 scan.service.log(Severity::Fault, "PLC", text.to_string());
             }
+            scan.service.scan_is_over();
             scan.pulse.end();
         })
 }

@@ -52,13 +52,13 @@ comment = "Contact é"
 
 [[tags]]
 name = "In.Level"
-address = "%IW0"
+address = "%IW64"
 type = "INT"
 
 [[tags]]
 name = "Count"
-address = "%ENC1"
-type = "INT"
+address = "%ID84"
+type = "DINT"
 
 [[tags]]
 name = "Setpoint"
@@ -406,16 +406,14 @@ fn tag_names_are_unique_and_not_empty() {
 
 #[test]
 fn tag_types() {
-    for data_type in ["BOOL", "INT", "REAL"] {
+    for data_type in TAG_TYPES {
         assert!(tags(&tag("A", "", data_type)).is_ok());
     }
-    for data_type in ["bool", "LREAL", ""] {
-        assert_eq!(
-            tags_error(&tag("A", "%IX0.0", data_type)),
-            format!(
-                "tags.toml:4: tag \"A\": unknown type {data_type:?}, expected BOOL, INT or REAL"
-            )
-        );
+    for data_type in ["bool", "LTIME", "Mode", ""] {
+        let error = tags_error(&tag("A", "%IX0.0", data_type));
+        let start =
+            format!("tags.toml:4: tag \"A\": unknown type {data_type:?}, expected one of BOOL, ");
+        assert!(error.starts_with(&start), "{error}");
     }
 }
 
@@ -424,9 +422,9 @@ fn tag_address_must_fit_the_type() {
     for (address, data_type) in [
         ("%IX7.7", "BOOL"),
         ("%QX0.0", "BOOL"),
-        ("%IW7", "INT"),
-        ("%QW0", "INT"),
-        ("%ENC3", "INT"),
+        ("%IW78", "INT"),
+        ("%QW64", "INT"),
+        ("%ID92", "DINT"),
     ] {
         assert!(tags(&tag("A", address, data_type)).is_ok(), "{address}");
     }
@@ -435,14 +433,14 @@ fn tag_address_must_fit_the_type() {
         "tags.toml:3: tag \"A\": address %IX0.0 is BOOL, but the type is INT"
     );
     assert_eq!(
-        tags_error(&tag("A", "%QW1", "REAL")),
-        "tags.toml:3: tag \"A\": address %QW1 is INT, but the type is REAL"
+        tags_error(&tag("A", "%QW66", "REAL")),
+        "tags.toml:3: tag \"A\": address %QW66 is INT, but the type is REAL"
     );
     assert_eq!(
-        tags_error(&tag("A", "%IW8", "INT")),
-        "tags.toml:3: tag \"A\": invalid address \"%IW8\": channel must be 0 to 7"
+        tags_error(&tag("A", "%ENC0", "INT")),
+        "tags.toml:3: tag \"A\": invalid address \"%ENC0\": encoder 0 is %ID80 now"
     );
-    for address in ["%MR0", "%IX8.0", "%ENC4", " "] {
+    for address in ["%MR0", "%IX8.0", "%IW8", "%ID81", " "] {
         let error = tags_error(&tag("A", address, "INT"));
         assert!(error.contains("invalid address"), "{error}");
     }
@@ -463,7 +461,7 @@ fn all_check_errors_of_a_file_are_reported() {
     );
     assert_eq!(error.to_string().lines().count(), 5);
 
-    let text = tag("", "%IX9.0", "WORD") + &tag("B", "%IW0", "BOOL");
+    let text = tag("", "%IX9.0", "WORDS") + &tag("B", "%IW64", "BOOL");
     assert_eq!(tags(&text).unwrap_err().problems.len(), 4);
 }
 

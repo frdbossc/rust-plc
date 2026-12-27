@@ -18,6 +18,11 @@ use crate::{
 const DEFAULT_SCAN_PERIOD_US: u64 = 1000;
 const DEFAULT_FIELDBUS: &str = "sim";
 const FIELDBUSES: [&str; 3] = ["sim", "ethercat", "modbus"];
+/// Of a tag. An enumeration is a STRING here: its value is a name.
+const TAG_TYPES: [&str; 17] = [
+    "BOOL", "BYTE", "WORD", "DWORD", "LWORD", "SINT", "USINT", "INT", "UINT", "DINT", "UDINT",
+    "LINT", "ULINT", "REAL", "LREAL", "TIME", "STRING",
+];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -288,10 +293,12 @@ pub(crate) fn tags(text: &str) -> Result<Vec<Tag>, ProjectError> {
         }
 
         let data_type = tag.data_type.get_ref().as_str();
-        let known = matches!(data_type, "BOOL" | "INT" | "REAL");
+        let known = TAG_TYPES.contains(&data_type);
         if !known {
-            let message =
-                format!("tag {name:?}: unknown type {data_type:?}, expected BOOL, INT or REAL");
+            let message = format!(
+                "tag {name:?}: unknown type {data_type:?}, expected one of {}",
+                TAG_TYPES.join(", ")
+            );
             checks.add(&tag.data_type, message);
         }
 
@@ -299,9 +306,10 @@ pub(crate) fn tags(text: &str) -> Result<Vec<Tag>, ProjectError> {
             match address.get_ref().parse::<Address>() {
                 Err(e) => checks.add(address, format!("tag {name:?}: {e}")),
                 Ok(parsed) => {
-                    let holds = match parsed {
-                        Address::Di { .. } | Address::Dq { .. } => "BOOL",
-                        Address::Ai(_) | Address::Aq(_) | Address::Enc(_) => "INT",
+                    let holds = match parsed.size() {
+                        1 => "BOOL",
+                        2 => "INT",
+                        _ => "DINT",
                     };
                     if known && data_type != holds {
                         let message = format!(

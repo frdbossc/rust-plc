@@ -18,7 +18,7 @@ const ON: (u8, u16) = (1, 1234);
 
 fn start(device: &Device) -> (Project, Plc) {
     let project = Project::on_modbus(
-        "VAR RETAIN Seen : INT; END_VAR %QX0.0 := %IX0.7; %QW0 := 1234; Seen := %IW0;",
+        "VAR RETAIN Seen : WORD; END_VAR %QX0.0 := %IX0.7; %QW64 := 1234; Seen := %IW64;",
         device.address,
     );
     let mut options = project.options();
@@ -63,7 +63,7 @@ fn a_lost_bus_is_a_fault_and_the_api_stays_up() {
     plc.command("stop").refused(409);
 
     // What was there can still be read.
-    assert_eq!(plc.variable("Seen"), 100);
+    assert_eq!(plc.variable("Main.Seen"), 100);
     assert!(plc.has_event("FAULT", "connection to the fieldbus is lost"));
     let trace = plc.get("/api/trace");
     assert_eq!(trace["frozen"], true);
@@ -73,10 +73,11 @@ fn a_lost_bus_is_a_fault_and_the_api_stays_up() {
     assert_eq!(last["dq"], json!(OFF));
 
     // Everything but the outputs can be changed, as in STOP.
-    plc.put("/api/variables/Seen", json!({ "value": 1 })).ok();
-    assert_eq!(plc.variable("Seen"), 1);
+    plc.put("/api/variables/Main.Seen", json!({ "value": 1 }))
+        .ok();
+    assert_eq!(plc.variable("Main.Seen"), 1);
     plc.put("/api/forces/QX0.2", json!({ "value": true })).ok();
-    let program = common::compile("VAR RETAIN Seen : INT; END_VAR %QX0.0 := FALSE;");
+    let program = common::compile("VAR RETAIN Seen : WORD; END_VAR %QX0.0 := FALSE;");
     plc.call("PUT", "/api/program", &program.encode()).ok();
     plc.call("POST", "/api/trace/rearm", b"").ok();
     plc.wait_for("/api/trace", |t| t["frozen"] == false);

@@ -1,117 +1,55 @@
 //! Loading and running scenario files, with paths, byte addresses and values of all types.
 
-mod vm;
+use std::fs;
 
-use std::sync::Arc;
+use plc_lang::v2::{compile, Limits, SourceFile};
+use plc_testing::report::{Reading, ScenarioResult};
+use plc_testing::runner::{run, scans};
+use plc_testing::scenario::{files, load, parse, Scenario};
+use plc_vm::v2::{Artifact, Plain};
 
-use plc_testing::v2::report::{Reading, ScenarioResult};
-use plc_testing::v2::runner::{run, scans};
-use plc_testing::v2::scenario::{parse, Scenario};
-use plc_vm::v2::memory::DATA_START;
-use plc_vm::v2::{
-    Artifact, Block, Elementary, IntType, LineEntry, Lines, Math2, MemType, Op, Place, Plain,
-};
+const SOURCE: &str = "TYPE Step : (Off, Auto); END_TYPE
+PROGRAM Main
+VAR
+    Count : INT;
+    Level : REAL;
+    Done : BOOL;
+    Edge : R_TRIG;
+    Delay : TON;
+    Mode : Step;
+    Name : STRING[5];
+    Big : ULINT;
+    List : ARRAY[1..2] OF INT;
+    Raw AT %IW64 : INT;
+    Position AT %ID80 : DINT;
+    Result AT %QW64 : INT;
+END_VAR
+    Edge(CLK := %IX0.1);
+    IF Edge.Q THEN Count := Count + 1; END_IF;
+    Level := Raw / 3.0;
+    Delay(IN := %IX0.0, PT := T#50ms);
+    Done := Delay.Q;
+    %QX0.0 := Done;
+    Result := DINT_TO_INT(Raw * 2 + Position);
+    Mode := Step#Auto;
+    Name := 'abc';
+END_PROGRAM
+";
 
-use vm::builder::{load, store, Builder};
-use vm::names::{Names, NONE};
-
-/// ```text
-/// Edge(CLK := %IX0.1);  IF Edge.Q THEN Count := Count + 1; END_IF;
-/// Level := INT_TO_REAL(%IW64) / 3.0;
-/// Delay(IN := %IX0.0, PT := T#50ms);  Done := Delay.Q;  %QX0.0 := Done;
-/// Result := %IW64 * 2 + %ID80;        (AT %QW64)
-/// Mode := Auto;  Name := 'abc';
-/// ```
-/// With `stops`, a division by zero follows.
-fn program_that(stops: bool) -> Artifact {
-    let mut n = Names::new();
-    let int = n.elementary(Elementary::Int);
-    let ulint = n.elementary(Elementary::Ulint);
-    let real = n.elementary(Elementary::Real);
-    let bool = n.elementary(Elementary::Bool);
-    let text = n.text(5);
-    let mode = n.enumeration("Mode", &[("Off", 0), ("Auto", 1)]);
-    let edge = n.standard(Block::RTrig);
-    let ton = n.standard(Block::Ton);
-    let count = n.var("Count", int, NONE);
-    let level = n.var("Level", real, NONE);
-    let done = n.var("Done", bool, NONE);
-    let edge = n.var("Edge", edge, NONE);
-    let delay = n.var("Delay", ton, NONE);
-    let mode = n.var("Mode", mode, NONE);
-    let name = n.var("Name", text, NONE);
-    n.var("Big", ulint, NONE);
-    let list = n.array(&[(1, 2)], int);
-    n.var("List", list, NONE);
-    n.at("Result", int, Place::Byte(96 + 64));
-
-    let mut b = Builder::new();
-    b.var(&vec![0; (n.end - DATA_START) as usize]);
-    let (bit, word) = (MemType::Bool, MemType::I16);
-    let ty = IntType::I16;
-    b.op(load(MemType::U8, 0))
-        .op(Op::BitGet { bit: 1 })
-        .op(store(bit, edge));
-    b.op(Op::Addr { at: edge }).op(Op::RunBlock {
-        block: Block::RTrig,
-    });
-    let end = b.label();
-    b.op(load(bit, edge + 1)).op(Op::JumpF { to: end });
-    b.op(load(word, count))
-        .op(Op::PushI { value: 1 })
-        .op(Op::Add { ty });
-    b.op(store(word, count)).place(end);
-    b.op(load(word, 64)).op(Op::IToF { unsigned: false });
-    b.op(Op::PushF {
-        bits: 3f32.to_bits(),
-    });
-    b.op(Op::Math2F { math: Math2::Div })
-        .op(store(MemType::F32, level));
-    b.op(load(MemType::U8, 0))
-        .op(Op::BitGet { bit: 0 })
-        .op(store(bit, delay));
-    b.op(Op::PushI { value: 50_000_000 })
-        .op(store(MemType::I64, delay + 8));
-    b.op(Op::Addr { at: delay })
-        .op(Op::RunBlock { block: Block::Ton });
-    b.op(load(bit, delay + 1)).op(store(bit, done));
-    b.op(load(bit, done))
-        .op(load(MemType::U8, 96))
-        .op(Op::BitSet { bit: 0 });
-    b.op(store(MemType::U8, 96));
-    b.op(load(word, 64))
-        .op(Op::PushI { value: 2 })
-        .op(Op::Mul { ty });
-    b.op(load(MemType::I32, 80))
-        .op(Op::Add { ty })
-        .op(store(word, 96 + 64));
-    b.op(Op::PushI { value: 1 }).op(store(word, mode));
-    let constant = b.text(3, "abc");
-    b.op(Op::Addr { at: constant }).op(Op::Addr { at: name });
-    b.op(Op::StrCopy { dst: 5, src: 3 });
-    if stops {
-        b.op(Op::PushI { value: 1 }).op(Op::PushI { value: 0 });
-        b.op(Op::Div { ty }).op(Op::Drop);
-    }
-    b.op(Op::Ret);
-    let artifact = Artifact {
-        program: Arc::new(b.build()),
-        symbols: Arc::new(n.build()),
-        lines: Arc::new(Lines {
-            files: vec!["src/main.st".to_string()],
-            entries: vec![LineEntry {
-                pc: 0,
-                file: 0,
-                line: 7,
-            }],
-        }),
-        source_hash: [0; 32],
+fn compiled(source: &str) -> Artifact {
+    let file = SourceFile {
+        path: "src/main.st".to_string(),
+        text: source.into(),
     };
+    let output = compile(&[file], &Limits::default());
+    let artifact = output
+        .artifact
+        .unwrap_or_else(|| panic!("{:?}", output.diagnostics));
     Artifact::decode(&artifact.encode()).unwrap()
 }
 
 fn program() -> Artifact {
-    program_that(false)
+    compiled(SOURCE)
 }
 
 fn scenario(text: &str) -> Scenario {
@@ -238,6 +176,56 @@ fn a_scenario_has_to_check_something() {
     refused("expect = {}", 3, "expect is empty");
     refused("run_ms = 1\nset = {}", 4, "set is empty");
     refused("[step.expect]", 3, "expect is empty");
+}
+
+#[test]
+fn every_toml_file_under_tests_is_found() {
+    let dir = std::env::temp_dir().join(format!("plc-testing-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("tests/sub/deeper")).unwrap();
+    for file in [
+        "a.toml",
+        "B.TOML",
+        "sub/c.Toml",
+        "sub/deeper/e.toml",
+        "sub-x.toml",
+        "notes.md",
+    ] {
+        fs::write(dir.join("tests").join(file), "").unwrap();
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("nowhere", dir.join("tests/d.toml")).unwrap();
+        std::os::unix::fs::symlink(".", dir.join("tests/sub/loop")).unwrap();
+        std::os::unix::fs::symlink("nowhere", dir.join("tests/z-folder")).unwrap();
+    }
+    fs::create_dir(dir.join("tests/empty.toml")).unwrap();
+    let found = files(&dir).unwrap();
+    let broken: Vec<_> = ["tests/d.toml", "tests/empty.toml"]
+        .iter()
+        .map(|file| load(&dir, file, &program()).unwrap_err())
+        .collect();
+    fs::remove_dir_all(&dir).unwrap();
+
+    let mut expected = vec![
+        "tests/B.TOML",
+        "tests/a.toml",
+        "tests/empty.toml",
+        "tests/sub/c.Toml",
+        "tests/sub/deeper/e.toml",
+        "tests/sub-x.toml",
+    ];
+    if cfg!(unix) {
+        expected.insert(2, "tests/d.toml");
+        expected.push("tests/z-folder");
+    }
+    assert_eq!(found, expected);
+    for problems in broken {
+        assert!(
+            problems[0].message.starts_with("cannot read"),
+            "{problems:?}"
+        );
+    }
 }
 
 #[test]
@@ -381,13 +369,14 @@ expect = { "Main.Count" = 9 }
 
 #[test]
 fn a_run_time_error_fails_with_the_time_and_the_place() {
-    let artifact = program_that(true);
+    let artifact =
+        compiled(&SOURCE.replace("    Mode := ", "    Count := 1 / Count;\n    Mode := "));
     let text = "name = \"x\"\n[[step]]\nrun_ms = 100\nexpect = { \"%QX0.0\" = false }\n";
     let scenario = parse("tests/a.toml", text, &artifact).unwrap();
     let result = run(&scenario, &artifact, 2000);
     assert!(!result.passed);
     assert_eq!(result.simulated_ms, 2.0);
-    let error = "the program stopped at 2 ms: F0002: division by zero, at src/main.st:7 in Main";
+    let error = "the program stopped at 2 ms: F0002: division by zero, at src/main.st:24 in Main";
     assert_eq!(result.error.as_deref(), Some(error));
 }
 

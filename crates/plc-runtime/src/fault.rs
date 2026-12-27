@@ -3,17 +3,12 @@
 use std::fmt;
 
 use plc_core::PlcError;
-use plc_vm::VmFault;
+use plc_vm::v2::VmFault;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Cause {
-    /// The program stopped with an error.
-    Program(VmFault),
-    /// The same for the VM of phase 3. The place counts for this generation of the program.
-    ProgramStopped {
-        fault: plc_vm::v2::VmFault,
-        generation: u32,
-    },
+    /// The program stopped with an error. The place counts for this generation of the program.
+    Program { fault: VmFault, generation: u32 },
     /// The scan engine ended by itself.
     Engine(PlcError),
     /// A bug: the scan thread panicked.
@@ -39,7 +34,7 @@ impl Cause {
     /// The codes of `docs/design/phase-1.md`. Never 0.
     pub fn code(self) -> u16 {
         match self {
-            Cause::Program(_) | Cause::ProgramStopped { .. } => 1,
+            Cause::Program { .. } => 1,
             Cause::Engine(error) => match error {
                 PlcError::FieldbusNotInitialized | PlcError::InvalidConfig => 2,
                 PlcError::FieldbusFault | PlcError::InvalidState | PlcError::DriveFault { .. } => 3,
@@ -61,9 +56,8 @@ impl Cause {
 impl fmt::Display for Cause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
-            Cause::Program(fault) => return write!(f, "Program error: {fault}"),
             // Where it is needs the program, see `Desk::fault_text`.
-            Cause::ProgramStopped { fault, .. } => {
+            Cause::Program { fault, .. } => {
                 let (code, error) = (fault.error.code(), fault.error);
                 return write!(f, "Program error: {code}: {error}");
             }

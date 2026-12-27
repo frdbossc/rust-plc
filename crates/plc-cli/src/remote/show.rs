@@ -62,19 +62,57 @@ pub fn status(s: &Value) -> String {
     .join("\n")
 }
 
-pub fn variables(list: &Value) -> String {
-    let mut lines = Vec::new();
-    for v in items(list) {
-        let retain = if v["retain"] == true { "  retain" } else { "" };
-        lines.push(format!(
-            "{:<24} {:<5} {}{retain}",
-            word(&v["name"]),
-            word(&v["type"]),
-            word(&v["value"])
-        ));
-    }
+pub fn variables(page: &Value) -> String {
+    let list = items(&page["variables"]);
+    let width = |key: &str| list.iter().map(|v| word(&v[key]).chars().count()).max();
+    let (name, ty) = (width("name").unwrap_or(0), width("type").unwrap_or(0));
+    let mut lines: Vec<String> = list
+        .iter()
+        .map(|v| {
+            let retain = if v["retain"] == true { "  retain" } else { "" };
+            format!(
+                "{:<name$}  {:<ty$}  {}{retain}",
+                word(&v["name"]),
+                word(&v["type"]),
+                word(&v["value"])
+            )
+        })
+        .collect();
+    let total = page["total"].as_u64().unwrap_or(0);
     if lines.is_empty() {
         return "no variables".to_string();
+    }
+    if total > lines.len() as u64 {
+        let shown = lines.len();
+        lines.push(format!(
+            "... {shown} of {total}. Give the start of a path to see others"
+        ));
+    }
+    lines.join("\n")
+}
+
+/// What an online change does with the variables.
+pub fn change(start: &str, change: &Value) -> String {
+    let kept = match change["kept"].as_u64() {
+        Some(1) => "1 value".to_string(),
+        _ => format!("{} values", word(&change["kept"])),
+    };
+    let mut lines = vec![format!("{start} {kept}")];
+    for v in items(&change["new"]) {
+        lines.push(format!("  new      {}", word(v)));
+    }
+    for v in items(&change["lost"]) {
+        lines.push(format!("  lost     {}", word(v)));
+    }
+    for v in items(&change["retyped"]) {
+        let (old, new) = (word(&v["old"]), word(&v["new"]));
+        lines.push(format!(
+            "  changed  {}: {old} is now {new}, starts again",
+            word(&v["name"])
+        ));
+    }
+    if let Some(more @ 1..) = change["left_out"].as_u64() {
+        lines.push(format!("  and {more} more"));
     }
     lines.join("\n")
 }
@@ -104,9 +142,9 @@ pub fn io(io: &Value) -> String {
     [
         format!("inputs on    {}", bits_on("IX", &io["di"])),
         format!("outputs on   {}", bits_on("QX", &io["dq"])),
-        format!("%IW0..       {}", channels(&io["ai"])),
-        format!("%QW0..       {}", channels(&io["aq"])),
-        format!("%ENC0..      {}", channels(&io["encoders"])),
+        format!("%IW64..      {}", channels(&io["ai"])),
+        format!("%QW64..      {}", channels(&io["aq"])),
+        format!("%ID80..      {}", channels(&io["encoders"])),
     ]
     .join("\n")
 }

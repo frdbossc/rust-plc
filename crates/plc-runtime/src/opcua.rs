@@ -4,9 +4,12 @@
 //! | Name | Value |
 //! |---|---|
 //! | `PLC.*` | state, cycle, fault, forces, program, scan timing |
-//! | `Var.NAME` | a variable of the program |
+//! | `Var.PATH` | a variable of the program, such as `Var.Main.Count`; at most 10,000 |
 //! | `Tag.NAME` | a tag of the project that has a value |
 //! | `IO.DI0`, `IO.DQ0`, `IO.AI0`, `IO.AQ0`, `IO.ENC0`, ... | the process image |
+//!
+//! The library can't take a name away again. So when an online change adds or removes a variable,
+//! the server starts again on the same port, and clients have to connect again.
 
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,10 +18,11 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use opcua_kit::server::{Server, ServerError, Variable};
-use plc_vm::Value;
+use plc_vm::v2::{Elementary, Leaf, TypeDef, Value};
 
+use crate::desk::Values;
 use crate::events::Severity;
-use crate::service::Service;
+use crate::service::{Service, LARGEST_PAGE};
 
 pub const NAMESPACE: &str = "urn:rust-plc:runtime";
 const UPDATE_INTERVAL: Duration = Duration::from_millis(50);
@@ -26,7 +30,7 @@ const UPDATE_INTERVAL: Duration = Duration::from_millis(50);
 /// Serves until it is dropped.
 pub struct OpcUaServer {
     stop: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<()>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl OpcUaServer {
@@ -34,129 +38,250 @@ impl OpcUaServer {
     pub fn start(port: u16, service: Arc<Service>) -> Result<Self, String> {
         let port = NonZeroU16::new(port).ok_or("the OPC UA port must not be 0")?;
         let url = format!("opc.tcp://127.0.0.1:{port}");
-        let failed = |e: ServerError| format!("cannot serve OPC UA on {url}: {e}");
-        let (server, runner) = Server::loopback(port, NAMESPACE).map_err(failed)?;
-        let nodes = values(&service)
-            .into_iter()
-            .map(|(name, value)| Node::add(&server, &name, value))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(failed)?;
-
+        let failed = |e: String| format!("cannot serve OPC UA on {url}: {e}");
+        let text = failed(String::new());
         let stop = Arc::new(AtomicBool::new(false));
-        let (stop_runner, stop_updates) = (Arc::clone(&stop), Arc::clone(&stop));
-        let (for_runner, for_updates) = (Arc::clone(&service), service);
-        let failed_url = url.clone();
-        let runner = thread::Builder::new()
-            .name("plc-opcua".to_string())
-            .spawn(move || {
-                if let Err(e) = runner.run_until(|| stop_runner.load(Ordering::Acquire)) {
-                    let text = format!("cannot serve OPC UA on {failed_url}: {e}");
-                    for_runner.log(Severity::Warn, "OPC UA", text);
-                }
-            })
-            .map_err(|e| failed(e.into()))?;
-        let updates = thread::Builder::new()
+        let stopped = Arc::clone(&stop);
+        let thread = thread::Builder::new()
             .name("plc-opcua-values".to_string())
             .spawn(move || {
-                while !stop_updates.load(Ordering::Acquire) {
-                    // Always the same names in the same order: an online change keeps them.
-                    for (node, (_, value)) in nodes.iter().zip(values(&for_updates)) {
-                        node.set(value);
+                while !stopped.load(Ordering::Acquire) {
+                    if let Err(e) = serve(port, &service, &stopped) {
+                        service.log(Severity::Warn, "OPC UA", format!("{text}{e}"));
+                        return;
                     }
-                    thread::park_timeout(UPDATE_INTERVAL);
                 }
-            });
-        let mut server = Self {
+            })
+            .map_err(|e| failed(e.to_string()))?;
+        Ok(Self {
             stop,
-            threads: vec![runner],
-        };
-        // On an error here, dropping `server` stops the first thread.
-        server.threads.push(updates.map_err(|e| failed(e.into()))?);
-        Ok(server)
+            thread: Some(thread),
+        })
     }
 }
 
 impl Drop for OpcUaServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        for thread in self.threads.drain(..) {
+        if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
             let _ = thread.join();
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum Scalar {
-    Plc(Value),
-    Count(u64),
+/// Runs a server with the variables of the present program. Ends without an error when `stop` is
+/// set, or when a program with other variables runs.
+fn serve(port: NonZeroU16, service: &Service, stop: &AtomicBool) -> Result<(), ServerError> {
+    let (mut shown, first) = loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Some(first) = read(service) {
+            break first;
+        }
+        thread::park_timeout(UPDATE_INTERVAL);
+    };
+    let (server, runner) = Server::loopback(port, NAMESPACE)?;
+    let nodes = first
+        .into_iter()
+        .map(|(name, value)| Node::add(&server, &name, value))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let is_over = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let runner = thread::Builder::new()
+            .name("plc-opcua".to_string())
+            .spawn_scoped(scope, || {
+                runner.run_until(|| is_over.load(Ordering::Acquire))
+            })?;
+        while !stop.load(Ordering::Acquire) && !runner.is_finished() {
+            // Without an answer from the scan the old values stay, with their old time.
+            if let Ok(values) = service.values() {
+                if !shown.fits(&values) {
+                    break;
+                }
+                let values = shown.scalars(service, &values);
+                for (node, (_, value)) in nodes.iter().zip(values.unwrap_or_default()) {
+                    node.set(value);
+                }
+            }
+            thread::park_timeout(UPDATE_INTERVAL);
+        }
+        is_over.store(true, Ordering::Release);
+        // A panic in the library has been reported by its own thread.
+        runner.join().unwrap_or(Ok(()))
+    })
+}
+
+/// The names that the server has, and everything it shows at the moment. `None` when the scan
+/// doesn't answer.
+fn read(service: &Service) -> Option<(Shown, Vec<(String, Scalar)>)> {
+    let values = service.values().ok()?;
+    let shown = Shown::of(&values);
+    let scalars = shown.scalars(service, &values)?;
+    Some((shown, scalars))
+}
+
+/// The variables that the server has names for.
+struct Shown {
+    generation: u32,
+    variables: Vec<Shape>,
+}
+
+struct Shape {
+    path: String,
+    /// In a program that has the same variables this can be another place.
+    leaf: Leaf,
+    ty: String,
+}
+
+impl Shown {
+    fn of(values: &Values) -> Self {
+        let symbols = &values.artifact.symbols;
+        let leaves = symbols.leaves("").take(LARGEST_PAGE);
+        let shape = |(path, leaf): (String, Leaf)| Shape {
+            ty: symbols.type_name(leaf.ty),
+            path,
+            leaf,
+        };
+        Self {
+            generation: values.generation,
+            variables: leaves.map(shape).collect(),
+        }
+    }
+
+    /// Whether the program of `values` has the same variables. Then their places are up to date
+    /// afterwards.
+    fn fits(&mut self, values: &Values) -> bool {
+        if values.generation == self.generation {
+            return true;
+        }
+        let new = Self::of(values);
+        let names = |shown: &Shown| -> Vec<(String, String)> {
+            let variables = shown.variables.iter();
+            variables.map(|v| (v.path.clone(), v.ty.clone())).collect()
+        };
+        let fits = names(self) == names(&new);
+        if fits {
+            *self = new;
+        }
+        fits
+    }
+
+    /// Everything the server shows, always in the same order.
+    fn scalars(&self, service: &Service, values: &Values) -> Option<Vec<(String, Scalar)>> {
+        let symbols = &values.artifact.symbols;
+        let mut all = status(service);
+        for Shape { path, leaf, .. } in &self.variables {
+            let value = symbols.read(leaf, &values.data)?;
+            all.push((format!("Var.{path}"), scalar(symbols.get(leaf.ty)?, value)));
+        }
+        let tags = service.tag_values(Some(values)).ok()?;
+        for (tag, value) in service.tag_list().iter().zip(tags) {
+            if let Some((ty, value)) = value {
+                all.push((format!("Tag.{}", tag.name), scalar(&ty, value)));
+            }
+        }
+        Some(all)
+    }
+}
+
+/// `ty` is the type of the variable.
+fn scalar(ty: &TypeDef, value: Value) -> Scalar {
+    let elementary = match ty {
+        TypeDef::Elementary(elementary) => *elementary,
+        // As OPC UA does it: the number.
+        _ => Elementary::Dint,
+    };
+    match value {
+        Value::Bool(v) => Scalar::Bool(v),
+        Value::Real(v) => Scalar::Real(v),
+        Value::Lreal(v) => Scalar::Lreal(v),
+        // The type `Duration` of OPC UA: milliseconds.
+        Value::Time(ns) => Scalar::Lreal(ns as f64 / 1e6),
+        Value::Text(bytes) => Scalar::Text(bytes.into_iter().map(char::from).collect()),
+        Value::Enumeration(v) => Scalar::Int32(v.into()),
+        Value::Int(v) => match elementary {
+            Elementary::Sint => Scalar::Int8(v as i8),
+            Elementary::Int => Scalar::Int16(v as i16),
+            Elementary::Dint => Scalar::Int32(v as i32),
+            _ => Scalar::Int64(v),
+        },
+        Value::Uint(v) => match elementary {
+            Elementary::Usint | Elementary::Byte => Scalar::Uint8(v as u8),
+            Elementary::Uint | Elementary::Word => Scalar::Uint16(v as u16),
+            Elementary::Udint | Elementary::Dword => Scalar::Uint32(v as u32),
+            _ => Scalar::Uint64(v),
+        },
+    }
+}
+
+macro_rules! scalars {
+    ($($name:ident($ty:ty),)*) => {
+        #[derive(Clone, Debug, PartialEq)]
+        enum Scalar { $($name($ty),)* }
+
+        /// A name in the server. Its type never changes.
+        enum Node { $($name(Variable<$ty>),)* }
+
+        impl Node {
+            fn add(server: &Server, name: &str, value: Scalar) -> Result<Node, ServerError> {
+                Ok(match value {
+                    $(Scalar::$name(v) => Node::$name(server.add_variable(name, v)?),)*
+                })
+            }
+
+            fn set(&self, value: Scalar) {
+                // Setting fails only for a text that is too long, and ours are short.
+                let _ = match (self, value) {
+                    $((Node::$name(node), Scalar::$name(v)) => node.set(v),)*
+                    _ => Ok(()),
+                };
+            }
+        }
+    };
+}
+scalars! {
+    Bool(bool),
+    Int8(i8), Int16(i16), Int32(i32), Int64(i64),
+    Uint8(u8), Uint16(u16), Uint32(u32), Uint64(u64),
+    Real(f32), Lreal(f64),
     Text(String),
 }
 
-enum Node {
-    Bool(Variable<bool>),
-    Int(Variable<i32>),
-    Real(Variable<f64>),
-    Count(Variable<u64>),
-    Text(Variable<String>),
-}
-
-impl Node {
-    fn add(server: &Server, name: &str, value: Scalar) -> Result<Node, ServerError> {
-        Ok(match value {
-            Scalar::Plc(Value::Bool(v)) => Node::Bool(server.add_variable(name, v)?),
-            Scalar::Plc(Value::Int(v)) => Node::Int(server.add_variable(name, v)?),
-            Scalar::Plc(Value::Real(v)) => Node::Real(server.add_variable(name, v)?),
-            Scalar::Count(v) => Node::Count(server.add_variable(name, v)?),
-            Scalar::Text(v) => Node::Text(server.add_variable(name, v)?),
-        })
-    }
-
-    fn set(&self, value: Scalar) {
-        // Setting fails only for a text that is too long, and ours are short.
-        let _ = match (self, value) {
-            (Node::Bool(node), Scalar::Plc(Value::Bool(v))) => node.set(v),
-            (Node::Int(node), Scalar::Plc(Value::Int(v))) => node.set(v),
-            (Node::Real(node), Scalar::Plc(Value::Real(v))) => node.set(v),
-            (Node::Count(node), Scalar::Count(v)) => node.set(v),
-            (Node::Text(node), Scalar::Text(v)) => node.set(v),
-            _ => Ok(()),
-        };
-    }
-}
-
-/// Everything the server shows.
-fn values(service: &Service) -> Vec<(String, Scalar)> {
+/// Everything that doesn't come from the program.
+fn status(service: &Service) -> Vec<(String, Scalar)> {
     let status = service.status();
     let io = service.io();
-    let real = |v: f64| Scalar::Plc(Value::Real(v));
-    let int = |v: i32| Scalar::Plc(Value::Int(v));
     let (code, message) = status
         .fault
         .map_or((0, String::new()), |fault| (fault.code, fault.message));
     let t = &status.timing;
-
     let mut values: Vec<(String, Scalar)> = [
         ("PLC.Name", Scalar::Text(status.name)),
         ("PLC.State", Scalar::Text(status.state.to_string())),
-        ("PLC.Cycle", Scalar::Count(status.cycle)),
-        ("PLC.FaultCode", int(code.into())),
+        ("PLC.Cycle", Scalar::Uint64(status.cycle)),
+        ("PLC.FaultCode", Scalar::Int32(code.into())),
         ("PLC.FaultText", Scalar::Text(message)),
-        ("PLC.ActiveForces", int(status.active_forces as i32)),
-        ("PLC.ProgramCrc", Scalar::Count(status.program.crc.into())),
-        ("PLC.PeriodUs", Scalar::Count(status.period_us)),
-        ("PLC.AvgExecUs", real(t.avg_exec_us)),
-        ("PLC.MaxExecUs", real(t.max_exec_us)),
-        ("PLC.P99JitterUs", Scalar::Count(t.p99_jitter_us)),
-        ("PLC.MaxJitterUs", real(t.max_jitter_us)),
-        ("PLC.Overruns", Scalar::Count(t.overruns)),
+        (
+            "PLC.ActiveForces",
+            Scalar::Int32(status.active_forces as i32),
+        ),
+        ("PLC.ProgramCrc", Scalar::Uint64(status.program.crc.into())),
+        ("PLC.PeriodUs", Scalar::Uint64(status.period_us)),
+        ("PLC.AvgExecUs", Scalar::Lreal(t.avg_exec_us)),
+        ("PLC.MaxExecUs", Scalar::Lreal(t.max_exec_us)),
+        ("PLC.P99JitterUs", Scalar::Uint64(t.p99_jitter_us)),
+        ("PLC.MaxJitterUs", Scalar::Lreal(t.max_jitter_us)),
+        ("PLC.Overruns", Scalar::Uint64(t.overruns)),
     ]
     .map(|(name, value)| (name.to_string(), value))
     .into();
 
     let mut add_io = |area: &str, channels: &[i32]| {
         for (i, value) in channels.iter().enumerate() {
-            values.push((format!("IO.{area}{i}"), int(*value)));
+            values.push((format!("IO.{area}{i}"), Scalar::Int32(*value)));
         }
     };
     add_io("DI", &io.di.map(i32::from));
@@ -164,17 +289,6 @@ fn values(service: &Service) -> Vec<(String, Scalar)> {
     add_io("AI", &io.ai);
     add_io("AQ", &io.aq);
     add_io("ENC", &io.encoders);
-
-    let variables = service.variable_values();
-    values.extend(
-        variables
-            .into_iter()
-            .map(|(name, value)| (format!("Var.{name}"), Scalar::Plc(value))),
-    );
-    let tags = service.tag_values().into_iter();
-    values.extend(
-        tags.filter_map(|(name, value)| Some((format!("Tag.{name}"), Scalar::Plc(value?)))),
-    );
     values
 }
 

@@ -21,14 +21,21 @@ fn check_accepts_a_good_project() {
 #[test]
 fn check_names_file_line_and_code() {
     let project = Folder::project();
-    project.write("main.st", "%QX0.0 := TRUE;\nNope := 1;\n");
+    project.write("src/main.st", "PROGRAM Main\n    Nope := 1;\nEND_PROGRAM\n");
+    // In another file, and the check goes on after an error.
+    project.write(
+        "src/pump.st",
+        "FUNCTION_BLOCK Pump\nVAR a : INT; END_VAR\n    a := TRUE;\nEND_FUNCTION_BLOCK\n",
+    );
     let run = plcctl(&["check", project.arg()]);
     assert_eq!((run.code, run.stdout.as_str()), (1, ""));
+    let lines: Vec<_> = run.stderr.lines().filter(|l| l.contains(": [E")).collect();
+    assert_eq!(lines.len(), 2, "{}", run.stderr);
     assert!(
-        run.stderr.starts_with("main.st:2: [E0301] "),
-        "{}",
-        run.stderr
+        lines[0].starts_with("src/main.st:2:5: [E0301] "),
+        "{lines:?}"
     );
+    assert!(lines[1].starts_with("src/pump.st:3:10: [E"), "{lines:?}");
 
     let run = plcctl(&["--json", "check", project.arg()]);
     assert_eq!(run.code, 1);
@@ -37,9 +44,40 @@ fn check_names_file_line_and_code() {
     assert!(json["error"].as_str().unwrap().contains("has errors"));
     let problem = &json["problems"][0];
     assert_eq!(problem["severity"], "error");
-    assert_eq!(problem["file"], "main.st");
+    assert_eq!(problem["file"], "src/main.st");
     assert_eq!(problem["line"], 2);
+    assert_eq!(problem["column"], 5);
     assert_eq!(problem["code"], "E0301");
+}
+
+#[test]
+fn check_gives_help_and_warnings() {
+    let project = Folder::project();
+    let source = SOURCE.replace("Count + 1", "Cuont + 1");
+    project.write("src/main.st", &source);
+    let run = plcctl(&["check", project.arg()]);
+    assert!(run.stderr.contains("\n    help: "), "{}", run.stderr);
+    let json = plcctl(&["check", project.arg(), "--json"]).json();
+    let help = json["problems"][0]["help"].as_str().unwrap();
+    assert!(help.contains("Count"), "{help}");
+
+    let source = SOURCE.replace("Count : INT;", "Count : INT; Spare : TON;");
+    project.write("src/main.st", &source);
+    let run = plcctl(&["check", project.arg()]);
+    assert_eq!(run.code, 0);
+    let text = "src/main.st:3:18: [W0102] warning: ";
+    assert!(run.stderr.starts_with(text), "{}", run.stderr);
+}
+
+#[test]
+fn a_project_with_its_program_in_the_old_place_is_told_so() {
+    let project = Folder::empty();
+    project.write("machine.toml", common::MACHINE);
+    project.write("main.st", "%QX0.0 := TRUE;");
+    let run = plcctl(&["check", project.arg()]);
+    assert_eq!(run.code, 1);
+    let text = "move this file to src/main.st";
+    assert!(run.stderr.contains(text), "{}", run.stderr);
 }
 
 #[test]
@@ -109,12 +147,12 @@ fn building_twice_gives_the_same_bytes() {
 #[test]
 fn a_failed_build_writes_nothing() {
     let project = Folder::project();
-    project.write("main.st", "oops");
+    project.write("src/main.st", "oops");
     assert_eq!(plcctl(&["build", project.arg()]).code, 1);
     assert!(!project.path().join("build").exists());
 
     // `build` is a file, so the folder can't be made.
-    project.write("main.st", SOURCE);
+    project.write("src/main.st", SOURCE);
     project.write("build", "");
     let run = plcctl(&["build", project.arg(), "--json"]);
     assert_eq!(run.code, 1);
@@ -147,7 +185,7 @@ fn test_shows_what_failed_and_runs_the_other_files() {
     project.write(
         "tests/b.toml",
         "name = \"x\"\n[[step]]\nrun_ms = -1\n\
-         expect = { \"Count\" = 0 }\n",
+         expect = { \"Main.Count\" = 0 }\n",
     );
     let run = plcctl(&["test", project.arg()]);
     assert_eq!(run.code, 1);
@@ -195,15 +233,15 @@ fn test_without_tests_fails() {
 #[test]
 fn test_stops_on_a_project_that_does_not_compile() {
     let project = Folder::tested();
-    project.write("main.st", "oops");
+    project.write("src/main.st", "oops");
     let run = plcctl(&["test", project.arg(), "--json"]);
     assert_eq!(run.code, 1);
-    assert_eq!(run.json()["problems"][0]["file"], "main.st");
+    assert_eq!(run.json()["problems"][0]["file"], "src/main.st");
 }
 
 #[test]
 fn wrong_usage_is_exit_code_2() {
-    let cases: [&[&str]; 9] = [
+    let cases: [&[&str]; 11] = [
         &[],
         &["nothing"],
         &["check"],
@@ -211,6 +249,8 @@ fn wrong_usage_is_exit_code_2() {
         &["unforce"],
         &["unforce", "IX0.0", "--all"],
         &["force", "IX9.0", "1"],
+        &["force", "IW1", "1"],
+        &["deploy", ".", "--plan", "--skip-tests"],
         &["trace", "--csv", "--rearm"],
         &["status", "--port", "1"],
     ];
@@ -243,9 +283,6 @@ fn the_examples_pass_their_tests() {
     let mut tested = 0;
     for entry in fs::read_dir(examples).unwrap() {
         let dir = entry.unwrap().path();
-        if !dir.join("main.st").is_file() {
-            continue;
-        }
         let run = plcctl(&["test", dir.to_str().unwrap()]);
         assert_eq!(
             run.code,

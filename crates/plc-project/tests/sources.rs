@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use plc_project::v2::{sources, SourceError};
+use plc_project::{Project, SourceError, SourceFile};
 
 /// A temporary project folder that is removed on drop.
 struct Folder(PathBuf);
@@ -32,14 +32,19 @@ impl Folder {
         &self.0
     }
 
+    fn sources(&self) -> Result<Vec<SourceFile>, SourceError> {
+        self.write("machine.toml", b"[plc]\nname = \"P\"\n");
+        Project::load(self.path()).unwrap().sources()
+    }
+
     fn names(&self) -> Vec<String> {
-        let files = sources(self.path()).unwrap();
+        let files = self.sources().unwrap();
         files.into_iter().map(|(name, _)| name).collect()
     }
 
     /// The error must be E0001.
     fn error(&self) -> String {
-        match sources(self.path()).unwrap_err() {
+        match self.sources().unwrap_err() {
             SourceError::Project(error) => error.to_string(),
             other => panic!("{other}"),
         }
@@ -47,7 +52,7 @@ impl Folder {
 
     /// The error must be E0605.
     fn too_much(&self) -> String {
-        match sources(self.path()).unwrap_err() {
+        match self.sources().unwrap_err() {
             SourceError::TooMuch(problem) => problem.to_string(),
             other => panic!("{other}"),
         }
@@ -76,7 +81,7 @@ fn all_st_files_under_src_in_the_order_of_their_paths() {
         ("main.st", b"x"),
         ("tests/t.st", b"x"),
     ]);
-    let files = sources(folder.path()).unwrap();
+    let files = folder.sources().unwrap();
     let expected: [(&str, &[u8]); 5] = [
         ("src/.hidden.st", b"3"),
         ("src/a-b.St", b"2"),

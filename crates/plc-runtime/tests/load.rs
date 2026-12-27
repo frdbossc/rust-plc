@@ -53,7 +53,7 @@ fn with_period(project: &Project, period: Duration) -> Plc {
 #[test]
 fn a_stop_signal_turns_the_outputs_off_within_a_few_scans_while_batches_run() {
     let device = Device::start();
-    let project = Project::on_modbus("%QX0.0 := TRUE; %QW0 := 7;", device.address);
+    let project = Project::on_modbus("%QX0.0 := TRUE; %QW64 := 7;", device.address);
     let mut options = project.options();
     options.bus.kind = None;
     options.bus.max_bus_errors = 20; // a busy PC is not the subject here
@@ -89,7 +89,7 @@ fn stop_gets_through_while_many_batches_and_changes_wait() {
             // Each of these holds the line of ordinary changes for a scan.
             scope.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
-                    let answer = plc.put("/api/variables/A", json!({ "value": 1 }));
+                    let answer = plc.put("/api/variables/Main.A", json!({ "value": 1 }));
                     assert!([200, 503].contains(&answer.status), "{}", answer.text);
                 }
             });

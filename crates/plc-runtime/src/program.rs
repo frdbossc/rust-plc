@@ -13,9 +13,7 @@ use plc_rt::{
 use plc_vm::v2::memory::{INPUTS_START, OUTPUTS_START};
 use plc_vm::v2::{CopyPlan, IoBytes, Machine, VmFault};
 
-use crate::Image;
-
-use super::io;
+use crate::{io, Image};
 
 /// Programs that can be on their way. The service sends one at a time.
 const CHANGES: usize = 4;

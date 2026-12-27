@@ -1,12 +1,10 @@
 use std::time::{Duration, Instant};
 
 use plc_core::{Fieldbus, PlcError};
-use plc_project::{AfterBusFault, Limits, MachineConfig, PlcConfig};
 
 use super::*;
-use crate::bus::BusKind;
-use crate::service::{ServiceError, Setup};
-use crate::state::State;
+use crate::service::testing::{compile, setup};
+use crate::service::ServiceError;
 use crate::Image;
 
 /// Panics in its 5th scan.
@@ -41,30 +39,8 @@ impl Fieldbus<8, 8, 8, 8, 2> for PanicBus {
 
 #[test]
 fn a_panic_in_the_scan_stops_the_bus_and_leaves_the_service_up() {
-    let period = Duration::from_millis(1);
-    let (service, side) = Service::new(Setup {
-        config: MachineConfig {
-            plc: PlcConfig {
-                name: "Test".to_string(),
-                model: String::new(),
-                scan_period_us: 1_000,
-                fieldbus: "sim".to_string(),
-                interface: String::new(),
-                dc_sync0: false,
-                after_bus_fault: AfterBusFault::Stay,
-            },
-            limits: Limits::default(),
-            slots: Vec::new(),
-        },
-        tags: Vec::new(),
-        artifact: plc_lang::compile("%QX0.0 := TRUE;").unwrap(),
-        period,
-        start: State::Run,
-        bus: BusKind::Sim,
-        sim: None,
-        bus_status: None,
-        retain_path: PathBuf::new(),
-    });
+    let source = "VAR Scans : INT; END_VAR Scans := Scans + 1; %QX0.0 := TRUE;";
+    let (service, side) = Service::new(setup(compile(source)));
     let service = Arc::new(service);
     let stopped = Arc::new(AtomicBool::new(false));
     let bus = Box::new(PanicBus {
@@ -73,7 +49,7 @@ fn a_panic_in_the_scan_stops_the_bus_and_leaves_the_service_up() {
     });
     let config = ScanConfig {
         engine: EngineConfig {
-            period,
+            period: Duration::from_millis(1),
             watchdog_timeout: Duration::from_secs(10),
             ..EngineConfig::default()
         },
@@ -100,6 +76,8 @@ fn a_panic_in_the_scan_stops_the_bus_and_leaves_the_service_up() {
     assert_eq!(status.fault.unwrap().code, 7);
     assert_eq!(service.io().dq, [0; 8]);
     assert!(service.trace().frozen);
+    // The values are those of the last scan, and retained ones would be saved.
+    assert_eq!(service.variable("Main.Scans").unwrap().value, 4);
     let refused = service.command("reset").unwrap_err();
     assert!(matches!(refused, ServiceError::Conflict(_)));
     assert!(refused.text().contains("must be restarted"));

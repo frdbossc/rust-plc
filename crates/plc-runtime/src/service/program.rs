@@ -1,88 +1,137 @@
-//! Variables, and the online change.
+//! Variables, retained variables and the online change. The [`Desk`] does the work.
 
-use plc_vm::{Artifact, Value};
+use plc_vm::v2::{Artifact, ArtifactError, ChangeReport};
 use serde_json::Value as Json;
 
+use crate::desk::{Page, Scan, Values, VariableView};
 use crate::events::Severity;
 use crate::host::Command;
 use crate::lock;
-use crate::value::{from_json, to_json};
+use crate::program::{Outcome, ProgramFrame, Write};
 
-use super::{Result, Service, ServiceError, VariableView};
+use super::{ChangeView, Result, Service, ServiceError, LARGEST_PAGE};
+
+/// Names of variables in one line of the log. The answer to the request has all of them.
+const NAMES_IN_LOG: usize = 5;
+
+impl Scan for Service {
+    fn now(&self) -> ProgramFrame {
+        self.frame().program
+    }
+
+    /// Goes on while the process stops: the end of the scan makes a last copy of the values.
+    fn wait(&self, done: &dyn Fn(&ProgramFrame) -> bool) -> Result<ProgramFrame> {
+        self.wait_until(|frame| done(&frame.program), || self.died.get().is_some())
+            .map(|frame| frame.program)
+    }
+
+    fn write(&self, write: Write) -> Result<Outcome> {
+        self.request(Command::Write(write))
+            .map(|(_, outcome)| outcome)
+    }
+
+    fn has_ended(&self) -> bool {
+        self.scan_is_over.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
 
 impl Service {
-    /// In declaration order.
-    pub fn variables(&self) -> Vec<VariableView> {
-        let program = lock(&self.program);
-        let vars = self.frame().vars;
-        program
-            .artifact
-            .symbols
-            .iter()
-            .map(|symbol| VariableView {
-                name: symbol.name.clone(),
-                ty: symbol.ty.to_string(),
-                value: vars
-                    .read(symbol.ty, symbol.index)
-                    .map_or(Json::Null, to_json),
-                retain: symbol.retain,
-            })
-            .collect()
+    /// The program that runs.
+    pub fn artifact(&self) -> Artifact {
+        self.desk.artifact(self)
     }
 
-    pub fn variable_values(&self) -> Vec<(String, Value)> {
-        let program = lock(&self.program);
-        let vars = self.frame().vars;
-        let symbols = program.artifact.symbols.iter();
-        symbols
-            .filter_map(|s| Some((s.name.clone(), vars.read(s.ty, s.index)?)))
-            .collect()
+    /// All values of one moment.
+    pub fn values(&self) -> Result<Values> {
+        self.desk.values(self)
     }
 
-    pub fn write_variable(&self, name: &str, value: &Json) -> Result<()> {
-        let symbol = lock(&self.program)
-            .artifact
-            .find(name)
-            .cloned()
-            .ok_or_else(|| ServiceError::NotFound(format!("there is no variable {name:?}")))?;
-        let value = from_json(symbol.ty, value).ok_or_else(|| {
-            ServiceError::Invalid(format!("{} is {}, not {value}", symbol.name, symbol.ty))
-        })?;
-        // Type and index are right, so the scan never refuses this.
-        self.request(Command::Write {
-            ty: symbol.ty,
-            index: symbol.index,
-            value,
-        })
-        .map(drop)
-    }
-
-    /// Online change to the program in `plcb`, the content of a `.plcb` file. Variables, timers
-    /// and outputs stay as they are.
-    pub fn change_program(&self, plcb: &[u8]) -> Result<()> {
-        let new = Artifact::decode(plcb).map_err(|e| ServiceError::BadProgram(e.to_string()))?;
-        let one_at_a_time = lock(&self.changing_program);
-        let mut program = lock(&self.program);
-        self.check_scan()?;
-        if !program.artifact.same_layout(&new) {
-            return Err(ServiceError::Conflict(format!(
-                "the variables are not the same: {}. Restart plc-runtime with the new program",
-                difference(&program.artifact, &new)
-            )));
+    /// The variables at or inside `prefix`, in the order of the declaration.
+    pub fn variables(&self, prefix: &str, offset: usize, limit: usize) -> Result<Page> {
+        if limit > LARGEST_PAGE {
+            let text = format!("limit is {limit}, and at most {LARGEST_PAGE}");
+            return Err(ServiceError::Invalid(text));
         }
-        let crc = new.program.crc32;
-        program.writer.publish(new.program);
-        program.artifact = new;
-        // The names and places of the variables are the same in both, so others can go on.
-        drop(program);
-        self.wait(|frame| frame.program_crc == crc)?;
-        drop(one_at_a_time);
+        self.desk.variables(self, prefix, offset, limit)
+    }
+
+    pub fn variable(&self, path: &str) -> Result<VariableView> {
+        self.desk.variable(self, path)
+    }
+
+    pub fn write_variable(&self, path: &str, value: &Json) -> Result<()> {
+        self.check_scan()?;
+        self.desk.write(self, path, value)
+    }
+
+    /// Online change to the program in `plcb`, the content of a `.plcb` file.
+    pub fn change_program(&self, plcb: &[u8]) -> Result<ChangeView> {
+        let new = decode(plcb)?;
+        self.check_scan()?;
+        let report = self.desk.change(self, &new)?;
         let text = format!(
-            "Online change to program 0x{crc:08X}. A restart loads the one in the project folder"
+            "Online change to program 0x{:08X}: {}. A restart loads the one in the project folder",
+            new.program.id,
+            summary(&report)
         );
         self.log(Severity::Info, "Program", text);
-        Ok(())
+        Ok(ChangeView::new(&new, report))
     }
+
+    /// What [`Service::change_program`] would do with the variables. Nothing changes.
+    pub fn plan_change(&self, plcb: &[u8]) -> Result<ChangeView> {
+        let new = decode(plcb)?;
+        let report = self.desk.plan(self, &new)?;
+        Ok(ChangeView::new(&new, report))
+    }
+
+    pub fn save_retained(&self) {
+        if self.artifact().symbols.retained().is_empty() {
+            return;
+        }
+        let values = self.values();
+        let mut file = lock(&self.retain);
+        let result = match values {
+            Ok(values) => file.save(&values),
+            // The scan is busy or hangs. The next time is soon, or never.
+            Err(ServiceError::NoAnswer(_)) => return,
+            Err(e) => file.fail(format!(
+                "the retained variables are not saved: {}",
+                e.text()
+            )),
+        };
+        drop(file);
+        if let Err(e) = result {
+            self.log(Severity::Warn, "Retain", e);
+        }
+    }
+}
+
+fn decode(plcb: &[u8]) -> Result<Artifact> {
+    Artifact::decode(plcb).map_err(|e: ArtifactError| ServiceError::BadProgram(e.to_string()))
+}
+
+/// For the log: `12 values kept, 1 new (Main.Speed), 0 lost`.
+pub(super) fn summary(report: &ChangeReport) -> String {
+    let named = |count: usize, what: &str, names: &mut dyn Iterator<Item = &String>| {
+        let mut shown: Vec<_> = names.take(NAMES_IN_LOG).cloned().collect();
+        if count > shown.len() {
+            shown.push("...".to_string());
+        }
+        let shown = shown.join(", ");
+        match count {
+            0 => format!("0 {what}"),
+            _ => format!("{count} {what} ({shown})"),
+        }
+    };
+    let retyped = &mut report.retyped.iter().map(|variable| &variable.path);
+    format!(
+        "{} values kept, {}, {}, {}",
+        report.kept,
+        named(report.new.len(), "new", &mut report.new.iter()),
+        named(report.lost.len(), "lost", &mut report.lost.iter()),
+        named(report.retyped.len(), "with another type", retyped),
+    )
 }
 
 #[cfg(test)]
@@ -94,54 +143,6 @@ impl Service {
 
     /// Holds the lock that most reads need.
     pub(crate) fn lock_program_for_test(&self) -> impl Drop + '_ {
-        lock(&self.program)
-    }
-}
-
-/// The first difference in the variables, for a person.
-fn difference(old: &Artifact, new: &Artifact) -> String {
-    for symbol in &old.symbols {
-        let name = &symbol.name;
-        let Some(other) = new.find(name) else {
-            return format!("{name} is gone");
-        };
-        if other.ty != symbol.ty {
-            return format!("{name} was {} and is now {}", symbol.ty, other.ty);
-        }
-        if other.retain != symbol.retain {
-            return format!("RETAIN of {name} changed");
-        }
-    }
-    match new.symbols.iter().find(|s| old.find(&s.name).is_none()) {
-        Some(symbol) => format!("{} is new", symbol.name),
-        None => "their order changed".to_string(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn names_the_first_difference() {
-        let compile = |source: &str| plc_lang::compile(source).unwrap();
-        let old = compile("VAR A : INT; B : INT; END_VAR");
-        for (source, expected) in [
-            ("VAR A : INT; END_VAR", "B is gone"),
-            ("VAR A : INT; B : INT; C : BOOL; END_VAR", "C is new"),
-            (
-                "VAR A : REAL; B : INT; END_VAR",
-                "A was INT and is now REAL",
-            ),
-            ("VAR B : INT; A : INT; END_VAR", "their order changed"),
-            (
-                "VAR RETAIN A : INT; END_VAR VAR B : INT; END_VAR",
-                "RETAIN of A changed",
-            ),
-        ] {
-            let new = compile(source);
-            assert!(!old.same_layout(&new));
-            assert_eq!(difference(&old, &new), expected);
-        }
+        self.desk.lock_for_test()
     }
 }

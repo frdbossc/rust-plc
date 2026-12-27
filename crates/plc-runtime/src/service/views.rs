@@ -1,6 +1,6 @@
 //! The answers of the service, in the shapes of `docs/design/phase-1.md`.
 
-use plc_vm::Artifact;
+use plc_vm::v2::{Artifact, ChangeReport};
 use serde::Serialize;
 use serde_json::Value as Json;
 
@@ -97,9 +97,9 @@ impl StatusView {
             lost_frames: service.lost_frames(),
             active_forces,
             program: ProgramView {
-                crc: artifact.program.crc32,
-                ops: artifact.program.len,
-                layout_symbols: artifact.symbols.len(),
+                crc: artifact.program.id,
+                ops: artifact.program.code.len(),
+                layout_symbols: artifact.symbols.count(""),
             },
             timing: TimingView {
                 avg_exec_us: us(frame.jitter.avg_exec_ns),
@@ -203,13 +203,46 @@ impl StatusView {
     }
 }
 
+/// What an online change does with the variables. What isn't named keeps its value.
 #[derive(Debug, Serialize)]
-pub struct VariableView {
+pub struct ChangeView {
+    /// Of the new program.
+    pub crc: u32,
+    /// How many values are kept.
+    pub kept: usize,
+    /// These start with their start value.
+    pub new: Vec<String>,
+    /// The values of these are gone.
+    pub lost: Vec<String>,
+    /// These have another type now, and their start value.
+    pub retyped: Vec<RetypedView>,
+    /// Names that are not in these lists, because there are too many.
+    pub left_out: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RetypedView {
     pub name: String,
-    #[serde(rename = "type")]
-    pub ty: String,
-    pub value: Json,
-    pub retain: bool,
+    pub old: String,
+    pub new: String,
+}
+
+impl ChangeView {
+    pub(super) fn new(program: &Artifact, report: ChangeReport) -> Self {
+        let retyped = report.retyped.into_iter().map(|variable| RetypedView {
+            name: variable.path,
+            old: variable.old,
+            new: variable.new,
+        });
+        Self {
+            crc: program.program.id,
+            kept: report.kept,
+            new: report.new,
+            lost: report.lost,
+            retyped: retyped.collect(),
+            left_out: report.left_out,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]

@@ -11,11 +11,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use plc_core::{Fieldbus, PlcError};
+use plc_lang::v2::{Limits, SourceFile};
 use plc_rt::RtConfig;
 use plc_runtime::bus::{BusKind, BusOptions};
 use plc_runtime::state::State;
 use plc_runtime::{Image, Options, Runtime};
-use plc_vm::Artifact;
+use plc_vm::v2::{source_hash, Artifact};
 use serde_json::{json, Value as Json};
 
 /// Long enough for any PC. A test only waits this long when it fails.
@@ -24,22 +25,33 @@ pub const DEADLINE: Duration = Duration::from_secs(30);
 /// 8 bytes or channels with nothing on.
 pub const OFF: [i32; 8] = [0; 8];
 
-/// Uses inputs, outputs, an edge, and all types.
+/// Uses inputs, outputs, an edge, and several types.
 pub const SOURCE: &str = "
+PROGRAM Main
+VAR
+    Lamp AT %QX0.0 : BOOL;
+    Raw AT %IW66 : INT;
+    Position AT %ID80 : DINT;
+    Level AT %QW66 : INT;
+    Follow AT %QW68 : INT;
+END_VAR
 VAR RETAIN
     Count : INT;
 END_VAR
 VAR
-    Level : REAL;
+    Half : REAL;
     Enable : BOOL;
+    Edge : R_TRIG;
 END_VAR
-%QX0.0 := %IX0.0;
-IF R_TRIG(0, %IX0.1) THEN
-    Count := Count + 1;
-END_IF;
-Level := %IW1 * 0.5;
-%QW1 := %IW1 + 1;
-%QW2 := %ENC0;
+    Lamp := %IX0.0;
+    Edge(CLK := %IX0.1);
+    IF Edge.Q THEN
+        Count := Count + 1;
+    END_IF;
+    Half := Raw * 0.5;
+    Level := Raw + 1;
+    Follow := DINT_TO_INT(Position);
+END_PROGRAM
 ";
 
 pub const MACHINE: &str = r#"
@@ -65,7 +77,7 @@ type = "BOOL"
 comment = "A lamp"
 
 [[tags]]
-name = "count"
+name = "main.count"
 type = "INT"
 
 [[tags]]
@@ -80,24 +92,22 @@ pub struct Project(PathBuf);
 impl Project {
     /// Compiled and ready to run.
     pub fn new(source: &str) -> Self {
-        let project = Self::with_artifact(source, &compile(source));
-        fs::write(project.path().join("tags.toml"), TAGS).unwrap();
-        project
-    }
-
-    /// `artifact` is a hand-made one. Its source hash is set to that of `source`.
-    pub fn with_artifact(source: &str, artifact: &Artifact) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("plc-runtime-{}-{n}", std::process::id()));
         fs::create_dir_all(dir.join("build")).unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
         let project = Self(dir);
         project.write("machine.toml", MACHINE.as_bytes());
-        project.write("main.st", source.as_bytes());
-        let hash = plc_vm::source_hash(source.as_bytes());
-        let artifact = Artifact::new(artifact.program, artifact.symbols.clone(), hash);
-        project.write("build/program.plcb", &artifact.encode());
+        project.write("tags.toml", TAGS.as_bytes());
+        project.build(source);
         project
+    }
+
+    /// Another program in the same project.
+    pub fn build(&self, source: &str) {
+        self.write("src/main.st", main_with(source).as_bytes());
+        self.write("build/program.plcb", &compile(source).encode());
     }
 
     /// On the Modbus device at `address`.
@@ -169,20 +179,29 @@ pub fn options(project: PathBuf) -> Options {
     }
 }
 
-pub fn compile(source: &str) -> Artifact {
-    plc_lang::compile(source).unwrap()
+/// Only variables and statements belong in a PROGRAM.
+fn main_with(source: &str) -> String {
+    match source.contains("PROGRAM") {
+        true => source.to_string(),
+        false => format!("PROGRAM Main\n{source}\nEND_PROGRAM\n"),
+    }
 }
 
-/// A program that never ends its scan, so it hits the step budget.
-pub fn endless() -> Artifact {
-    use plc_vm::{Op, VmProgram};
-    let mut program = VmProgram::empty();
-    program.push(Op::PushBool(true)).unwrap();
-    program.push(Op::StoreDq { byte: 0, bit: 5 }).unwrap();
-    program.push(Op::Jump(0)).unwrap();
-    program.verify().unwrap();
-    Artifact::new(program, Vec::new(), [0; 32])
+/// As `plcctl build` does it, from a file `src/main.st`.
+pub fn compile(source: &str) -> Artifact {
+    let path = "src/main.st".to_string();
+    let text = main_with(source).into_bytes();
+    let hash = source_hash(&[(path.clone(), text.clone())]);
+    let output = plc_lang::v2::compile(&[SourceFile { path, text }], &Limits::default());
+    let artifact = output.artifact;
+    let artifact = artifact.unwrap_or_else(|| panic!("{source}\n{:#?}", output.diagnostics));
+    assert_eq!(artifact.source_hash, hash);
+    // The number of the program is in the file.
+    Artifact::decode(&artifact.encode()).unwrap()
 }
+
+/// Turns an output on and never ends its scan, so it hits the step limit.
+pub const ENDLESS: &str = "%QX0.5 := TRUE; WHILE TRUE DO ; END_WHILE;";
 
 pub struct Answer {
     pub status: u16,
@@ -289,13 +308,7 @@ impl Plc {
     }
 
     pub fn variable(&self, name: &str) -> Json {
-        self.get("/api/variables")
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|v| v["name"] == name)
-            .unwrap_or_else(|| panic!("no variable {name}"))["value"]
-            .clone()
+        self.get(&format!("/api/variables/{name}"))["value"].clone()
     }
 
     #[track_caller]

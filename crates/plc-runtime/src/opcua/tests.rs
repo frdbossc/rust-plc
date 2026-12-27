@@ -1,66 +1,148 @@
-use std::path::PathBuf;
+use std::net::TcpListener;
 
-use plc_project::{AfterBusFault, Limits, MachineConfig, PlcConfig, Tag};
+use plc_project::Tag;
 
 use super::*;
-use crate::bus::BusKind;
-use crate::service::Setup;
-use crate::state::State;
+use crate::service::testing::{compile, scanning, setup};
 
-#[test]
-fn variables_tags_and_io_are_there_by_name() {
-    let tag = |name: &str, address: &str| Tag {
+const FIRST: &str = "
+TYPE Step : (Idle, Busy := 5); END_TYPE
+PROGRAM Main
+VAR
+    Level : REAL := 1.5;
+    Count : INT := -3;
+    On : BOOL := TRUE;
+    Small : SINT := -1;
+    Flags : BYTE := 16#FF;
+    Port : UINT := 65535;
+    Word_ : WORD := 16#FFFF;
+    Long : DINT := -70000;
+    Total : UDINT := 4000000000;
+    Lowest : LINT := -9223372036854775808;
+    Largest : ULINT := 18446744073709551615;
+    Exact : LREAL := 0.1;
+    Pause : TIME := T#1500ms;
+    Name : STRING[5] := 'é';
+    Mode : Step := Step#Busy;
+    Rows : ARRAY[1..2] OF TON;
+END_VAR
+END_PROGRAM";
+
+fn tag(name: &str, address: &str) -> Tag {
+    Tag {
         name: name.to_string(),
         address: address.to_string(),
         data_type: "INT".to_string(),
         safety: false,
         comment: String::new(),
-    };
-    let (service, _scan) = Service::new(Setup {
-        config: MachineConfig {
-            plc: PlcConfig {
-                name: "Test".to_string(),
-                model: String::new(),
-                scan_period_us: 1_000,
-                fieldbus: "sim".to_string(),
-                interface: String::new(),
-                dc_sync0: false,
-                after_bus_fault: AfterBusFault::Stay,
-            },
-            limits: Limits::default(),
-            slots: Vec::new(),
-        },
-        tags: vec![tag("Level", ""), tag("Tank.Raw", "%IW2"), tag("Unused", "")],
-        artifact: plc_lang::compile("VAR Level : REAL; Count : INT; On : BOOL; END_VAR").unwrap(),
-        period: Duration::from_millis(1),
-        start: State::Stop,
-        bus: BusKind::Sim,
-        sim: None,
-        bus_status: None,
-        retain_path: PathBuf::new(),
+    }
+}
+
+#[test]
+fn variables_tags_and_io_are_there_by_name() {
+    let mut setup = setup(compile(FIRST));
+    setup.tags = vec![
+        tag("main.level", ""),
+        tag("Tank.Raw", "%IW68"),
+        tag("Unused", ""),
+    ];
+    scanning(setup, |service| {
+        let (_, values) = read(service).unwrap();
+        let port = NonZeroU16::new(4840).unwrap();
+        let (server, _runner) = Server::loopback(port, NAMESPACE).unwrap();
+        for (name, value) in &values {
+            let node = Node::add(&server, name, value.clone()).unwrap();
+            node.set(value.clone());
+        }
+
+        let get = |name: &str| {
+            values
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+        };
+        for (name, value) in [
+            ("Level", Scalar::Real(1.5)),
+            ("Count", Scalar::Int16(-3)),
+            ("On", Scalar::Bool(true)),
+            ("Small", Scalar::Int8(-1)),
+            ("Flags", Scalar::Uint8(255)),
+            ("Port", Scalar::Uint16(65_535)),
+            ("Word_", Scalar::Uint16(65_535)),
+            ("Long", Scalar::Int32(-70_000)),
+            ("Total", Scalar::Uint32(4_000_000_000)),
+            ("Lowest", Scalar::Int64(i64::MIN)),
+            ("Largest", Scalar::Uint64(u64::MAX)),
+            ("Exact", Scalar::Lreal(0.1)),
+            ("Pause", Scalar::Lreal(1500.0)),
+            ("Name", Scalar::Text("é".to_string())),
+            ("Mode", Scalar::Int32(5)),
+            ("Rows[2].Q", Scalar::Bool(false)),
+        ] {
+            assert_eq!(get(&format!("Var.Main.{name}")), Some(value), "{name}");
+        }
+        assert_eq!(get("Tag.main.level"), Some(Scalar::Real(1.5)));
+        assert_eq!(get("Tag.Tank.Raw"), Some(Scalar::Int16(0)));
+        assert_eq!(get("Tag.Unused"), None);
+        for name in ["IO.DI7", "IO.DQ0", "IO.AI7", "IO.AQ0", "IO.ENC3"] {
+            assert_eq!(get(name), Some(Scalar::Int32(0)), "{name}");
+        }
     });
+}
 
-    let port = NonZeroU16::new(4840).unwrap();
-    let (server, _runner) = Server::loopback(port, NAMESPACE).unwrap();
-    let values = values(&service);
-    for (name, value) in &values {
-        let node = Node::add(&server, name, value.clone()).unwrap();
-        node.set(value.clone());
-    }
+#[test]
+fn other_variables_need_another_server() {
+    let source = |variables: &str| compile(&format!("VAR {variables} END_VAR"));
+    scanning(setup(source("a : INT := 1; b : DINT := 2;")), |service| {
+        let (mut shown, first) = read(service).unwrap();
+        let mut change = |variables: &str| {
+            service.change_program(&source(variables).encode()).unwrap();
+            shown.fits(&service.values().unwrap())
+        };
+        // Another start value and a constant change nothing.
+        assert!(change("a : INT := 5; b : DINT := 2;"));
+        for other in [
+            "b : DINT; a : INT;",
+            "a : INT; b : INT;",
+            "a : INT; b : DINT; c : INT;",
+            "a : INT;",
+            "a : INT; B : DINT;",
+        ] {
+            assert!(!change(other), "{other}");
+        }
+        // The places are those of the present program.
+        assert!(change("a : INT := 1; b : DINT := 2;"));
+        let now = shown.scalars(service, &service.values().unwrap()).unwrap();
+        let names = |values: &[(String, Scalar)]| -> Vec<String> {
+            values.iter().map(|(name, _)| name.clone()).collect()
+        };
+        assert_eq!(names(&now), names(&first));
+    });
+}
 
-    let get = |name: &str| values.iter().find(|(n, _)| n == name).map(|(_, v)| v);
-    assert_eq!(
-        get("PLC.State"),
-        Some(&Scalar::Text("STARTING".to_string()))
-    );
-    assert_eq!(get("Var.Level"), Some(&Scalar::Plc(Value::Real(0.0))));
-    assert_eq!(get("Var.Count"), Some(&Scalar::Plc(Value::Int(0))));
-    assert_eq!(get("Var.On"), Some(&Scalar::Plc(Value::Bool(false))));
-    // A tag and a variable may have the same name.
-    assert_eq!(get("Tag.Level"), Some(&Scalar::Plc(Value::Real(0.0))));
-    assert_eq!(get("Tag.Tank.Raw"), Some(&Scalar::Plc(Value::Int(0))));
-    assert_eq!(get("Tag.Unused"), None);
-    for name in ["IO.DI7", "IO.DQ0", "IO.AI7", "IO.AQ0", "IO.ENC3"] {
-        assert_eq!(get(name), Some(&Scalar::Plc(Value::Int(0))), "{name}");
-    }
+#[test]
+fn a_server_ends_with_its_program() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let port = NonZeroU16::new(port).unwrap();
+    scanning(setup(compile("VAR a : INT; END_VAR")), |service| {
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let server = scope.spawn(|| serve(port, service, &stop));
+            thread::sleep(UPDATE_INTERVAL * 4);
+            assert!(!server.is_finished());
+            let other = compile("VAR a : INT; b : INT; END_VAR");
+            service.change_program(&other.encode()).unwrap();
+            assert!(server.join().unwrap().is_ok());
+            // The next one gets the same port.
+            let server = scope.spawn(|| serve(port, service, &stop));
+            thread::sleep(UPDATE_INTERVAL * 4);
+            assert!(!server.is_finished());
+            stop.store(true, Ordering::Release);
+            assert!(server.join().unwrap().is_ok());
+        });
+    });
 }

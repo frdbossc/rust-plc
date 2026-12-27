@@ -4,10 +4,9 @@
 use allocation_counter::measure;
 use plc_core::{PlcError, PlcProgram};
 use plc_runtime::fault::{Cause, Fault};
+use plc_runtime::host::{Answer, Command, REQUEST_QUEUE};
+use plc_runtime::program::{Outcome, Write};
 use plc_runtime::state::State;
-use plc_runtime::v2::host::{Answer, Command, REQUEST_QUEUE};
-use plc_runtime::v2::program::Outcome;
-use plc_runtime::v2::Write;
 use plc_vm::v2::VmError;
 
 use crate::bench::{change_program, counting, dividing, Bench};
@@ -70,7 +69,7 @@ fn a_program_error_trips_in_the_same_scan_and_the_first_fault_stays() {
     // `%QB0 := 1` came before the error.
     assert_eq!(frame.image.dq.byte(0), 0);
     let fault = frame.fault.unwrap();
-    let Cause::ProgramStopped { fault: error, .. } = fault.cause else {
+    let Cause::Program { fault: error, .. } = fault.cause else {
         panic!("{fault:?}")
     };
     assert_eq!((error.error, error.pc), (VmError::DivisionByZero, 4));

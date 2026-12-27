@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-use plc_vm::Value;
-use serde::Serialize;
+use plc_vm::v2::Plain;
+use serde::{Serialize, Serializer};
 
 #[derive(Debug, PartialEq, Serialize)]
 pub struct ScenarioResult {
@@ -27,31 +27,31 @@ pub struct Failure {
     pub actual: Reading,
 }
 
-/// A value of the program. In JSON a plain boolean or number; NaN and infinity are `null`.
-#[derive(Copy, Clone, Debug, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum Reading {
-    Bool(bool),
-    Int(i32),
-    Real(f64),
-}
+/// A value of the program, in JSON as in the API.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reading(pub Plain);
 
-impl From<Value> for Reading {
-    fn from(value: Value) -> Reading {
-        match value {
-            Value::Bool(v) => Reading::Bool(v),
-            Value::Int(v) => Reading::Int(v),
-            Value::Real(v) => Reading::Real(v),
+impl Serialize for Reading {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.0 {
+            Plain::Bool(v) => serializer.serialize_bool(*v),
+            // Only numbers of up to 32 bits come as `Integer`.
+            Plain::Integer(v) => serializer.serialize_i64(*v as i64),
+            Plain::Real(v) => serializer.serialize_f64(*v),
+            Plain::Text(v) => serializer.serialize_str(v),
+            Plain::Nothing => serializer.serialize_none(),
         }
     }
 }
 
 impl fmt::Display for Reading {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Reading::Bool(v) => write!(f, "{v}"),
-            Reading::Int(v) => write!(f, "{v}"),
-            Reading::Real(v) => write!(f, "{v:?}"),
+        match &self.0 {
+            Plain::Bool(v) => write!(f, "{v}"),
+            Plain::Integer(v) => write!(f, "{v}"),
+            Plain::Real(v) => write!(f, "{v:?}"),
+            Plain::Text(v) => write!(f, "{v:?}"),
+            Plain::Nothing => f.write_str("no number"),
         }
     }
 }

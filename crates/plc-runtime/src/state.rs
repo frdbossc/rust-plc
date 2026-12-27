@@ -247,10 +247,15 @@ mod tests {
 
     /// Every situation the PLC can be in, with a name.
     fn situations() -> Vec<(&'static str, Machine)> {
-        let program = Cause::Program(plc_vm::VmFault {
-            error: plc_vm::VmError::StepBudgetExceeded,
-            pc: 0,
-        });
+        let program = Cause::Program {
+            fault: plc_vm::v2::VmFault {
+                error: plc_vm::v2::VmError::TooManySteps,
+                pc: 0,
+                this: 0,
+                value: 0,
+            },
+            generation: 1,
+        };
         let run = |retries, events: &[_]| after(State::Run, retries, events);
         vec![
             ("starting", run(false, &[])),

@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn a_lock_that_the_scan_holds_does_not_hold_up_the_end() {
-        let service = Arc::new(crate::service::for_test());
+        let service = Arc::new(crate::service::testing::without_scan().0);
         let held = service.lock_frames_for_test();
         let start = Instant::now();
         make_safe(&service, Duration::from_millis(1500));

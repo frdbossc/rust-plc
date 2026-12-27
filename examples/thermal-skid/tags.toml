@@ -16,14 +16,25 @@ comment = "Circulation pump contactor"
 
 [[tags]]
 name = "Heater.TempRaw"
-address = "%IW0"
+address = "%IW64"
 type = "INT"
 safety = false
 comment = "Temperature transmitter, 0..10 V = 0..200 C, raw 32767 at 10 V"
 
 [[tags]]
 name = "Heater.SsrCmd"
-address = "%QW0"
+address = "%QW64"
 type = "INT"
 safety = false
 comment = "0..10V SSR proportional command"
+
+# Without an address a tag shows the variable with its name.
+[[tags]]
+name = "Main.Temperature"
+type = "REAL"
+comment = "Degrees Celsius"
+
+[[tags]]
+name = "Main.Heater.Output"
+type = "REAL"
+comment = "Percent"

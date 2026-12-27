@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use plc_rt::TripleBufferReader;
 use plc_vm::v2::{
@@ -19,8 +19,8 @@ use serde_json::Value as Json;
 use crate::lock;
 use crate::service::ServiceError;
 
-use super::json::{from_json, to_json};
-use super::program::{
+use crate::json::{from_json, to_json};
+use crate::program::{
     Change, Loaded, Outcome, ProgramFrame, ProgramLines, ScanProgram, Snapshot, Write, MAX_VALUE,
 };
 
@@ -35,7 +35,7 @@ pub trait Scan {
     fn wait(&self, done: &dyn Fn(&ProgramFrame) -> bool) -> Result<ProgramFrame>;
     /// Gives a value to the scan and waits.
     fn write(&self, write: Write) -> Result<Outcome>;
-    /// Nothing changes any more: the process stops, or the scan thread is gone.
+    /// The scan thread has ended, and has made its last copy of the values.
     fn has_ended(&self) -> bool;
 }
 
@@ -59,6 +59,8 @@ pub struct Page {
 
 /// The values of one moment. What belongs together is from one scan.
 pub struct Values {
+    /// Another number means another program, perhaps with other variables.
+    pub generation: u32,
     pub artifact: Artifact,
     pub cycle: u64,
     /// The program time.
@@ -151,14 +153,16 @@ impl Desk {
     }
 
     fn active<R>(&self, scan: &dyn Scan, read: impl FnOnce(&mut Version) -> R) -> R {
+        let start = Instant::now();
         loop {
-            // Asked before the frame, so that the last one is seen.
-            let has_ended = scan.has_ended();
+            // Asked before the frame, so that the last one is seen. A scan that breaks off in the
+            // turn of an exchange never sends the frame that is missing here.
+            let is_last = scan.has_ended() || start.elapsed() > FRAME_LIMIT;
             let generation = scan.now().generation;
             self.collect();
             let mut state = lock(&self.state);
             let State { active, sent, .. } = &mut *state;
-            if active.generation == generation || has_ended {
+            if active.generation == generation || is_last {
                 return read(active);
             }
             if let Some(sent) = sent.as_mut().filter(|sent| sent.generation == generation) {
@@ -172,7 +176,11 @@ impl Desk {
 
     /// Reads from a copy that is newer than the newest frame, so everything that was written
     /// before this call is in it. When nothing changes any more it is the last copy.
-    fn read<R>(&self, scan: &dyn Scan, read: impl FnOnce(&Artifact, &Snapshot) -> R) -> Result<R> {
+    fn read<R>(
+        &self,
+        scan: &dyn Scan,
+        read: impl FnOnce(u32, &Artifact, &Snapshot) -> R,
+    ) -> Result<R> {
         if !scan.has_ended() {
             let seen = scan.now().turn;
             self.wanted.store(true, Ordering::Release);
@@ -189,13 +197,14 @@ impl Desk {
                 let text = "the scan ended during the online change, so the values are gone";
                 return Err(ServiceError::Conflict(text.to_string()));
             }
-            Ok(read(&version.artifact, copy))
+            Ok(read(version.generation, &version.artifact, copy))
         })
     }
 
     /// Everything, for the file with the retained variables and for OPC UA.
     pub fn values(&self, scan: &dyn Scan) -> Result<Values> {
-        self.read(scan, |artifact, copy| Values {
+        self.read(scan, |generation, artifact, copy| Values {
+            generation,
             artifact: artifact.clone(),
             cycle: copy.cycle,
             now_ns: copy.now_ns,
@@ -211,7 +220,7 @@ impl Desk {
         offset: usize,
         limit: usize,
     ) -> Result<Page> {
-        self.read(scan, |artifact, copy| {
+        self.read(scan, |_, artifact, copy| {
             let symbols = &artifact.symbols;
             if !prefix.is_empty() && symbols.find(prefix).is_none() {
                 return Err(unknown(symbols, prefix));
@@ -228,7 +237,7 @@ impl Desk {
 
     /// One variable. A structure, array or instance has no value of its own.
     pub fn variable(&self, scan: &dyn Scan, path: &str) -> Result<VariableView> {
-        self.read(scan, |artifact, copy| {
+        self.read(scan, |_, artifact, copy| {
             let symbols = &artifact.symbols;
             find(symbols, path)?;
             // This gives the name as it is declared.
@@ -284,11 +293,16 @@ impl Desk {
         Err(ServiceError::Conflict(text))
     }
 
-    /// Online change to the program in `plcb`, the content of a `.plcb` file. Gives the new
-    /// program and what became of the variables.
-    pub fn change(&self, scan: &dyn Scan, plcb: &[u8]) -> Result<(Artifact, ChangeReport)> {
-        let artifact =
-            Artifact::decode(plcb).map_err(|e| ServiceError::BadProgram(e.to_string()))?;
+    /// What [`Desk::change`] would do with the variables. Nothing changes.
+    pub fn plan(&self, scan: &dyn Scan, new: &Artifact) -> Result<ChangeReport> {
+        let old = self.artifact(scan);
+        plan(&old.symbols, &new.symbols, Filter::All)
+            .map(|(_, report)| report)
+            .map_err(|e| ServiceError::Conflict(e.to_string()))
+    }
+
+    /// Online change to another program. Gives what became of the variables.
+    pub fn change(&self, scan: &dyn Scan, artifact: &Artifact) -> Result<ChangeReport> {
         let _one_at_a_time = lock(&self.changing);
         self.collect();
         let (from, old, generation) = {
@@ -337,7 +351,7 @@ impl Desk {
         // After an error the change may still happen. `sent` waits for that.
         scan.wait(&|frame| frame.generation == generation)?;
         self.collect();
-        Ok((artifact, report))
+        Ok(report)
     }
 
     /// The text of R-11.1.2. It stays the same when the program is exchanged afterwards.
@@ -363,6 +377,8 @@ impl Desk {
 
 /// Between two looks for a frame of the program that was just exchanged.
 const NEXT_FRAME: Duration = Duration::from_micros(200);
+/// It comes at the end of the same scan.
+const FRAME_LIMIT: Duration = Duration::from_secs(1);
 /// How often a write looks up its place again.
 const MAX_ATTEMPTS: usize = 3;
 
@@ -391,5 +407,13 @@ fn view(symbols: &Symbols, name: String, leaf: &Leaf, data: &[u8]) -> VariableVi
         ty: symbols.type_name(leaf.ty),
         value: value.map_or(Json::Null, |(value, ty)| to_json(value.to_plain(ty))),
         retain: leaf.flags.retain,
+    }
+}
+
+#[cfg(test)]
+impl Desk {
+    /// Holds the lock that most reads need.
+    pub(crate) fn lock_for_test(&self) -> impl Drop + '_ {
+        lock(&self.state)
     }
 }

@@ -1,13 +1,12 @@
 //! Runs a scenario on a compiled program in simulated time.
 
-use plc_core::ProcessImage;
+use std::sync::Arc;
+
 use plc_project::Address;
-use plc_vm::{Artifact, Value, VmFault, VmState, AI_CHANNELS, AQ_CHANNELS, DI_BYTES, DQ_BYTES};
+use plc_vm::v2::{Artifact, IoBytes, Machine, Value, VmFault};
 
-use crate::report::{Failure, Reading, ScenarioResult};
-use crate::scenario::{Scenario, Step, Target};
-
-type Image = ProcessImage<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, 0>;
+use super::report::{Failure, Reading, ScenarioResult};
+use super::scenario::{address_type, Expect, Scenario, Step, Target};
 
 /// Scans that one step takes: `run_ms` in whole scan periods, at least one.
 pub fn scans(run_ms: u32, period_us: u64) -> u64 {
@@ -16,24 +15,25 @@ pub fn scans(run_ms: u32, period_us: u64) -> u64 {
 
 /// Runs the scenario from fresh state and stops after the first step with a failed check.
 pub fn run(scenario: &Scenario, artifact: &Artifact, period_us: u64) -> ScenarioResult {
-    let mut machine = Machine {
+    let mut plc = Plc {
         artifact,
-        state: VmState::new(),
-        io: Image::new(),
+        machine: Machine::new(Arc::clone(&artifact.program)),
+        io: IoBytes::default(),
         period_us: period_us.max(1),
         scans_done: 0,
     };
     let mut failures = Vec::new();
     let mut error = None;
     for (index, step) in scenario.steps.iter().enumerate() {
-        if let Err(fault) = machine.run_step(step) {
+        if let Err(fault) = plc.run_step(step) {
+            let fault = fault.message(&artifact.program, &artifact.symbols, &artifact.lines);
             error = Some(format!(
                 "the program stopped at {} ms: {fault}",
-                machine.simulated_ms()
+                plc.simulated_ms()
             ));
             break;
         }
-        failures = machine.check(index + 1, step);
+        failures = plc.check(index + 1, step);
         if !failures.is_empty() {
             break;
         }
@@ -42,99 +42,86 @@ pub fn run(scenario: &Scenario, artifact: &Artifact, period_us: u64) -> Scenario
         file: scenario.file.clone(),
         name: scenario.name.clone(),
         passed: failures.is_empty() && error.is_none(),
-        simulated_ms: machine.simulated_ms(),
+        simulated_ms: plc.simulated_ms(),
         failures,
         error,
     }
 }
 
-struct Machine<'a> {
+struct Plc<'a> {
     artifact: &'a Artifact,
-    state: VmState,
-    io: Image,
+    machine: Machine,
+    io: IoBytes,
     period_us: u64,
     scans_done: u64,
 }
 
-impl Machine<'_> {
+impl Plc<'_> {
     fn simulated_ms(&self) -> f64 {
         self.scans_done as f64 * self.period_us as f64 / 1000.0
     }
 
     fn run_step(&mut self, step: &Step) -> Result<(), VmFault> {
-        for &(address, value) in &step.set {
-            self.set(address, value);
+        for (address, value) in &step.set {
+            self.set(*address, value);
         }
-        let period_ns = self.period_us * 1000;
         for _ in 0..scans(step.run_ms, self.period_us) {
             self.scans_done += 1;
-            self.state
-                .execute(&self.artifact.program, period_ns, &mut self.io)?;
+            self.machine.scan(self.period_us * 1000, &mut self.io)?;
         }
         Ok(())
     }
 
     /// The parser only lets inputs through, with the type of their address.
-    fn set(&mut self, address: Address, value: Value) {
-        match (address, value) {
-            (Address::Di { byte, bit }, Value::Bool(v)) => {
-                self.io.di.set(usize::from(byte), bit, v);
+    fn set(&mut self, address: Address, value: &Value) {
+        let place = &mut self.io.inputs[usize::from(address.byte())..];
+        match (address.bit(), value) {
+            (Some(bit), Value::Bool(on)) => {
+                place[0] = place[0] & !(1 << bit) | u8::from(*on) << bit;
             }
-            (Address::Ai(ch), Value::Int(v)) => {
-                if let Some(slot) = self.io.ai.get_mut(usize::from(ch)) {
-                    *slot = v;
-                }
+            _ => {
+                let bytes = value.to_bytes(&address_type(address)).unwrap_or_default();
+                place[..bytes.len()].copy_from_slice(&bytes);
             }
-            (Address::Enc(ch), Value::Int(v)) => {
-                if let Some(slot) = self.io.encoders_in.get_mut(usize::from(ch)) {
-                    slot.position = v;
-                }
-            }
-            _ => {}
         }
     }
 
+    /// `None` can't happen: the parser has checked the target against the program.
     fn read(&self, target: Target) -> Option<Value> {
-        let channel = |values: &[i32], ch: u8| values.get(usize::from(ch)).copied().map(Value::Int);
-        match target {
-            Target::Variable { ty, index } => self.state.read(ty, index),
-            Target::Address(Address::Di { byte, bit }) => {
-                Some(Value::Bool(self.io.di.get(usize::from(byte), bit)))
+        let address = match target {
+            Target::Variable(leaf) => {
+                return self.artifact.symbols.read(&leaf, self.machine.data());
             }
-            Target::Address(Address::Dq { byte, bit }) => {
-                Some(Value::Bool(self.io.dq.get(usize::from(byte), bit)))
-            }
-            Target::Address(Address::Ai(ch)) => channel(&self.io.ai, ch),
-            Target::Address(Address::Aq(ch)) => channel(&self.io.aq, ch),
-            Target::Address(Address::Enc(ch)) => self
-                .io
-                .encoders_in
-                .get(usize::from(ch))
-                .map(|e| Value::Int(e.position)),
+            Target::Address(address) => address,
+        };
+        let bytes = match address.is_input() {
+            true => &self.io.inputs[..],
+            false => &self.io.outputs[..],
+        };
+        let place = bytes.get(usize::from(address.byte())..)?;
+        match address.bit() {
+            Some(bit) => Some(Value::Bool(place.first()? >> bit & 1 == 1)),
+            None => Value::read(&address_type(address), place),
         }
     }
 
     fn check(&self, number: usize, step: &Step) -> Vec<Failure> {
-        let mut failures = Vec::new();
-        for expect in &step.expect {
-            // `None` can't happen: the address and the symbol were checked against the program.
-            let Some(actual) = self.read(expect.target) else {
-                continue;
-            };
-            let matches = match (expect.value, actual) {
-                (Value::Real(e), Value::Real(a)) => a == e || (a - e).abs() <= step.tolerance,
+        let failure = |expect: &Expect| {
+            let actual = self.read(expect.target)?;
+            let near = |e: f64, a: f64| e == a || (a - e).abs() <= step.tolerance;
+            let matches = match (&expect.value, &actual) {
+                (Value::Real(e), Value::Real(a)) => near((*e).into(), (*a).into()),
+                (Value::Lreal(e), Value::Lreal(a)) => near(*e, *a),
                 (e, a) => e == a,
             };
-            if !matches {
-                failures.push(Failure {
-                    step: number,
-                    line: expect.line,
-                    target: expect.name.clone(),
-                    expected: Reading::from(expect.value),
-                    actual: Reading::from(actual),
-                });
-            }
-        }
-        failures
+            (!matches).then(|| Failure {
+                step: number,
+                line: expect.line,
+                target: expect.name.clone(),
+                expected: Reading(expect.value.to_plain(&expect.ty)),
+                actual: Reading(actual.to_plain(&expect.ty)),
+            })
+        };
+        step.expect.iter().filter_map(failure).collect()
     }
 }

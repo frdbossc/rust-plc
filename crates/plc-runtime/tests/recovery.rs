@@ -20,7 +20,7 @@ VAR
     A : INT;
 END_VAR
 %QX0.0 := TRUE;
-%QW0 := 1234;
+%QW64 := 1234;
 ";
 const ON: (u8, u16) = (1, 1234);
 
@@ -59,8 +59,9 @@ fn a_reset_starts_the_bus_again_and_everything_is_kept() {
     let device = Device::start();
     let (project, plc) = start(&device, "");
     wait_until_on(&device);
-    plc.put("/api/variables/A", json!({ "value": 5 })).ok();
-    plc.put("/api/variables/Kept", json!({ "value": 6 })).ok();
+    plc.put("/api/variables/Main.A", json!({ "value": 5 })).ok();
+    plc.put("/api/variables/Main.Kept", json!({ "value": 6 }))
+        .ok();
     plc.put("/api/forces/QX0.1", json!({ "value": true })).ok();
     let changed = compile(&SOURCE.replace("1234", "77"));
     plc.call("PUT", "/api/program", &changed.encode()).ok();
@@ -91,11 +92,11 @@ fn a_reset_starts_the_bus_again_and_everything_is_kept() {
 
     plc.command("start").ok();
     device.wait(|o| (o.coils, o.register) == (3, 77));
-    assert_eq!(plc.variable("A"), 5);
-    assert_eq!(plc.variable("Kept"), 6);
+    assert_eq!(plc.variable("Main.A"), 5);
+    assert_eq!(plc.variable("Main.Kept"), 6);
     let status = plc.get("/api/status");
     assert!(status["cycle"].as_u64() > cycle);
-    assert_eq!(status["program"]["crc"], changed.program.crc32);
+    assert_eq!(status["program"]["crc"], changed.program.id);
     assert_eq!(status["active_forces"], 1);
     assert!(status["lost_frames"].as_u64() >= Some(10), "{status}");
     // A fault that is over doesn't count at the end.
@@ -194,12 +195,12 @@ fn while_the_bus_starts_the_api_answers_and_a_stop_counts() {
     assert_eq!(status["recovery"], json!({ "then": "RUN", "in_s": null }));
     plc.command("start").refused(409);
     plc.command("reset").refused(409);
-    plc.put("/api/variables/A", json!({ "value": 3 })).ok();
+    plc.put("/api/variables/Main.A", json!({ "value": 3 })).ok();
     plc.command("stop").ok();
     may_start.store(true, Ordering::Release);
     let status = wait_for_state(&plc, "STOP");
     assert_eq!(status["fault"], Json::Null);
-    assert_eq!(plc.variable("A"), 3);
+    assert_eq!(plc.variable("Main.A"), 3);
     plc.wait_for("/api/events", |e| {
         has_event(e, "INFO", "The PLC is in STOP")
     });

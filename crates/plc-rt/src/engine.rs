@@ -144,6 +144,11 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
         }
     }
 
+    /// What the bus gave last and what the program wrote last, without forces.
+    pub fn image(&self) -> &ProcessImage<DI, DO, AI, AO, AXES> {
+        &self.image
+    }
+
     /// Scans with a bus that has started, until `stop` is set or the engine must end by itself.
     /// In both cases the outputs are off and the bus is stopped when this returns. A bus that
     /// can't reach its device may still be busy with that in the background.

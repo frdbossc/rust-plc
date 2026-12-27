@@ -50,7 +50,7 @@ struct Plc {
 impl Plc {
     /// With its outputs on.
     fn start(device: &Device) -> Self {
-        let project = Project::on_modbus("%QX0.0 := TRUE; %QW0 := 7;", device.address);
+        let project = Project::on_modbus("%QX0.0 := TRUE; %QW64 := 7;", device.address);
         let child = Command::new(env::current_exe().unwrap())
             .args(["--exact", "the_child", "--ignored", "--nocapture"])
             .env(FOLDER, project.path())

@@ -1,34 +1,29 @@
 //! Runs the program inside the scan, and takes the requests.
 //!
-//! Nothing here allocates, locks or blocks.
+//! Nothing here allocates, frees, locks or waits.
 
 use std::time::Duration;
 
 use plc_core::{PlcError, PlcProgram, ScanContext};
-use plc_rt::{JitterSnapshot, SpscConsumer, TripleBufferReader};
-use plc_vm::{
-    Value, VarImage, VarType, VmProgram, VmState, AI_CHANNELS, AQ_CHANNELS, DI_BYTES, DQ_BYTES,
-    ENCODERS,
-};
+use plc_rt::{JitterSnapshot, SpscConsumer};
 
 use crate::fault::{Cause, Fault};
+use crate::program::{Outcome, ProgramFrame, ScanProgram, Write};
 use crate::state::{Event, Machine, State};
-use crate::{Image, AXES};
+use crate::{Image, AI_CHANNELS, AQ_CHANNELS, AXES, DI_BYTES, DQ_BYTES, ENCODERS};
 
 /// Requests that can wait for the scan.
 pub const REQUEST_QUEUE: usize = 64;
-const REQUESTS_PER_SCAN: usize = 16;
+const REQUESTS_PER_TURN: usize = 16;
 
+// A `Box` for the value would be freed in the scan.
+#[allow(clippy::large_enum_variant)]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Command {
     Start,
     Stop,
     Reset,
-    Write {
-        ty: VarType,
-        index: u8,
-        value: Value,
-    },
+    Write(Write),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -48,15 +43,15 @@ pub struct Requests {
 pub struct Answer {
     /// 0 before the first request.
     pub id: u32,
-    pub accepted: bool,
+    pub outcome: Outcome,
 }
 
 /// All that other threads see of one scan, or of one look at the requests while no scan runs.
+/// The variables are in a [`Snapshot`](crate::program::Snapshot), and only when somebody asks.
 #[derive(Copy, Clone, Debug)]
 pub struct Frame {
     pub cycle: u64,
-    /// How often requests were taken. Unlike `cycle` this also counts while no scan runs.
-    pub turn: u64,
+    pub program: ProgramFrame,
     pub state: State,
     /// STOP or RUN when the PLC goes there by itself.
     pub next: Option<State>,
@@ -69,9 +64,6 @@ pub struct Frame {
     pub fault: Option<Fault>,
     pub answer: Answer,
     pub stop_answer: Answer,
-    /// `VmProgram::crc32` of the program that is in use.
-    pub program_crc: u32,
-    pub vars: VarImage,
     /// With forces applied.
     pub image: Image,
     /// How often the error flag of each encoder changed. It may come and go between two frames
@@ -81,16 +73,12 @@ pub struct Frame {
 }
 
 pub struct ProgramHost {
-    /// The scan runs the program where the buffer holds it, so nothing is ever copied here.
-    programs: TripleBufferReader<VmProgram>,
-    program_crc: u32,
+    program: ScanProgram,
     requests: Requests,
     answer: Answer,
     stop_answer: Answer,
-    vm: VmState,
     machine: Machine,
     retry_in: Option<Duration>,
-    turn: u64,
     bus_starts: u32,
     cycle: u64,
     encoder_errors: [bool; ENCODERS],
@@ -98,23 +86,14 @@ pub struct ProgramHost {
 }
 
 impl ProgramHost {
-    /// `vm` holds the start values.
-    pub fn new(
-        mut programs: TripleBufferReader<VmProgram>,
-        requests: Requests,
-        vm: VmState,
-        machine: Machine,
-    ) -> Self {
+    pub fn new(program: ScanProgram, requests: Requests, machine: Machine) -> Self {
         Self {
-            program_crc: programs.read().crc32,
-            programs,
+            program,
             requests,
             answer: Answer::default(),
             stop_answer: Answer::default(),
-            vm,
             machine,
             retry_in: None,
-            turn: 0,
             bus_starts: 0,
             cycle: 0,
             encoder_errors: [false; ENCODERS],
@@ -125,7 +104,7 @@ impl ProgramHost {
     pub fn frame(&self, cycle: u64, image: &Image, jitter: &JitterSnapshot) -> Frame {
         Frame {
             cycle,
-            turn: self.turn,
+            program: self.program.frame(),
             state: self.machine.state(),
             next: self.machine.next(),
             retry_in: self.retry_in,
@@ -134,31 +113,31 @@ impl ProgramHost {
             fault: self.machine.fault(),
             answer: self.answer,
             stop_answer: self.stop_answer,
-            program_crc: self.program_crc,
-            vars: self.vm.vars(),
             image: *image,
             encoder_error_changes: self.encoder_error_changes,
             jitter: *jitter,
         }
     }
 
-    fn answer(&mut self, request: Request) -> Answer {
-        Answer {
-            id: request.id,
-            accepted: self.handle(request.command),
-        }
-    }
-
-    /// Returns false when the state doesn't allow it.
-    fn handle(&mut self, command: Command) -> bool {
-        self.machine.handle(match command {
+    fn answer(&mut self, request: &Request) -> Answer {
+        let event = match &request.command {
             Command::Start => Event::Start,
             Command::Stop => Event::Stop,
             Command::Reset => Event::Reset,
-            Command::Write { ty, index, value } => {
-                return self.vm.write(ty, index, value).is_ok();
+            Command::Write(write) => {
+                return Answer {
+                    id: request.id,
+                    outcome: self.program.write(write),
+                };
             }
-        })
+        };
+        Answer {
+            id: request.id,
+            outcome: match self.machine.handle(event) {
+                true => Outcome::Accepted,
+                false => Outcome::Refused,
+            },
+        }
     }
 
     fn fault(&self, cause: Cause) -> Fault {
@@ -196,17 +175,18 @@ impl ProgramHost {
 impl PlcProgram<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> for ProgramHost {
     fn step(&mut self, ctx: &ScanContext, image: &mut Image) {
         self.cycle = ctx.cycle;
-        self.turn = self.turn.wrapping_add(1);
-        for _ in 0..REQUESTS_PER_SCAN {
+        let mut ran = self.machine.state() == State::Run;
+        for _ in 0..REQUESTS_PER_TURN {
             let Some(request) = self.requests.changes.try_pop() else {
                 break;
             };
-            self.answer = self.answer(request);
+            self.answer = self.answer(&request);
         }
         // Last, so a stop also undoes a start of the same scan.
         if let Some(request) = self.requests.stops.try_pop() {
-            self.stop_answer = self.answer(request);
+            self.stop_answer = self.answer(&request);
         }
+        self.program.begin();
 
         for (i, encoder) in image.encoders_in.iter().enumerate() {
             if encoder.error != self.encoder_errors[i] {
@@ -215,14 +195,23 @@ impl PlcProgram<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> for ProgramH
             }
         }
 
-        let program = self.programs.read();
-        self.program_crc = program.crc32;
         if self.machine.state() == State::Run {
-            if let Err(error) = self.vm.execute(program, ctx.period_ns, image) {
-                let fault = self.fault(Cause::Program(error));
+            ran = true;
+            if let Err(error) = self.program.run(ctx.period_ns, image) {
+                let cause = Cause::Program {
+                    fault: error,
+                    generation: self.program.frame().generation,
+                };
+                let fault = self.fault(cause);
                 self.machine.fail(Event::ProgramFault, fault);
             }
         }
+        let runs = self.machine.state() == State::Run;
+        if !runs {
+            image.clear_outputs();
+        }
+        // Nobody may be able to ask after the PLC has left RUN, and saving needs the last values.
+        self.program.end(ctx.cycle, image, ran && !runs);
     }
 
     fn outputs_enabled(&self) -> bool {
@@ -236,5 +225,9 @@ impl PlcProgram<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> for ProgramH
     fn on_engine_fault(&mut self, error: PlcError) {
         let fault = self.fault(Cause::Engine(error));
         self.machine.fail(Event::ScanEnded, fault);
+    }
+
+    fn on_engine_end(&mut self, image: &Image) {
+        self.program.finish(self.cycle, image);
     }
 }

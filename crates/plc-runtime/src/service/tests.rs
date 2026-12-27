@@ -1,54 +1,18 @@
-use std::path::PathBuf;
-
 use plc_core::{PlcProgram, ScanContext};
-use plc_project::{AfterBusFault, Limits, PlcConfig};
-use plc_sim::SimulatedFieldbus;
 use serde_json::json;
 
+use super::testing::{compile, without_scan};
 use super::*;
-
-/// For tests of other modules.
-pub(crate) fn service() -> Service {
-    without_scan().0
-}
-
-/// The scan never runs, as when it hangs.
-fn without_scan() -> (Service, ScanSide) {
-    let period = Duration::from_millis(1);
-    Service::new(Setup {
-        config: MachineConfig {
-            plc: PlcConfig {
-                name: "Test".to_string(),
-                model: String::new(),
-                scan_period_us: 1_000,
-                fieldbus: "sim".to_string(),
-                interface: String::new(),
-                dc_sync0: false,
-                after_bus_fault: AfterBusFault::Stay,
-            },
-            limits: Limits::default(),
-            slots: Vec::new(),
-        },
-        tags: Vec::new(),
-        artifact: plc_lang::compile("VAR A : INT; END_VAR A := 1;").unwrap(),
-        period,
-        start: State::Run,
-        bus: BusKind::Sim,
-        sim: Some(SimulatedFieldbus::new(period).inputs()),
-        bus_status: None,
-        retain_path: PathBuf::new(),
-    })
-}
 
 #[test]
 fn no_change_succeeds_when_the_scan_does_not_answer() {
     let (service, _scan) = without_scan();
     let inputs = json!({ "%IX0.0": true });
-    let program = plc_lang::compile("VAR A : INT; END_VAR A := 2;").unwrap();
+    let program = compile("VAR A : INT; END_VAR A := 2;");
     let changes: [&(dyn Fn() -> Result<()> + Sync); 8] = [
         &|| service.command("stop"),
-        &|| service.write_variable("A", &json!(1)),
-        &|| service.change_program(&program.encode()),
+        &|| service.write_variable("Main.A", &json!(1)),
+        &|| service.change_program(&program.encode()).map(drop),
         &|| service.force("QX0.0", &json!(true)),
         &|| service.unforce(Some("QX0.0")),
         &|| service.unforce(None),
@@ -105,23 +69,23 @@ fn encoder_errors_are_events_also_short_ones() {
     assert_eq!(messages(), []);
     let mut expected = Vec::new();
     for (errors, severity, text) in [
-        (&[true][..], Severity::Warn, "%ENC1 reports an error"),
+        (&[true][..], Severity::Warn, "%ID84 reports an error"),
         (
             &[true, false],
             Severity::Info,
-            "%ENC1 no longer reports an error",
+            "%ID84 no longer reports an error",
         ),
         (
             &[true, false],
             Severity::Warn,
-            "%ENC1 reported an error for a short time",
+            "%ID84 reported an error for a short time",
         ),
         (
             &[true, false, true],
             Severity::Warn,
-            "%ENC1 reports an error",
+            "%ID84 reports an error",
         ),
-        (&[false, true], Severity::Warn, "%ENC1 reports an error"),
+        (&[false, true], Severity::Warn, "%ID84 reports an error"),
     ] {
         scans(errors);
         expected.push((severity, text.to_string()));
@@ -133,7 +97,7 @@ fn encoder_errors_are_events_also_short_ones() {
 #[test]
 fn an_online_change_that_waits_holds_up_nobody_else() {
     let (service, _scan) = without_scan();
-    let program = plc_lang::compile("VAR A : INT; END_VAR A := 2;").unwrap();
+    let program = compile("VAR A : INT; END_VAR A := 2;");
     thread::scope(|scope| {
         let change = scope.spawn(|| service.change_program(&program.encode()));
         let mut longest = Duration::ZERO;

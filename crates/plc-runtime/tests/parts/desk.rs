@@ -1,13 +1,14 @@
 //! Variables, online changes and fault texts, turn by turn.
 
 use plc_core::{PlcError, PlcProgram};
+use plc_runtime::desk::{Desk, Result, Scan, VariableView};
 use plc_runtime::fault::Cause;
+use plc_runtime::host::Command;
+use plc_runtime::program::{
+    Change, Loaded, Outcome, ProgramFrame, ProgramLines, ScanProgram, Write,
+};
 use plc_runtime::service::ServiceError;
 use plc_runtime::state::State;
-use plc_runtime::v2::desk::Result;
-use plc_runtime::v2::host::Command;
-use plc_runtime::v2::program::{Change, Loaded, Outcome, ProgramLines};
-use plc_runtime::v2::{Desk, ProgramFrame, Scan, ScanProgram, VariableView, Write};
 use plc_vm::v2::{Artifact, Block, CopyPlan, Elementary, Kind, Op, Place};
 use serde_json::{json, Value as Json};
 
@@ -202,11 +203,12 @@ fn a_change_loses_no_scan_and_repeats_none() {
     for round in 0..200 {
         let new = &programs[round % 5];
         let before = bench.lock().cycle;
-        let (active, report) = desk.change(&bench, &new.encode()).unwrap();
-        assert_eq!(active.program.id, new.program.id);
         // Count, Kept, 4 values of the timer, and the other variables that both have.
-        let both = extra(round).min(extra(round.saturating_sub(1)));
-        assert_eq!(report.kept, 6 + both);
+        let kept = 6 + extra(round).min(extra(round.saturating_sub(1)));
+        assert_eq!(desk.plan(&bench, new).unwrap().kept, kept);
+        let report = desk.change(&bench, new).unwrap();
+        assert_eq!(desk.artifact(&bench).program.id, new.program.id);
+        assert_eq!(report.kept, kept);
         let frame = bench.lock().turn();
         assert_eq!(
             frame.image.dq.byte(1),
@@ -246,7 +248,7 @@ fn a_change_is_allowed_in_every_state_and_does_not_change_it() {
         }
         let before = numbers(&desk, &bench);
         let fault = bench.turn().fault;
-        desk.change(&bench, &new.encode()).unwrap();
+        desk.change(&bench, &new).unwrap();
         for _ in 0..3 {
             let frame = bench.turn();
             assert_eq!((frame.state, frame.fault), (state, fault));
@@ -280,24 +282,24 @@ fn a_change_is_allowed_in_every_state_and_does_not_change_it() {
 fn a_repaired_program_in_fault_leaves_the_text_of_the_fault_as_it_is() {
     let (desk, bench) = Bench::new(&dividing(10), State::Run);
     let frame = bench.turn();
-    let Some(Cause::ProgramStopped { fault, generation }) = frame.fault.map(|f| f.cause) else {
+    let Some(Cause::Program { fault, generation }) = frame.fault.map(|f| f.cause) else {
         panic!("{:?}", frame.fault)
     };
     let expected = "F0002: division by zero, at src/divide.st:15 in Main";
     let text = || desk.fault_text(&fault, generation);
     // Nobody has asked for the text before the change.
-    desk.change(&bench, &counting(1, 0).encode()).unwrap();
+    desk.change(&bench, &counting(1, 0)).unwrap();
     assert_eq!(bench.turn().state, State::Fault);
     assert_eq!(text(), expected);
     // After that it stays, whatever comes.
     for number in 2..6 {
-        desk.change(&bench, &counting(number, 0).encode()).unwrap();
+        desk.change(&bench, &counting(number, 0)).unwrap();
         assert_eq!(text(), expected);
     }
     // Two programs later nobody knows the place any more.
     let (desk, bench) = Bench::new(&dividing(10), State::Run);
     for number in 1..3 {
-        desk.change(&bench, &counting(number, 0).encode()).unwrap();
+        desk.change(&bench, &counting(number, 0)).unwrap();
     }
     assert_eq!(
         desk.fault_text(&fault, generation),
@@ -306,21 +308,9 @@ fn a_repaired_program_in_fault_leaves_the_text_of_the_fault_as_it_is() {
 }
 
 #[test]
-fn a_file_that_is_no_program_and_a_change_that_is_too_large() {
+fn a_change_that_is_too_large_is_refused() {
     let (desk, bench) = Bench::new(&counting(1, 0), State::Run);
-    let refused = |plcb: &[u8]| desk.change(&bench, plcb).unwrap_err();
-    let mut damaged = counting(2, 0).encode();
-    damaged[40] ^= 1;
-    for plcb in [&b""[..], b"PLCB", &damaged] {
-        assert!(matches!(refused(plcb), ServiceError::BadProgram(_)));
-    }
-    let mut old = damaged.clone();
-    old[4] = 1;
-    let ServiceError::BadProgram(text) = refused(&old) else {
-        panic!()
-    };
-    assert!(text.contains("format 1") && text.contains("build the project again"));
-
+    let refused = |new: &Artifact| desk.change(&bench, new).unwrap_err();
     let many = |swapped: bool| {
         let mut n = Names::new();
         let int = n.elementary(Elementary::Int);
@@ -335,23 +325,22 @@ fn a_file_that_is_no_program_and_a_change_that_is_too_large() {
             b.op(Op::Ret);
         })
     };
-    desk.change(&bench, &many(false).encode()).unwrap();
-    let ServiceError::Conflict(text) = refused(&many(true).encode()) else {
+    desk.change(&bench, &many(false)).unwrap();
+    let ServiceError::Conflict(text) = refused(&many(true)) else {
         panic!()
     };
     assert!(text.contains("stop the PLC and start it again"), "{text}");
     // Nothing is left of these.
-    desk.change(&bench, &counting(3, 0).encode()).unwrap();
+    desk.change(&bench, &counting(3, 0)).unwrap();
 }
 
 #[test]
 fn a_change_that_the_scan_takes_late_blocks_the_next_one_until_then() {
     let (desk, bench) = Bench::new(&counting(1, 0), State::Run);
     bench.lock().has_ended = true; // so that nobody turns
-    assert!(desk.change(&bench, &counting(2, 5).encode()).is_err());
+    assert!(desk.change(&bench, &counting(2, 5)).is_err());
     bench.lock().has_ended = false;
-    let ServiceError::Conflict(text) = desk.change(&bench, &counting(3, 0).encode()).unwrap_err()
-    else {
+    let ServiceError::Conflict(text) = desk.change(&bench, &counting(3, 0)).unwrap_err() else {
         panic!()
     };
     assert!(text.contains("has not taken the last change yet"), "{text}");
@@ -362,7 +351,7 @@ fn a_change_that_the_scan_takes_late_blocks_the_next_one_until_then() {
     let (count, _, now) = numbers(&desk, &bench);
     assert_eq!(count, now + 1);
     assert_eq!(desk.artifact(&bench).program.id, counting(2, 5).program.id);
-    desk.change(&bench, &counting(3, 0).encode()).unwrap();
+    desk.change(&bench, &counting(3, 0)).unwrap();
 }
 
 /// The place of a variable is another one after a change. A write between the two must not land
@@ -372,7 +361,7 @@ fn a_write_for_the_old_program_is_looked_up_again() {
     let (desk, bench) = Bench::new(&counting(1, 0), State::Run);
     // The change waits in the line when the write is made.
     bench.lock().has_ended = true;
-    assert!(desk.change(&bench, &counting(2, 5).encode()).is_err());
+    assert!(desk.change(&bench, &counting(2, 5)).is_err());
     bench.lock().has_ended = false;
     desk.write(&bench, "Main.Kept", &json!(5)).unwrap();
     assert_eq!(value(&desk, &bench, "Main.Kept"), 5);
@@ -418,7 +407,7 @@ fn a_question_at_the_end_of_a_run_is_answered() {
 #[test]
 fn a_new_program_can_be_read_when_the_scan_ends_right_after_the_change() {
     let (desk, bench) = Bench::new(&counting(1, 0), State::Run);
-    desk.change(&bench, &counting(2, 3).encode()).unwrap();
+    desk.change(&bench, &counting(2, 3)).unwrap();
     bench.lock().has_ended = true;
     let (count, elapsed, now) = numbers(&desk, &bench);
     assert_eq!(count, bench.lock().cycle as i64);
@@ -454,7 +443,7 @@ fn start_values_are_never_taken_for_the_values_of_a_changed_program() {
         }
     }
     let broken = Broken(std::sync::Mutex::new((scan, false)));
-    assert!(desk.change(&broken, &new.encode()).is_err());
+    assert!(desk.change(&broken, &new).is_err());
     let ServiceError::Conflict(text) = desk.values(&broken).err().unwrap() else {
         panic!()
     };
@@ -465,7 +454,7 @@ fn start_values_are_never_taken_for_the_values_of_a_changed_program() {
 fn a_write_that_comes_just_after_the_exchange_is_looked_up_again() {
     let (desk, bench) = Bench::new(&counting(1, 0), State::Run);
     bench.lock().has_ended = true;
-    assert!(desk.change(&bench, &counting(2, 5).encode()).is_err());
+    assert!(desk.change(&bench, &counting(2, 5)).is_err());
     let mut turning = bench.lock();
     (turning.has_ended, turning.turns_before_write) = (false, true);
     drop(turning);

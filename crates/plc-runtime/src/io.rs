@@ -62,7 +62,7 @@ pub fn outputs_to_image(io: &IoBytes, image: &mut Image) {
 
 #[cfg(test)]
 mod tests {
-    use plc_project::v2::Address;
+    use plc_project::Address;
     use plc_vm::v2::memory::{Area, IO_MAP};
 
     use super::*;

@@ -6,13 +6,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use plc_project::{Address, Problem};
-use plc_vm::{Artifact, Value, VarType};
+use plc_vm::v2::{Artifact, Elementary, Leaf, Plain, TypeDef, Value};
 use serde::Deserialize;
 use toml::Spanned;
 
 /// Longest run of one step, in milliseconds.
 pub const MAX_RUN_MS: u32 = 3_600_000;
-/// Tolerance of a REAL comparison when a step doesn't give one.
+/// Tolerance of a REAL or LREAL comparison when a step doesn't give one.
 pub const DEFAULT_TOLERANCE: f64 = 0.001;
 
 /// A scenario whose names, addresses and values all fit the program.
@@ -39,13 +39,14 @@ pub struct Expect {
     /// The key as written in the file.
     pub name: String,
     pub target: Target,
+    pub ty: TypeDef,
     pub value: Value,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Target {
     Address(Address),
-    Variable { ty: VarType, index: u8 },
+    Variable(Leaf),
 }
 
 #[derive(Deserialize)]
@@ -268,10 +269,10 @@ impl Reader<'_> {
             let at = key.span().start;
             let name = key.get_ref();
             if !name.starts_with('%') {
-                let message = if self.artifact.find(name).is_some() {
+                let message = if self.artifact.symbols.find(name).is_some() {
                     format!("set takes inputs only, {name} is a variable")
                 } else {
-                    unknown_variable(name)
+                    self.unknown_variable(name)
                 };
                 self.add(at, message);
                 continue;
@@ -283,7 +284,7 @@ impl Reader<'_> {
                     continue;
                 }
             };
-            if matches!(address, Address::Dq { .. } | Address::Aq(_)) {
+            if !address.is_input() {
                 self.add(at, format!("set takes inputs only, {name} is an output"));
                 continue;
             }
@@ -291,7 +292,7 @@ impl Reader<'_> {
                 self.add(at, format!("{address} is set twice"));
                 continue;
             }
-            if let Some(value) = self.value(name, address_type(address), &value) {
+            if let Some(value) = self.value(name, &address_type(address), &value) {
                 set.push((address, value));
             }
         }
@@ -313,23 +314,31 @@ impl Reader<'_> {
                     }
                 }
             } else {
-                let Some(symbol) = self.artifact.find(name) else {
-                    self.add(at, unknown_variable(name));
+                let symbols = &self.artifact.symbols;
+                let found = symbols.find(name);
+                let Some((leaf, ty)) = found.and_then(|leaf| Some((leaf, symbols.get(leaf.ty)?)))
+                else {
+                    self.add(at, self.unknown_variable(name));
                     continue;
                 };
-                let (ty, index) = (symbol.ty, symbol.index);
-                (Target::Variable { ty, index }, ty)
+                if matches!(ty, TypeDef::Structure { .. } | TypeDef::Array { .. }) {
+                    let ty = symbols.type_name(leaf.ty);
+                    self.add(at, format!("{name} is {ty}. Only its parts have a value"));
+                    continue;
+                }
+                (Target::Variable(leaf), ty.clone())
             };
             if seen.contains(&target) {
                 self.add(at, format!("{name} is expected twice"));
                 continue;
             }
             seen.push(target);
-            if let Some(value) = self.value(name, ty, &value) {
+            if let Some(value) = self.value(name, &ty, &value) {
                 expect.push(Expect {
                     line: line_of(self.text, at),
                     name: name.clone(),
                     target,
+                    ty,
                     value,
                 });
             }
@@ -337,35 +346,38 @@ impl Reader<'_> {
         expect
     }
 
-    /// A value of the type that the target has. A REAL also takes a whole number.
-    fn value(&mut self, name: &str, ty: VarType, value: &Spanned<toml::Value>) -> Option<Value> {
-        let result = match (ty, value.get_ref()) {
-            (VarType::Bool, toml::Value::Boolean(v)) => Some(Value::Bool(*v)),
-            (VarType::Int, toml::Value::Integer(v)) => i32::try_from(*v).ok().map(Value::Int),
-            (VarType::Real, v) => number(v).filter(|v| v.is_finite()).map(Value::Real),
+    /// A value of the type that the target has, in the same forms as in the API.
+    fn value(&mut self, name: &str, ty: &TypeDef, value: &Spanned<toml::Value>) -> Option<Value> {
+        let plain = match value.get_ref() {
+            toml::Value::Boolean(v) => Some(Plain::Bool(*v)),
+            toml::Value::Integer(v) => Some(Plain::Integer((*v).into())),
+            toml::Value::Float(v) => Some(Plain::Real(*v)),
+            toml::Value::String(v) => Some(Plain::Text(v.clone())),
             _ => None,
         };
+        let result = plain.and_then(|plain| Value::from_plain(ty, &plain));
         if result.is_none() {
-            let wanted = match ty {
-                VarType::Bool => "true or false",
-                VarType::Int => "a whole number of 32 bits",
-                VarType::Real => "a finite number",
-            };
-            self.add(value.span().start, format!("{name} takes {wanted}"));
+            let message = format!("{name} takes {}", ty.wanted());
+            self.add(value.span().start, message);
         }
         result
     }
-}
 
-fn unknown_variable(name: &str) -> String {
-    format!("there is no variable \"{name}\"; an address starts with %")
-}
-
-fn address_type(address: Address) -> VarType {
-    match address {
-        Address::Di { .. } | Address::Dq { .. } => VarType::Bool,
-        Address::Ai(_) | Address::Aq(_) | Address::Enc(_) => VarType::Int,
+    fn unknown_variable(&self, name: &str) -> String {
+        match self.artifact.symbols.meant(name) {
+            Some(meant) => format!("there is no variable \"{name}\", but there is {meant}"),
+            None => format!("there is no variable \"{name}\"; an address starts with %"),
+        }
     }
+}
+
+/// `%IW64` is a number with a sign here, although it is a WORD in a program.
+pub fn address_type(address: Address) -> TypeDef {
+    TypeDef::Elementary(match address.size() {
+        1 => Elementary::Bool,
+        2 => Elementary::Int,
+        _ => Elementary::Dint,
+    })
 }
 
 fn number(value: &toml::Value) -> Option<f64> {

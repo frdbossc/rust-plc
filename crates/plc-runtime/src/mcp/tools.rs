@@ -5,13 +5,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value as Json};
 
-use crate::service::{Result as ServiceResult, Service};
+use crate::service::{Result as ServiceResult, Service, DEFAULT_PAGE, LARGEST_PAGE};
 
 /// Samples of a trace when the agent doesn't say how many. All of them are a lot of text.
 const TRACE_SAMPLES: usize = 50;
 
-const ADDRESS: &str = "%IXb.n or %QXb.n (byte and bit 0 to 7), %IWc or %QWc (channel 0 to 7), \
-                       %ENCc (encoder 0 to 3); the % is optional";
+const ADDRESS: &str = "%IXb.n or %QXb.n (byte and bit 0 to 7), %IW64 to %IW78 or %QW64 to %QW78 (every second byte), %ID80, %ID84, %ID88 or %ID92 (encoders); the % is optional";
+const PATH: &str = "Full path with the PROGRAM, such as Main.Count, Main.Delay.ET or Main.Motors[2].Speed. Upper and lower case are the same";
+const VALUE: &str = "true or false for BOOL, a number for integers, bit strings and reals, text for STRING, for TIME such as T#1m30s, and for an enumeration the name of the value";
 
 pub fn list() -> Json {
     let tool = |name: &str, read_only: bool, text: &str, properties: Json, required: &[&str]| {
@@ -29,24 +30,40 @@ pub fn list() -> Json {
     };
     let read = |name, text| tool(name, true, text, json!({}), &[]);
     let value = json!({
-        "type": ["boolean", "number"],
-        "description": "true or false for BOOL, a whole number for INT, a number for REAL",
+        "type": ["boolean", "number", "string"],
+        "description": VALUE,
     });
+    let path = json!({ "type": "string", "description": PATH });
     let address = json!({ "type": "string", "description": ADDRESS });
     json!([
         read(
             "plc_status",
             "State (STARTING, STOP, RUN or FAULT), fault, recovery, scan timing, program and fieldbus"
         ),
-        read(
+        tool(
             "plc_variables",
-            "All variables of the program with type and value"
+            true,
+            "The variables of the program with type and value, and how many there are in total",
+            json!({
+                "prefix": {
+                    "type": "string",
+                    "description": "Only this variable and what is inside it, such as Main.Motors",
+                },
+                "offset": { "type": "integer", "minimum": 0 },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": LARGEST_PAGE,
+                    "description": "1000 when left out",
+                },
+            }),
+            &[],
         ),
         tool(
             "plc_write_variable",
             false,
             "Writes a variable of the program. The program may write it again in the next scan",
-            json!({ "name": { "type": "string" }, "value": value }),
+            json!({ "name": path, "value": value }),
             &["name", "value"],
         ),
         read(
@@ -59,7 +76,7 @@ pub fn list() -> Json {
             "Sets simulated inputs. They stay until they are set again. Only with the simulator",
             json!({ "inputs": {
                 "type": "object",
-                "description": "Address to value, such as {\"%IX0.0\": true, \"%IW1\": 5}",
+                "description": "Address to value, such as {\"%IX0.0\": true, \"%IW64\": 5}",
                 "additionalProperties": { "type": ["boolean", "integer"] },
             } }),
             &["inputs"],
@@ -96,11 +113,17 @@ pub fn list() -> Json {
         tool(
             "plc_change_program",
             false,
-            "Online change to a compiled program with the same variables. Values and timers stay",
-            json!({ "plcb_base64": {
-                "type": "string",
-                "description": "Content of build/program.plcb in base64",
-            } }),
+            "Online change to a compiled program. Variables with the same path and type keep their value, also running timers. The answer says how many are kept, and which are new, lost or have another type",
+            json!({
+                "plcb_base64": {
+                    "type": "string",
+                    "description": "Content of build/program.plcb in base64",
+                },
+                "only_plan": {
+                    "type": "boolean",
+                    "description": "true: only tell what would happen, and change nothing",
+                },
+            }),
             &["plcb_base64"],
         ),
         tool(
@@ -128,6 +151,16 @@ pub fn list() -> Json {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Nothing {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Part {
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -165,6 +198,8 @@ struct Command {
 #[serde(deny_unknown_fields)]
 struct ChangeProgram {
     plcb_base64: String,
+    #[serde(default)]
+    only_plan: bool,
 }
 
 #[derive(Deserialize)]
@@ -177,13 +212,13 @@ struct Trace {
 pub fn call(service: &Service, name: &str, arguments: &Json) -> Option<Result<Json, String>> {
     Some(match name {
         "plc_status" => read(arguments, || service.status()),
-        "plc_variables" => read(arguments, || service.variables()),
+        "plc_variables" => variables(service, arguments),
         "plc_write_variable" => change(arguments, |a: WriteVariable| {
             service.write_variable(&a.name, &a.value)
         }),
         "plc_io" => read(arguments, || service.io()),
         "plc_set_inputs" => change(arguments, |a: SetInputs| service.set_inputs(&a.inputs)),
-        "plc_tags" => read(arguments, || service.tags()),
+        "plc_tags" => tags(service, arguments),
         "plc_hardware" => read(arguments, || service.hardware()),
         "plc_forces" => read(arguments, || service.forces()),
         "plc_force" => change(arguments, |a: Force| service.force(&a.address, &a.value)),
@@ -221,14 +256,32 @@ fn change<A: DeserializeOwned>(
 }
 
 fn change_program(service: &Service, arguments: &Json) -> Result<Json, String> {
-    let ChangeProgram { plcb_base64 } = parse(arguments)?;
+    let ChangeProgram {
+        plcb_base64,
+        only_plan,
+    } = parse(arguments)?;
     let plcb = BASE64_STANDARD
         .decode(plcb_base64)
         .map_err(|e| format!("plcb_base64 is not base64: {e}"))?;
-    service
-        .change_program(&plcb)
-        .map_err(|e| e.text().to_string())?;
-    Ok(json!("ok"))
+    allowed(match only_plan {
+        true => service.plan_change(&plcb),
+        false => service.change_program(&plcb),
+    })
+}
+
+fn allowed(result: ServiceResult<impl Serialize>) -> Result<Json, String> {
+    to_json(result.map_err(|e| e.text().to_string())?)
+}
+
+fn variables(service: &Service, arguments: &Json) -> Result<Json, String> {
+    let part: Part = parse(arguments)?;
+    let limit = part.limit.unwrap_or(DEFAULT_PAGE);
+    allowed(service.variables(&part.prefix, part.offset, limit))
+}
+
+fn tags(service: &Service, arguments: &Json) -> Result<Json, String> {
+    let Nothing {} = parse(arguments)?;
+    allowed(service.tags())
 }
 
 fn trace(service: &Service, arguments: &Json) -> Result<Json, String> {

@@ -11,12 +11,11 @@ use plc_rt::{
     spsc_channel, triple_buffer, CyclicEngine, EngineConfig, HardwareWatchdog, JitterSnapshot,
     Pulse, ScanChannels, SpscProducer, TripleBufferReader,
 };
+use plc_runtime::desk::{Desk, Result, Scan};
+use plc_runtime::host::{Command, Frame, ProgramHost, Request, Requests, REQUEST_QUEUE};
+use plc_runtime::program::{Outcome, ProgramFrame, Write};
 use plc_runtime::service::ServiceError;
 use plc_runtime::state::{Machine as States, State};
-use plc_runtime::v2::desk::Result;
-use plc_runtime::v2::host::{Command, Frame, Request, Requests, REQUEST_QUEUE};
-use plc_runtime::v2::program::Outcome;
-use plc_runtime::v2::{Desk, ProgramFrame, ProgramHost, Scan, Write};
 use plc_runtime::{Forces, Image, Trace};
 use plc_vm::v2::{Artifact, Value};
 use serde_json::json;
@@ -212,7 +211,7 @@ impl Plc {
     }
 
     fn change(&self, artifact: &Artifact) {
-        self.desk.change(self, &artifact.encode()).unwrap();
+        self.desk.change(self, artifact).unwrap();
     }
 
     fn cut(&self) {
@@ -435,7 +434,7 @@ fn a_change_that_waits_when_the_process_stops() {
             scope.spawn(|| {
                 // Accepted or refused, but it never waits forever.
                 for program in &programs[1..] {
-                    let _ = plc.desk.change(&plc, &program.encode());
+                    let _ = plc.desk.change(&plc, program);
                 }
             });
             thread::sleep(PERIOD * (round % 10));

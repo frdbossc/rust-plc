@@ -54,7 +54,7 @@ fn settled(most: Usage) -> Usage {
 #[test]
 fn faults_and_recoveries_leave_no_threads_files_or_memory() {
     let device = Device::start();
-    let project = Project::on_modbus("%QX0.0 := TRUE; %QW0 := 7;", device.address);
+    let project = Project::on_modbus("%QX0.0 := TRUE; %QW64 := 7;", device.address);
     let mut options = project.options();
     options.bus.kind = None;
     options.bus.max_bus_errors = 20; // a busy PC may be late a few times

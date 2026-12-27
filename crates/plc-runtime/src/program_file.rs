@@ -4,7 +4,7 @@ use std::fs;
 use std::io::ErrorKind;
 
 use plc_project::Project;
-use plc_vm::{source_hash, Artifact};
+use plc_vm::v2::{source_hash, Artifact};
 
 /// The error is for the user: what is wrong and what to do about it.
 pub fn load(project: &Project) -> Result<Artifact, String> {
@@ -16,9 +16,11 @@ pub fn load(project: &Project) -> Result<Artifact, String> {
         _ => format!("cannot read {shown}: {e}"),
     })?;
     let artifact = Artifact::decode(&bytes).map_err(|e| format!("{shown}: {e}. {build}"))?;
-    let source = project.source().map_err(|e| e.to_string())?;
-    if artifact.source_hash != source_hash(source.as_bytes()) {
-        return Err(format!("{shown} is not made from this main.st. {build}"));
+    let sources = project.sources().map_err(|e| e.to_string())?;
+    if artifact.source_hash != source_hash(&sources) {
+        return Err(format!(
+            "{shown} is not made from the files in src. {build}"
+        ));
     }
     Ok(artifact)
 }

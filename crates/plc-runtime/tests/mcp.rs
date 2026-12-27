@@ -115,15 +115,23 @@ fn every_tool() {
     let none = json!({});
 
     assert_eq!(ok(service, "plc_status", none.clone())["state"], "RUN");
-    let inputs = json!({ "inputs": { "%IX0.0": true, "%IW1": 5 } });
+    let inputs = json!({ "inputs": { "%IX0.0": true, "%IW66": 5 } });
     ok(service, "plc_set_inputs", inputs);
     assert_eq!(ok(service, "plc_io", none.clone())["dq"][0], 1);
     ok(
         service,
         "plc_write_variable",
-        json!({ "name": "Count", "value": 3 }),
+        json!({ "name": "Main.Count", "value": 3 }),
     );
-    assert_eq!(ok(service, "plc_variables", none.clone())[0]["value"], 3);
+    let all = ok(service, "plc_variables", none.clone());
+    assert_eq!(
+        (&all["total"], &all["variables"][5]["value"]),
+        (&json!(10), &json!(3))
+    );
+    let part = json!({ "prefix": "Main.Edge", "offset": 1, "limit": 5 });
+    let part = ok(service, "plc_variables", part);
+    assert_eq!(part["variables"][0]["name"], "Main.Edge.Q");
+    fails(service, "plc_variables", json!({ "prefix": "Nope" }));
     assert_eq!(ok(service, "plc_tags", none.clone())[0]["value"], true);
     assert_eq!(
         ok(service, "plc_hardware", none.clone())[1]["module"],
@@ -138,14 +146,17 @@ fn every_tool() {
     ok(
         service,
         "plc_force",
-        json!({ "address": "IW0", "value": 9 }),
+        json!({ "address": "IW64", "value": 9 }),
     );
     assert_eq!(
         ok(service, "plc_forces", none.clone())[0]["address"],
         "QX2.0"
     );
     ok(service, "plc_unforce", json!({ "address": "QX2.0" }));
-    assert_eq!(ok(service, "plc_forces", none.clone())[0]["address"], "IW0");
+    assert_eq!(
+        ok(service, "plc_forces", none.clone())[0]["address"],
+        "IW64"
+    );
     ok(service, "plc_unforce", none.clone());
     assert_eq!(ok(service, "plc_forces", none.clone()), json!([]));
 
@@ -156,13 +167,15 @@ fn every_tool() {
 
     let changed = compile(&SOURCE.replace("+ 1;", "+ 2;"));
     let plcb = BASE64_STANDARD.encode(changed.encode());
-    ok(
-        service,
-        "plc_change_program",
-        json!({ "plcb_base64": plcb }),
-    );
+    let plan = json!({ "plcb_base64": plcb, "only_plan": true });
+    let plan = ok(service, "plc_change_program", plan);
     let status = ok(service, "plc_status", none.clone());
-    assert_eq!(status["program"]["crc"], changed.program.crc32);
+    assert_ne!(status["program"]["crc"], changed.program.id);
+    let plcb = json!({ "plcb_base64": plcb });
+    let report = ok(service, "plc_change_program", plcb);
+    assert_eq!((&report, &report["kept"]), (&plan, &json!(5)));
+    let status = ok(service, "plc_status", none.clone());
+    assert_eq!(status["program"]["crc"], changed.program.id);
     fails(service, "plc_change_program", json!({ "plcb_base64": "?" }));
     fails(
         service,
@@ -179,7 +192,11 @@ fn every_tool() {
     assert!(events[0]["message"].is_string());
 
     // Wrong arguments are for the agent to read.
-    fails(service, "plc_write_variable", json!({ "name": "Count" }));
+    fails(
+        service,
+        "plc_write_variable",
+        json!({ "name": "Main.Count" }),
+    );
     fails(service, "plc_status", json!({ "verbose": true }));
     fails(
         service,

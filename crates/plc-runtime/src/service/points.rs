@@ -1,13 +1,14 @@
 //! Points of the process image: I/O, tags, forces and simulated inputs.
 
-use plc_project::Address;
+use plc_project::{Address, Tag};
 use plc_sim::InputImage;
-use plc_vm::{Value, VarType, AI_CHANNELS, AQ_CHANNELS, DI_BYTES, DQ_BYTES, ENCODERS};
+use plc_vm::v2::{Elementary, TypeDef, Value};
 use serde_json::{Map, Value as Json};
 
+use crate::desk::Values;
 use crate::events::Severity;
 use crate::host::Frame;
-use crate::value::{from_json, to_json};
+use crate::json::{from_json, to_json};
 use crate::{lock, Forces, Image};
 
 use super::{ForceView, IoView, Result, Service, ServiceError, TagView};
@@ -17,49 +18,60 @@ impl Service {
         IoView::from(&self.frame().image)
     }
 
-    pub fn tags(&self) -> Vec<TagView> {
-        let values = self.tag_values();
-        self.tags
-            .iter()
-            .zip(values)
-            .map(|(tag, (_, value))| TagView {
-                name: tag.name.clone(),
-                address: tag.address.clone(),
-                ty: tag.data_type.clone(),
-                safety: tag.safety,
-                comment: tag.comment.clone(),
-                value: value.map_or(Json::Null, to_json),
-            })
-            .collect()
+    pub fn tags(&self) -> Result<Vec<TagView>> {
+        let values = self.tag_values(None)?;
+        let tags = self.tags.iter().zip(values);
+        let view = |(tag, value): (&Tag, Option<(TypeDef, Value)>)| TagView {
+            name: tag.name.clone(),
+            address: tag.address.clone(),
+            ty: tag.data_type.clone(),
+            safety: tag.safety,
+            comment: tag.comment.clone(),
+            value: value.map_or(Json::Null, |(ty, value)| to_json(value.to_plain(&ty))),
+        };
+        Ok(tags.map(view).collect())
     }
 
-    /// Each tag with the value at its address, or of the variable with its name.
-    pub fn tag_values(&self) -> Vec<(&str, Option<Value>)> {
-        let program = lock(&self.program);
+    pub(crate) fn tag_list(&self) -> &[Tag] {
+        &self.tags
+    }
+
+    /// For each tag the value at its address, or of the variable with its name. `values` are
+    /// those of the program, when somebody has them already.
+    pub(crate) fn tag_values(
+        &self,
+        values: Option<&Values>,
+    ) -> Result<Vec<Option<(TypeDef, Value)>>> {
+        let own;
+        let values = match values {
+            None if self.tags.iter().any(|tag| tag.address.is_empty()) => {
+                own = self.values()?;
+                Some(&own)
+            }
+            values => values,
+        };
         let frame = self.frame();
-        self.tags
-            .iter()
-            .map(|tag| {
-                let value = match tag.address.parse() {
-                    Ok(address) => Some(read(&frame, address)),
-                    Err(_) => program
-                        .artifact
-                        .find(&tag.name)
-                        .and_then(|s| frame.vars.read(s.ty, s.index)),
-                };
-                (tag.name.as_str(), value)
-            })
-            .collect()
+        let tags = self.tags.iter();
+        let read = |tag: &Tag| match tag.address.parse() {
+            Ok(address) => Some((address_type(address), read(&frame, address))),
+            Err(_) => {
+                let Values { artifact, data, .. } = values?;
+                let leaf = artifact.symbols.find(&tag.name)?;
+                let value = artifact.symbols.read(&leaf, data)?;
+                Some((artifact.symbols.get(leaf.ty)?.clone(), value))
+            }
+        };
+        Ok(tags.map(read).collect())
     }
 
     pub fn forces(&self) -> Vec<ForceView> {
         let forces = lock(&self.forces).0;
-        addresses()
+        Address::all()
             .filter_map(|address| {
                 let value = forced(&forces, address)?;
                 Some(ForceView {
                     address: address.to_string().trim_start_matches('%').to_string(),
-                    value: to_json(value),
+                    value: to_json(value.to_plain(&address_type(address))),
                 })
             })
             .collect()
@@ -69,8 +81,9 @@ impl Service {
         let address = parse(address)?;
         let value = typed(address, value)?;
         self.check_scan()?;
-        let result = self.change_forces(|forces| set_force(forces, address, value));
+        let result = self.change_forces(|forces| set_force(forces, address, &value));
         // Also when the scan did not answer: it finds the force when it goes on.
+        let value = value.to_plain(&address_type(address));
         let text = format!("{address} is forced to {}", to_json(value));
         self.log(Severity::Warn, "Force", text);
         result
@@ -116,7 +129,7 @@ impl Service {
         let mut changes = Vec::new();
         for (address, value) in inputs {
             let address = parse(address)?;
-            if matches!(address, Address::Dq { .. } | Address::Aq(_)) {
+            if !address.is_input() {
                 return Err(ServiceError::Invalid(format!("{address} is not an input")));
             }
             changes.push((address, typed(address, value)?));
@@ -124,7 +137,7 @@ impl Service {
         self.check_scan()?;
         sim.update(|image| {
             for (address, value) in changes {
-                set_input(image, address, value);
+                set_input(image, address, &value);
             }
         });
         self.settle()
@@ -136,25 +149,22 @@ fn parse(text: &str) -> Result<Address> {
         .map_err(|e: plc_project::AddressError| ServiceError::NotFound(e.to_string()))
 }
 
-/// `json` as a value for this address.
-fn typed(address: Address, json: &Json) -> Result<Value> {
-    let ty = match address {
-        Address::Di { .. } | Address::Dq { .. } => VarType::Bool,
-        Address::Ai(_) | Address::Aq(_) | Address::Enc(_) => VarType::Int,
-    };
-    from_json(ty, json)
-        .ok_or_else(|| ServiceError::Invalid(format!("{address} takes a {ty} value, not {json}")))
+/// A number has a sign here, although `%IW64` in a program is a WORD.
+fn address_type(address: Address) -> TypeDef {
+    TypeDef::Elementary(match address.size() {
+        1 => Elementary::Bool,
+        2 => Elementary::Int,
+        _ => Elementary::Dint,
+    })
 }
 
-/// Every address of the process image.
-fn addresses() -> impl Iterator<Item = Address> {
-    let bits = |bytes: usize| (0..bytes as u8).flat_map(|byte| (0..8).map(move |bit| (byte, bit)));
-    let di = bits(DI_BYTES).map(|(byte, bit)| Address::Di { byte, bit });
-    let dq = bits(DQ_BYTES).map(|(byte, bit)| Address::Dq { byte, bit });
-    di.chain(dq)
-        .chain((0..AI_CHANNELS as u8).map(Address::Ai))
-        .chain((0..AQ_CHANNELS as u8).map(Address::Aq))
-        .chain((0..ENCODERS as u8).map(Address::Enc))
+/// `json` as a value for this address.
+fn typed(address: Address, json: &Json) -> Result<Value> {
+    let ty = address_type(address);
+    let value = from_json(json).and_then(|plain| Value::from_plain(&ty, &plain));
+    value.ok_or_else(|| {
+        ServiceError::Invalid(format!("{address} takes {}, not {json}", ty.wanted()))
+    })
 }
 
 // An `Address` is always inside the process image: `plc-project` checks the range.
@@ -164,16 +174,16 @@ fn read(frame: &Frame, address: Address) -> Value {
     match address {
         Address::Di { byte, bit } => Value::Bool(image.di.get(byte.into(), bit)),
         Address::Dq { byte, bit } => Value::Bool(image.dq.get(byte.into(), bit)),
-        Address::Ai(ch) => Value::Int(image.ai[usize::from(ch)]),
-        Address::Aq(ch) => Value::Int(image.aq[usize::from(ch)]),
-        Address::Enc(ch) => Value::Int(image.encoders_in[usize::from(ch)].position),
+        Address::Ai(ch) => Value::Int(image.ai[usize::from(ch)].into()),
+        Address::Aq(ch) => Value::Int(image.aq[usize::from(ch)].into()),
+        Address::Enc(ch) => Value::Int(image.encoders_in[usize::from(ch)].position.into()),
     }
 }
 
 fn forced(forces: &Forces, address: Address) -> Option<Value> {
     let int = |mask: &[bool], values: &[i32], ch: u8| {
         let ch = usize::from(ch);
-        mask[ch].then(|| Value::Int(values[ch]))
+        mask[ch].then(|| Value::Int(values[ch].into()))
     };
     match address {
         Address::Di { byte, bit } => {
@@ -192,14 +202,14 @@ fn forced(forces: &Forces, address: Address) -> Option<Value> {
     }
 }
 
-/// `typed` made the value, so its type fits.
-fn set_force(forces: &mut Forces, address: Address, value: Value) {
+/// `typed` made the value, so its type fits and a number has at most 32 bits.
+fn set_force(forces: &mut Forces, address: Address, value: &Value) {
     match (address, value) {
-        (Address::Di { byte, bit }, Value::Bool(v)) => forces.force_di(byte.into(), bit, v),
-        (Address::Dq { byte, bit }, Value::Bool(v)) => forces.force_dq(byte.into(), bit, v),
-        (Address::Ai(ch), Value::Int(v)) => forces.force_ai(ch.into(), v),
-        (Address::Aq(ch), Value::Int(v)) => forces.force_aq(ch.into(), v),
-        (Address::Enc(ch), Value::Int(v)) => forces.force_encoder(ch.into(), v),
+        (Address::Di { byte, bit }, Value::Bool(v)) => forces.force_di(byte.into(), bit, *v),
+        (Address::Dq { byte, bit }, Value::Bool(v)) => forces.force_dq(byte.into(), bit, *v),
+        (Address::Ai(ch), Value::Int(v)) => forces.force_ai(ch.into(), *v as i32),
+        (Address::Aq(ch), Value::Int(v)) => forces.force_aq(ch.into(), *v as i32),
+        (Address::Enc(ch), Value::Int(v)) => forces.force_encoder(ch.into(), *v as i32),
         _ => {}
     }
 }
@@ -215,14 +225,14 @@ fn clear_force(forces: &mut Forces, address: Address) {
 }
 
 /// `set_inputs` lets only inputs through, with a value that fits.
-fn set_input(image: &mut InputImage, address: Address, value: Value) {
+fn set_input(image: &mut InputImage, address: Address, value: &Value) {
     match (address, value) {
         (Address::Di { byte, bit }, Value::Bool(v)) => {
             let byte = &mut image.digital[usize::from(byte)];
-            *byte = *byte & !(1 << bit) | u8::from(v) << bit;
+            *byte = *byte & !(1 << bit) | u8::from(*v) << bit;
         }
-        (Address::Ai(ch), Value::Int(v)) => image.analog[usize::from(ch)] = v,
-        (Address::Enc(ch), Value::Int(v)) => image.encoders[usize::from(ch)] = v,
+        (Address::Ai(ch), Value::Int(v)) => image.analog[usize::from(ch)] = *v as i32,
+        (Address::Enc(ch), Value::Int(v)) => image.encoders[usize::from(ch)] = *v as i32,
         _ => {}
     }
 }

@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
+use plc_runtime::desk::{Desk, Scan};
+use plc_runtime::retain::RetainFile;
 use plc_runtime::state::State;
-use plc_runtime::v2::retain::RetainFile;
-use plc_runtime::v2::{Desk, Scan};
 use plc_vm::v2::{crc32, Artifact, ChangeReport, Elementary, Kind, Op, TypeDef, Value};
 use serde_json::{json, Value as Json};
 
@@ -205,7 +205,7 @@ fn nothing_is_written_without_a_change() {
     assert!(save(&desk, &bench));
     assert!(!save(&desk, &bench));
     // Other variables in the table are a change too.
-    desk.change(&bench, &counting(1, 1).encode()).unwrap();
+    desk.change(&bench, &counting(1, 1)).unwrap();
     assert!(save(&desk, &bench));
     assert!(!save(&desk, &bench));
 

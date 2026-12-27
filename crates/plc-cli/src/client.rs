@@ -102,12 +102,27 @@ impl Plc {
             .map(drop)
     }
 
-    pub fn put_program(&self, bytes: &[u8]) -> Result<(), String> {
-        let request = self
-            .agent
-            .put(self.full("/api/program"))
-            .content_type("application/octet-stream");
-        self.answer(request.send(bytes)).map(drop)
+    /// Sends a program. The answer tells what became of the variables.
+    pub fn put_program(&self, bytes: &[u8]) -> Result<Value, String> {
+        let request = self.agent.put(self.full("/api/program"));
+        self.program(request, bytes)
+    }
+
+    /// Asks what would become of the variables.
+    pub fn plan_program(&self, bytes: &[u8]) -> Result<Value, String> {
+        let request = self.agent.post(self.full("/api/program/plan"));
+        self.program(request, bytes)
+    }
+
+    fn program(
+        &self,
+        request: ureq::RequestBuilder<ureq::typestate::WithBody>,
+        bytes: &[u8],
+    ) -> Result<Value, String> {
+        let request = request.content_type("application/octet-stream");
+        let text = self.answer(request.send(bytes))?;
+        serde_json::from_str(&text)
+            .map_err(|e| format!("{} did not answer with JSON: {e}", self.base))
     }
 
     pub fn post_json(&self, path: &str, body: &Value) -> Result<(), String> {

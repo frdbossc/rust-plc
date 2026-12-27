@@ -68,7 +68,7 @@ fn what_cannot_start_exits_with_2_and_says_why() {
 
     let project = Project::new(SOURCE);
     exits_with(&mut on(&project, &["--fieldbus", "canopen"]), 2, "canopen");
-    project.write("main.st", b"// changed");
+    project.write("src/main.st", b"// changed");
     let build = format!("plcctl build {}", project.path().display());
     exits_with(&mut on(&project, &[]), 2, &build);
 }
@@ -150,7 +150,7 @@ fn mcp_on_stdio_writes_only_json_and_ends_with_stdin() {
 
 #[test]
 fn a_test_run_that_ends_in_fault_exits_with_1() {
-    let project = Project::with_artifact(SOURCE, &common::endless());
+    let project = Project::new(common::ENDLESS);
     let mut command = on(&project, &["--duration-s", "1"]);
     exits_with(&mut command, 1, "Program error");
 }
@@ -187,7 +187,7 @@ fn started(command: &mut Command) -> (Child, BufReader<std::process::ChildStderr
 /// A busy PC may be late a few times.
 const PATIENT: [&str; 2] = ["--max-bus-errors", "20"];
 
-const ON: &str = "VAR RETAIN A : INT; END_VAR A := 1; %QX0.0 := TRUE; %QW0 := 7;";
+const ON: &str = "VAR RETAIN A : INT; END_VAR A := 1; %QX0.0 := TRUE; %QW64 := 7;";
 
 #[cfg(unix)]
 #[test]
@@ -248,7 +248,7 @@ fn only_one_plc_uses_a_project_or_a_device() {
         "starts in RUN",
     );
     // A start that failed holds nothing back either.
-    other.write("main.st", b"// changed");
+    other.write("src/main.st", b"// changed");
     exits_with(&mut on(&other, &[]), 2, "plcctl build");
     exits_with(
         &mut on(&project, &["--duration-s", "1", "--max-bus-errors", "20"]),
