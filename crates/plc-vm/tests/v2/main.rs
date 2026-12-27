@@ -10,6 +10,7 @@ mod plan;
 mod random;
 mod reals_and_texts;
 mod run;
+mod values;
 mod verify;
 
 /// SplitMix64. The same seed gives the same sequence.

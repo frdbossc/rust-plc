@@ -165,8 +165,50 @@ impl Symbols {
     /// with its path, in the order of the declaration. An empty prefix gives all of them, and
     /// one that doesn't exist gives none. It makes them one by one.
     pub fn leaves(&self, prefix: &str) -> impl Iterator<Item = (String, Leaf)> + '_ {
+        self.leaves_from(prefix, 0)
+    }
+
+    /// How many [`Symbols::leaves`] gives.
+    pub fn count(&self, prefix: &str) -> usize {
+        let counts = self.counts();
+        let of = |ty: TypeId| counts.get(ty.0 as usize).copied().unwrap_or(0);
+        if prefix.is_empty() {
+            return self.roots.iter().map(|root| of(root.ty)).sum();
+        }
+        self.find(prefix).map_or(0, |leaf| of(leaf.ty))
+    }
+
+    /// For each type, how many values it has, without the hidden ones.
+    fn counts(&self) -> Vec<usize> {
+        let mut counts: Vec<usize> = Vec::with_capacity(self.types.len());
+        for ty in &self.types {
+            let of = |ty: TypeId| counts.get(ty.0 as usize).copied().unwrap_or(0);
+            let count = match ty {
+                TypeDef::Structure { members, .. } => {
+                    let shown = members.iter().filter(|member| !member.flags.hidden);
+                    shown.map(|member| of(member.ty)).sum()
+                }
+                TypeDef::Array {
+                    bounds, element, ..
+                } => count(bounds) as usize * of(*element),
+                _ => 1,
+            };
+            counts.push(count);
+        }
+        counts
+    }
+
+    /// [`Symbols::leaves`] without the first `skip` ones. It doesn't make those, so the end of
+    /// a large array is as near as its start.
+    pub fn leaves_from(
+        &self,
+        prefix: &str,
+        skip: usize,
+    ) -> impl Iterator<Item = (String, Leaf)> + '_ {
         let mut leaves = Leaves {
             symbols: self,
+            counts: self.counts(),
+            skip,
             path: String::new(),
             open: Vec::new(),
             first: None,
@@ -243,6 +285,10 @@ impl Symbols {
 /// See [`Symbols::leaves`].
 struct Leaves<'a> {
     symbols: &'a Symbols,
+    /// Values of each type.
+    counts: Vec<usize>,
+    /// Values that are still to be left out.
+    skip: usize,
     /// The path of what was found last.
     path: String,
     /// What the walk is inside of, the innermost last.
@@ -270,8 +316,19 @@ enum Parts<'a> {
 }
 
 impl Leaves<'_> {
+    /// Whether all of this type is left out. Then it counts as done.
+    fn passes(&mut self, ty: TypeId) -> bool {
+        let count = self.counts.get(ty.0 as usize).copied().unwrap_or(0);
+        let passes = self.skip > 0 && count <= self.skip;
+        self.skip -= if passes { count } else { 0 };
+        passes
+    }
+
     /// Gives a value at once, and opens everything else.
     fn enter(&mut self, leaf: Leaf) -> Option<(String, Leaf)> {
+        if self.passes(leaf.ty) {
+            return None;
+        }
         let parts = match self.symbols.get(leaf.ty)? {
             TypeDef::Structure { members, .. } => Parts::Members(members.iter()),
             TypeDef::Array {
@@ -319,6 +376,14 @@ impl Iterator for Leaves<'_> {
                     stride,
                     next,
                 } => (*next < count(bounds)).then(|| {
+                    let each = self.counts.get(element.0 as usize).copied().unwrap_or(0);
+                    if let Some(passed) = self.skip.checked_div(each) {
+                        // The last one stays, so that there is one to go on with.
+                        let left = count(bounds) - 1 - *next;
+                        let passed = passed.min(left as usize);
+                        *next += passed as u32;
+                        self.skip -= passed * each;
+                    }
                     let number = *next;
                     *next += 1;
                     self.path.push_str(&index_text(bounds, number));

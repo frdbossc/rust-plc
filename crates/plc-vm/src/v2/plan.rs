@@ -18,7 +18,8 @@ use super::memory::DATA_START;
 use super::paths::count;
 use super::{Kind, Place, Symbol, Symbols, TypeDef, TypeId};
 
-/// Most ranges in a plan, so that the copy in the scan stays short.
+/// Most ranges in a plan for an online change, so that the copy in the scan stays short. At a
+/// start nobody waits, so [`Filter::Retained`] has no limit.
 pub const MAX_COPY_RANGES: usize = 16_384;
 /// Most names in each list of a [`ChangeReport`].
 pub const MAX_REPORT: usize = 10_000;
@@ -96,6 +97,10 @@ pub fn plan(
         matching: BTreeMap::new(),
         same: BTreeMap::new(),
         report: ChangeReport::default(),
+        max_ranges: match only {
+            Filter::All => MAX_COPY_RANGES,
+            Filter::Retained => usize::MAX,
+        },
     };
     let mut ranges = Vec::new();
     let around = Part {
@@ -167,6 +172,7 @@ struct Planner<'a> {
     /// And that of `is_same`.
     same: BTreeMap<(TypeId, TypeId), bool>,
     report: ChangeReport,
+    max_ranges: usize,
 }
 
 impl<'a> Side<'a> {
@@ -262,14 +268,14 @@ fn by_name(symbols: &[Symbol]) -> BTreeMap<String, &Symbol> {
 }
 
 /// Adds a range, or makes the last one longer.
-fn add(ranges: &mut Vec<CopyRange>, range: CopyRange) -> Result<(), PlanTooLarge> {
+fn add(ranges: &mut Vec<CopyRange>, range: CopyRange, max: usize) -> Result<(), PlanTooLarge> {
     if let Some(last) = ranges.last_mut() {
         if last.from + last.len == range.from && last.to + last.len == range.to {
             last.len += range.len;
             return Ok(());
         }
     }
-    if ranges.len() == MAX_COPY_RANGES {
+    if ranges.len() == max {
         return Err(PlanTooLarge);
     }
     ranges.push(range);
@@ -453,7 +459,7 @@ impl Planner<'_> {
                     to: new.at,
                     len: self.new.symbols.size(new.ty),
                 };
-                return add(ranges, range);
+                return add(ranges, range, self.max_ranges);
             }
             let types = (self.old.symbols.get(old.ty), self.new.symbols.get(new.ty));
             match types {
@@ -616,7 +622,7 @@ impl Planner<'_> {
                     to: to + range.to,
                     len: range.len,
                 };
-                add(ranges, range)?;
+                add(ranges, range, self.max_ranges)?;
             }
             // The next one, with the last dimension the fastest.
             let mut dimensions = index.iter_mut().zip(&both).rev();

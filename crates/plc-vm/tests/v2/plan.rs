@@ -12,10 +12,8 @@ use plc_vm::v2::{
 };
 
 use crate::builder::{load, store, Builder};
-use crate::names::{Names, RETAIN};
+use crate::names::{Names, NONE, RETAIN};
 use crate::Rng;
-
-const NONE: Flags = Flags::NONE;
 
 /// A program with its symbols that is running.
 struct Running {
@@ -733,7 +731,7 @@ fn random_members(rng: &mut Rng, n: &mut Names, depth: usize, version: usize) ->
 }
 
 /// `seed` decides everything that two tables have in common.
-fn random_symbols(rng: &mut Rng, seed: u64) -> (Symbols, u32) {
+pub fn random_symbols(rng: &mut Rng, seed: u64) -> (Symbols, u32) {
     let mut n = Names::new();
     for (number, name) in ["g", "h", "x", "y", "z"].into_iter().enumerate() {
         // Mostly the same type as in the other table, and then perhaps with other flags.

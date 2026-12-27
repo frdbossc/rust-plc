@@ -131,6 +131,21 @@ impl Artifact {
     }
 }
 
+impl Symbols {
+    /// As they stand in a `.plcb` file, for the file with the retained variables.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.put(&mut out);
+        out
+    }
+
+    /// `None` when the bytes have no meaning. What comes out needs [`Symbols::check`].
+    pub fn decode(mut bytes: &[u8]) -> Option<Self> {
+        let symbols = Self::take(&mut bytes)?;
+        bytes.is_empty().then_some(symbols)
+    }
+}
+
 /// `None` also when something is left at the end.
 fn read(mut bytes: &[u8]) -> Option<([u8; 32], Program, Symbols, Lines)> {
     let bytes = &mut bytes;

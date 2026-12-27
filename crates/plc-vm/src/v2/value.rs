@@ -1,10 +1,12 @@
 //! The value of one variable, for everything outside the program.
 
+use alloc::format;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
 use super::text::{self, Text};
-use super::{Elementary, Leaf, Place, Symbols, TypeDef};
+use super::{time, Elementary, Leaf, Place, Symbols, TypeDef};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -108,6 +110,134 @@ impl Value {
             _ => true,
         };
         same.then_some(bytes)
+    }
+}
+
+/// A value in the form that JSON and TOML share (section 10 of `docs/design/language.md`). The
+/// API, scenario files and `plcctl` all go through here.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Plain {
+    Bool(bool),
+    Integer(i128),
+    Real(f64),
+    Text(String),
+    /// NaN and infinity, which JSON doesn't have.
+    Nothing,
+}
+
+/// Whether numbers of this type need more than the 53 bits that some JSON readers have.
+fn is_long(ty: Elementary) -> bool {
+    matches!(ty, Elementary::Lint | Elementary::Ulint | Elementary::Lword)
+}
+
+impl Value {
+    /// `ty` is the type that the value was read with.
+    pub fn to_plain(&self, ty: &TypeDef) -> Plain {
+        let integer = |value: i128| match ty {
+            TypeDef::Elementary(ty) if is_long(*ty) => Plain::Text(value.to_string()),
+            _ => Plain::Integer(value),
+        };
+        let real = |value: f64| match value.is_finite() {
+            true => Plain::Real(value),
+            false => Plain::Nothing,
+        };
+        match self {
+            Self::Bool(value) => Plain::Bool(*value),
+            Self::Int(value) => integer((*value).into()),
+            Self::Uint(value) => integer((*value).into()),
+            // The shortest digits of the REAL: 0.1 and not 0.10000000149011612.
+            Self::Real(value) => real(format!("{value}").parse().unwrap_or(f64::NAN)),
+            Self::Lreal(value) => real(*value),
+            Self::Time(value) => Plain::Text(time::to_text(*value)),
+            Self::Text(bytes) => Plain::Text(bytes.iter().copied().map(char::from).collect()),
+            Self::Enumeration(number) => {
+                let values = match ty {
+                    TypeDef::Enumeration { values, .. } => values.as_slice(),
+                    _ => &[],
+                };
+                let name = values.iter().find(|(_, n)| n == number);
+                name.map_or(Plain::Nothing, |(name, _)| Plain::Text(name.clone()))
+            }
+        }
+    }
+
+    /// `None` when `plain` isn't a value of this type; [`TypeDef::wanted`] says what is. A whole
+    /// number is also a REAL, and a LINT, ULINT or LWORD can be a number or text.
+    pub fn from_plain(ty: &TypeDef, plain: &Plain) -> Option<Self> {
+        let elementary = match (ty, plain) {
+            (TypeDef::Elementary(elementary), _) => *elementary,
+            (TypeDef::Text { max }, Plain::Text(text)) => {
+                let bytes = text.chars().map(|c| u8::try_from(c).ok());
+                let bytes: Vec<u8> = bytes.collect::<Option<_>>()?;
+                return (bytes.len() <= usize::from(*max)).then_some(Self::Text(bytes));
+            }
+            (TypeDef::Enumeration { values, .. }, Plain::Text(text)) => {
+                let named = values.iter().find(|(n, _)| n.eq_ignore_ascii_case(text));
+                return named.map(|(_, number)| Self::Enumeration(*number));
+            }
+            _ => return None,
+        };
+        let value = match (elementary, plain) {
+            (Elementary::Bool, Plain::Bool(value)) => Self::Bool(*value),
+            (Elementary::Time, Plain::Text(text)) => Self::Time(time::parse(text).ok()?),
+            (Elementary::Real, Plain::Integer(value)) => Self::Real(*value as f32),
+            (Elementary::Real, Plain::Real(value)) => Self::Real(*value as f32),
+            (Elementary::Lreal, Plain::Integer(value)) => Self::Lreal(*value as f64),
+            (Elementary::Lreal, Plain::Real(value)) => Self::Lreal(*value),
+            (ty, Plain::Integer(value)) => whole(ty, *value)?,
+            (ty, Plain::Text(text)) if is_long(ty) => {
+                let digits = text.strip_prefix('-').unwrap_or(text);
+                let is_number = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+                whole(ty, text.parse().ok().filter(|_| is_number)?)?
+            }
+            _ => return None,
+        };
+        let is_finite = match value {
+            Self::Real(value) => value.is_finite(),
+            Self::Lreal(value) => value.is_finite(),
+            _ => true,
+        };
+        is_finite.then_some(value)
+    }
+}
+
+/// `None` when the number doesn't fit, and for a type that isn't an integer or bit string.
+fn whole(ty: Elementary, value: i128) -> Option<Value> {
+    let int = ty.int_type().filter(|_| ty != Elementary::Time)?;
+    let value = if int.is_signed() {
+        Value::Int(value.try_into().ok()?)
+    } else {
+        Value::Uint(value.try_into().ok()?)
+    };
+    value.to_bytes(&TypeDef::Elementary(ty)).map(|_| value)
+}
+
+impl TypeDef {
+    /// What a value of this type looks like, for a message: `a whole number from 0 to 255`.
+    pub fn wanted(&self) -> String {
+        let ty = match self {
+            Self::Elementary(ty) => *ty,
+            Self::Text { max } => return format!("a text of at most {max} characters"),
+            Self::Enumeration { values, .. } => {
+                let names: Vec<_> = values.iter().map(|(name, _)| name.as_str()).collect();
+                return format!("one of {}", names.join(", "));
+            }
+            Self::Structure { .. } | Self::Array { .. } => return "one of its parts".to_string(),
+        };
+        match (ty, ty.int_type()) {
+            (Elementary::Bool, _) => "true or false".to_string(),
+            (Elementary::Time, _) => time::wanted(),
+            (_, Some(int)) => {
+                let bits = int.bits();
+                let (low, high) = if int.is_signed() {
+                    (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+                } else {
+                    (0, (1i128 << bits) - 1)
+                };
+                format!("a whole number from {low} to {high}")
+            }
+            _ => "a finite number".to_string(),
+        }
     }
 }
 

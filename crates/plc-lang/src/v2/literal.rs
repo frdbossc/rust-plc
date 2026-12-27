@@ -1,7 +1,7 @@
 //! The values of numbers, times, strings and addresses (chapters 1.4 to 1.6 and 10.1).
 
 use plc_vm::v2::memory::{Area, MAX_TEXT};
-use plc_vm::v2::Elementary;
+use plc_vm::v2::{time, Elementary};
 
 use super::codes;
 
@@ -266,100 +266,9 @@ fn typed_number(text: &str, name: &str, rest: &str) -> Result<Literal, Wrong> {
     }
 }
 
-/// The units of a time, from large to small: name, nanoseconds, and how many of them make one of
-/// the next larger unit.
-const UNITS: [(&str, i128, u64); 7] = [
-    ("d", 86_400_000_000_000, u64::MAX),
-    ("h", 3_600_000_000_000, 24),
-    ("m", 60_000_000_000, 60),
-    ("s", 1_000_000_000, 60),
-    ("ms", 1_000_000, 1000),
-    ("us", 1_000, 1000),
-    ("ns", 1, 1000),
-];
-
 /// `T#1h2m3.5s`. Gives nanoseconds.
 pub fn time(text: &str) -> Result<i64, Wrong> {
-    let bad = |why: String| wrong(codes::BAD_TIME, format!("'{text}' is not a time: {why}"));
-    let rest = text.split_once('#').map_or("", |(_, rest)| rest);
-    let (negative, mut rest) = match rest.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, rest),
-    };
-    if rest.is_empty() {
-        return bad("a number with a unit must follow, as in T#5s".to_string());
-    }
-    let mut total: i128 = 0;
-    let mut last_unit = None;
-    while !rest.is_empty() {
-        if last_unit.is_some() {
-            rest = rest.strip_prefix('_').unwrap_or(rest);
-        }
-        let number_end = rest
-            .find(|c: char| !(c.is_ascii_digit() || c == '_' || c == '.'))
-            .unwrap_or(rest.len());
-        let (number, tail) = rest.split_at(number_end);
-        let unit_end = tail
-            .find(|c: char| !c.is_ascii_alphabetic())
-            .unwrap_or(tail.len());
-        let (unit, tail) = tail.split_at(unit_end);
-        let (whole, fraction) = match number.split_once('.') {
-            Some((whole, fraction)) => (whole, Some(fraction)),
-            None => (number, None),
-        };
-        let digits_ok = |part: &str| digits(part, 10) != Err(false);
-        if !digits_ok(whole) || !fraction.is_none_or(digits_ok) {
-            return bad("each part is a number and a unit, as in T#1h30m".to_string());
-        }
-        let Some(index) = UNITS
-            .iter()
-            .position(|(name, ..)| name.eq_ignore_ascii_case(unit))
-        else {
-            return bad(if unit.is_empty() {
-                format!("the unit is missing after {number}; use d, h, m, s, ms, us or ns")
-            } else {
-                format!("'{unit}' is not a unit; use d, h, m, s, ms, us or ns")
-            });
-        };
-        let (name, ns, limit) = UNITS[index];
-        if let Some(last) = last_unit {
-            if index <= last {
-                return bad("the units go from large to small, each once: d h m s ms us ns".into());
-            }
-        }
-        let whole = digits(whole, 10).unwrap_or(u64::MAX);
-        if last_unit.is_some() && whole >= limit {
-            return bad(format!("only the first part can be {limit} {name} or more"));
-        }
-        // Both fit easily: 64 bits times at most 47 bits.
-        total += i128::from(whole) * ns;
-        if let Some(fraction) = fraction {
-            if !tail.is_empty() {
-                return bad("only the last part can have a point".to_string());
-            }
-            let digits: Vec<u8> = fraction.bytes().filter(|b| *b != b'_').collect();
-            let used = digits.iter().rposition(|b| *b != b'0').map_or(0, |i| i + 1);
-            // One day is 2^16 * 5^11 * 27 ns, so with more than 16 digits it is never whole.
-            let value = digits[..used.min(17)]
-                .iter()
-                .fold(0, |value, digit| value * 10 + i128::from(digit - b'0'));
-            let scale = 10i128.pow(used.min(17) as u32);
-            if used > 16 || value * ns % scale != 0 {
-                return bad("the smallest step is 1 ns".to_string());
-            }
-            total += value * ns / scale;
-        }
-        last_unit = Some(index);
-        rest = tail;
-    }
-    let total = if negative { -total } else { total };
-    match i64::try_from(total) {
-        Ok(ns) => Ok(ns),
-        Err(_) => wrong(
-            codes::BAD_TIME,
-            format!("'{text}' is too long: TIME goes up to about 292 years"),
-        ),
-    }
+    time::parse(text).map_err(|message| (codes::BAD_TIME, message))
 }
 
 /// Whether R-1.1.5 forbids a character everywhere.
