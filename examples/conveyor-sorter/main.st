@@ -1,5 +1,7 @@
 // Conveyor Sorter — Pure IEC 61131-3 ST running on the rust-plc Hybrid Logic VM
-// Run with: plc-runtime --project examples/conveyor-sorter --vm --no-rt
+// Build, then run:
+//   plcctl build examples/conveyor-sorter
+//   plc-runtime --project examples/conveyor-sorter --no-rt
 
 VAR
     PartDetected : BOOL;

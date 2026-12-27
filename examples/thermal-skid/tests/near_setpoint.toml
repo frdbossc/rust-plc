@@ -1,0 +1,13 @@
+name = "Near the setpoint the output follows the temperature in C"
+
+# Raw 12288 is 75.002 C, 9.998 C below the setpoint of 85 C.
+# First scan: (2.5 + 0.4 * 0.001) * 9.998 = 24.998 %.
+[[step]]
+set = { "%IX0.0" = true, "%IW0" = 12288 }
+expect = { "TempC" = 75.002, "HeaterCV" = 24.998, "%QW0" = 8191 }
+
+# The integral adds 0.4 * 9.998 = 4 % each second.
+[[step]]
+run_ms = 1000
+tolerance = 0.01
+expect = { "HeaterCV" = 28.997, "%QW0" = 9502 }
