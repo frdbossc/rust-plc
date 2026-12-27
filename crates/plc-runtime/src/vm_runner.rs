@@ -1,17 +1,18 @@
-//! General-purpose `PlcProgram` implementation powered by `plc_core::VmState`
+//! General-purpose `PlcProgram` implementation powered by `plc_vm::VmState`
 //! with wait-free bumpless `TripleBuffer<VmProgram>` hot-reload.
 //!
 //! Runs *any* machine compiled from IEC 61131-3 ST/SCL on `CyclicEngine` with
 //! zero heap allocations and automatic safe-state shutdown on VM faults.
 
-use plc_core::{PlcProgram, ProcessImage, ScanContext, VmError, VmProgram, VmState};
+use plc_core::{PlcProgram, ProcessImage, ScanContext};
 use plc_rt::TripleBufferReader;
+use plc_vm::{VmFault, VmProgram, VmState};
 
 pub struct VmPlcProgram {
     active: VmProgram,
     program_rx: Option<TripleBufferReader<VmProgram>>,
     pub state: VmState,
-    pub last_error: Option<VmError>,
+    pub last_error: Option<VmFault>,
 }
 
 impl VmPlcProgram {
@@ -32,7 +33,7 @@ impl VmPlcProgram {
     fn poll_hot_reload(&mut self) {
         if let Some(ref mut rx) = self.program_rx {
             let incoming = *rx.read();
-            if incoming.revision != self.active.revision {
+            if incoming.crc32 != self.active.crc32 {
                 self.active = incoming;
                 self.last_error = None;
             }

@@ -19,6 +19,9 @@ opcua = ["dep:opcua-kit"]
 
 [dependencies]
 plc-core = { path = "../plc-core" }
+plc-vm = { path = "../plc-vm" }
+# Only until the runtime loads .plcb files. Then it becomes a dev-dependency.
+plc-lang = { path = "../plc-lang" }
 plc-rt = { path = "../plc-rt" }
 plc-sim = { path = "../plc-sim" }
 plc-fieldbus = { path = "../plc-fieldbus" }

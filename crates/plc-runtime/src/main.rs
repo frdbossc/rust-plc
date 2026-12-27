@@ -26,7 +26,6 @@ use plc_runtime::project_store::{
     resolve_project_dir, set_project_dir,
 };
 use plc_runtime::retentive::{load_verified, save_atomic, RetainData};
-use plc_runtime::st_compiler::compile_st;
 use plc_runtime::supervisory::{CellForceTable, SupervisoryPlane};
 use plc_sim::{SimControls, SimulatedFieldbus};
 
@@ -401,7 +400,7 @@ fn main() {
         active_proj_dir.display()
     );
     if let Ok(st_src) = read_project_file("main.st") {
-        match compile_st(&st_src, 1) {
+        match plc_lang::compile(&st_src) {
             Ok(out) => {
                 log_info!(
                     args.mcp_stdio,
@@ -412,8 +411,8 @@ fn main() {
                     out.program.crc32
                 );
             }
-            Err(err) => {
-                eprintln!("error: failed to compile main.st: {err}");
+            Err(errors) => {
+                eprintln!("error: failed to compile main.st: {}", errors[0]);
                 std::process::exit(2);
             }
         }

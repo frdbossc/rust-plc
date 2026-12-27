@@ -1,0 +1,11 @@
+[package]
+name = "plc-lang"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+plc-vm = { path = "../plc-vm" }
+
+[dev-dependencies]
+plc-core = { path = "../plc-core" }

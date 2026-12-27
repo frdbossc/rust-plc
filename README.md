@@ -33,6 +33,8 @@ rust-plc/
 ├── project/                 # 100% plain-text hardware rack, tags, watch table & UI preferences
 ├── crates/
 │   ├── plc-core/            # #![no_std] process image, IEC FBs, S-curve PLCopen motion, CiA 402, ForceTable, SFC
+│   ├── plc-vm/              # #![no_std] bytecode verifier and VM, `.plcb` file format
+│   ├── plc-lang/            # Structured Text compiler
 │   ├── plc-rt/              # Linux PREEMPT_RT engine, /dev/watchdog, 1 kHz trace scope, jitter stats, wait-free IPC
 │   ├── plc-sim/             # 2-axis CiA 402 servo physics (enforces 0x8611 following error) + thermal PID plant
 │   ├── plc-fieldbus/        # ethercrab io_uring EtherCAT + DC PI sync + wait-free Modbus TCP driver
