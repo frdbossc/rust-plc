@@ -13,7 +13,7 @@ use crate::v2::stdlib::{
     Side, Signature,
 };
 use crate::v2::tree::{Argument, Call, Expression, ExpressionKind, Output, Place};
-use crate::v2::types::{as_real, common, is_bits, is_number, is_real, Type};
+use crate::v2::types::{as_real, common_of, is_bits, is_number, is_real, Type};
 
 /// What stands in front of the brackets (R-8.1.1).
 enum Callee {
@@ -984,25 +984,28 @@ impl<'a> Checker<'a, '_> {
     /// they are calculated.
     fn common_type(&mut self, call: &OpenCall) -> Option<TypeId> {
         let name = call.name();
-        let mut ty: Option<TypeId> = None;
+        let mut all: Vec<TypeId> = Vec::new();
+        let mut joined: Result<TypeId, Span> = Err(call.span);
         for (_, operand, place) in &call.commons {
-            let Operand::Typed(value) = operand else {
-                continue;
-            };
-            let next = match ty {
-                None => Some(value.ty),
-                Some(ty) => self.common_of(ty, value.ty),
-            };
-            let Some(next) = next else {
-                let first = ty.map_or(String::new(), |ty| self.types.name(ty));
-                let second = self.types.name(value.ty);
-                let message = format!("{name} can't join {first} and {second}: no type holds both");
-                self.report(codes::TYPE_MISMATCH, *place, message);
-                return None;
-            };
-            ty = Some(next);
+            if let Operand::Typed(value) = operand {
+                all.push(value.ty);
+                joined = self.common_of(&all).ok_or(*place);
+            }
         }
-        let (ty, first) = (ty?, call.commons.first()?.2);
+        let ty = match joined {
+            Ok(ty) => ty,
+            Err(place) => {
+                all.dedup();
+                let names: Vec<_> = all.iter().map(|ty| self.types.name(*ty)).collect();
+                let message = format!(
+                    "{name} can't join {}: no type holds all of them",
+                    names.join(" and ")
+                );
+                self.report(codes::TYPE_MISMATCH, place, message);
+                return None;
+            }
+        };
+        let first = call.commons.first()?.2;
         self.check_allowed(call.signature, ty, first)?;
         // An untyped real makes an integer type a real one, and some functions always do.
         match self.types.elementary(ty) {
@@ -1073,18 +1076,22 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
-    fn common_of(&mut self, a: TypeId, b: TypeId) -> Option<TypeId> {
-        if a == b {
-            return Some(a);
+    /// The type to which all of them convert (R-9.5.8). The order doesn't matter.
+    fn common_of(&mut self, all: &[TypeId]) -> Option<TypeId> {
+        let first = *all.first()?;
+        if all.iter().all(|ty| *ty == first) {
+            return Some(first);
         }
-        match (self.types.get(a), self.types.get(b)) {
-            (Type::Elementary(a), Type::Elementary(b)) => common(*a, *b).map(TypeId::of),
-            (Type::Text(a), Type::Text(b)) => {
-                let longest = *a.max(b);
-                Some(self.types.text(longest))
-            }
-            _ => None,
+        if let Type::Text(_) = self.types.get(first) {
+            let lengths = all.iter().map(|ty| match self.types.get(*ty) {
+                Type::Text(max) => Some(*max),
+                _ => None,
+            });
+            let longest = lengths.collect::<Option<Vec<_>>>()?.into_iter().max()?;
+            return Some(self.types.text(longest));
         }
+        let elementary = all.iter().map(|ty| self.types.elementary(*ty));
+        common_of(&elementary.collect::<Option<Vec<_>>>()?).map(TypeId::of)
     }
 
     fn check_allowed(&mut self, signature: &Signature, ty: TypeId, span: Span) -> Option<()> {

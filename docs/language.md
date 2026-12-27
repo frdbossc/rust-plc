@@ -687,7 +687,7 @@ To count further than 32767, use a DINT and `R_TRIG`.
 - **R-9.5.5** All arguments are evaluated, also those that aren't chosen. `SEL(i <= 10, 0, a[i])` still stops with F0001 for `i` = 11.
 - **R-9.5.6** `MOVE` gives its input.
 - **R-9.5.7** For strings, `T` is a STRING with the largest length of the arguments.
-- **R-9.5.8** First the typed arguments get a common type as in R-6.3.1. Then every untyped number joins as if it stands next to a value of that type (R-6.2.4 to R-6.2.6). When all are untyped, R-6.2.8 and R-6.2.11 give `T`. Without a common type the call is refused (E0401). This also holds for `NORM_X` and `SCALE_X`, and for the two arguments of `ATAN2` and `EXPT`.
+- **R-9.5.8** First the typed arguments get a common type: the first in the list of R-6.3.1 to which all of them convert, whatever their order. `MAX(d, ud, lr)` with a DINT, a UDINT and an LREAL is LREAL. Then every untyped number joins as if it stands next to a value of that type (R-6.2.4 to R-6.2.6). When all are untyped, R-6.2.8 and R-6.2.11 give `T`. Without a common type the call is refused (E0401). This also holds for `NORM_X` and `SCALE_X`, and for the two arguments of `ATAN2` and `EXPT`.
 - **R-9.5.9** `MIN`, `MAX`, `MUX` and `CONCAT` take at most 16 inputs, `K` not counted (E0507). Their names are `IN1`, `IN2` and so on, for `MUX` from `IN0`.
 
 ### 9.6 Numbers
