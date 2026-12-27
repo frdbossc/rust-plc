@@ -98,6 +98,17 @@ impl Project {
         project
     }
 
+    /// On the Modbus device at `address`.
+    pub fn on_modbus(source: &str, address: SocketAddr) -> Self {
+        let project = Self::new(source);
+        let machine = format!(
+            "[plc]\nname = \"P\"\nscan_period_us = 5000\nfieldbus = \"modbus\"\n\
+             [[rack.slots]]\nslot = 1\nmodule = \"Modbus TCP\"\naddress_range = \"{address}\"\n"
+        );
+        project.write("machine.toml", machine.as_bytes());
+        project
+    }
+
     pub fn path(&self) -> &Path {
         &self.0
     }

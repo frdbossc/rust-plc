@@ -32,6 +32,7 @@ fn read_routes_have_the_fields_of_the_contract() {
             "fault",
             "fieldbus",
             "name",
+            "outputs_off",
             "period_us",
             "program",
             "state",
@@ -42,6 +43,7 @@ fn read_routes_have_the_fields_of_the_contract() {
     assert_eq!(status["name"], "Test_PLC");
     assert_eq!(status["state"], "RUN");
     assert_eq!(status["fault"], Json::Null);
+    assert_eq!(status["outputs_off"], false);
     assert_eq!(status["period_us"], 5000);
     assert_eq!(status["fieldbus"], "sim");
     let program = &status["program"];

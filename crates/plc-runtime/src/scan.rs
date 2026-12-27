@@ -36,7 +36,11 @@ pub fn spawn(
         .name("plc-scan".to_string())
         .stack_size(STACK_BYTES)
         .spawn(move || {
-            let hw_watchdog = prepare(&config, &service);
+            for warning in apply_rt_settings(&config.rt).warnings {
+                service.log(Severity::Warn, "Realtime", warning);
+            }
+            let path = config.hw_watchdog;
+            let watchdog_log = Arc::clone(&service);
             let engine = CyclicEngine::new(config.engine);
             let ScanSide { mut host, channels } = side;
             let run = catch_unwind(AssertUnwindSafe(|| {
@@ -44,7 +48,7 @@ pub fn spawn(
                     &mut *bus,
                     &mut host,
                     &stop,
-                    hw_watchdog,
+                    || open_watchdog(path, &watchdog_log),
                     channels,
                     |cycle, image, host, jitter| host.frame(cycle, image, jitter),
                 )
@@ -64,15 +68,12 @@ pub fn spawn(
         })
 }
 
-/// Sets up real-time behaviour for this thread. What doesn't work is a warning.
-fn prepare(config: &ScanConfig, service: &Service) -> HardwareWatchdog {
-    for warning in apply_rt_settings(&config.rt).warnings {
-        service.log(Severity::Warn, "Realtime", warning);
-    }
-    let Some(path) = &config.hw_watchdog else {
+/// A watchdog that can't open is a warning.
+fn open_watchdog(path: Option<PathBuf>, service: &Service) -> HardwareWatchdog {
+    let Some(path) = path else {
         return HardwareWatchdog::disabled();
     };
-    HardwareWatchdog::open_device(path, HW_WATCHDOG_TIMEOUT_S).unwrap_or_else(|e| {
+    HardwareWatchdog::open_device(&path, HW_WATCHDOG_TIMEOUT_S).unwrap_or_else(|e| {
         let text = format!("the hardware watchdog is off: {e}");
         service.log(Severity::Warn, "Realtime", text);
         HardwareWatchdog::disabled()

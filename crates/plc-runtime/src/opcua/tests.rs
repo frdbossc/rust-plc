@@ -34,6 +34,7 @@ fn variables_tags_and_io_are_there_by_name() {
         start: State::Stop,
         bus: BusKind::Sim,
         sim: None,
+        bus_status: None,
         retain_path: PathBuf::new(),
     });
 

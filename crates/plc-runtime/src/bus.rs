@@ -1,14 +1,17 @@
 //! Chooses and makes the fieldbus.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use clap::ValueEnum;
 use plc_core::Fieldbus;
-use plc_fieldbus::{EtherCatAdapter, ModbusTcpFieldbus};
+use plc_fieldbus::{BusStatus, EtherCatAdapter, ModbusTcpFieldbus, Terminal};
 use plc_project::MachineConfig;
+use plc_rt::RtConfig;
 use plc_sim::{SimInputs, SimulatedFieldbus};
 use plc_vm::{AI_CHANNELS, AQ_CHANNELS, DI_BYTES, DQ_BYTES};
 
+use crate::exclusive::Exclusive;
 use crate::rack::{EtherCatSettings, Rack};
 use crate::AXES;
 
@@ -56,24 +59,42 @@ pub struct OpenBus {
     pub kind: BusKind,
     /// Only with the simulator.
     pub sim: Option<SimInputs>,
+    /// Not with the simulator.
+    pub status: Option<BusStatus>,
+    /// Keeps other PLCs off this bus.
+    pub lock: Option<Exclusive>,
 }
 
-/// Checks the rack, also when the simulator is used, so mistakes in it show up early.
+/// What the bus must know about the scan.
+#[derive(Clone, Debug)]
+pub struct ScanSettings {
+    pub period: Duration,
+    /// The watchdog of the scan. Outputs must not stay on longer without a scan.
+    pub watchdog_timeout: Duration,
+    pub rt: RtConfig,
+}
+
+/// Checks the rack, also when the simulator is used, so mistakes in it show up early. Nothing is
+/// sent on the bus yet.
 pub fn open(
     config: &MachineConfig,
     options: &BusOptions,
-    period: Duration,
+    scan: &ScanSettings,
 ) -> Result<OpenBus, String> {
     let rack = Rack::new(&config.slots)?;
     let kind = options
         .kind
         .map_or_else(|| BusKind::of_project(config), Ok)?;
-    let mut sim = None;
-    let bus: Bus = match kind {
+    Ok(match kind {
         BusKind::Sim => {
-            let bus = SimulatedFieldbus::new(period);
-            sim = Some(bus.inputs());
-            Box::new(bus)
+            let bus = SimulatedFieldbus::new(scan.period);
+            OpenBus {
+                kind,
+                sim: Some(bus.inputs()),
+                status: None,
+                lock: None,
+                bus: Box::new(bus),
+            }
         }
         BusKind::EtherCat => {
             if cfg!(not(feature = "ethercat")) {
@@ -84,18 +105,49 @@ pub fn open(
                 );
             }
             let interface = options.interface.as_ref().unwrap_or(&config.plc.interface);
-            Box::new(EtherCatAdapter::new(rack.ethercat(EtherCatSettings {
+            let line = rack.ethercat(EtherCatSettings {
                 interface: interface.trim().to_string(),
                 dc_sync0: config.plc.dc_sync0,
-                period,
+                period: scan.period,
                 tx_rx_cpu_core: options.tx_rx_cpu_core,
                 max_wkc_errors: options.max_bus_errors,
-            })?))
+            })?;
+            let lock = Exclusive::bus("EtherCAT interface", &line.interface)?;
+            let bus = EtherCatAdapter::new(line, terminals(config), scan.rt.clone());
+            OpenBus {
+                kind,
+                sim: None,
+                status: Some(bus.status()),
+                lock: Some(lock),
+                bus: Box::new(bus),
+            }
         }
         BusKind::Modbus => {
-            let config = rack.modbus(options.modbus_addr.clone(), options.max_bus_errors)?;
-            Box::new(ModbusTcpFieldbus::new(config))
+            let device = rack.modbus(options.modbus_addr.clone(), options.max_bus_errors)?;
+            // An IPv4 address can also be written as an IPv6 one.
+            let (ip, port) = (device.remote_addr.ip(), device.remote_addr.port());
+            let address = SocketAddr::new(ip.to_canonical(), port).to_string();
+            let lock = Exclusive::bus("Modbus device", &address)?;
+            let bus = ModbusTcpFieldbus::new(device, scan.watchdog_timeout)
+                .map_err(|e| format!("cannot start the Modbus thread: {e}"))?;
+            OpenBus {
+                kind,
+                sim: None,
+                status: Some(bus.status()),
+                lock: Some(lock),
+                bus: Box::new(bus),
+            }
         }
-    };
-    Ok(OpenBus { bus, kind, sim })
+    })
+}
+
+/// Every device on the line. `Rack` has checked that slot 0 is the CPU.
+fn terminals(config: &MachineConfig) -> Vec<Terminal> {
+    let devices = config.slots.iter().filter(|slot| slot.slot > 0);
+    devices
+        .map(|slot| Terminal {
+            slot: slot.slot,
+            name: slot.module.trim().to_string(),
+        })
+        .collect()
 }

@@ -1,12 +1,11 @@
-//! End-to-end TCP wire-protocol integration test for `ModbusTcpClient` and
-//! the wait-free RT-bridged `ModbusTcpFieldbus`.
+//! `ModbusTcpClient` and `ModbusTcpFieldbus` against a small server.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use plc_core::{Fieldbus, ProcessImage};
 use plc_fieldbus::{ModbusError, ModbusTcpClient, ModbusTcpConfig, ModbusTcpFieldbus};
@@ -147,7 +146,7 @@ fn handle_pdu(st: &mut MockSlaveState, pdu: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn modbus_client_and_wait_free_fieldbus_exchange_real_tcp_frames() {
+fn client_and_fieldbus_exchange_real_frames() {
     let state = Arc::new(Mutex::new(MockSlaveState::default()));
     {
         let mut s = state.lock().unwrap();
@@ -182,8 +181,8 @@ fn modbus_client_and_wait_free_fieldbus_exchange_real_tcp_frames() {
         );
     }
 
-    // 2. End-to-end wait-free `ModbusTcpFieldbus` cyclic test
-    let mut bus = ModbusTcpFieldbus::<2, 2, 4, 4, 0>::new(ModbusTcpConfig {
+    // 2. The fieldbus
+    let config = ModbusTcpConfig {
         remote_addr: addr,
         unit_id: 1,
         socket_timeout: Duration::from_millis(300),
@@ -197,7 +196,8 @@ fn modbus_client_and_wait_free_fieldbus_exchange_real_tcp_frames() {
         aq_start_addr: 0,
         aq_reg_count: 2,
         max_comm_errors: 3,
-    });
+    };
+    let mut bus = ModbusTcpFieldbus::<2, 2, 4, 4, 0>::new(config, Duration::from_secs(30)).unwrap();
 
     bus.init().expect("bus init");
     let mut img = ProcessImage::<2, 2, 4, 4, 0>::new();
@@ -213,23 +213,17 @@ fn modbus_client_and_wait_free_fieldbus_exchange_real_tcp_frames() {
     img.aq[1] = -1234;
     bus.write_outputs(&img).unwrap();
 
-    // Wait briefly for non-RT TCP polling worker to transmit outputs to slave.
-    thread::sleep(Duration::from_millis(30));
-    {
-        let s = state.lock().unwrap();
-        assert!(s.coils[1]);
-        assert!(s.coils[7]);
-        assert_eq!(s.holding_regs[0], 27_648);
-        assert_eq!(s.holding_regs[1] as i16, -1234);
-    }
+    let wait = |done: &dyn Fn(&MockSlaveState) -> bool| {
+        let start = Instant::now();
+        while !done(&state.lock().unwrap()) {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait(&|s| s.coils[1] && s.coils[7] && s.holding_regs[..2] == [27_648, (-1234i16) as u16]);
 
-    // Safe stop must zero remote coils and holding registers cleanly.
     bus.safe_stop();
-    {
-        let s = state.lock().unwrap();
-        assert!(!s.coils[1]);
-        assert_eq!(s.holding_regs[0], 0);
-    }
+    wait(&|s| s.coils[..8] == [false; 8] && s.holding_regs[..2] == [0, 0]);
 
     stop.store(true, Ordering::Release);
     let _ = server_handle.join();

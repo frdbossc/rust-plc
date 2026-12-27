@@ -4,16 +4,18 @@ use plc_vm::Artifact;
 use serde::Serialize;
 use serde_json::Value as Json;
 
-use crate::host::Frame;
+use crate::host::{Frame, State};
 use crate::Image;
 
-use super::Service;
+use super::{Service, NOT_CONFIRMED};
 
 #[derive(Debug, Serialize)]
 pub struct StatusView {
     pub name: String,
     pub state: &'static str,
     pub fault: Option<FaultView>,
+    /// The devices have confirmed that every output is off.
+    pub outputs_off: bool,
     pub cycle: u64,
     pub period_us: u64,
     pub fieldbus: &'static str,
@@ -56,13 +58,22 @@ impl StatusView {
         active_forces: usize,
         artifact: &Artifact,
     ) -> Self {
+        let outputs_off = service.are_outputs_off(frame);
+        let fault = frame.fault.map(|fault| {
+            let mut message = service.describe(fault);
+            if frame.state == State::Fault && !outputs_off {
+                message = format!("{message}. {NOT_CONFIRMED}");
+            }
+            FaultView {
+                code: fault.cause.code(),
+                message,
+            }
+        });
         Self {
             name: service.name.clone(),
             state: frame.state.as_str(),
-            fault: frame.fault.map(|fault| FaultView {
-                code: fault.cause.code(),
-                message: fault.cause.to_string(),
-            }),
+            fault,
+            outputs_off,
             cycle: frame.cycle,
             period_us: service.period.as_micros() as u64,
             fieldbus: service.bus.as_str(),
@@ -103,6 +114,12 @@ impl StatusView {
             "gauge",
             "0 without a fault",
             fault.to_string(),
+        );
+        add(
+            "plc_outputs_off",
+            "gauge",
+            "1 when the devices have confirmed that every output is off",
+            u8::from(self.outputs_off).to_string(),
         );
         add(
             "plc_cycles_total",

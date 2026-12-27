@@ -12,6 +12,7 @@ use crate::Options;
 
 /// Without real-time priority the PC may hold up the scan this long.
 const NO_RT_WATCHDOG: Duration = Duration::from_millis(500);
+const YEAR_S: u64 = 366 * 24 * 3600;
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
 pub enum Start {
@@ -43,7 +44,7 @@ pub struct Args {
     /// Address of the Modbus device, instead of the one of the project
     #[arg(long, value_name = "IP:PORT")]
     pub modbus_addr: Option<String>,
-    /// Bus errors in a row that end the scan
+    /// This many bus errors in a row end the scan
     #[arg(long, value_name = "N", default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
     pub max_bus_errors: u32,
     /// Scans in a row that may take too long; no limit when left out
@@ -64,8 +65,8 @@ pub struct Args {
     /// File for the retained variables [default: retain.bin in the project folder]
     #[arg(long, value_name = "FILE")]
     pub retain_path: Option<PathBuf>,
-    /// Stop after this many seconds
-    #[arg(long, value_name = "N")]
+    /// Stop after this many seconds, a year at most. In FAULT the exit code is then 1
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(..=YEAR_S))]
     pub duration_s: Option<u64>,
 
     /// CPU core for the scan
@@ -183,6 +184,8 @@ mod tests {
             "--fieldbus canopen",
             "--start pause",
             "--vm",
+            "--duration-s 31622401",
+            "--duration-s 18446744073709551615",
         ] {
             assert!(parse(&format!("--project p {args}")).is_err(), "{args}");
         }

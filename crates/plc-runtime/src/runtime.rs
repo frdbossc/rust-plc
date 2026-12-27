@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 use plc_project::Project;
 use plc_rt::{EngineConfig, RtConfig};
 
-use crate::bus::{self, BusOptions, OpenBus};
+use crate::bus::{self, BusOptions, OpenBus, ScanSettings};
 use crate::events::Severity;
+use crate::exclusive::Exclusive;
 use crate::host::State;
 use crate::http::HttpServer;
+use crate::log;
 #[cfg(feature = "opcua")]
 use crate::opcua::OpcUaServer;
 use crate::program_file;
@@ -24,6 +26,11 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 const WATCH_INTERVAL: Duration = Duration::from_millis(50);
 /// Time between two copies of the trace out of the scan.
 const TRACE_INTERVAL: Duration = Duration::from_millis(50);
+/// For the last scan and the stop of the bus. The engine allows a bus 60 s.
+const SCAN_STOP_LIMIT: Duration = Duration::from_secs(65);
+/// For a device to confirm that its outputs are off. Enough for a new connection and two slow
+/// answers, and for a second attempt.
+const OUTPUTS_OFF_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -56,19 +63,36 @@ pub struct Runtime {
     http: Option<HttpServer>,
     #[cfg(feature = "opcua")]
     opcua: Option<OpcUaServer>,
+    /// The project and the bus. Free again when the PLC has stopped.
+    _locks: (Exclusive, Option<Exclusive>),
 }
 
 impl Runtime {
     /// The error is for the user, and nothing runs then. A port that can't open is only a
     /// warning in the events.
     pub fn start(options: Options) -> Result<Runtime, String> {
+        log::start();
         let project = Project::load(&options.project)
             .map_err(|e| format!("cannot load {}:\n{e}", options.project.display()))?;
+        let project_lock = Exclusive::project(&project.root)?;
         let artifact = program_file::load(&project)?;
         let period = options
             .period
             .unwrap_or(Duration::from_micros(project.config.plc.scan_period_us));
-        let OpenBus { bus, kind, sim } = bus::open(&project.config, &options.bus, period)?;
+        let scan_settings = ScanSettings {
+            period,
+            watchdog_timeout: (period * 20)
+                .max(Duration::from_millis(20))
+                .max(options.min_watchdog_timeout),
+            rt: options.rt,
+        };
+        let OpenBus {
+            bus,
+            kind,
+            sim,
+            status: bus_status,
+            lock: bus_lock,
+        } = bus::open(&project.config, &options.bus, &scan_settings)?;
 
         let started = format!(
             "{} starts in {} with program 0x{:08X}, a scan every {} us, fieldbus {}",
@@ -86,6 +110,7 @@ impl Runtime {
             start: options.start,
             bus: kind,
             sim,
+            bus_status,
             retain_path: options
                 .retain_path
                 .unwrap_or_else(|| project.root.join("retain.bin")),
@@ -97,15 +122,13 @@ impl Runtime {
         let config = ScanConfig {
             engine: EngineConfig {
                 period,
-                watchdog_timeout: (period * 20)
-                    .max(Duration::from_millis(20))
-                    .max(options.min_watchdog_timeout),
+                watchdog_timeout: scan_settings.watchdog_timeout,
                 trace_divider: (TRACE_INTERVAL.as_nanos() / period.as_nanos()).max(1) as u64,
                 max_consecutive_bus_errors: options.bus.max_bus_errors,
                 max_consecutive_overruns: options.max_overruns,
                 ..EngineConfig::default()
             },
-            rt: options.rt,
+            rt: scan_settings.rt,
             hw_watchdog: options.hw_watchdog,
         };
         let scan = scan::spawn(config, bus, side, Arc::clone(&service), Arc::clone(&stop))
@@ -134,6 +157,7 @@ impl Runtime {
             http,
             #[cfg(feature = "opcua")]
             opcua,
+            _locks: (project_lock, bus_lock),
         })
     }
 
@@ -146,21 +170,50 @@ impl Runtime {
         self.http.as_ref().map(HttpServer::address)
     }
 
-    /// Stops everything: outputs off, retained variables saved. Returns false when the scan had
-    /// ended by itself before.
+    /// Stops everything: outputs off, retained variables saved. Every step has a time limit.
+    ///
+    /// Returns false when the scan had ended by itself before, when it did not end now, or when
+    /// the device did not confirm that its outputs are off.
     pub fn shutdown(self) -> bool {
-        // First the ways in, so nobody gets an answer from a PLC that is half gone.
-        drop(self.http);
-        #[cfg(feature = "opcua")]
-        drop(self.opcua);
+        // The outputs come first. Nothing that a client does may hold them up.
+        self.service.begin_stop();
         self.stop.store(true, Ordering::Release);
-        // Both threads handle their own panics or have nothing to lose.
-        let _ = self.scan.join();
+        let scan_has_ended = wait_until(SCAN_STOP_LIMIT, || self.scan.is_finished());
+        if scan_has_ended {
+            // The thread handles its own panics.
+            let _ = self.scan.join();
+        } else {
+            let text = "The scan does not end".to_string();
+            self.service.log(Severity::Fault, "PLC", text);
+        }
         self.keeper.thread().unpark();
         let _ = self.keeper.join();
         self.service.save_retained();
-        !self.service.has_ended()
+
+        let outputs_are_off = wait_until(OUTPUTS_OFF_LIMIT, || self.service.outputs_off());
+        if outputs_are_off {
+            self.service.watch(); // for the log
+        } else {
+            self.service.give_up_outputs();
+        }
+
+        drop(self.http);
+        #[cfg(feature = "opcua")]
+        drop(self.opcua);
+        scan_has_ended && outputs_are_off && !self.service.has_ended()
     }
+}
+
+/// False when it takes longer than `limit`.
+fn wait_until(limit: Duration, done: impl Fn() -> bool) -> bool {
+    let start = Instant::now();
+    while !done() {
+        if start.elapsed() >= limit {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    true
 }
 
 fn or_warn<T>(service: &Service, source: &'static str, result: Result<T, String>) -> Option<T> {
@@ -176,7 +229,7 @@ fn spawn_keeper(service: Arc<Service>, stop: Arc<AtomicBool>) -> JoinHandle<()> 
         let mut saved = Instant::now();
         while !stop.load(Ordering::Acquire) {
             thread::park_timeout(WATCH_INTERVAL);
-            service.frame();
+            service.watch();
             if saved.elapsed() >= SAVE_INTERVAL {
                 service.save_retained();
                 saved = Instant::now();

@@ -1,25 +1,14 @@
-//! Pure-Rust RFC-compliant Modbus TCP Client (MBAP) and Wait-Free RT Fieldbus Driver.
-//!
-//! ## Real-Time Determinism Design
-//! Standard TCP/IP exhibits 1–25 ms socket jitter due to ACK batching, kernel
-//! softirqs, and switch buffering—unacceptable inside a 1 ms `PREEMPT_RT` loop.
-//!
-//! `ModbusTcpFieldbus` solves this cleanly by running `ModbusTcpClient` on a
-//! dedicated non-RT background polling thread (`TCP_NODELAY` + bounded socket
-//! timeouts) and exchanging fixed-size input/output snapshots with the RT thread
-//! over two **wait-free `TripleBuffer`s** plus an atomic watchdog counter.
-//! The RT thread's `read_inputs` and `write_outputs` execute in **< 50 ns** with
-//! zero syscalls and zero locks!
+//! Modbus TCP: the client for one connection, and [`ModbusTcpFieldbus`] in `fieldbus.rs`, which
+//! keeps a device up to date without holding up the scan.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+mod fieldbus;
+
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use plc_core::{DigitalIo, Fieldbus, PlcError, ProcessImage};
-use plc_rt::{triple_buffer, TripleBufferReader, TripleBufferWriter};
+pub use fieldbus::ModbusTcpFieldbus;
 
 /// Standard Modbus Application Protocol (MBAP) protocol identifier.
 const MODBUS_PROTOCOL_ID: u16 = 0x0000;
@@ -39,9 +28,33 @@ impl From<io::Error> for ModbusError {
     }
 }
 
+impl fmt::Display for ModbusError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(text) => f.write_str(text),
+            Self::Exception { function, code } => {
+                write!(f, "it refuses function {function} with exception {code}")
+            }
+            Self::InvalidHeader | Self::TransactionMismatch { .. } | Self::InvalidPayload => {
+                f.write_str("its answer is not valid Modbus")
+            }
+        }
+    }
+}
+
+impl ModbusError {
+    /// After anything but a proper answer, the next bytes on the connection may belong to an old
+    /// request. Then only a new connection helps.
+    pub fn breaks_connection(&self) -> bool {
+        !matches!(self, Self::Exception { .. })
+    }
+}
+
 /// Synchronous, zero-dependency Modbus TCP client (`FC 01, 02, 03, 04, 05, 06, 0F, 10`).
 pub struct ModbusTcpClient {
     stream: TcpStream,
+    /// For one request and its whole answer.
+    timeout: Duration,
     unit_id: u8,
     next_tx_id: u16,
 }
@@ -50,10 +63,10 @@ impl ModbusTcpClient {
     pub fn connect(addr: SocketAddr, unit_id: u8, timeout: Duration) -> Result<Self, ModbusError> {
         let stream = TcpStream::connect_timeout(&addr, timeout)?;
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         Ok(Self {
             stream,
+            timeout,
             unit_id,
             next_tx_id: 1,
         })
@@ -143,7 +156,7 @@ impl ModbusTcpClient {
         pdu.extend_from_slice(&packed);
 
         let resp = self.transact(&pdu)?;
-        if resp.len() != 5 || resp[0] != 0x0F {
+        if resp != pdu[..5] {
             return Err(ModbusError::InvalidPayload);
         }
         Ok(())
@@ -170,7 +183,7 @@ impl ModbusTcpClient {
         }
 
         let resp = self.transact(&pdu)?;
-        if resp.len() != 5 || resp[0] != 0x10 {
+        if resp != pdu[..5] {
             return Err(ModbusError::InvalidPayload);
         }
         Ok(())
@@ -218,6 +231,28 @@ impl ModbusTcpClient {
         Ok(words)
     }
 
+    /// Fills `buf`, also when the bytes come one by one.
+    fn read_until(&mut self, deadline: Instant, buf: &mut [u8]) -> io::Result<()> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.stream.set_read_timeout(Some(left))?;
+            match self.stream.read(&mut buf[filled..]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     fn transact(&mut self, pdu: &[u8]) -> Result<Vec<u8>, ModbusError> {
         let tx_id = self.next_tx_id;
         self.next_tx_id = self.next_tx_id.wrapping_add(1).max(1);
@@ -230,10 +265,11 @@ impl ModbusTcpClient {
         frame.push(self.unit_id);
         frame.extend_from_slice(pdu);
 
+        let deadline = Instant::now() + self.timeout;
         self.stream.write_all(&frame)?;
 
         let mut hdr = [0u8; 7];
-        self.stream.read_exact(&mut hdr)?;
+        self.read_until(deadline, &mut hdr)?;
         let rx_tx_id = u16::from_be_bytes([hdr[0], hdr[1]]);
         let rx_proto = u16::from_be_bytes([hdr[2], hdr[3]]);
         let rx_len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
@@ -249,7 +285,7 @@ impl ModbusTcpClient {
         }
 
         let mut rx_pdu = vec![0u8; rx_len - 1];
-        self.stream.read_exact(&mut rx_pdu)?;
+        self.read_until(deadline, &mut rx_pdu)?;
 
         if (rx_pdu[0] & 0x80) != 0 {
             let err_code = rx_pdu.get(1).copied().unwrap_or(0xFF);
@@ -267,6 +303,7 @@ impl ModbusTcpClient {
 pub struct ModbusTcpConfig {
     pub remote_addr: SocketAddr,
     pub unit_id: u8,
+    /// For the connect, and for each request with its answer.
     pub socket_timeout: Duration,
     pub poll_interval: Duration,
     /// Starting address & bit count for `FC 0x02` Discrete Inputs -> `ProcessImage::di`.
@@ -281,243 +318,6 @@ pub struct ModbusTcpConfig {
     /// Starting address & word count for `FC 0x10` Holding Registers <- `ProcessImage::aq`.
     pub aq_start_addr: u16,
     pub aq_reg_count: u16,
-    /// Max consecutive poll failures before faulting the RT scan loop.
+    /// This many failed exchanges in a row are a lost connection.
     pub max_comm_errors: u32,
-}
-
-#[derive(Copy, Clone)]
-struct InputSnapshot<const DI: usize, const AI: usize> {
-    di: DigitalIo<DI>,
-    ai: [i32; AI],
-}
-
-#[derive(Copy, Clone)]
-struct OutputSnapshot<const DO: usize, const AO: usize> {
-    dq: DigitalIo<DO>,
-    aq: [i32; AO],
-}
-
-/// Wait-free RT-compatible Modbus TCP Fieldbus adapter.
-pub struct ModbusTcpFieldbus<
-    const DI: usize,
-    const DO: usize,
-    const AI: usize,
-    const AO: usize,
-    const AXES: usize,
-> {
-    cfg: ModbusTcpConfig,
-    in_rx: TripleBufferReader<InputSnapshot<DI, AI>>,
-    in_tx_seed: Option<TripleBufferWriter<InputSnapshot<DI, AI>>>,
-    out_tx: TripleBufferWriter<OutputSnapshot<DO, AO>>,
-    out_rx_seed: Option<TripleBufferReader<OutputSnapshot<DO, AO>>>,
-    stop_worker: Arc<AtomicBool>,
-    comm_errors: Arc<AtomicU32>,
-    operational: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const AXES: usize>
-    ModbusTcpFieldbus<DI, DO, AI, AO, AXES>
-{
-    pub fn new(cfg: ModbusTcpConfig) -> Self {
-        let (in_tx, in_rx) = triple_buffer(InputSnapshot {
-            di: DigitalIo::new(),
-            ai: [0; AI],
-        });
-        let (out_tx, out_rx) = triple_buffer(OutputSnapshot {
-            dq: DigitalIo::new(),
-            aq: [0; AO],
-        });
-        Self {
-            cfg,
-            in_rx,
-            in_tx_seed: Some(in_tx),
-            out_tx,
-            out_rx_seed: Some(out_rx),
-            stop_worker: Arc::new(AtomicBool::new(false)),
-            comm_errors: Arc::new(AtomicU32::new(0)),
-            operational: Arc::new(AtomicBool::new(false)),
-            worker: None,
-        }
-    }
-}
-
-impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const AXES: usize>
-    Fieldbus<DI, DO, AI, AO, AXES> for ModbusTcpFieldbus<DI, DO, AI, AO, AXES>
-{
-    fn init(&mut self) -> Result<(), PlcError> {
-        if usize::from(self.cfg.di_bit_count) > DI * 8
-            || usize::from(self.cfg.dq_bit_count) > DO * 8
-            || usize::from(self.cfg.ai_reg_count) > AI
-            || usize::from(self.cfg.aq_reg_count) > AO
-        {
-            return Err(PlcError::InvalidConfig);
-        }
-
-        // Verify initial TCP handshake synchronously during init() before entering RT scan.
-        let mut client = ModbusTcpClient::connect(
-            self.cfg.remote_addr,
-            self.cfg.unit_id,
-            self.cfg.socket_timeout,
-        )
-        .map_err(|_| PlcError::FieldbusNotInitialized)?;
-
-        let mut in_tx = self.in_tx_seed.take().ok_or(PlcError::InvalidState)?;
-        let mut out_rx = self.out_rx_seed.take().ok_or(PlcError::InvalidState)?;
-
-        // Perform one initial synchronous input poll so cycle 0 starts with valid inputs.
-        let first_in =
-            poll_inputs::<DI, AI>(&mut client, &self.cfg).map_err(|_| PlcError::FieldbusFault)?;
-        in_tx.publish(first_in);
-
-        self.stop_worker.store(false, Ordering::Release);
-        self.comm_errors.store(0, Ordering::Release);
-        self.operational.store(true, Ordering::Release);
-
-        let cfg = self.cfg.clone();
-        let stop = Arc::clone(&self.stop_worker);
-        let errs = Arc::clone(&self.comm_errors);
-        let op = Arc::clone(&self.operational);
-
-        let handle = thread::Builder::new()
-            .name("plc-modbus-io".into())
-            .spawn(move || {
-                while !stop.load(Ordering::Acquire) {
-                    let out_snap = *out_rx.read();
-                    let io_res = push_outputs::<DO, AO>(&mut client, &cfg, &out_snap)
-                        .and_then(|()| poll_inputs::<DI, AI>(&mut client, &cfg));
-
-                    match io_res {
-                        Ok(in_snap) => {
-                            in_tx.publish(in_snap);
-                            errs.store(0, Ordering::Release);
-                        }
-                        Err(_) => {
-                            let c = errs.fetch_add(1, Ordering::AcqRel) + 1;
-                            if c > cfg.max_comm_errors {
-                                op.store(false, Ordering::Release);
-                                break;
-                            }
-                            if let Ok(reconn) = ModbusTcpClient::connect(
-                                cfg.remote_addr,
-                                cfg.unit_id,
-                                cfg.socket_timeout,
-                            ) {
-                                client = reconn;
-                            }
-                        }
-                    }
-
-                    thread::sleep(cfg.poll_interval);
-                }
-
-                // Best-effort zero outputs on worker shutdown.
-                let zero_out = OutputSnapshot::<DO, AO> {
-                    dq: DigitalIo::new(),
-                    aq: [0; AO],
-                };
-                let _ = push_outputs(&mut client, &cfg, &zero_out);
-                op.store(false, Ordering::Release);
-            })
-            .map_err(|_| PlcError::FieldbusFault)?;
-
-        self.worker = Some(handle);
-        Ok(())
-    }
-
-    #[inline]
-    fn read_inputs(
-        &mut self,
-        image: &mut ProcessImage<DI, DO, AI, AO, AXES>,
-    ) -> Result<(), PlcError> {
-        if !self.operational.load(Ordering::Acquire) {
-            return Err(PlcError::CommunicationLost);
-        }
-        let snap = self.in_rx.read();
-        image.di = snap.di;
-        image.ai = snap.ai;
-        Ok(())
-    }
-
-    #[inline]
-    fn write_outputs(
-        &mut self,
-        image: &ProcessImage<DI, DO, AI, AO, AXES>,
-    ) -> Result<(), PlcError> {
-        if !self.operational.load(Ordering::Acquire) {
-            return Err(PlcError::CommunicationLost);
-        }
-        self.out_tx.publish(OutputSnapshot {
-            dq: image.dq,
-            aq: image.aq,
-        });
-        Ok(())
-    }
-
-    fn safe_stop(&mut self) {
-        self.out_tx.publish(OutputSnapshot {
-            dq: DigitalIo::new(),
-            aq: [0; AO],
-        });
-        self.stop_worker.store(true, Ordering::Release);
-        self.operational.store(false, Ordering::Release);
-        if let Some(h) = self.worker.take() {
-            let _ = h.join();
-        }
-    }
-
-    fn is_operational(&self) -> bool {
-        self.operational.load(Ordering::Acquire)
-    }
-
-    fn name(&self) -> &str {
-        "modbus-tcp"
-    }
-}
-
-fn poll_inputs<const DI: usize, const AI: usize>(
-    client: &mut ModbusTcpClient,
-    cfg: &ModbusTcpConfig,
-) -> Result<InputSnapshot<DI, AI>, ModbusError> {
-    let mut di = DigitalIo::<DI>::new();
-    if cfg.di_bit_count > 0 {
-        let bits = client.read_discrete_inputs(cfg.di_start_addr, cfg.di_bit_count)?;
-        for (i, &b) in bits.iter().enumerate() {
-            di.set(i / 8, (i % 8) as u8, b);
-        }
-    }
-
-    let mut ai = [0i32; AI];
-    if cfg.ai_reg_count > 0 {
-        let regs = client.read_input_registers(cfg.ai_start_addr, cfg.ai_reg_count)?;
-        for (i, &w) in regs.iter().enumerate() {
-            ai[i] = i32::from(w as i16);
-        }
-    }
-
-    Ok(InputSnapshot { di, ai })
-}
-
-fn push_outputs<const DO: usize, const AO: usize>(
-    client: &mut ModbusTcpClient,
-    cfg: &ModbusTcpConfig,
-    snap: &OutputSnapshot<DO, AO>,
-) -> Result<(), ModbusError> {
-    if cfg.dq_bit_count > 0 {
-        let mut coils = Vec::with_capacity(usize::from(cfg.dq_bit_count));
-        for i in 0..usize::from(cfg.dq_bit_count) {
-            coils.push(snap.dq.get(i / 8, (i % 8) as u8));
-        }
-        client.write_multiple_coils(cfg.dq_start_addr, &coils)?;
-    }
-
-    if cfg.aq_reg_count > 0 {
-        let mut regs = Vec::with_capacity(usize::from(cfg.aq_reg_count));
-        for &raw_val in snap.aq.iter().take(usize::from(cfg.aq_reg_count)) {
-            regs.push(raw_val.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16);
-        }
-        client.write_multiple_registers(cfg.aq_start_addr, &regs)?;
-    }
-
-    Ok(())
 }

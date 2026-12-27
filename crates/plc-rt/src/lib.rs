@@ -3,6 +3,7 @@
 
 pub mod clock;
 pub mod engine;
+pub mod error_limit;
 pub mod hw_watchdog;
 pub mod jitter;
 pub mod linux;
@@ -12,6 +13,7 @@ pub mod triple_buffer;
 
 pub use clock::{monotonic_now_ns, sleep_until_ns};
 pub use engine::{CyclicEngine, EngineConfig, EngineReport, OverrunPolicy, ScanChannels};
+pub use error_limit::ErrorLimit;
 pub use hw_watchdog::HardwareWatchdog;
 pub use jitter::{JitterSnapshot, JitterStats, HISTOGRAM_BUCKETS};
 pub use linux::{apply_rt_settings, prefault_stack, RtApplyReport, RtConfig};

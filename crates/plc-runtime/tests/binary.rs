@@ -1,14 +1,17 @@
 //! The program `plc-runtime` itself: exit codes, stdin and stdout, signals.
 
 mod common;
+#[path = "../../plc-fieldbus/tests/device/mod.rs"]
+mod device;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{Project, SOURCE};
+use device::Device;
 use serde_json::{json, Value as Json};
 
 fn runtime(args: &[&str]) -> Command {
@@ -139,22 +142,183 @@ fn mcp_on_stdio_writes_only_json_and_ends_with_stdin() {
     assert!(text(&output.stderr).contains("stop: accepted"));
 }
 
-#[cfg(unix)]
 #[test]
-fn sigterm_is_a_normal_end_that_saves() {
+fn a_test_run_that_ends_in_fault_exits_with_1() {
+    let project = Project::with_artifact(SOURCE, &common::endless());
+    let mut command = on(&project, &["--duration-s", "1"]);
+    exits_with(&mut command, 1, "Program error");
+}
+
+#[test]
+fn a_duration_that_is_no_time_is_wrong_usage() {
     let project = Project::new(SOURCE);
-    let mut child = on(&project, &[]).spawn().unwrap();
-    // Signals are caught before the first message.
+    for wrong in ["18446744073709551615", "-1", "1.5"] {
+        let output = finish(on(&project, &["--duration-s", wrong]).spawn().unwrap());
+        assert_eq!(output.status.code(), Some(2), "{wrong}");
+        assert!(!text(&output.stderr).contains("starts in"));
+    }
+}
+
+#[cfg(unix)]
+fn signal(child: &Child, name: &str) {
+    let kill = Command::new("sh")
+        .args(["-c", &format!("kill -{name} {}", child.id())])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+}
+
+/// Starts the program and waits for its first message. From then on signals are caught.
+fn started(command: &mut Command) -> (Child, BufReader<std::process::ChildStderr>) {
+    let mut child = command.spawn().unwrap();
     let mut stderr = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
     stderr.read_line(&mut line).unwrap();
     assert!(line.contains("starts in RUN"), "{line}");
-    let kill = Command::new("sh")
-        .args(["-c", &format!("kill -TERM {}", child.id())])
-        .status()
-        .unwrap();
-    assert!(kill.success());
-    let status = finish(child).status;
-    assert_eq!(status.code(), Some(0));
-    assert!(project.path().join("retain.bin").exists());
+    (child, stderr)
+}
+
+const ON: &str = "VAR RETAIN A : INT; END_VAR A := 1; %QX0.0 := TRUE; %QW0 := 7;";
+
+#[cfg(unix)]
+#[test]
+fn each_stop_signal_is_a_normal_end_that_saves() {
+    for name in ["TERM", "INT", "HUP", "QUIT"] {
+        let device = Device::start();
+        let project = Project::on_modbus(ON, device.address);
+        let (child, _stderr) = started(&mut on(&project, &[]));
+        device.wait(|o| (o.coils, o.register) == (1, 7));
+        signal(&child, name);
+        let status = finish(child).status;
+        assert_eq!(status.code(), Some(0), "SIG{name}: {status}");
+        assert!(device.outputs().are_off(), "SIG{name}");
+        assert!(project.path().join("retain.bin").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_end_without_the_device_is_bounded_and_exits_with_1() {
+    let device = Device::start();
+    let project = Project::on_modbus(ON, device.address);
+    let (child, mut stderr) = started(&mut on(&project, &[]));
+    device.wait(|o| (o.coils, o.register) == (1, 7));
+    device.disconnect();
+    signal(&child, "TERM");
+    assert_eq!(finish(child).status.code(), Some(1));
+    let mut rest = String::new();
+    stderr.read_to_string(&mut rest).unwrap();
+    assert!(rest.contains("may still be on"), "{rest}");
+}
+
+#[cfg(unix)]
+#[test]
+fn only_one_plc_uses_a_project_or_a_device() {
+    let device = Device::start();
+    let project = Project::on_modbus(ON, device.address);
+    let (mut first, _stderr) = started(&mut on(&project, &[]));
+    device.wait(|o| (o.coils, o.register) == (1, 7));
+
+    let same_folder = format!("another plc-runtime runs {}", project.path().display());
+    exits_with(&mut on(&project, &["--fieldbus", "sim"]), 2, &same_folder);
+    let other = Project::on_modbus("%QX0.0 := FALSE;", device.address);
+    let same_device = format!(
+        "another plc-runtime uses the Modbus device {}",
+        device.address
+    );
+    exits_with(&mut on(&other, &[]), 2, &same_device);
+    let changes = device.outputs().log;
+    assert!(changes.len() <= 2, "{changes:?}"); // only what the first one did
+
+    // Nothing has to be cleaned up after a crash.
+    first.kill().unwrap();
+    first.wait().unwrap();
+    exits_with(
+        &mut on(&project, &["--duration-s", "1"]),
+        0,
+        "starts in RUN",
+    );
+    // A start that failed holds nothing back either.
+    other.write("main.st", b"// changed");
+    exits_with(&mut on(&other, &[]), 2, "plcctl build");
+    exits_with(
+        &mut on(&project, &["--duration-s", "1"]),
+        0,
+        "starts in RUN",
+    );
+    assert!(device.outputs().are_off());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_hardware_watchdog_is_kept_alive_and_turned_off() {
+    let project = Project::new(SOURCE);
+    project.write("watchdog", b""); // a file plays the device
+    let path = project.path().join("watchdog");
+    let mut command = on(&project, &["--duration-s", "1", "--watchdog"]);
+    exits_with(command.arg(&path), 0, "starts in RUN");
+    let content = std::fs::read(&path).unwrap();
+    let (last, before) = content.split_last().unwrap();
+    assert_eq!(*last, b'V');
+    assert!(!before.is_empty() && before.iter().all(|&b| b == 0));
+}
+
+/// A free port. Another process can take it before it is used.
+fn free_port() -> SocketAddr {
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    probe.local_addr().unwrap()
+}
+
+fn answers(address: SocketAddr) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < common::DEADLINE {
+        if std::net::TcpStream::connect(address).is_ok() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stderr_that_nobody_reads_holds_up_nothing() {
+    let device = Device::start();
+    let project = Project::on_modbus(ON, device.address);
+    let address = free_port();
+    let mut command = runtime(&[
+        "--no-rt",
+        "--period-us",
+        "500",
+        "--http",
+        &address.to_string(),
+        "--project",
+    ]);
+    let child = command.arg(project.path()).spawn().unwrap();
+    assert!(answers(address));
+    // Each entry writes a line. A pipe holds 64 KiB.
+    let host = format!("Host: {address}");
+    let entry = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": { "name": "plc_unforce", "arguments": {} } });
+    let batch = Json::Array(vec![entry; 50]).to_string();
+    for _ in 0..60 {
+        let answer = common::send(address, "POST", "/mcp", &[&host], batch.as_bytes());
+        assert_eq!(answer.status, 200);
+    }
+    device.wait(|o| (o.coils, o.register) == (1, 7));
+    // Also when the scan itself has something to say.
+    device.disconnect();
+    let start = Instant::now();
+    loop {
+        let status = common::send(address, "GET", "/api/status", &[&host], b"").json();
+        if status["state"] == "FAULT" {
+            break;
+        }
+        assert!(start.elapsed() < common::DEADLINE);
+    }
+    device.connect();
+    device.wait(|o| o.are_off());
+    signal(&child, "TERM");
+    let output = finish(child); // reads stderr only after the end
+    assert_eq!(output.status.code(), Some(1));
 }
