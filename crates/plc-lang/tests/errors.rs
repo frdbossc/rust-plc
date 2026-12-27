@@ -42,9 +42,25 @@ fn cr_lf_and_crlf_each_end_one_line() {
 #[test]
 fn characters_that_can_hide_code_are_refused() {
     for c in [
-        '\u{0}', '\u{b}', '\u{c}', '\u{1b}', '\u{85}', '\u{ad}', '\u{61c}', '\u{180e}',
-        '\u{200b}', '\u{200d}', '\u{200e}', '\u{2028}', '\u{2029}', '\u{202e}', '\u{2060}',
-        '\u{2066}', '\u{2069}', '\u{feff}', '\u{e0041}',
+        '\u{0}',
+        '\u{b}',
+        '\u{c}',
+        '\u{1b}',
+        '\u{85}',
+        '\u{ad}',
+        '\u{61c}',
+        '\u{180e}',
+        '\u{200b}',
+        '\u{200d}',
+        '\u{200e}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{202e}',
+        '\u{2060}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{feff}',
+        '\u{e0041}',
     ] {
         let name = format!("U+{:04X}", u32::from(c));
         for source in [format!("\n%QW0 := 1;{c}"), format!("\n// a{c}%QW0 := 1;")] {
