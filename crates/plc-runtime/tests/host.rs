@@ -4,12 +4,11 @@ mod common;
 
 use allocation_counter::measure;
 use common::{compile, endless};
-use plc_core::{PlcError, PlcProgram, ScanContext};
+use plc_core::{Fieldbus, PlcError, PlcProgram, ScanContext};
 use plc_rt::{spsc_channel, triple_buffer, JitterSnapshot, SpscProducer, TripleBufferWriter};
 use plc_runtime::fault::{Cause, Fault};
-use plc_runtime::host::{
-    Answer, Command, Frame, ProgramHost, Request, Requests, State, REQUEST_QUEUE,
-};
+use plc_runtime::host::{Answer, Command, Frame, ProgramHost, Request, Requests, REQUEST_QUEUE};
+use plc_runtime::state::{Machine, State};
 use plc_runtime::Image;
 use plc_vm::{Artifact, Value, VarType, VmProgram, VmState};
 
@@ -32,8 +31,11 @@ impl Bench {
             stops: stop_reader,
         };
         let (programs, program_reader) = triple_buffer(artifact.program);
+        let machine = Machine::new(start, false);
+        let mut host = ProgramHost::new(program_reader, lines, VmState::new(), machine);
+        host.bus_started();
         Self {
-            host: ProgramHost::new(program_reader, lines, VmState::new(), start),
+            host,
             requests,
             stops,
             programs,
@@ -104,7 +106,8 @@ fn every_command_in_every_state() {
         (State::Run, Reset, false, State::Run),
         (State::Fault, Start, false, State::Fault),
         (State::Fault, Stop, false, State::Fault),
-        (State::Fault, Reset, true, State::Stop),
+        // The bus has stopped, so it must start first.
+        (State::Fault, Reset, true, State::Starting),
     ];
     for (from, command, accepted, then) in table {
         let artifact = compile("%QX0.0 := TRUE;");
@@ -161,6 +164,8 @@ fn a_program_error_trips_in_the_same_scan_and_the_first_fault_stays() {
     bench.host.on_engine_fault(PlcError::CommunicationLost);
     assert_eq!(bench.scan().fault, Some(fault));
     assert!(bench.command(Command::Reset));
+    bench.host.bus_started();
+    assert_eq!(bench.host.state(), State::Stop);
 
     bench.host.on_engine_fault(PlcError::CommunicationLost);
     let cause = Cause::Engine(PlcError::CommunicationLost);
@@ -237,9 +242,10 @@ fn each_change_of_an_encoder_error_is_counted() {
 #[test]
 fn a_run_of_the_whole_engine_allocates_nothing() {
     use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use plc_rt::{CyclicEngine, EngineConfig, HardwareWatchdog};
+    use plc_rt::{CyclicEngine, EngineConfig, HardwareWatchdog, Pulse};
     use plc_runtime::bus::BusKind;
     use plc_runtime::service::{ScanSide, Service, Setup};
     use plc_sim::SimulatedFieldbus;
@@ -248,7 +254,13 @@ fn a_run_of_the_whole_engine_allocates_nothing() {
     let loaded = plc_project::Project::load(project.path()).unwrap();
     let period = Duration::from_micros(200);
     let mut bus = SimulatedFieldbus::new(period);
-    let (service, ScanSide { mut host, channels }) = Service::new(Setup {
+    let (
+        service,
+        ScanSide {
+            mut host,
+            mut channels,
+        },
+    ) = Service::new(Setup {
         config: loaded.config,
         tags: loaded.tags,
         artifact: compile(common::SOURCE),
@@ -260,21 +272,28 @@ fn a_run_of_the_whole_engine_allocates_nothing() {
         retain_path: project.path().join("retain.bin"),
     });
     bus.inputs().set_digital(0, 0, true);
-    let engine = CyclicEngine::new(EngineConfig {
+    bus.init().unwrap();
+    let config = EngineConfig {
         period,
         watchdog_timeout: common::DEADLINE,
         max_cycles: Some(300), // more than the trace holds
         ..EngineConfig::default()
-    });
+    };
+    let pulse = Arc::new(Pulse::new(common::DEADLINE));
+    let mut engine = CyclicEngine::new(config, pulse);
+    let make_frame =
+        |cycle, image: &Image, host: &ProgramHost, jitter: &_| host.frame(cycle, image, jitter);
     let allocations = measure(|| {
         let stop = AtomicBool::new(false);
+        engine.idle(&mut host, &mut channels, make_frame);
+        host.bus_started();
         let report = engine.run(
             &mut bus,
             &mut host,
             &stop,
             HardwareWatchdog::disabled,
-            channels,
-            |cycle, image, host, jitter| host.frame(cycle, image, jitter),
+            &mut channels,
+            make_frame,
         );
         assert_eq!(report.exit_error, None);
     });

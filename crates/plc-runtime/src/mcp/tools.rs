@@ -36,7 +36,7 @@ pub fn list() -> Json {
     json!([
         read(
             "plc_status",
-            "State (STOP, RUN or FAULT), fault, scan timing, program and fieldbus"
+            "State (STARTING, STOP, RUN or FAULT), fault, recovery, scan timing, program and fieldbus"
         ),
         read(
             "plc_variables",
@@ -70,7 +70,7 @@ pub fn list() -> Json {
         tool(
             "plc_force",
             false,
-            "Forces an input or output to a value until it is removed. In STOP and FAULT outputs \
+            "Forces an input or output to a value until it is removed. Outside RUN outputs \
              are off, also when forced",
             json!({ "address": address, "value": {
                 "type": ["boolean", "integer"],
@@ -88,7 +88,8 @@ pub fn list() -> Json {
         tool(
             "plc_command",
             false,
-            "start (from STOP), stop (from RUN) or reset (from FAULT, goes to STOP)",
+            "start (from STOP), stop (from RUN, STARTING, or FAULT with a recovery planned) or reset \
+             (from FAULT, goes to STOP and starts the fieldbus first when it is stopped)",
             json!({ "command": { "type": "string", "enum": ["start", "stop", "reset"] } }),
             &["command"],
         ),

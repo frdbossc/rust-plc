@@ -130,6 +130,12 @@ fn mcp_on_stdio_writes_only_json_and_ends_with_stdin() {
         json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
                 "params": { "name": "plc_command", "arguments": { "command": command } } })
     };
+    let status = json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                         "params": { "name": "plc_status", "arguments": {} } });
+    let is_starting = |answer: Json| answer.to_string().contains("STARTING");
+    while is_starting(ask(status.clone())) {
+        thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(ask(call(2, "stop"))["result"]["isError"], false);
     assert_eq!(ask(call(3, "stop"))["result"]["isError"], true);
 

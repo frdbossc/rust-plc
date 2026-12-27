@@ -55,22 +55,12 @@ fn a_lost_bus_is_a_fault_and_the_api_stays_up() {
     let io = plc.get("/api/io");
     assert_eq!(io["dq"], json!(OFF));
 
-    // No scan is left, so nothing can change, and the answer says what to do.
-    let restart = |answer: common::Answer| {
-        let text = answer.refused(409);
-        assert!(text.contains("must be restarted"), "{text}");
-    };
     plc.wait_for("/api/events", |e| {
-        has_event(e, "FAULT", "Restart plc-runtime")
+        has_event(e, "FAULT", "A reset starts the fieldbus again")
     });
-    restart(plc.command("reset"));
-    restart(plc.command("start"));
-    restart(plc.put("/api/variables/Seen", json!({ "value": 1 })));
-    restart(plc.put("/api/forces/QX0.2", json!({ "value": true })));
-    restart(plc.call("POST", "/api/trace/rearm", b""));
-    let program = common::compile("VAR RETAIN Seen : INT; END_VAR %QX0.0 := FALSE;");
-    restart(plc.call("PUT", "/api/program", &program.encode()));
-    plc.call("DELETE", "/api/forces", b"").ok();
+    assert_eq!(status["recovery"], Json::Null);
+    plc.command("start").refused(409);
+    plc.command("stop").refused(409);
 
     // What was there can still be read.
     assert_eq!(plc.variable("Seen"), 100);
@@ -81,6 +71,17 @@ fn a_lost_bus_is_a_fault_and_the_api_stays_up() {
     assert_eq!(last["cycle"], trace["trigger_cycle"]);
     assert_eq!(last["fault_code"], 4);
     assert_eq!(last["dq"], json!(OFF));
+
+    // Everything but the outputs can be changed, as in STOP.
+    plc.put("/api/variables/Seen", json!({ "value": 1 })).ok();
+    assert_eq!(plc.variable("Seen"), 1);
+    plc.put("/api/forces/QX0.2", json!({ "value": true })).ok();
+    let program = common::compile("VAR RETAIN Seen : INT; END_VAR %QX0.0 := FALSE;");
+    plc.call("PUT", "/api/program", &program.encode()).ok();
+    plc.call("POST", "/api/trace/rearm", b"").ok();
+    plc.wait_for("/api/trace", |t| t["frozen"] == false);
+    assert_eq!(plc.get("/api/io")["dq"], json!(OFF));
+    plc.call("DELETE", "/api/forces", b"").ok();
 
     device.connect();
     device.wait(|o| o.are_off());
@@ -96,9 +97,7 @@ fn the_outputs_go_off_when_a_lost_device_comes_back() {
     device.disconnect();
     plc.wait_for("/api/status", |s| s["state"] == "FAULT");
     // The device still has its outputs on, and nobody may say anything else.
-    let events = plc.wait_for("/api/events", |e| {
-        has_event(e, "FAULT", "Restart plc-runtime")
-    });
+    let events = plc.wait_for("/api/events", |e| has_event(e, "FAULT", "No scan runs"));
     let not_confirmed = "not confirmed that its outputs are off";
     let (text, off) = fault(&plc.get("/api/status"));
     assert!(!off);

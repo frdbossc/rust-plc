@@ -55,7 +55,8 @@ It runs in simulated time against your own compiled program. When a check fails,
 ## What you get
 
 - **Checked programs.** The compiler reports mistakes with file and line. The runtime checks the compiled program completely before it runs it.
-- **Clear states.** `STOP`, `RUN` and `FAULT`. In STOP and FAULT the PLC turns all outputs off, also when they are forced. The status tells whether the device has confirmed it.
+- **Clear states.** `STARTING`, `STOP`, `RUN` and `FAULT`. Outside RUN the PLC turns all outputs off, also when they are forced. The status tells whether the device has confirmed it.
+- **Recovery.** After a bus fault a reset starts the fieldbus again, or the PLC does that by itself with `after_bus_fault = "restart"` in `machine.toml`. Values are kept.
 - **Online change.** A new program takes over between two scans and keeps all values. If the list of variables changed, the PLC refuses it.
 - **A web page for any project:** variables, inputs and outputs with forcing, tags, hardware, trace and events.
 - **The same functions everywhere:** `plcctl` with `--json`, an HTTP API, and MCP for AI agents. OPC UA shows values, read-only.

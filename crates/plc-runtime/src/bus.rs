@@ -113,7 +113,12 @@ pub fn open(
                 max_wkc_errors: options.max_bus_errors,
             })?;
             let lock = Exclusive::bus("EtherCAT interface", &line.interface)?;
-            let bus = EtherCatAdapter::new(line, terminals(config), scan.rt.clone());
+            let bus = EtherCatAdapter::new(
+                line,
+                terminals(config),
+                scan.rt.clone(),
+                scan.watchdog_timeout,
+            )?;
             OpenBus {
                 kind,
                 sim: None,

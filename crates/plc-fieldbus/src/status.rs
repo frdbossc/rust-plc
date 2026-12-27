@@ -1,6 +1,6 @@
 //! What other threads can see of a fieldbus. The scan only stores a flag here.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use plc_core::{AxisCommand, ProcessImage};
@@ -12,8 +12,14 @@ pub struct BusStatus(Arc<Inner>);
 #[derive(Debug, Default)]
 struct Inner {
     outputs_off: AtomicBool,
+    /// The exchange must end and the outputs must go off.
+    stop: AtomicBool,
+    /// A thread of the bus sees `stop` also when the scan hangs.
+    has_worker: AtomicBool,
     given_up: AtomicBool,
+    lost_frames: AtomicU64,
     start_problem: Mutex<Option<String>>,
+    warnings: Mutex<Vec<String>>,
 }
 
 impl BusStatus {
@@ -27,6 +33,34 @@ impl BusStatus {
         self.0.outputs_off.store(off, Ordering::SeqCst);
     }
 
+    /// Exchanges without an answer in time.
+    pub fn lost_frames(&self) -> u64 {
+        self.0.lost_frames.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_lost_frame(&self) {
+        self.0.lost_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Turns the outputs off without the scan, when the bus can do that. `outputs_off` tells when
+    /// it is done.
+    pub fn turn_off(&self) -> bool {
+        self.set_stop(true);
+        self.0.has_worker.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_has_worker(&self) {
+        self.0.has_worker.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn set_stop(&self, stop: bool) {
+        self.0.stop.store(stop, Ordering::SeqCst);
+    }
+
+    pub(crate) fn must_stop(&self) -> bool {
+        self.0.stop.load(Ordering::SeqCst)
+    }
+
     /// Why the bus did not start. The text is for the user.
     pub fn start_problem(&self) -> Option<String> {
         let problem = self.0.start_problem.lock();
@@ -37,6 +71,19 @@ impl BusStatus {
     pub(crate) fn set_start_problem(&self, problem: Option<String>) {
         let mut current = self.0.start_problem.lock();
         **current.as_mut().unwrap_or_else(|e| e.get_mut()) = problem;
+    }
+
+    /// What the start of the bus found and could not change. Each text is given once.
+    pub fn take_warnings(&self) -> Vec<String> {
+        let mut warnings = self.0.warnings.lock();
+        std::mem::take(warnings.as_mut().unwrap_or_else(|e| e.get_mut()))
+    }
+
+    /// Only for the start, as `set_start_problem`.
+    #[cfg_attr(not(feature = "ethercat"), allow(dead_code))]
+    pub(crate) fn warn(&self, text: String) {
+        let mut warnings = self.0.warnings.lock();
+        warnings.as_mut().unwrap_or_else(|e| e.get_mut()).push(text);
     }
 
     /// Ends the attempts to turn the outputs off at a device that can't be reached.

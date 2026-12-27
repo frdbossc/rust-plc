@@ -24,7 +24,10 @@ pub struct Status {
 impl Status {
     /// `None` when the answer is not the status of a PLC.
     fn read(answer: &Value) -> Option<Status> {
-        if !matches!(answer["state"].as_str()?, "STOP" | "RUN" | "FAULT") {
+        if !matches!(
+            answer["state"].as_str()?,
+            "STARTING" | "STOP" | "RUN" | "FAULT"
+        ) {
             return None;
         }
         Some(Status {

@@ -1,12 +1,12 @@
 use std::time::{Duration, Instant};
 
 use plc_core::{Fieldbus, PlcError};
-use plc_project::{MachineConfig, PlcConfig};
+use plc_project::{AfterBusFault, MachineConfig, PlcConfig};
 
 use super::*;
 use crate::bus::BusKind;
-use crate::host::State;
 use crate::service::{ServiceError, Setup};
+use crate::state::State;
 use crate::Image;
 
 /// Panics in its 5th scan.
@@ -51,6 +51,7 @@ fn a_panic_in_the_scan_stops_the_bus_and_leaves_the_service_up() {
                 fieldbus: "sim".to_string(),
                 interface: String::new(),
                 dc_sync0: false,
+                after_bus_fault: AfterBusFault::Stay,
             },
             slots: Vec::new(),
         },
@@ -85,7 +86,8 @@ fn a_panic_in_the_scan_stops_the_bus_and_leaves_the_service_up() {
     };
     let stop = Arc::new(AtomicBool::new(false));
     let start = Instant::now();
-    spawn(config, bus, side, Arc::clone(&service), stop)
+    let pulse = Arc::new(Pulse::new(Duration::MAX));
+    spawn(config, bus, side, Arc::clone(&service), stop, pulse)
         .unwrap()
         .join()
         .unwrap();

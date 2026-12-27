@@ -141,20 +141,24 @@ Built on `serde` and `toml`. Unknown keys are errors that name the file and line
 ## plc-runtime
 
 - `plc-runtime --project DIR` needs `DIR/build/program.plcb`. If it is missing, or its `source_hash` differs from `main.st`, it stops with exit code 2 and says to run `plcctl build DIR`. Without `--project` it stops with exit code 2. There is no fallback.
-- States: `STOP`, `RUN`, `FAULT`. It starts in `RUN`, or in `STOP` with `--start stop`.
+- States: `STARTING`, `STOP`, `RUN`, `FAULT`. See [States](#states).
+  - `STARTING`: the fieldbus starts. The program doesn't execute and all outputs are off.
   - `RUN`: the program executes.
   - `STOP`: the program doesn't execute and all outputs are off.
   - `FAULT`: like `STOP`, and it remembers the first fault.
   - A program error (`VmFault`) goes to `FAULT` in the same scan, with outputs off.
 - The program runs from the first scan on that has read the inputs. Until then all outputs are off.
-- Commands: `start` goes from `STOP` to `RUN`, `stop` from `RUN` to `STOP`, `reset` from `FAULT` to `STOP`. Everything else is refused. Variables keep their values. The scan decides and answers, so a command never acts on an old state. A `stop` has its own way to the scan, so it waits behind no other request.
-- Forces: inputs before the program, outputs after it. Encoders can be forced too. In `STOP` and `FAULT`, outputs are off, also when forced. Forces are put on a copy of the process image: the program doesn't read back a forced output, and nothing of a force is left after it is removed.
-- An online change (`PUT /api/program`) keeps variables, timers and outputs. In `FAULT` it is allowed and the state stays `FAULT`. It isn't stored: a restart loads the program in the project folder.
-- The scan can end by itself: bus error, watchdog, overrun limit, or a bug. Then the bus is stopped, the state is `FAULT` and the process stays up for reading. Every change is refused with 409 and the text that `plc-runtime` must be restarted, except removing forces. Phase 2 adds recovery. On shutdown the exit code is then 1. With `--duration-s` the process then stops at once, also with code 1.
+- Commands: `start`, `stop` and `reset`, as in the table of the states. Variables keep their values. The scan thread decides and answers, so a command never acts on an old state. A `stop` has its own way to the scan, so it waits behind no other request.
+- Forces: inputs before the program, outputs after it. Encoders can be forced too. In every state but `RUN` outputs are off, also when forced. Forces are put on a copy of the process image: the program doesn't read back a forced output, and nothing of a force is left after it is removed.
+- An online change (`PUT /api/program`) keeps variables, timers and outputs. It is allowed in every state and doesn't change it. It isn't stored: a restart loads the program in the project folder.
+- The scan can end by itself: bus error, watchdog or overrun limit. Then the outputs go off, the bus is stopped and the state is `FAULT`. Everything but the outputs still works: reading, variables, forces, online change. `reset` starts the bus again. With `--duration-s` the process stops at once with code 1 when nothing but a person can go on.
+- After a bug in the scan thread (fault 7) every change is refused with 409: "plc-runtime must be restarted".
 - `--max-bus-errors N`: the `N`th scan or exchange in a row that fails ends the scan.
 - The scan time is `scan_period_us` of the project, or `--period-us`. The engine, EtherCAT and the simulated drives use the same one.
-- `--watchdog DEVICE` starts the hardware watchdog of the PC just before the first scan, and turns it off when the bus has stopped. A bus that needs longer than 60 s to stop hangs, and then the PC gets a reset. A watchdog trip or a bug in the scan leaves it armed, so it may reset the PC.
-- The watchdog trips when a scan starts later than 20 periods, or 20 ms, after the end of the last one. With `--no-rt` this is at least 500 ms.
+- `--watchdog DEVICE` starts the hardware watchdog of the PC just before the first scan, and turns it off when the bus has stopped, also when the scan ended because it took too long. A bus that needs longer than 60 s to stop hangs, and then the PC gets a reset. A scan that hangs, or a bug in the scan, leaves it armed, so it resets the PC unless `plc-runtime` runs again within 5 s.
+- The watchdog time is 20 periods, at least 20 ms, and with `--no-rt` at least 500 ms. A scan that takes longer, or that starts longer after the end of the last one, is fault 5 with the measured time. It is found at the end of that scan.
+- `--max-overruns N`: a scan overruns when it ends after the next one should have started. `N` in a row are fault 6. The default is 20: with a scan every millisecond the PLC is then 20 ms behind. 0 means no limit. With `--no-rt` there is no limit by default, because another program can then hold up any number of scans.
+- A scan that never returns can't be stopped. A separate thread notices that there was no sign of life for the watchdog time and another second (or twice the watchdog time, when that is longer). It has a higher priority than the scan, runs on CPU core 0 (or 1 when the scan is on 0) when `--cpu` is given, and shares no lock with the scan. It sets fault 8, lets the Modbus thread turn the outputs off, waits up to 5 s for the confirmation, and ends the process with exit code 3. Until then the API answers with `FAULT`. Retained variables are then as they were at the last save, 5 s ago at most.
 - Retained variables are saved by name every 5 s when they changed, on `stop` and on exit, in a checksummed file that is replaced atomically: `retain.bin` in the project folder, or `--retain-path`. At start, a value is restored when name and type match. A damaged file gives start values and a `WARN` event.
 - A web or OPC UA port that can't open, and real-time settings that don't work, are `WARN` events. The PLC runs.
 - Each event is also a line on stderr. When nobody reads stderr, lines are dropped and counted, and nothing waits. Only `--mcp-stdio` uses stdout, for JSON-RPC and nothing else.
@@ -167,18 +171,50 @@ Built on `serde` and `toml`. Unknown keys are errors that name the file and line
 | 2 | the fieldbus did not start |
 | 3 | fieldbus error |
 | 4 | connection to the fieldbus lost |
-| 5 | watchdog |
+| 5 | watchdog: a scan took too long or started too late |
 | 6 | too many scans in a row took too long (`--max-overruns`) |
 | 7 | internal error: the scan thread stopped |
+| 8 | the scan hangs; the process is about to end |
 
-After 1 a `reset` is possible. After the others the scan has ended.
+After 1 the scan goes on, and `reset` leads to `STOP`. After 2 to 6 no scan runs, and `reset` starts the bus. 2, 3 and 4 are bus faults. After 7 and 8 only a new process helps.
+
+### States
+
+This is every transition; anything else is refused. The same table is `TRANSITIONS` in `crates/plc-runtime/src/state.rs`.
+
+| From | Event | Only when | To |
+|---|---|---|---|
+| `STARTING` | `stop` | | `STARTING`, and then `STOP` |
+| `STARTING` | the bus has started | | `RUN` or `STOP`, as asked for |
+| `STARTING` | the bus did not start | | `FAULT` |
+| `STOP` | `start` | | `RUN` |
+| `STOP` | the scan ended by itself | | `FAULT` |
+| `RUN` | `stop` | | `STOP` |
+| `RUN` | program error | | `FAULT` |
+| `RUN` | the scan ended by itself | | `FAULT` |
+| `FAULT` | `reset` | the scan runs | `STOP` |
+| `FAULT` | `reset` | the bus is stopped | `STARTING` |
+| `FAULT` | time for the next attempt | an attempt is planned | `STARTING` |
+| `FAULT` | `stop` | an attempt is planned | `FAULT`, and later `STOP` |
+| `FAULT` | the scan ended by itself | the scan runs | `FAULT`, with the first fault |
+
+- The process begins in `STARTING`. `--start run` or `--start stop` says what follows.
+- After a `reset` of a bus fault comes `STOP`, except when an attempt with `RUN` was planned already (see below). When the bus doesn't start, the state is `FAULT` again with the new reason.
+- Variables, retained values, timers, forces and the last online change stay as they are through all of this.
+
+`after_bus_fault` in the `[plc]` part of `machine.toml` says what happens after a bus fault:
+
+- `"stay"`, the default: the PLC waits for a `reset`.
+- `"restart"`: the PLC starts the bus again by itself, after 1 s, then 2, 4, 8, 16 and 30 s. It goes back to `RUN` only when it was in `RUN` before, or when the first start with `--start run` failed. A `stop` in between means `STOP`. A `reset` in between tries at once and changes nothing else. After 30 s without a fault the pauses begin at 1 s again. A watchdog fault, an overrun or a program error never restarts by itself.
+
+The bus only starts again when it can't leave an output on: Modbus when the device has confirmed that its outputs are off, EtherCAT because the start puts every device back to INIT, which has no outputs.
 
 ### Outputs after the end of a scan
 
 Outputs are off only when the device has said so. `/api/io` shows what the PLC wants; `outputs_off` in `/api/status` tells what the device has confirmed. It is `true` when every output is confirmed off and nothing was turned on since, in every state. It is `false` when an output is on, and also when nobody knows. In `FAULT` the fault text then ends with "The device has not confirmed that its outputs are off". An event tells when the confirmation comes after the end of the scan.
 
 - **Modbus:** after the end of the scan, for any reason and also when the bus did not start, the PLC writes zeros to the coils and registers over new connections until the device has confirmed both, or until the process ends. While the scan runs, any error except a proper Modbus exception costs the connection. When the scan stands still for longer than the watchdog allows, the device gets zeros. Before and after the scan the device has 1 s for each answer, during the scan 50 ms.
-- **EtherCAT:** the confirmation is that all devices are in SAFE-OP. When they can't be reached there are no more attempts, and the watchdog of each terminal turns its outputs off.
+- **EtherCAT:** the confirmation is that all devices are in SAFE-OP. When they can't be reached there are no more attempts, and the watchdog of each terminal turns its outputs off. The start sets that watchdog in every device with outputs to the watchdog time of the scan (6.5 s at most) and reads it back. A device that doesn't take it is fault 2. A device whose description has no watchdog for its outputs is a `WARN` event: its outputs stay on when the PLC fails.
 - **Simulator:** always confirmed.
 
 Nothing can turn outputs off after SIGKILL, a crash of the process or a power failure of the PC. Then only the communication watchdog of the device itself helps. **Turn it on in every device with outputs.**
@@ -192,7 +228,7 @@ SIGTERM, SIGINT, SIGHUP and SIGQUIT stop the PLC, and so do `--duration-s` and t
 3. The PLC waits up to 5 s for the device to confirm that its outputs are off.
 4. The web, MCP and OPC UA servers close.
 
-The exit code is 0 after a normal end. It is 1 when the scan had ended by itself, when the device did not confirm, when the scan doesn't end within 65 s, and when the state is `FAULT` at the end of `--duration-s`. It is 2 when the PLC did not start: wrong usage, a wrong project, or a project or bus that is in use.
+The exit code is 0 after a normal end. It is 1 when no scan ran because of a fault, when the device did not confirm, and when the state is `FAULT` at the end of `--duration-s`. It is 2 when the PLC did not start: wrong usage, a wrong project, or a project or bus that is in use. It is 3 when the scan hung. `deploy/rust-plc.service` starts the PLC again after 1 and 3, but not after 2, and gives up after 5 times in 5 minutes.
 
 ### One PLC per project and bus
 
@@ -206,6 +242,8 @@ The command line can supply two things, so `check` accepts a project without the
 
 With EtherCAT, every slot must have a device on the line, and each device must have as many bytes of process data as the driver uses. This is checked before any output can go on. A difference is fault 2, with slot, module, and expected and found bytes in the text.
 
+A scan waits half of the scan time for its EtherCAT frame, at least 0.2 ms, and with `--no-rt` at least 5 ms. A frame that isn't back by then is lost: one bus error, and the program goes on with the last inputs. When it comes later it is dropped.
+
 When the error flag of an encoder changes, an event says so, at most once per second.
 
 ### HTTP API (`axum`, non-real-time threads)
@@ -216,7 +254,7 @@ A change waits until a scan has taken it, so the next `GET` shows it (a trace on
 
 | Request | Result |
 |---|---|
-| `GET /api/status` | `{name, state, fault: null or {code, message}, outputs_off, cycle, period_us, fieldbus, active_forces, program: {crc, ops, layout_symbols}, timing: {avg_exec_us, max_exec_us, p99_jitter_us, max_jitter_us, overruns}, uptime_s}` |
+| `GET /api/status` | `{name, state, fault: null or {code, message}, outputs_off, recovery: null or {then, in_s}, cycle, period_us, fieldbus, lost_frames, active_forces, program: {crc, ops, layout_symbols}, timing: {avg_exec_us, max_exec_us, p99_jitter_us, max_jitter_us, overruns}, uptime_s}` |
 | `GET /api/variables` | `[{name, type: "BOOL"/"INT"/"REAL", value, retain}]` |
 | `PUT /api/variables/{name}` | body `{"value": ...}`; type must match, otherwise 400. The name ignores case; 404 when it doesn't exist |
 | `GET /api/io` | `{di: [8 bytes], dq: [...], ai: [8], aq: [8], encoders: [4]}` as numbers |
@@ -246,6 +284,9 @@ Shapes the web page and its mock (`tests/web/mock.mjs`) rely on:
 - `/api/hardware`: a bare list, `[{slot, module, part_number, role, address_range, description}]`.
 - Forces: `address` without `%`; `value` is a boolean for `IX`/`QX` and an integer otherwise. `active_forces` counts the entries of `/api/forces`.
 - `/api/sim/inputs`: booleans for `%IX`, integers for `%IW` and `%ENC`.
+- `status.state` is `"STARTING"`, `"STOP"`, `"RUN"` or `"FAULT"`.
+- `status.recovery` is what the PLC does by itself. `null`: nothing. In `STARTING` it is `{"then": "RUN" or "STOP", "in_s": null}`. In `FAULT` with an attempt planned, `in_s` is the time until then in seconds, and `stop` is allowed besides `reset`.
+- `status.lost_frames` counts exchanges with the bus that got no answer in time, since the start of the process. 0 with the simulator.
 - Events: `severity` is `"INFO"`, `"WARN"` or `"FAULT"`.
 - Trace: `samples` oldest first, each `{cycle, di: [8 bytes], dq: [8 bytes], ai: [8], aq: [8], fault_code, wakeup_jitter_us, exec_us}`; `trigger_cycle` is a cycle number or `null`.
 
@@ -322,7 +363,7 @@ plcctl trace [--csv | --rearm]
 ```
 
 - A value that is wrong without asking the PLC (a bad address, or `force IW0 true`) is exit code 2. A value that doesn't fit the type the PLC reports, or an unknown variable, is exit code 1.
-- Before every change (`set`, `start`, `stop`, `reset`, `force`, `unforce`, `trace --rearm`, `deploy`) `plcctl` reads `/api/status`. A 2xx answer without a text `name`, a `state` of `STOP`, `RUN` or `FAULT` and a number `program.crc` fails with "this is not a PLC", and nothing is sent.
+- Before every change (`set`, `start`, `stop`, `reset`, `force`, `unforce`, `trace --rearm`, `deploy`) `plcctl` reads `/api/status`. A 2xx answer without a text `name`, a `state` of `STARTING`, `STOP`, `RUN` or `FAULT` and a number `program.crc` fails with "this is not a PLC", and nothing is sent.
 - `deploy` sends nothing when the PLC's `name` or `period_us` differs from the project's `name` or `scan_period_us`; the error shows both. `--other-machine` sends the program anyway.
 - After sending, `deploy` reads the status until `program.crc` is the one of the file it sent, and fails after 5 s.
 - BOOL values are `true`, `false`, `1` or `0`.

@@ -13,11 +13,9 @@ const STOPPED: u16 = 99;
 #[derive(Default)]
 struct TestBus {
     cycle: u64,
-    init_error: Option<PlcError>,
     write_error: Option<PlcError>,
-    /// The file that plays the hardware watchdog, and its content at the end of `init`.
+    /// The file that plays the hardware watchdog.
     watchdog: Option<PathBuf>,
-    watchdog_at_init: Vec<u8>,
     stop_takes: Duration,
     fail_on_cycles: Vec<(u64, PlcError)>,
     written: Vec<Image>,
@@ -26,10 +24,7 @@ struct TestBus {
 
 impl Fieldbus<2, 2, 1, 1, 1> for TestBus {
     fn init(&mut self) -> Result<(), PlcError> {
-        if let Some(path) = &self.watchdog {
-            self.watchdog_at_init = std::fs::read(path).unwrap();
-        }
-        self.init_error.map_or(Ok(()), Err)
+        unreachable!("starting the bus is not the job of the engine")
     }
     fn read_inputs(&mut self, _image: &mut Image) -> Result<(), PlcError> {
         let now = self.cycle;
@@ -95,6 +90,10 @@ struct Run {
     last_frame: Image,
 }
 
+fn engine(cfg: EngineConfig) -> CyclicEngine<2, 2, 1, 1, 1> {
+    CyclicEngine::new(cfg, Arc::new(Pulse::new(Duration::MAX)))
+}
+
 fn run<F: FnMut(u64)>(
     cfg: EngineConfig,
     bus: &mut TestBus,
@@ -104,7 +103,13 @@ fn run<F: FnMut(u64)>(
     let (frames, mut frames_rx) = triple_buffer(Image::new());
     let (trace, mut trace_rx) = triple_buffer(Capture::default());
     let watchdog = bus.watchdog.clone();
-    let report = CyclicEngine::new(cfg).run(
+    let mut channels = ScanChannels {
+        frames,
+        forces,
+        trace,
+        trace_rearm: Arc::new(AtomicBool::new(false)),
+    };
+    let report = engine(cfg).run(
         bus,
         program,
         &AtomicBool::new(false),
@@ -113,12 +118,7 @@ fn run<F: FnMut(u64)>(
                 HardwareWatchdog::open_device(&path, 1).unwrap()
             })
         },
-        ScanChannels {
-            frames,
-            forces,
-            trace,
-            trace_rearm: Arc::new(AtomicBool::new(false)),
-        },
+        &mut channels,
         |_, image, _, _| *image,
     );
     Run {
@@ -254,17 +254,6 @@ fn a_lost_connection_ends_the_scan_at_once() {
 }
 
 #[test]
-fn a_bus_that_does_not_start_is_a_safe_end_too() {
-    let mut bus = TestBus {
-        init_error: Some(PlcError::FieldbusNotInitialized),
-        ..TestBus::default()
-    };
-    let mut program = TestProgram::new(|_| {});
-    let result = run(config(50), &mut bus, &mut program, no_forces());
-    assert_safe_end(&result, &bus, &program, PlcError::FieldbusNotInitialized);
-}
-
-#[test]
 fn overruns_in_a_row_end_the_scan() {
     let cfg = EngineConfig {
         max_consecutive_overruns: Some(2),
@@ -344,7 +333,6 @@ fn the_hardware_watchdog_runs_from_the_first_scan_to_the_end_of_a_slow_stop() {
     };
     let mut program = TestProgram::new(|_| {});
     run(config(1), &mut bus, &mut program, no_forces());
-    assert_eq!(bus.watchdog_at_init, b"");
     let content = file.content();
     let (last, before) = content.split_last().unwrap();
     assert_eq!(*last, b'V');
@@ -368,45 +356,90 @@ fn a_stop_that_hangs_is_not_kept_alive() {
     assert_eq!(file.content().len(), at_limit);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn a_watchdog_trip_leaves_the_hardware_watchdog_armed() {
-    let file = WatchdogFile::new("trip");
+fn a_scan_that_takes_too_long_ends_with_the_measured_time() {
+    let file = WatchdogFile::new("long");
     let cfg = EngineConfig {
-        period: Duration::from_millis(1),
-        watchdog_timeout: Duration::from_millis(1),
-        overrun_policy: OverrunPolicy::SkipMissedCycles,
-        ..config(1_000_000)
+        watchdog_timeout: Duration::from_millis(50),
+        ..config(1_000)
     };
     let mut bus = TestBus {
-        watchdog: Some(file.0.clone()),
+        watchdog: cfg!(target_os = "linux").then(|| file.0.clone()),
         ..TestBus::default()
     };
-    // A scan starts one period after the end of one that took too long, or a little later.
-    let mut program = TestProgram::new(|_| std::thread::sleep(Duration::from_millis(3)));
-    let result = run(cfg, &mut bus, &mut program, no_forces());
-    assert_eq!(result.report.exit_error, Some(PlcError::WatchdogTimeout));
-    assert!(!file.content().contains(&b'V'));
+    let mut program = TestProgram::new(|cycle| {
+        if cycle == 3 {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    });
+    let result = run(cfg, &mut bus, &mut program, triple_buffer(forced()).1);
+    let error = result.report.exit_error.unwrap();
+    // A busy PC may hold up any scan, so only the time is certain.
+    let (PlcError::ScanTooLong { us } | PlcError::ScanLate { us }) = error else {
+        panic!("{error:?}");
+    };
+    assert!(us > 50_000, "{us}");
+    assert_safe_end(&result, &bus, &program, error);
+    // The thread is alive and the outputs are off, so the PC needs no reset.
+    if cfg!(target_os = "linux") {
+        assert_eq!(file.content().last(), Some(&b'V'));
+    }
 }
 
 #[test]
-fn a_bus_that_does_not_start_leaves_the_hardware_watchdog_closed() {
-    let mut bus = TestBus {
-        init_error: Some(PlcError::FieldbusNotInitialized),
+fn a_second_run_goes_on_where_the_first_ended() {
+    let (frames, mut frames_rx) = triple_buffer((0, Image::new()));
+    let (mut forces, forces_rx) = triple_buffer(Forces::new());
+    let (trace, mut trace_rx) = triple_buffer(Capture::default());
+    let rearm = Arc::new(AtomicBool::new(false));
+    let mut channels = ScanChannels {
+        frames,
+        forces: forces_rx,
+        trace,
+        trace_rearm: Arc::clone(&rearm),
+    };
+    let mut engine = engine(config(20));
+    let stop = AtomicBool::new(false);
+    let make_frame = |cycle, image: &Image, _: &_, _: &_| (cycle, *image);
+    let mut lost = TestBus {
+        fail_on_cycles: vec![(5, PlcError::CommunicationLost)],
         ..TestBus::default()
     };
     let mut program = TestProgram::new(|_| {});
-    CyclicEngine::new(config(1)).run(
-        &mut bus,
+    let report = engine.run(
+        &mut lost,
         &mut program,
-        &AtomicBool::new(false),
-        || panic!("no scan ran"),
-        ScanChannels {
-            frames: triple_buffer(0).0,
-            forces: no_forces(),
-            trace: triple_buffer(Capture::default()).0,
-            trace_rearm: Arc::new(AtomicBool::new(false)),
-        },
-        |_, _, _, _| 0,
+        &stop,
+        HardwareWatchdog::disabled,
+        &mut channels,
+        make_frame,
     );
+    assert_eq!(report.exit_error, Some(PlcError::CommunicationLost));
+
+    // Between two runs: forces and requests work, and outputs stay off.
+    forces.publish(forced());
+    engine.idle(&mut program, &mut channels, make_frame);
+    let (cycle, image) = *frames_rx.read();
+    assert_eq!(cycle, 5);
+    assert_eq!(image.di.as_bytes(), &[1, 0]);
+    assert_eq!(image.dq.as_bytes(), &[0, 0]);
+    assert!(trace_rx.read().frozen);
+    rearm.store(true, Ordering::Release);
+    engine.idle(&mut program, &mut channels, make_frame);
+    assert_eq!(trace_rx.read().len, 0);
+    assert!(!trace_rx.read().frozen);
+
+    program.error = None;
+    let mut good = TestBus::default();
+    let report = engine.run(
+        &mut good,
+        &mut program,
+        &stop,
+        HardwareWatchdog::disabled,
+        &mut channels,
+        make_frame,
+    );
+    assert_eq!(report.exit_error, None);
+    assert_eq!(good.written.len(), 15 + 1); // cycles 5 to 19, and zeros at the end
+    assert_eq!(good.written[0].dq.as_bytes(), &[1, 8]);
 }

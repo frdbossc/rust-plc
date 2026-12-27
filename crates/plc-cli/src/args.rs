@@ -74,7 +74,7 @@ pub enum Remote {
     Start(PlcArgs),
     /// Go to STOP
     Stop(PlcArgs),
-    /// Leave FAULT
+    /// Leave FAULT, and start the fieldbus again when it is stopped
     Reset(PlcArgs),
     /// Force an input or output
     Force {

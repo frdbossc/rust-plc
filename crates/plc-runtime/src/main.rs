@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use plc_runtime::args::Args;
-use plc_runtime::host::State;
+use plc_runtime::state::State;
 use plc_runtime::{log, mcp, Runtime};
 
 const CHECK_INTERVAL: Duration = Duration::from_millis(20);
@@ -66,8 +66,8 @@ fn run(args: &Args) -> Result<ExitCode, String> {
         .map(|s| Instant::now() + Duration::from_secs(s));
     let done = || {
         let run_is_over = end.is_some_and(|end| Instant::now() >= end);
-        // A test run has no use for a PLC that waits in FAULT.
-        let failed_test_run = end.is_some() && service.has_ended();
+        // A test run has no use for a PLC that waits for somebody.
+        let failed_test_run = end.is_some() && service.waits_for_a_person();
         run_is_over || failed_test_run || stdin_closed.load(Ordering::Acquire)
     };
     waiter.block_on(async {

@@ -1,13 +1,23 @@
 [Unit]
 Description=Rust PREEMPT_RT Soft-PLC Runtime
 After=network.target
+# Five starts in five minutes are enough. A scan that hangs after every start would otherwise
+# switch the outputs on and off all day.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
 # The project folder needs build/program.plcb: plcctl build /etc/rust-plc/project
 ExecStart=/usr/local/bin/plc-runtime --project /etc/rust-plc/project --cpu 2 --priority 80 --retain-path /var/lib/rust-plc/retain.bin
+# Exit codes: 0 a normal end, 1 stopped in a fault, 2 cannot start (wrong project, or it is in
+# use), 3 the scan hung. After 2 only a person can help.
 Restart=on-failure
+RestartPreventExitStatus=2
 RestartSec=2s
+# The bus may need a minute to stop. After this the process is killed, and only the watchdogs of
+# the devices turn the outputs off.
+TimeoutStopSec=80s
 
 # Real-time capabilities without running everything as full root
 AmbientCapabilities=CAP_SYS_NICE CAP_IPC_LOCK CAP_NET_RAW CAP_NET_ADMIN

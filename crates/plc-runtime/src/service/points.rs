@@ -92,8 +92,8 @@ impl Service {
             }
         };
         self.log(Severity::Info, "Force", text);
-        // After the end of the scan all outputs are off, so the force is gone for sure.
-        if self.has_ended() {
+        // Without a scan all outputs are off, so the force is gone for sure.
+        if self.died.get().is_some() {
             return Ok(());
         }
         result

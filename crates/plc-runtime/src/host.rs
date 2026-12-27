@@ -1,8 +1,8 @@
-//! Runs the program inside the scan, and holds its state: STOP, RUN or FAULT.
+//! Runs the program inside the scan, and takes the requests.
 //!
 //! Nothing here allocates, locks or blocks.
 
-use std::fmt;
+use std::time::Duration;
 
 use plc_core::{PlcError, PlcProgram, ScanContext};
 use plc_rt::{JitterSnapshot, SpscConsumer, TripleBufferReader};
@@ -12,36 +12,12 @@ use plc_vm::{
 };
 
 use crate::fault::{Cause, Fault};
+use crate::state::{Event, Machine, State};
 use crate::{Image, AXES};
 
 /// Requests that can wait for the scan.
 pub const REQUEST_QUEUE: usize = 64;
 const REQUESTS_PER_SCAN: usize = 16;
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum State {
-    Stop,
-    Run,
-    Fault,
-}
-
-impl State {
-    pub const ALL: [State; 3] = [State::Stop, State::Run, State::Fault];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            State::Stop => "STOP",
-            State::Run => "RUN",
-            State::Fault => "FAULT",
-        }
-    }
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Command {
@@ -75,11 +51,21 @@ pub struct Answer {
     pub accepted: bool,
 }
 
-/// All that other threads see of one scan.
+/// All that other threads see of one scan, or of one look at the requests while no scan runs.
 #[derive(Copy, Clone, Debug)]
 pub struct Frame {
     pub cycle: u64,
+    /// How often requests were taken. Unlike `cycle` this also counts while no scan runs.
+    pub turn: u64,
     pub state: State,
+    /// STOP or RUN when the PLC goes there by itself.
+    pub next: Option<State>,
+    /// Until the PLC tries to start the bus again.
+    pub retry_in: Option<Duration>,
+    /// False when the bus is stopped or starts.
+    pub scan_runs: bool,
+    /// How often the bus has started.
+    pub bus_starts: u32,
     pub fault: Option<Fault>,
     pub answer: Answer,
     pub stop_answer: Answer,
@@ -102,20 +88,22 @@ pub struct ProgramHost {
     answer: Answer,
     stop_answer: Answer,
     vm: VmState,
-    state: State,
-    fault: Option<Fault>,
+    machine: Machine,
+    retry_in: Option<Duration>,
+    turn: u64,
+    bus_starts: u32,
     cycle: u64,
     encoder_errors: [bool; ENCODERS],
     encoder_error_changes: [u32; ENCODERS],
 }
 
 impl ProgramHost {
-    /// `vm` holds the start values. `start` is STOP or RUN.
+    /// `vm` holds the start values.
     pub fn new(
         mut programs: TripleBufferReader<VmProgram>,
         requests: Requests,
         vm: VmState,
-        start: State,
+        machine: Machine,
     ) -> Self {
         Self {
             program_crc: programs.read().crc32,
@@ -124,8 +112,10 @@ impl ProgramHost {
             answer: Answer::default(),
             stop_answer: Answer::default(),
             vm,
-            state: start,
-            fault: None,
+            machine,
+            retry_in: None,
+            turn: 0,
+            bus_starts: 0,
             cycle: 0,
             encoder_errors: [false; ENCODERS],
             encoder_error_changes: [0; ENCODERS],
@@ -135,8 +125,13 @@ impl ProgramHost {
     pub fn frame(&self, cycle: u64, image: &Image, jitter: &JitterSnapshot) -> Frame {
         Frame {
             cycle,
-            state: self.state,
-            fault: self.fault,
+            turn: self.turn,
+            state: self.machine.state(),
+            next: self.machine.next(),
+            retry_in: self.retry_in,
+            scan_runs: self.machine.scan_runs(),
+            bus_starts: self.bus_starts,
+            fault: self.machine.fault(),
             answer: self.answer,
             stop_answer: self.stop_answer,
             program_crc: self.program_crc,
@@ -156,34 +151,52 @@ impl ProgramHost {
 
     /// Returns false when the state doesn't allow it.
     fn handle(&mut self, command: Command) -> bool {
-        match (command, self.state) {
-            (Command::Start, State::Stop) => self.state = State::Run,
-            (Command::Stop, State::Run) => self.state = State::Stop,
-            (Command::Reset, State::Fault) => {
-                self.state = State::Stop;
-                self.fault = None;
-            }
-            (Command::Write { ty, index, value }, _) => {
+        self.machine.handle(match command {
+            Command::Start => Event::Start,
+            Command::Stop => Event::Stop,
+            Command::Reset => Event::Reset,
+            Command::Write { ty, index, value } => {
                 return self.vm.write(ty, index, value).is_ok();
             }
-            _ => return false,
-        }
-        true
+        })
     }
 
-    /// The first fault stays until it is reset.
-    fn trip(&mut self, cause: Cause) {
-        self.state = State::Fault;
-        self.fault.get_or_insert(Fault {
-            cause,
-            cycle: self.cycle,
-        });
+    fn fault(&self, cause: Cause) -> Fault {
+        Fault::at(self.cycle, cause)
+    }
+
+    pub fn state(&self) -> State {
+        self.machine.state()
+    }
+
+    pub fn bus_started(&mut self) {
+        self.machine.handle(Event::BusStarted);
+        self.bus_starts = self.bus_starts.wrapping_add(1);
+    }
+
+    pub fn bus_did_not_start(&mut self, error: PlcError) {
+        let fault = self.fault(Cause::Engine(error));
+        self.machine.fail(Event::BusDidNotStart, fault);
+    }
+
+    pub fn retry_is_planned(&self) -> bool {
+        self.machine.retry_is_planned()
+    }
+
+    pub fn retry_is_due(&mut self) {
+        self.machine.handle(Event::RetryIsDue);
+    }
+
+    /// Only for people to see.
+    pub fn set_retry_in(&mut self, retry_in: Option<Duration>) {
+        self.retry_in = retry_in;
     }
 }
 
 impl PlcProgram<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> for ProgramHost {
     fn step(&mut self, ctx: &ScanContext, image: &mut Image) {
         self.cycle = ctx.cycle;
+        self.turn = self.turn.wrapping_add(1);
         for _ in 0..REQUESTS_PER_SCAN {
             let Some(request) = self.requests.changes.try_pop() else {
                 break;
@@ -204,22 +217,24 @@ impl PlcProgram<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> for ProgramH
 
         let program = self.programs.read();
         self.program_crc = program.crc32;
-        if self.state == State::Run {
-            if let Err(fault) = self.vm.execute(program, ctx.period_ns, image) {
-                self.trip(Cause::Program(fault));
+        if self.machine.state() == State::Run {
+            if let Err(error) = self.vm.execute(program, ctx.period_ns, image) {
+                let fault = self.fault(Cause::Program(error));
+                self.machine.fail(Event::ProgramFault, fault);
             }
         }
     }
 
     fn outputs_enabled(&self) -> bool {
-        self.state == State::Run
+        self.machine.state() == State::Run
     }
 
     fn fault_code(&self) -> u16 {
-        self.fault.map_or(0, |fault| fault.cause.code())
+        self.machine.fault().map_or(0, |fault| fault.cause.code())
     }
 
     fn on_engine_fault(&mut self, error: PlcError) {
-        self.trip(Cause::Engine(error));
+        let fault = self.fault(Cause::Engine(error));
+        self.machine.fail(Event::ScanEnded, fault);
     }
 }

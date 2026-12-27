@@ -5,14 +5,16 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use plc_core::{Fieldbus, PlcError};
 use plc_rt::RtConfig;
 use plc_runtime::bus::{BusKind, BusOptions};
-use plc_runtime::host::State;
-use plc_runtime::{Options, Runtime};
+use plc_runtime::state::State;
+use plc_runtime::{Image, Options, Runtime};
 use plc_vm::Artifact;
 use serde_json::{json, Value as Json};
 
@@ -100,9 +102,14 @@ impl Project {
 
     /// On the Modbus device at `address`.
     pub fn on_modbus(source: &str, address: SocketAddr) -> Self {
+        Self::on_modbus_and(source, address, "")
+    }
+
+    /// With one more line in the `[plc]` part of `machine.toml`.
+    pub fn on_modbus_and(source: &str, address: SocketAddr, line: &str) -> Self {
         let project = Self::new(source);
         let machine = format!(
-            "[plc]\nname = \"P\"\nscan_period_us = 5000\nfieldbus = \"modbus\"\n\
+            "[plc]\nname = \"P\"\nscan_period_us = 5000\nfieldbus = \"modbus\"\n{line}\n\
              [[rack.slots]]\nslot = 0\nmodule = \"CPU\"\n\
              [[rack.slots]]\nslot = 1\nmodule = \"Modbus TCP\"\naddress_range = \"{address}\"\n"
         );
@@ -118,33 +125,8 @@ impl Project {
         fs::write(self.0.join(name), content).unwrap();
     }
 
-    /// On the simulator, HTTP on a free port, and patient enough for a busy PC.
     pub fn options(&self) -> Options {
-        Options {
-            project: self.0.clone(),
-            start: State::Run,
-            period: None,
-            bus: BusOptions {
-                kind: Some(BusKind::Sim),
-                interface: None,
-                modbus_addr: None,
-                max_bus_errors: 3,
-                tx_rx_cpu_core: None,
-            },
-            rt: RtConfig {
-                cpu_core: None,
-                fifo_priority: None,
-                lock_memory: false,
-                prefault_stack_bytes: 0,
-            },
-            hw_watchdog: None,
-            min_watchdog_timeout: DEADLINE,
-            max_overruns: None,
-            http: Some("127.0.0.1:0".to_string()),
-            #[cfg(feature = "opcua")]
-            opcua_port: None,
-            retain_path: None,
-        }
+        options(self.0.clone())
     }
 
     pub fn start(&self) -> Plc {
@@ -155,6 +137,35 @@ impl Project {
 impl Drop for Project {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// On the simulator, HTTP on a free port, and patient enough for a busy PC.
+pub fn options(project: PathBuf) -> Options {
+    Options {
+        project,
+        start: State::Run,
+        period: None,
+        bus: BusOptions {
+            kind: Some(BusKind::Sim),
+            interface: None,
+            modbus_addr: None,
+            max_bus_errors: 3,
+            tx_rx_cpu_core: None,
+        },
+        rt: RtConfig {
+            cpu_core: None,
+            fifo_priority: None,
+            lock_memory: false,
+            prefault_stack_bytes: 0,
+        },
+        hw_watchdog: None,
+        min_watchdog_timeout: DEADLINE,
+        max_overruns: None,
+        http: Some("127.0.0.1:0".to_string()),
+        #[cfg(feature = "opcua")]
+        opcua_port: None,
+        retain_path: None,
     }
 }
 
@@ -233,7 +244,14 @@ pub struct Plc {
 }
 
 impl Plc {
+    /// Returns when the bus has started, or when that failed.
     pub fn start(options: Options) -> Self {
+        let plc = Self::start_now(options);
+        plc.wait_for("/api/status", |s| s["state"] != "STARTING");
+        plc
+    }
+
+    pub fn start_now(options: Options) -> Self {
         let runtime = Runtime::start(options).unwrap();
         let address = runtime.http_address().unwrap();
         Self { runtime, address }
@@ -312,3 +330,102 @@ pub fn has_event(events: &Json, severity: &str, text: &str) -> bool {
         .iter()
         .any(|e| e["severity"] == severity && e["message"].as_str().unwrap().contains(text))
 }
+
+type InnerBus = plc_runtime::bus::Bus;
+
+/// A bus on which one scan takes too long.
+pub struct SlowBus {
+    inner: InnerBus,
+    scans_before: u32,
+    time: Duration,
+}
+
+impl SlowBus {
+    pub fn new(inner: InnerBus, scans_before: u32, time: Duration) -> Self {
+        Self {
+            inner,
+            scans_before,
+            time,
+        }
+    }
+}
+
+/// A bus that never returns from a scan once a file exists.
+pub struct HangingBus {
+    inner: InnerBus,
+    file: PathBuf,
+}
+
+impl HangingBus {
+    pub fn new(inner: InnerBus, file: PathBuf) -> Self {
+        Self { inner, file }
+    }
+}
+
+/// A bus that starts only when it may.
+pub struct GatedBus {
+    inner: InnerBus,
+    may_start: Arc<AtomicBool>,
+}
+
+impl GatedBus {
+    pub fn new(inner: InnerBus, may_start: Arc<AtomicBool>) -> Self {
+        Self { inner, may_start }
+    }
+}
+
+macro_rules! wrap_bus {
+    ($bus:ty, $before_init:expr, $before_write:expr) => {
+        impl Fieldbus<8, 8, 8, 8, 2> for $bus {
+            fn init(&mut self) -> Result<(), PlcError> {
+                #[allow(clippy::redundant_closure_call)]
+                ($before_init)(self);
+                self.inner.init()
+            }
+            fn read_inputs(&mut self, image: &mut Image) -> Result<(), PlcError> {
+                self.inner.read_inputs(image)
+            }
+            fn write_outputs(&mut self, image: &Image) -> Result<(), PlcError> {
+                #[allow(clippy::redundant_closure_call)]
+                ($before_write)(self);
+                self.inner.write_outputs(image)
+            }
+            fn safe_stop(&mut self) {
+                self.inner.safe_stop();
+            }
+            fn is_operational(&self) -> bool {
+                self.inner.is_operational()
+            }
+            fn name(&self) -> &str {
+                self.inner.name()
+            }
+        }
+    };
+}
+
+wrap_bus!(SlowBus, |_: &mut SlowBus| {}, |bus: &mut SlowBus| {
+    if bus.scans_before == 0 {
+        thread::sleep(bus.time);
+    }
+    bus.scans_before = bus.scans_before.wrapping_sub(1);
+});
+
+wrap_bus!(
+    HangingBus,
+    |_: &mut HangingBus| {},
+    |bus: &mut HangingBus| {
+        while bus.file.exists() {
+            std::hint::spin_loop();
+        }
+    }
+);
+
+wrap_bus!(
+    GatedBus,
+    |bus: &mut GatedBus| {
+        while !bus.may_start.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    },
+    |_: &mut GatedBus| {}
+);

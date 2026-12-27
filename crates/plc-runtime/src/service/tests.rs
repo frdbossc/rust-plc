@@ -1,11 +1,16 @@
 use std::path::PathBuf;
 
 use plc_core::{PlcProgram, ScanContext};
-use plc_project::PlcConfig;
+use plc_project::{AfterBusFault, PlcConfig};
 use plc_sim::SimulatedFieldbus;
 use serde_json::json;
 
 use super::*;
+
+/// For tests of other modules.
+pub(crate) fn service() -> Service {
+    without_scan().0
+}
 
 /// The scan never runs, as when it hangs.
 fn without_scan() -> (Service, ScanSide) {
@@ -19,6 +24,7 @@ fn without_scan() -> (Service, ScanSide) {
                 fieldbus: "sim".to_string(),
                 interface: String::new(),
                 dc_sync0: false,
+                after_bus_fault: AfterBusFault::Stay,
             },
             slots: Vec::new(),
         },
@@ -59,7 +65,7 @@ fn no_change_succeeds_when_the_scan_does_not_answer() {
             });
         }
     });
-    assert_eq!(service.status().state, "RUN");
+    assert_eq!(service.status().state, "STARTING");
 }
 
 #[test]
@@ -72,8 +78,7 @@ fn a_stop_ends_the_wait_of_a_change() {
         assert_eq!(change.join().unwrap(), Err(stopping.clone()));
         assert_eq!(service.command("start"), Err(stopping));
     });
-    assert_eq!(service.status().state, "STOP");
-    assert!(!service.has_ended());
+    assert!(!service.waits_for_a_person());
 }
 
 #[test]
