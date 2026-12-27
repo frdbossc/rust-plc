@@ -1,13 +1,26 @@
-//! Pure-Rust EtherCAT MainDevice driver powered by `ethercrab` + Linux `io_uring`.
+//! Pure-Rust EtherCAT MainDevice driver powered by `ethercrab`.
 //!
-//! Compile with `--features ethercat` on Linux to activate physical `AF_PACKET`
-//! `io_uring` frame exchange, CoE SDO CiA 402 PDO configuration, Distributed
+//! Compile with `--features ethercat` on Linux to activate the physical line,
+//! CoE SDO CiA 402 PDO configuration, Distributed
 //! Clocks (`DC SYNC0`) system-time alignment, and PI phase-lock steering.
+
+use std::time::Duration;
 
 use plc_core::{ClockSyncOffset, EncoderCommand, EncoderInput, Fieldbus, PlcError, ProcessImage};
 use plc_rt::{ErrorLimit, RtConfig};
+use timing::Timing;
 
 use crate::config::{AnalogSlaveMapping, EncoderFormat, EncoderSlaveMapping, EtherCatConfig};
+#[cfg(all(test, feature = "ethercat", target_os = "linux"))]
+mod line_tests;
+#[cfg(all(feature = "ethercat", target_os = "linux"))]
+mod link;
+#[cfg(all(feature = "ethercat", target_os = "linux"))]
+mod live;
+#[cfg(all(test, feature = "ethercat", target_os = "linux"))]
+mod simulated_line;
+mod timing;
+
 use crate::dc_sync::DcClockPi;
 use crate::line_check::Terminal;
 use crate::status::{outputs_are_off, BusStatus};
@@ -107,509 +120,10 @@ pub fn pack_analog_outputs(src_aq: &[i32], map: &AnalogSlaveMapping, dst_raw: &m
     }
 }
 
-#[cfg(all(feature = "ethercat", target_os = "linux"))]
-mod live {
-    use core::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::OnceLock;
-    use std::thread;
-    use std::time::{Duration, Instant};
-
-    use ethercrab::std::{ethercat_now, tx_rx_task_io_uring};
-    use ethercrab::subdevice_group::{DcConfiguration, HasDc, NoDc, Op};
-    use ethercrab::{
-        DcSync, MainDevice, MainDeviceConfig, PduStorage, RegisterAddress, SubDevice,
-        SubDeviceGroup, SubDeviceRef, Timeouts,
-    };
-    use futures_lite::future::block_on;
-    use plc_core::{PlcError, ProcessImage};
-    use plc_rt::{apply_rt_settings, ErrorLimit, RtConfig};
-
-    use crate::config::EtherCatConfig;
-    use crate::dc_sync::DcClockPi;
-    use crate::line_check::{check_positions, check_process_data, FoundDevice, Terminal};
-    use crate::pdo::{
-        pack_cia402_rx_pdo, unpack_cia402_tx_pdo, CIA402_RX_PDO_LEN, CIA402_TX_PDO_LEN,
-    };
-    use crate::status::BusStatus;
-
-    pub const MAX_SUBDEVICES: usize = 32;
-    pub const MAX_PDU_DATA: usize = PduStorage::element_size(1100);
-    pub const MAX_FRAMES: usize = 32;
-    pub const MAX_PDI_LEN: usize = 256;
-
-    static PDU_STORAGE: PduStorage<MAX_FRAMES, MAX_PDU_DATA> = PduStorage::new();
-    static STORAGE_CLAIMED: AtomicBool = AtomicBool::new(false);
-    static MAIN_DEVICE: OnceLock<MainDevice<'static>> = OnceLock::new();
-
-    pub enum ActiveGroup {
-        FreeRun(SubDeviceGroup<MAX_SUBDEVICES, MAX_PDI_LEN, ethercrab::DefaultLock, Op, NoDc>),
-        Dc(SubDeviceGroup<MAX_SUBDEVICES, MAX_PDI_LEN, ethercrab::DefaultLock, Op, HasDc>),
-    }
-
-    pub fn bring_up(
-        config: &EtherCatConfig,
-        terminals: &[Terminal],
-        tx_rx: RtConfig,
-        dc_pi: &mut DcClockPi,
-        status: &BusStatus,
-    ) -> Result<ActiveGroup, PlcError> {
-        let problem = |text: String| status.set_start_problem(Some(text));
-        let refused = |text: String| {
-            problem(text);
-            PlcError::InvalidConfig
-        };
-        if STORAGE_CLAIMED.swap(true, Ordering::AcqRel) {
-            // Reuse MAIN_DEVICE if already initialized in this process.
-            if MAIN_DEVICE.get().is_none() {
-                return Err(PlcError::InvalidState);
-            }
-        } else {
-            let (tx, rx, pdu_loop) = PDU_STORAGE
-                .try_split()
-                .map_err(|_| PlcError::InvalidState)?;
-
-            let iface = config.interface.clone();
-            thread::Builder::new()
-                .name("ecat-io-uring".into())
-                .spawn(move || {
-                    let _ = apply_rt_settings(&tx_rx);
-                    let _ = tx_rx_task_io_uring(&iface, tx, rx);
-                })
-                .map_err(|_| PlcError::FieldbusFault)?;
-
-            // Allow raw socket & io_uring ring to come up.
-            thread::sleep(Duration::from_millis(100));
-
-            let md = MainDevice::new(
-                pdu_loop,
-                Timeouts {
-                    wait_loop_delay: Duration::from_millis(2),
-                    state_transition: Duration::from_secs(10),
-                    mailbox_response: Duration::from_millis(1000),
-                    pdu: Duration::from_millis(100),
-                    ..Timeouts::default()
-                },
-                MainDeviceConfig {
-                    dc_static_sync_iterations: 5_000,
-                    ..MainDeviceConfig::default()
-                },
-            );
-            let _ = MAIN_DEVICE.set(md);
-        }
-
-        let md = MAIN_DEVICE.get().ok_or(PlcError::InvalidState)?;
-
-        block_on(async {
-            let mut group = md
-                .init_single_group::<MAX_SUBDEVICES, MAX_PDI_LEN>(ethercat_now)
-                .await
-                .map_err(|e| {
-                    problem(format!("EtherCAT on {}: {e}", config.interface));
-                    PlcError::FieldbusNotInitialized
-                })?;
-            check_positions(terminals, group.len()).map_err(refused)?;
-
-            // Verify topology and apply PRE-OP SDO / DC settings.
-            for io_map in &config.io_slaves {
-                let sd = group
-                    .subdevice(md, usize::from(io_map.position))
-                    .map_err(|_| PlcError::InvalidConfig)?;
-                let id = sd.identity();
-                if let Some(v) = io_map.vendor_id {
-                    if id.vendor_id != v {
-                        return Err(PlcError::InvalidConfig);
-                    }
-                }
-                if let Some(p) = io_map.product_code {
-                    if id.product_id != p {
-                        return Err(PlcError::InvalidConfig);
-                    }
-                }
-            }
-
-            for (pos, mut sd) in group.iter_mut(md).enumerate() {
-                let Some(drv) = config
-                    .drives
-                    .iter()
-                    .find(|d| usize::from(d.position) == pos)
-                else {
-                    continue;
-                };
-                let id = sd.identity();
-                if let Some(v) = drv.vendor_id {
-                    if id.vendor_id != v {
-                        return Err(PlcError::InvalidConfig);
-                    }
-                }
-                if let Some(p) = drv.product_code {
-                    if id.product_id != p {
-                        return Err(PlcError::InvalidConfig);
-                    }
-                }
-
-                if drv.configure_standard_pdos {
-                    configure_drive(&sd).await.map_err(|e| {
-                        let slot = drv.position + 1;
-                        problem(format!("slot {slot}: cannot set up the drive: {e}"));
-                        PlcError::FieldbusFault
-                    })?;
-                }
-
-                if drv.use_dc_sync0 {
-                    sd.set_dc_sync(DcSync::Sync0);
-                }
-            }
-
-            dc_pi.reset();
-
-            // From here on the length of the process data is known.
-            let group = group
-                .into_pre_op_pdi(md)
-                .await
-                .map_err(|_| PlcError::FieldbusFault)?;
-            let found: Vec<FoundDevice> = group
-                .iter(md)
-                .map(|sd| FoundDevice {
-                    name: sd.name().to_string(),
-                    inputs: sd.inputs_raw().len(),
-                    outputs: sd.outputs_raw().len(),
-                })
-                .collect();
-            check_process_data(config, terminals, &found).map_err(refused)?;
-            // All devices are in PRE-OP, which has no outputs, and the first outputs are zeros.
-            status.set_outputs_off(true);
-
-            if config.uses_dc_sync0() {
-                // Dynamic DC clock alignment warmup (100 frames)
-                for _ in 0..100 {
-                    let _ = group.tx_rx_sync_system_time(md).await;
-                    if let Ok(s) = group.subdevice(md, 0) {
-                        let _ = s
-                            .register_read::<u32>(RegisterAddress::DcSystemTimeDifference)
-                            .await;
-                    }
-                }
-
-                let period = Duration::from_nanos(config.cycle_period_ns);
-                let group = group
-                    .configure_dc_sync(
-                        md,
-                        DcConfiguration {
-                            start_delay: Duration::from_millis(100),
-                            sync0_period: period,
-                            sync0_shift: period / 2,
-                        },
-                    )
-                    .await
-                    .map_err(|_| PlcError::FieldbusFault)?;
-
-                let group = group
-                    .into_safe_op(md)
-                    .await
-                    .map_err(|_| PlcError::FieldbusFault)?;
-
-                // Must pump cyclic PDI frames while requesting OP so DC slaves don't SM-watchdog!
-                let group = group
-                    .request_into_op(md)
-                    .await
-                    .map_err(|_| PlcError::FieldbusFault)?;
-
-                let deadline = Instant::now() + Duration::from_secs(5);
-                loop {
-                    let resp = group
-                        .tx_rx_dc(md)
-                        .await
-                        .map_err(|_| PlcError::FieldbusFault)?;
-                    if resp.all_op() {
-                        break;
-                    }
-                    if Instant::now() > deadline {
-                        return Err(PlcError::FieldbusFault);
-                    }
-                    thread::sleep(resp.extra.next_cycle_wait.min(period));
-                }
-
-                Ok(ActiveGroup::Dc(group))
-            } else {
-                let group = group
-                    .into_op(md)
-                    .await
-                    .map_err(|_| PlcError::FieldbusFault)?;
-                Ok(ActiveGroup::FreeRun(group))
-            }
-        })
-    }
-
-    pub fn exchange_and_unpack<
-        const DI: usize,
-        const DO: usize,
-        const AI: usize,
-        const AO: usize,
-        const AXES: usize,
-    >(
-        active: &ActiveGroup,
-        config: &EtherCatConfig,
-        dc_pi: &mut DcClockPi,
-        errors: &mut ErrorLimit,
-        image: &mut ProcessImage<DI, DO, AI, AO, AXES>,
-    ) -> Result<plc_core::ClockSyncOffset, PlcError> {
-        let md = MAIN_DEVICE.get().ok_or(PlcError::FieldbusNotInitialized)?;
-
-        let (wkc, all_op, sync_offset) = match active {
-            ActiveGroup::FreeRun(group) => match block_on(group.tx_rx(md)) {
-                Ok(resp) => (
-                    resp.working_counter,
-                    resp.all_op(),
-                    plc_core::ClockSyncOffset { adjust_ns: 0 },
-                ),
-                Err(_) => (0, false, plc_core::ClockSyncOffset { adjust_ns: 0 }),
-            },
-            ActiveGroup::Dc(group) => match block_on(group.tx_rx_dc(md)) {
-                Ok(resp) => {
-                    let adj = dc_pi.update(resp.extra.cycle_start_offset.as_nanos() as u64);
-                    (resp.working_counter, resp.all_op(), adj)
-                }
-                Err(_) => (0, false, plc_core::ClockSyncOffset { adjust_ns: 0 }),
-            },
-        };
-
-        if wkc == 0 || !all_op {
-            // The image keeps the last inputs.
-            return Err(if errors.add() {
-                PlcError::CommunicationLost
-            } else {
-                PlcError::FieldbusFault
-            });
-        }
-        errors.clear();
-
-        // Unpack digital inputs & CiA 402 TxPDOs directly from PDI memory (zero heap allocation).
-        for io_map in &config.io_slaves {
-            if io_map.di_len == 0 {
-                continue;
-            }
-            with_subdevice_inputs(active, md, usize::from(io_map.position), |raw| {
-                let copy_len = io_map.di_len.min(raw.len());
-                image.di.as_bytes_mut()[io_map.di_offset..io_map.di_offset + copy_len]
-                    .copy_from_slice(&raw[..copy_len]);
-            })?;
-        }
-
-        for an in &config.analog_slaves {
-            if an.ai_channels == 0 {
-                continue;
-            }
-            with_subdevice_inputs(active, md, usize::from(an.position), |raw| {
-                super::unpack_analog_inputs(raw, an, &mut image.ai);
-            })?;
-        }
-
-        for enc in &config.encoder_slaves {
-            with_subdevice_inputs(active, md, usize::from(enc.position), |raw| {
-                if enc.encoder_index < image.encoders_in.len() {
-                    image.encoders_in[enc.encoder_index] = super::unpack_encoder_input(raw, enc);
-                }
-            })?;
-        }
-
-        for drv in &config.drives {
-            with_subdevice_inputs(active, md, usize::from(drv.position), |raw| {
-                if let Some(slice) = raw.get(..CIA402_TX_PDO_LEN) {
-                    let mut buf = [0u8; CIA402_TX_PDO_LEN];
-                    buf.copy_from_slice(slice);
-                    image.axes_in[drv.axis_index] = unpack_cia402_tx_pdo(&buf);
-                }
-            })?;
-        }
-
-        Ok(sync_offset)
-    }
-
-    pub fn pack_outputs<
-        const DI: usize,
-        const DO: usize,
-        const AI: usize,
-        const AO: usize,
-        const AXES: usize,
-    >(
-        active: &ActiveGroup,
-        config: &EtherCatConfig,
-        image: &ProcessImage<DI, DO, AI, AO, AXES>,
-    ) -> Result<(), PlcError> {
-        let md = MAIN_DEVICE.get().ok_or(PlcError::FieldbusNotInitialized)?;
-
-        for io_map in &config.io_slaves {
-            if io_map.dq_len == 0 {
-                continue;
-            }
-            with_subdevice_outputs_mut(active, md, usize::from(io_map.position), |dst| {
-                let copy_len = io_map.dq_len.min(dst.len());
-                dst[..copy_len].copy_from_slice(
-                    &image.dq.as_bytes()[io_map.dq_offset..io_map.dq_offset + copy_len],
-                );
-            })?;
-        }
-
-        for an in &config.analog_slaves {
-            if an.aq_channels == 0 {
-                continue;
-            }
-            with_subdevice_outputs_mut(active, md, usize::from(an.position), |dst| {
-                super::pack_analog_outputs(&image.aq, an, dst);
-            })?;
-        }
-
-        for enc in &config.encoder_slaves {
-            if enc.format == crate::config::EncoderFormat::BeckhoffEl5001 {
-                continue;
-            }
-            with_subdevice_outputs_mut(active, md, usize::from(enc.position), |dst| {
-                if enc.encoder_index < image.encoders_out.len() {
-                    super::pack_encoder_output(&image.encoders_out[enc.encoder_index], enc, dst);
-                }
-            })?;
-        }
-
-        for drv in &config.drives {
-            let mut pdo = [0u8; CIA402_RX_PDO_LEN];
-            pack_cia402_rx_pdo(&image.axes_out[drv.axis_index], &mut pdo);
-            with_subdevice_outputs_mut(active, md, usize::from(drv.position), |dst| {
-                if dst.len() >= CIA402_RX_PDO_LEN {
-                    dst[..CIA402_RX_PDO_LEN].copy_from_slice(&pdo);
-                }
-            })?;
-        }
-
-        Ok(())
-    }
-
-    /// True when all devices have confirmed SAFE-OP, in which their outputs are off.
-    pub fn shutdown_group(active: ActiveGroup) -> bool {
-        MAIN_DEVICE.get().is_some_and(|md| {
-            block_on(async {
-                match active {
-                    ActiveGroup::FreeRun(group) => {
-                        for sd in group.iter(md) {
-                            sd.outputs_raw_mut().fill(0);
-                        }
-                        let _ = group.tx_rx(md).await;
-                        let Ok(group) = group.into_safe_op(md).await else {
-                            return false;
-                        };
-                        if let Ok(group) = group.into_pre_op(md).await {
-                            let _ = group.into_init(md).await;
-                        }
-                        true
-                    }
-                    ActiveGroup::Dc(group) => {
-                        for sd in group.iter(md) {
-                            sd.outputs_raw_mut().fill(0);
-                        }
-                        let _ = group.tx_rx_dc(md).await;
-                        let Ok(group) = group.into_safe_op(md).await else {
-                            return false;
-                        };
-                        if let Ok(group) = group.into_pre_op(md).await {
-                            let _ = group.into_init(md).await;
-                        }
-                        true
-                    }
-                }
-            })
-        })
-    }
-
-    /// The standard CiA 402 process data: RxPDO 0x1600 and TxPDO 0x1A00.
-    async fn configure_drive(
-        drive: &SubDeviceRef<'_, &mut SubDevice>,
-    ) -> Result<(), ethercrab::error::Error> {
-        drive.sdo_write(0x1C12, 0, 0u8).await?;
-        drive.sdo_write(0x1600, 0, 0u8).await?;
-        let rx_entries: [u32; 5] = [
-            0x6040_0010, // Controlword u16
-            0x6060_0008, // Mode of op i8
-            0x607A_0020, // Target pos i32
-            0x60FF_0020, // Target vel i32
-            0x6071_0010, // Target torque i16
-        ];
-        for (idx, &entry) in rx_entries.iter().enumerate() {
-            drive.sdo_write(0x1600, (idx + 1) as u8, entry).await?;
-        }
-        drive.sdo_write(0x1600, 0, rx_entries.len() as u8).await?;
-        drive.sdo_write_array(0x1C12, &[0x1600u16]).await?;
-
-        drive.sdo_write(0x1C13, 0, 0u8).await?;
-        drive.sdo_write(0x1A00, 0, 0u8).await?;
-        let tx_entries: [u32; 6] = [
-            0x6041_0010, // Statusword u16
-            0x6061_0008, // Mode display i8
-            0x6064_0020, // Actual pos i32
-            0x606C_0020, // Actual vel i32
-            0x6077_0010, // Actual torque i16
-            0x603F_0010, // Error code u16
-        ];
-        for (idx, &entry) in tx_entries.iter().enumerate() {
-            drive.sdo_write(0x1A00, (idx + 1) as u8, entry).await?;
-        }
-        drive.sdo_write(0x1A00, 0, tx_entries.len() as u8).await?;
-        drive.sdo_write_array(0x1C13, &[0x1A00u16]).await
-    }
-
-    fn with_subdevice_inputs<F: FnOnce(&[u8])>(
-        active: &ActiveGroup,
-        md: &MainDevice<'_>,
-        index: usize,
-        f: F,
-    ) -> Result<(), PlcError> {
-        match active {
-            ActiveGroup::FreeRun(g) => {
-                let sd = g
-                    .subdevice(md, index)
-                    .map_err(|_| PlcError::FieldbusFault)?;
-                let inp = sd.inputs_raw();
-                f(&inp);
-                Ok(())
-            }
-            ActiveGroup::Dc(g) => {
-                let sd = g
-                    .subdevice(md, index)
-                    .map_err(|_| PlcError::FieldbusFault)?;
-                let inp = sd.inputs_raw();
-                f(&inp);
-                Ok(())
-            }
-        }
-    }
-
-    fn with_subdevice_outputs_mut<F: FnOnce(&mut [u8])>(
-        active: &ActiveGroup,
-        md: &MainDevice<'_>,
-        index: usize,
-        f: F,
-    ) -> Result<(), PlcError> {
-        match active {
-            ActiveGroup::FreeRun(g) => {
-                let sd = g
-                    .subdevice(md, index)
-                    .map_err(|_| PlcError::FieldbusFault)?;
-                let mut out = sd.outputs_raw_mut();
-                f(&mut out);
-                Ok(())
-            }
-            ActiveGroup::Dc(g) => {
-                let sd = g
-                    .subdevice(md, index)
-                    .map_err(|_| PlcError::FieldbusFault)?;
-                let mut out = sd.outputs_raw_mut();
-                f(&mut out);
-                Ok(())
-            }
-        }
-    }
-}
-
 pub struct EtherCatAdapter {
     config: EtherCatConfig,
+    #[cfg_attr(not(feature = "ethercat"), allow(dead_code))]
+    timing: Timing,
     #[cfg_attr(not(feature = "ethercat"), allow(dead_code))]
     terminals: Vec<Terminal>,
     scan_rt: RtConfig,
@@ -620,15 +134,34 @@ pub struct EtherCatAdapter {
     errors: ErrorLimit,
     dc_pi: DcClockPi,
     last_sync_offset: ClockSyncOffset,
+    /// Used for the first start.
     #[cfg(all(feature = "ethercat", target_os = "linux"))]
-    active_group: Option<live::ActiveGroup>,
+    open: Option<link::Open>,
+    /// `None` before the first start.
+    #[cfg(all(feature = "ethercat", target_os = "linux"))]
+    live: Option<live::Live>,
 }
 
 impl EtherCatAdapter {
-    /// `terminals` are all devices of the rack. `scan_rt` is what the scan thread uses.
-    pub fn new(config: EtherCatConfig, terminals: Vec<Terminal>, scan_rt: RtConfig) -> Self {
+    /// `terminals` are all devices of the rack. `scan_rt` is what the scan thread uses, and
+    /// `scan_timeout` the time after which a terminal turns its outputs off when no frame comes.
+    /// The error is for the user.
+    pub fn new(
+        config: EtherCatConfig,
+        terminals: Vec<Terminal>,
+        scan_rt: RtConfig,
+        scan_timeout: Duration,
+    ) -> Result<Self, String> {
         let period_ns = config.cycle_period_ns.max(100_000);
-        Self {
+        let timing = Timing::new(
+            Duration::from_nanos(config.cycle_period_ns),
+            scan_timeout,
+            scan_rt.fifo_priority.is_some(),
+        )?;
+        #[cfg(all(feature = "ethercat", target_os = "linux"))]
+        let interface = config.interface.clone();
+        Ok(Self {
+            timing,
             errors: ErrorLimit::new(config.max_wkc_errors),
             config,
             terminals,
@@ -639,8 +172,31 @@ impl EtherCatAdapter {
             dc_pi: DcClockPi::new(period_ns, period_ns / 2),
             last_sync_offset: ClockSyncOffset { adjust_ns: 0 },
             #[cfg(all(feature = "ethercat", target_os = "linux"))]
-            active_group: None,
+            open: Some(Box::new(move || link::open_interface(&interface))),
+            #[cfg(all(feature = "ethercat", target_os = "linux"))]
+            live: None,
+        })
+    }
+
+    #[cfg(all(feature = "ethercat", target_os = "linux"))]
+    fn start(&mut self) -> Result<(), PlcError> {
+        self.status.set_start_problem(None);
+        if self.live.is_none() {
+            let open = self.open.take().ok_or(PlcError::InvalidState)?;
+            let live = live::Live::new(open, self.tx_rx_settings()).map_err(|e| {
+                self.status.set_start_problem(Some(e.to_string()));
+                PlcError::FieldbusNotInitialized
+            })?;
+            self.live = Some(live);
         }
+        let live = self.live.as_mut().ok_or(PlcError::InvalidState)?;
+        let start = live::Start {
+            config: &self.config,
+            terminals: &self.terminals,
+            timing: &self.timing,
+            status: &self.status,
+        };
+        live.bring_up(&start, &mut self.dc_pi)
     }
 
     pub fn config(&self) -> &EtherCatConfig {
@@ -675,15 +231,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
 
         #[cfg(all(feature = "ethercat", target_os = "linux"))]
         {
-            self.status.set_start_problem(None);
-            let group = live::bring_up(
-                &self.config,
-                &self.terminals,
-                self.tx_rx_settings(),
-                &mut self.dc_pi,
-                &self.status,
-            )?;
-            self.active_group = Some(group);
+            self.start()?;
             self.operational = true;
             self.sends_zeros = true;
             self.errors.clear();
@@ -706,19 +254,17 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
 
         #[cfg(all(feature = "ethercat", target_os = "linux"))]
         {
-            let group = self
-                .active_group
-                .as_ref()
-                .ok_or(PlcError::FieldbusNotInitialized)?;
+            let live = self.live.as_mut().ok_or(PlcError::FieldbusNotInitialized)?;
+            let start = live::Start {
+                config: &self.config,
+                terminals: &self.terminals,
+                timing: &self.timing,
+                status: &self.status,
+            };
             // After an error the scan keeps its own time.
             self.last_sync_offset = ClockSyncOffset { adjust_ns: 0 };
-            self.last_sync_offset = live::exchange_and_unpack(
-                group,
-                &self.config,
-                &mut self.dc_pi,
-                &mut self.errors,
-                image,
-            )?;
+            self.last_sync_offset =
+                live.exchange(&start, &mut self.dc_pi, &mut self.errors, image)?;
         }
 
         #[cfg(not(all(feature = "ethercat", target_os = "linux")))]
@@ -744,11 +290,8 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
 
         #[cfg(all(feature = "ethercat", target_os = "linux"))]
         {
-            let group = self
-                .active_group
-                .as_ref()
-                .ok_or(PlcError::FieldbusNotInitialized)?;
-            live::pack_outputs(group, &self.config, image)
+            let live = self.live.as_ref().ok_or(PlcError::FieldbusNotInitialized)?;
+            live.pack_outputs(&self.config, image)
         }
 
         #[cfg(not(all(feature = "ethercat", target_os = "linux")))]
@@ -765,10 +308,8 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
         self.last_sync_offset = ClockSyncOffset { adjust_ns: 0 };
 
         #[cfg(all(feature = "ethercat", target_os = "linux"))]
-        if let Some(group) = self.active_group.take() {
-            if live::shutdown_group(group) {
-                self.status.set_outputs_off(true);
-            }
+        if self.live.as_mut().is_some_and(live::Live::stop) {
+            self.status.set_outputs_off(true);
         }
     }
 
@@ -876,7 +417,9 @@ mod tests {
                 encoder_slaves: Vec::new(),
                 drives: Vec::new(),
             };
-            EtherCatAdapter::new(config, Vec::new(), scan_rt).tx_rx_settings()
+            let timeout = Duration::from_millis(20);
+            let bus = EtherCatAdapter::new(config, Vec::new(), scan_rt, timeout).unwrap();
+            bus.tx_rx_settings()
         };
         let real_time = settings(RtConfig::default());
         assert_eq!(real_time.fifo_priority, Some(85));

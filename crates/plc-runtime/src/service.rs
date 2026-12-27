@@ -390,6 +390,10 @@ impl Service {
         // The outputs were off, otherwise the bus would not have started again.
         self.owes_confirmation.store(false, Ordering::Release);
         lock(&self.logged_fault).clear();
+        let warnings = self.bus_status.as_ref().map(BusStatus::take_warnings);
+        for text in warnings.into_iter().flatten() {
+            self.log(Severity::Warn, "Fieldbus", text);
+        }
         let text = format!("The fieldbus has started. The PLC is in {state}");
         self.log(Severity::Info, "PLC", text);
     }

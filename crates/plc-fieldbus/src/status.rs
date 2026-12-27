@@ -19,6 +19,7 @@ struct Inner {
     given_up: AtomicBool,
     lost_frames: AtomicU64,
     start_problem: Mutex<Option<String>>,
+    warnings: Mutex<Vec<String>>,
 }
 
 impl BusStatus {
@@ -70,6 +71,19 @@ impl BusStatus {
     pub(crate) fn set_start_problem(&self, problem: Option<String>) {
         let mut current = self.0.start_problem.lock();
         **current.as_mut().unwrap_or_else(|e| e.get_mut()) = problem;
+    }
+
+    /// What the start of the bus found and could not change. Each text is given once.
+    pub fn take_warnings(&self) -> Vec<String> {
+        let mut warnings = self.0.warnings.lock();
+        std::mem::take(warnings.as_mut().unwrap_or_else(|e| e.get_mut()))
+    }
+
+    /// Only for the start, as `set_start_problem`.
+    #[cfg_attr(not(feature = "ethercat"), allow(dead_code))]
+    pub(crate) fn warn(&self, text: String) {
+        let mut warnings = self.0.warnings.lock();
+        warnings.as_mut().unwrap_or_else(|e| e.get_mut()).push(text);
     }
 
     /// Ends the attempts to turn the outputs off at a device that can't be reached.
