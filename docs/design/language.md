@@ -1,0 +1,659 @@
+# Phase 3 design: compiler and VM
+
+How the language of [language.md](../language.md) is built. That file says what a program does; this one says how. If the code and this file disagree, fix one of them in the same change.
+
+Rust shown here fixes names and meaning, not every derive or helper.
+
+## 1. Overview
+
+```text
+src/*.st --lexer--> tokens --parser--> syntax tree     one file at a time
+         --checker--> checked tree --layout, emitter--> Program + Symbols   the whole project
+         --encode--> build/program.plcb --decode, verify--> Machine --> scan loop
+```
+
+Main choices:
+
+| Choice | Why |
+|---|---|
+| Stack machine with typed instructions of 8 bytes | The smallest compiler and the smallest verifier. Section 8 shows that it is fast enough. |
+| One flat memory, addresses fixed by the compiler | Inputs, outputs, variables, constants and temporary variables use the same instructions. |
+| No recursion, so every POU has one fixed work area | No stack frames, no frame pointer. A function call is a jump that comes back. |
+| Values on the stack have no tag | The verifier has proven the types, so the VM doesn't check them. |
+| Addresses only exist as a stack type with a proven length | `VAR_IN_OUT`, array elements and instances can't leave the memory. |
+| The scan moves one `Box` in and one out at an online change | No allocation, freeing or waiting in the scan, and no size limit on the program. |
+
+`plc-lang` depends on `plc-vm` for the instruction set and the symbols. `plc-vm` depends on `plc-core` and `libm`, stays `no_std` with `alloc`, and has `#![forbid(unsafe_code)]`, as has `plc-lang`.
+
+## 2. plc-lang
+
+| Module | Job |
+|---|---|
+| `source` | files, `FileId`, `Span`, line and column of a position |
+| `lexer` | text to tokens, with blanks and comments (chapter 1) |
+| `ast` | the syntax tree |
+| `parser` | tokens to syntax tree, goes on after an error |
+| `names` | the list of names of the project, keywords |
+| `types` | type table, common types, conversions by itself (chapters 4 to 6) |
+| `consts` | values of constant expressions |
+| `stdlib` | table with the functions and conversions of chapters 5 and 9 |
+| `check` | syntax trees to checked tree (declarations, statements, expressions, calls) |
+| `layout` | sizes, alignment and addresses |
+| `emit` | checked tree to instructions, line table and symbols |
+| `diag` | `Diagnostic`, the codes, and the long text for `plcctl explain` |
+
+```rust
+pub struct SourceFile { pub path: String, pub text: Vec<u8> }      // path relative to the project, with '/'
+pub struct Limits { pub memory: u32, pub steps_per_scan: u32 }     // from machine.toml
+pub struct Output { pub artifact: Option<Artifact>, pub diagnostics: Vec<Diagnostic> }
+pub fn compile(files: &[SourceFile], limits: &Limits) -> Output;    // artifact is None when there is an error
+
+pub struct Diagnostic {
+    pub code: &'static str, pub severity: Severity,
+    pub file: String, pub line: u32, pub column: u32, pub span: Range<u32>,
+    pub message: String, pub help: Option<String>,
+}
+
+// The steps, for the formatter and the language server
+pub fn parse(file: FileId, text: &str) -> Parsed;                   // depends on this file only
+pub struct Parsed { pub tokens: Vec<Token>, pub parts: Vec<ast::Part>, pub diagnostics: Vec<Diagnostic> }
+pub fn check(files: &[&Parsed]) -> Checked;
+```
+
+### Tokens and syntax tree
+
+```rust
+pub struct Token { pub kind: TokenKind, pub start: u32, pub len: u32 }   // text comes from the file
+pub enum TokenKind { Blank, LineEnd, Comment, Word, Number, Time, Text, Address, Symbol(Sym), Bad, End }
+
+pub struct Node<T> { pub value: T, pub first: u32, pub last: u32 }       // token numbers
+pub enum Expr {
+    Literal(Literal), Name(Name), Member(Box<Node<Expr>>, Name), Bit(Box<Node<Expr>>, u8),
+    Index(Box<Node<Expr>>, Vec<Node<Expr>>), Address(Address), EnumValue(Name, Name),
+    Unary(UnaryOp, Box<Node<Expr>>), Binary(BinaryOp, Box<Node<Expr>>, Box<Node<Expr>>),
+    Brackets(Box<Node<Expr>>), Call(Call), Bad,
+}
+pub enum Stmt { Assign, Call, If, Case, For, While, Repeat, Exit, Continue, Return, Empty, Bad }  // each with its parts
+```
+
+- The tokens together are exactly the text of the file. Nothing is thrown away, so the formatter can write everything back. A comment belongs to the tree node whose token range is around it.
+- The parser is written by hand, with one function per rule of the grammar and one level counter for R-12.1.1. Its recursion is therefore limited.
+- After an error, the parser puts a `Bad` node in the tree and skips to the next `;`, or to a word that ends or starts a statement, section or part. The checker gives no errors about `Bad` nodes, and about names whose declaration is `Bad`.
+- `Mode.Auto` is parsed as `Member`. Only the checker knows whether `Mode` is a variable or a type.
+- `parse` is a pure function. A language server keeps `Parsed` for each file by the hash of its text and parses only what changed. `check` always runs over the whole project; for 10,000 statements that takes milliseconds.
+
+### Checker
+
+It works in this order, and collects all errors:
+
+1. Names of all POUs, types and global variables.
+2. Types and constants, each calculated when first needed, with a mark for "busy" to find circles.
+3. Variables of each POU, their start values as bytes.
+4. Statements of each POU.
+5. The call graph: recursion, depth, the order of the functions, instances that are never called.
+
+The result has no names and no untyped numbers left:
+
+```rust
+pub struct Checked { pub types: TypeTable, pub globals: Vec<Variable>, pub pous: Vec<Pou>, pub order: Vec<PouId> }
+pub struct TExpr { pub ty: TypeId, pub kind: TExprKind, pub at: Pos }     // Pos: file, line
+pub enum TExprKind { Const(Value), Load(Place), Convert(Conversion, Box<TExpr>), Op(TypedOp, Vec<TExpr>), And(..), Or(..), Call(..), Bit(..) }
+pub struct Place { pub base: Base, pub steps: Vec<Step> }
+pub enum Base { Variable(VarId), Io(Address), Member(VarId), InOut(VarId) }
+pub enum Step { Field(MemberId), Index(Vec<TExpr>) }
+```
+
+Every conversion, also one by itself, is a node. So the emitter never decides about types.
+
+`TypeId`s are equal exactly when R-4.6.1 and R-4.6.2 call the types the same.
+
+### Emitter
+
+- One pass over the checked tree. A jump forward is filled in when its target is known.
+- The emitter leaves out code that can't be reached, for example after `RETURN`, because the verifier refuses it. It keeps one flag for this, with the same meaning as in point 12 of section 6. The end of a loop is left out too when nothing leads to it.
+- An expression is **plain** when it has no call of a user function and nothing that can fail: no variable index, and no integer division by something that isn't a constant.
+- `AND` and `OR` on BOOL use `AND_B` and `OR_B` when the right side is plain, because nobody can see the difference. Otherwise they use `AND_JUMP` and `OR_JUMP`.
+- Arguments are evaluated onto the stack and then stored from last to first. An argument is stored at once when all arguments after it are plain and don't use this instance. So a call with 100 simple inputs doesn't need 100 places on the stack.
+- For an instance or `VAR_IN_OUT` behind a variable index, the address goes into a reference of the caller first (R-8.2.5, R-8.4.8).
+- A string or structure that a function gives back is copied from the work area of the function to a temporary variable of the caller, straight after the call.
+- `SEL` and `MUX` with strings evaluate all arguments to temporary variables and then copy one.
+- `CASE` uses one `CASE` instruction, whatever the labels.
+- FOR keeps `limit` and `step` in hidden temporary variables:
+
+```text
+    start, limit, step                all three on the stack first (R-7.5.3)
+    STORE ts;  STORE tl;  STORE i
+    load i, tl, ts;  LOOP_TEST;  JUMP_F end
+body:
+    ...                               CONTINUE jumps to next
+next:
+    load i, tl, ts;  LOOP_NEXT        leaves "go on" and the new value
+    STORE i;  JUMP_T body
+end:                                  EXIT jumps to here
+```
+
+## 3. Memory
+
+One `Box<[u8]>`. Its size is in the `.plcb` file, and it is allocated once, before the program runs. All numbers in it are little-endian.
+
+| Area | Bytes | Content |
+|---|---|---|
+| inputs | 0 to 95 | `%IB0` to `%IB95` |
+| outputs | 96 to 175 | `%QB0` to `%QB79` |
+| data | 192 to `data_end` | global variables, then the variables of the PROGRAM |
+| constants | after the data | string literals, structures and arrays that are constant, start values for temporary variables |
+| work | to the end | for each POU: parameters, result and temporary variables; for a block only `VAR_TEMP` and hidden ones |
+
+- Bytes 176 to 191 are not used. The inputs and outputs that don't exist (R-10.4.1) are there but the compiler never uses them.
+- **Alignment.** A value of 1, 2, 4 or 8 bytes starts at a multiple of its size. A structure, block or array element has the alignment of its largest member, and its size is rounded up to that. Members stay in the order of declaration. BOOL is one byte, 0 or 1. Alignment is only for speed; no rule depends on it.
+- **STRING[n]** takes `n + 1` bytes: the length, then the characters. What comes after the length isn't defined and never shown.
+- **Enumerations** are an INT.
+- **Instances** are structures. A block inside a block lies inside its memory. The standard blocks have a fixed layout in `plc-vm::blocks`, with their hidden members (last `CLK`, last program time) at the end or in gaps.
+- **Retained variables** don't lie together, because a block can hold some (R-3.5.2). The symbols mark them. The code that saves them makes a list of byte ranges once.
+- **References** for `VAR_IN_OUT` aren't in this memory. They are in a second table, `refs: Box<[u32]>`, which only `REF_SET` can write. Each has a fixed length that the verifier knows. A POU has its own references. Because of R-2.4.7 a POU is active only once at a time, so that is enough, also for blocks.
+- The limit of R-12.2.1 counts all areas from byte 192.
+
+Each task gets its own memory for work when tasks come (PLAN 2.12). How tasks share global variables is decided there.
+
+## 4. Instructions
+
+### Stack
+
+64-bit places without a tag. The verifier knows one of these types for each:
+
+| Type | Content |
+|---|---|
+| `B` | 0 or 1 |
+| `I` | every integer, bit string, enumeration and TIME; extended to 64 bits with its sign, or with zeros for an unsigned type |
+| `F` | REAL, its 32 bits |
+| `D` | LREAL, its 64 bits |
+| `A(n)` | an address with at least `n` bytes of memory behind it. `n` exists only in the verifier |
+
+### Operands
+
+| Name | Meaning |
+|---|---|
+| `t` | type in memory: BOOL, I8, U8, I16, U16, I32, U32, I64, F32, F64. ULINT and LWORD use I64, which has the same bits |
+| `w` | integer type: I8, U8, I16, U16, I32, U32, I64, U64 |
+| `u` | 1 for unsigned 64-bit, otherwise 0. All smaller types fit in a signed 64-bit number |
+| `c` | EQ, NE, LT, LE, GT, GE |
+| `a`, `o` | address; offset, 32 bits |
+| `k` | number in a table of the program |
+
+### List
+
+"Stack" shows what is taken and what is put back; the right-hand one is on top.
+
+| Code | Instruction | Stack | Does |
+|---|---|---|---|
+| 00 | `RET` | → | back to the caller; from the PROGRAM: end of the scan |
+| 01 | `JUMP to` | → | |
+| 02 | `JUMP_F to` | B → | jumps when FALSE |
+| 03 | `JUMP_T to` | B → | jumps when TRUE |
+| 04 | `AND_JUMP to` | B → B or → | FALSE: jumps and keeps it. TRUE: takes it off and goes on |
+| 05 | `OR_JUMP to` | B → B or → | the same for TRUE |
+| 06 | `CASE k` | I → | jumps by a table |
+| 07 | `CALL f` | → | runs function `f` |
+| 08 | `CALL_FB f` | A(n) → | runs block `f` with this instance |
+| 10 | `PUSH_B v` | → B | |
+| 11 | `PUSH_I v` | → I | 32 bits, extended with the sign |
+| 12 | `PUSH_I64 k` | → I | from the table of 64-bit numbers |
+| 13 | `PUSH_F v` | → F | |
+| 14 | `PUSH_D k` | → D | from the same table |
+| 15 | `ADDR a` | → A(memory length - a) | |
+| 16 | `ADDR_THIS o` | → A(instance size - o) | |
+| 17 | `OFFSET o` | A(n) → A(n - o) | |
+| 18 | `INDEX k` | A(n), I → A(m) | one dimension; F0001 |
+| 19 | `REF_GET r` | → A(length of r) | |
+| 1A | `REF_SET r` | A(n) → | |
+| 1B | `DROP` | x → | |
+| 20 | `LOAD t a` | → x | |
+| 21 | `LOAD_THIS t o` | → x | in the current instance |
+| 22 | `LOAD_AT t` | A(n) → x | |
+| 23 | `STORE t a` | x → | |
+| 24 | `STORE_THIS t o` | x → | |
+| 25 | `STORE_AT t` | x, A(n) → | |
+| 26 | `COPY len` | A source, A target → | |
+| 27 | `ZERO len` | A → | |
+| 30 to 34 | `ADD w` `SUB w` `MUL w` `DIV w` `MOD w` | I, I → I | calculates in 64 bits and wraps to `w`; DIV and MOD: F0002 |
+| 35, 36 | `NEG w` `ABS w` | I → I | |
+| 37 | `WRAP w` | I → I | R-5.3.1 |
+| 38 | `CMP_I c u` | I, I → B | |
+| 39, 3A | `MIN_I u` `MAX_I u` | I, I → I | |
+| 3B | `LIMIT_I u` | I, I, I → I | order MN, IN, MX |
+| 40 | `NOT_B` | B → B | |
+| 41 to 43 | `AND_B` `OR_B` `XOR_B` | B, B → B | |
+| 44 | `NOT_I w` | I → I | |
+| 45 to 47 | `AND_I` `OR_I` `XOR_I` | I, I → I | |
+| 48 to 4B | `SHL w` `SHR w` `ROL w` `ROR w` | I value, I n → I | R-9.7.1 to R-9.7.3 |
+| 4C | `BIT_GET n` | I → B | |
+| 4D | `BIT_SET n` | B, I old → I | |
+| 50, 51 | `MATH1_F m` `MATH1_D m` | F → F, D → D | NEG ABS SQRT LN LOG EXP SIN COS TAN ASIN ACOS ATAN |
+| 52, 53 | `MATH2_F m` `MATH2_D m` | F, F → F and D, D → D | ADD SUB MUL DIV MIN MAX POW ATAN2 |
+| 54, 55 | `MATH3_F m` `MATH3_D m` | three → one | LIMIT NORM SCALE |
+| 56, 57 | `CMP_F c` `CMP_D c` | F, F → B and D, D → B | |
+| 60, 61 | `I_TO_F u` `I_TO_D u` | I → F, I → D | |
+| 62, 63 | `F_TO_D` `D_TO_F` | | |
+| 64, 65 | `F_TO_I w` `D_TO_I w` | F → I, D → I | R-5.3.4, R-5.3.5 |
+| 66, 67 | `F_TRUNC` `D_TRUNC` | F → I, D → I | to DINT, R-9.6.5 |
+| 68, 69 | `B_TO_I` `I_TO_B` | | |
+| 70 | `SELECT` | B, x, x → x | x is B, I, F or D |
+| 71 | `MUX n` | I, x (n times) → x | |
+| 72 | `LOOP_TEST w` | I i, I limit, I step → B | R-7.5.4; F0003 |
+| 73 | `LOOP_NEXT w` | I i, I limit, I step → B, I | R-7.5.5: go on, and the new value |
+| 80 | `STR_COPY d s` | A source, A target → | cuts to `d` |
+| 81 | `STR_CMP c x y` | A, A → B | |
+| 82 | `STR_LEN s` | A → I | |
+| 83 | `STR_FIND x y` | A, A → I | |
+| 84, 85 | `STR_LEFT d s` `STR_RIGHT d s` | A, I L, A target → | |
+| 86 | `STR_MID d s` | A, I L, I P, A target → | |
+| 87 | `STR_CONCAT d x y` | A, A, A target → | |
+| 88 | `STR_INSERT d x y` | A, A, I P, A target → | |
+| 89 | `STR_DELETE d s` | A, I L, I P, A target → | |
+| 8A | `STR_REPLACE d x y` | A, A, I L, I P, A target → | |
+| 8B | `I_TO_STR d u` | I, A target → | |
+| 8C to 8E | `B_TO_STR d` `F_TO_STR d` `D_TO_STR d` | x, A target → | |
+| 8F | `STR_TO_I s w` | A → I | |
+| 90 to 92 | `STR_TO_B s` `STR_TO_F s` `STR_TO_D s` | A → x | |
+| A0 | `BLOCK b` | A(n) → | runs a standard block: TON TOF TP R_TRIG F_TRIG SR RS CTU CTD CTUD |
+| A1 | `NOW` | → I | program time |
+
+Notes:
+
+- `d`, `s`, `x` and `y` of the string instructions are maximum lengths, 1 to 254. The VM uses at most that many characters of a source, even when the length byte is higher. The result is made in a buffer of 254 bytes in the VM first, so the target may be one of the sources.
+- `AND_JUMP` with target `L`: at `L` there is one B, on both ways.
+- `w.3 := x` becomes: x, `LOAD w`, `BIT_SET 3`, `STORE w`. `%QX0.3` works in the same way on its byte.
+- BOOL `=` is `XOR_B`, `NOT_B`. `<>` is `XOR_B`.
+- TIME to milliseconds, `T#` times a number and the like are made from the instructions above.
+- `LOOP_TEST` and `LOOP_NEXT` read `limit` as type `w` and `step` as I64. They calculate in 128 bits, or with checks that give the same result.
+- `F_TO_I` for TIME, `ABS` of the lowest value, `POW` and so on: the rules in language.md are the definition.
+- SQRT uses `libm::sqrt`, the others the functions of the crate `libm`, for REAL the versions for f32. Its feature `arch` is off, so every PC gives the same bits.
+
+### In memory and in the file
+
+In memory an instruction is `enum Op`, exactly 8 bytes; a compile-time check guards that. That is why 64-bit numbers and the data of `INDEX` and `CASE` are in tables:
+
+```rust
+pub struct IndexTable { pub low: i32, pub count: u32, pub stride: u32 }
+pub struct CaseTable { pub ranges: Vec<(i64, i64, u32)>, pub other: u32, pub unsigned: bool }  // sorted; low, high, target
+```
+
+`INDEX` checks `low <= index < low + count` in 64 bits with sign, and adds `(index - low) * stride`. An index is never ULINT (R-4.5.3), so this is enough.
+
+In the file an instruction is its code (1 byte) and its operands without gaps: `t`, `w`, `c`, `u`, `m`, `n`, `b`, `d`, `s`, `x`, `y` and a BOOL take 1 byte, `k`, `f` and `r` 2 bytes, except the table number of `PUSH_I64` and `PUSH_D`, which takes 4, as do `a`, `o`, `len`, `to` and the values of `PUSH_I` and `PUSH_F`. `to` is the number of an instruction, not a byte.
+
+### Calls
+
+```rust
+pub struct Function { pub name: String, pub start: u32, pub end: u32, pub this_size: u32 }   // 0: not a block
+```
+
+- The functions stand in the file in such an order that each one only calls functions before it. The PROGRAM is the last.
+- `CALL` saves the next instruction and the current instance in a list of 32, and goes to `start`. `RET` takes them back.
+- Arguments don't stay on the stack during a call. The caller writes inputs of a function into its work area, inputs of a block into the instance, and `VAR_IN_OUT` into the references. It reads the result and outputs after the call from the same places.
+- A block reaches its variables with `LOAD_THIS` and `STORE_THIS`, a `VAR_IN_OUT` with `REF_GET`, everything else with fixed addresses.
+- The code of a function starts with setting its result, outputs and temporary variables to their start values: `COPY` from the constants, or `ZERO`. Inputs that a call leaves out are written by the caller.
+
+Example, with `m : ARRAY[1..4] OF Motor;` in the PROGRAM at address 200, `Motor` 24 bytes, its input `On` at offset 0 and output `Busy` at 1, and `i : INT` at 192. `m[i](On := %IX0.2);` becomes:
+
+```text
+ADDR 200;  LOAD I16 192;  INDEX 0        table 0: low 1, count 4, stride 24
+REF_SET 0
+LOAD U8 0;  BIT_GET 2                    the argument
+REF_GET 0;  STORE_AT BOOL
+REF_GET 0;  CALL_FB 0
+```
+
+## 5. The program in plc-vm
+
+| Module | Job |
+|---|---|
+| `op` | `Op`, its codes, stack effect and cost |
+| `program` | `Program`, `Function`, tables |
+| `verify` | section 6 |
+| `machine` | `Machine`: memory, stack, `scan` |
+| `num`, `text` | conversions and string functions, each tested alone |
+| `blocks` | layout and work of the standard blocks, on `plc_core::fb` |
+| `symbols` | types, symbols, paths |
+| `plan` | `CopyPlan` for section 9 |
+| `artifact` | the `.plcb` file |
+| `fault` | `VmFault` |
+
+```rust
+pub struct Program {
+    pub id: u32,                        // CRC-32 of the .plcb file
+    pub steps_per_scan: u32,
+    pub memory_len: u32, pub data_end: u32,
+    pub code: Box<[Op]>, pub functions: Box<[Function]>,
+    pub numbers: Box<[u64]>, pub indexes: Box<[IndexTable]>, pub cases: Box<[CaseTable]>,
+    pub refs: Box<[u32]>,               // length of each reference
+    pub image: Box<[u8]>,               // start values: the memory from byte 192 up to the work area
+    pub written: [u8; 80],              // bits of the outputs that the program writes
+}
+pub struct Artifact { pub program: Arc<Program>, pub symbols: Arc<Symbols>, pub lines: Arc<Lines>, pub source_hash: [u8; 32] }
+
+pub struct Machine { /* Arc<Program>, memory, refs, stack: Box<[u64; 2048]>, calls, now_ns, started */ }
+impl Machine {
+    pub fn new(program: Arc<Program>) -> Machine;            // allocates everything, touches every page
+    pub fn scan(&mut self, dt_ns: u64, io: &mut IoBytes) -> Result<(), VmFault>;
+    pub fn data(&self) -> &[u8];                             // from byte 0 to data_end
+    pub fn write(&mut self, offset: u32, value: &[u8]) -> bool;   // false: outside the data
+    pub fn take_over(&mut self, old: &Machine, plan: &CopyPlan);
+}
+pub struct IoBytes { pub inputs: [u8; 96], pub outputs: [u8; 80] }
+pub struct VmFault { pub error: VmError, pub pc: u32, pub this: u32, pub value: i64 }
+```
+
+`Machine::scan`:
+
+1. Except in the first scan, adds `dt_ns` to the program time (R-9.1.1).
+2. Copies the inputs into memory. Copies the outputs into memory, each byte `AND` its byte of `written`. This gives R-10.3.3, because the engine clears its outputs outside RUN, and R-14.2.6 without a special case.
+3. Runs the PROGRAM.
+4. Copies the outputs back, also after a fault. The engine then turns them off.
+
+`plc-runtime` turns the process image into `IoBytes` and back, with the map of R-10.4.2 and the limits of R-10.4.3. This is the only place with that map, together with the table of existing addresses in `plc-project::address`, and phase 4 replaces both.
+
+**Timers** use `plc_core::fb` as it is. The block keeps `IN` of the last call, `ET`, `Q` and the program time of the last call with `IN` TRUE (for `TOF` and `TP`: of the last call while they run or see an edge). It passes the difference as `dt_ns`. A timer that rests doesn't write a new time, so a retained one doesn't cause a save every 5 s. `plc-core` needs a way to make a timer from its stored parts.
+
+### Where an error happened
+
+`Lines` has a sorted list of `(first instruction, file, line)`, one entry for each change of line, and the names of the files. A search gives the line of an instruction. The line is that of the operator or the `[` that failed. The function list gives the POU, and `this` with the symbols gives the path of the instance. All of this is done outside the scan; the scan only passes on `VmFault`.
+
+### The `.plcb` file, version 2
+
+Little-endian. `PLCB`, version (2 bytes), source hash (32), then the parts of `Program`, `Symbols` and `Lines` in the order above, each list with its number of items (4 bytes) first, and a CRC-32 of everything before it at the end.
+
+`decode` first checks the magic, version and CRC. It checks each number of items against the bytes that are left before it allocates, so what it allocates is limited by the length of the file. Only the memory of the `Machine` is larger, with its own limit of 16 MiB. It checks everything in section 6 before it returns, and it never panics. The source hash is the SHA-256 of, for each file in order of path: the length of the path and the path, the length of the text and the text. Lengths have 8 bytes.
+
+## 6. Verification
+
+`decode` refuses a program unless all of this holds. The checks go through the code once, from the first to the last instruction, without repeating anything.
+
+**Tables**
+
+1. The functions lie one after the other and cover the code. The PROGRAM is the last and isn't a block.
+2. Every reference has a length from 1 to `memory_len`. So the start value 0 of a reference is a valid address.
+3. `count` and `stride` are 1 or more, and `count * stride` is at most `memory_len`, calculated in 64 bits. `low + count - 1` fits DINT.
+4. The ranges of a `CASE` are sorted and don't overlap.
+5. `data_end`, `image` and the areas fit in `memory_len`, and that is at most 16 MiB + 192.
+
+**Code**, for each function, with the list of types on the stack, which starts empty:
+
+6. Each instruction finds the types it needs, and the stack never has more than 64 places.
+7. `LOAD t a`, `STORE t a`: `a + size(t)` is at most `memory_len`. `ADDR a`: `a` is less than `memory_len`. With `THIS` the same holds for `o` and `this_size`, so these are refused in a function that isn't a block.
+8. `LOAD_AT`, `STORE_AT`, `COPY`, `ZERO`: the size is at most `n` of the address. String instructions: the maximum length plus 1 is at most `n`. `BLOCK`: the size of the block is at most `n`.
+9. `OFFSET o`: `o` is less than `n`. `INDEX`: `count * stride` is at most `n`, and the result has `m = n - (count - 1) * stride`. `REF_SET r`: the length of `r` is at most `n`.
+10. `CALL f` and `CALL_FB f`: `f` is lower than the number of this function. So there is no recursion. The depth of each function is one more than the highest of those it calls, and at most 32. `CALL` needs a function, `CALL_FB` a block with `this_size` at most `n`.
+11. A jump stays inside the function. A jump forward stores the types on the stack for its target; all ways to a target must have the same types. A jump back goes to an instruction where the stack was empty, and is only allowed when it is empty now. `AND_JUMP`, `OR_JUMP` and `CASE` only jump forward.
+12. After `RET`, `JUMP` and `CASE`, the next instruction must be the target of an earlier jump. So there is no code that can't be reached.
+13. At `RET` the stack is empty. The function doesn't run past its end.
+
+**What this proves.** Every type on the stack is right. Every access is inside the memory. The stack needs at most 32 times 64 places, and the call list 32. So a scan can only end by `RET`, or by F0001 to F0004.
+
+**What it doesn't prove.** That the compiler chose the right address inside the memory, that an `I` is in the range of its type, or that `written` is complete. A mistake there gives a wrong value in this program, never something outside it. The tests of the rules and the comparison with other compilers (PLAN 3.13) are for that.
+
+The VM is safe Rust. It reads memory with `get`, and the stack with an index that is cut to 2047. When something is impossible after verification and still happens, the answer is F0005, not a panic. Tests change bytes of valid files and check that `decode` refuses them or that the program runs without F0005 and without a panic.
+
+Symbols are checked too: every place lies in the data area or is an address of an input or output, types only refer to types before them, and names are unique. The same function checks the symbols in the retain file.
+
+## 7. Steps and scan time
+
+- The VM counts down from `steps_per_scan`. Each instruction takes 1. Below 0 the program stops with F0004.
+- Instructions that do more work take more, so that one step never takes much longer than a few nanoseconds:
+
+| Instruction | Steps |
+|---|---|
+| `COPY`, `ZERO` | 1 + length / 64 |
+| `STR_FIND x y` | 8 + x * y / 64 |
+| other string instructions | 8 + the sum of the maximum lengths / 16 |
+| text to number and back | 64 |
+| SQRT | 2 |
+| other functions of `libm` | 16 |
+| `CASE` | 4 |
+| `BLOCK` | 4 |
+
+- The cost only depends on the instruction, not on the data. The verifier calculates none of it.
+- The default of 1,000,000 steps takes about 3 ms. So an endless loop ends in FAULT before the watchdog, which waits at least 20 ms.
+- Around the program, the scan has fixed work: 176 bytes of inputs and outputs, at most 16 requests, at most one online change (section 9) and at most one copy of the data for readers (section 10).
+
+## 8. Speed
+
+**Target:** 10,000 statements in 500 microseconds on a normal PC, so 50 ns for a statement (gate 3).
+
+A mix of assignments, IF and calls takes about 8 instructions for a statement. An instruction takes about 2 to 3 ns. That gives about 25 ns for a statement, half of the target.
+
+| Choice | Effect |
+|---|---|
+| Instructions of 8 bytes, decoded at load | 80,000 instructions are 640 KB and are read in order |
+| Types proven before | no tags, no checks while running |
+| Fixed addresses | a variable is one instruction, without a base or a frame |
+| Stack index cut with `& 2047` | no bounds check and no `unsafe` |
+| `CASE` with a search in a sorted table | a sequence with 100 steps takes about 7 comparisons |
+| No copying of inputs of functions, except strings and structures | |
+
+`cargo bench` in `plc-vm` measures programs of 10,000 statements: assignments, REAL calculations, IF, FOR over an array, and block calls. When the target is missed, do this in order, and measure after each: give `LOAD` and `STORE` of BOOL, INT, DINT and REAL their own `Op`; join `LOAD, LOAD, op`; join `CMP, JUMP_F`. These change the instructions only. No design in this file depends on them.
+
+## 9. Online change
+
+### Handing over a program
+
+Today the program is `Copy` and stays in a triple buffer, where the scan uses it in place. The new program has any size, and needs memory that the scan can write. So a `Box` goes in and a `Box` comes back. The property stays: in the scan nothing is allocated, freed or copied, except the values of the variables.
+
+```rust
+pub struct Change {
+    pub machine: Machine,                  // new, with start values
+    pub plan: CopyPlan,
+    pub from: u32, pub generation: u32,    // the program the plan is made for, and the new number
+    pub data: DataWriter,                  // buffers for readers, section 10
+}
+// plc-rt::spsc_channel, both with room for 4
+to_scan: Box<Change>      from_scan: (Box<Change>, bool)   // false: refused
+```
+
+Every program that is loaded gets the next `generation`. The CRC isn't enough, because the same file can be loaded twice.
+
+Outside the scan, in `Service::change_program`, one at a time:
+
+1. `decode`, which verifies.
+2. `Machine::new`. It writes every page of its memory, so the scan never waits for a page.
+3. Make the plan from the symbols of the active and the new program.
+4. Send the `Box`.
+
+In the scan, at its start, after the requests and before the program:
+
+5. Take the `Box`, if there is one. When `from` isn't the active generation, send it back as refused.
+6. `new.take_over(&old, &plan)`: copy each range from the old memory to the new, and the program time.
+7. Exchange the machine and the `DataWriter` in the `Box` with the active ones, and set the active generation.
+8. Send the `Box`, now with the old machine, back.
+9. In RUN, run the new program in this same scan.
+
+Outside again:
+
+10. Take the old `Box` and free it. Replace the active symbols. Log what was kept, new and lost.
+
+**No value gets lost**, because the copy is made in the scan thread, between the last instruction of the old program and the first of the new one. Nobody else writes that memory: writes from the API are requests that the scan itself carries out.
+
+**When the scan doesn't answer in time**, the request gives 503, and the change may still happen later. The service keeps the new symbols and the reader of the new buffers as "sent". Each read looks at the generation in the frame and takes the symbols that belong to it. A next change gets 409 until the first `Box` has come back. So at most one is on its way and the channel back always has room. Should it still be full, the scan keeps the `Box` in a field and tries again in the next scan. It never drops one.
+
+When the scan ends, everything that is left is dropped after the bus has stopped, outside the timed part.
+
+### The plan
+
+```rust
+pub struct CopyPlan { pub ranges: Box<[CopyRange]> }                  // CopyRange { from: u32, to: u32, len: u32 }
+pub struct ChangeReport { pub kept: usize, pub new: Vec<String>, pub lost: Vec<String>, pub retyped: Vec<Retyped> }
+pub fn plan(old: &Symbols, new: &Symbols, only: Filter) -> Result<(CopyPlan, ChangeReport), PlanTooLarge>;
+```
+
+- It compares both trees of symbols from the top by R-14.1.1. Two parts with the same type and the same layout give one range, with gaps and hidden members. Otherwise it goes one level down.
+- Ranges that follow each other in both programs are joined. For an array of structures the ranges of one element are made once and repeated.
+- Inputs and outputs aren't in the plan. `scan` copies them from the process image.
+- The report names the highest level that is new or lost: `Main.pump`, not each member.
+- At most 16,384 ranges. Above that, the change is refused with 409 and the advice to restart.
+
+**Time in the scan.** The limits are the memory limit and the number of ranges. With the default of 1 MiB the copy takes at most about 0.3 ms, and for a normal project of 50 KB about 10 microseconds. A project that sets a higher limit gets a longer copy: about 0.2 ms for each MiB. That scan may be too long. It counts as an overrun and nothing else.
+
+### Requests with an old address
+
+A write carries the generation for which its address was made. The scan refuses it when that isn't the active one, and the service tries once more with the new symbols.
+
+```rust
+Command::Write { generation: u32, offset: u32, len: u8, bytes: [u8; 255] }    // a STRING takes up to 255
+```
+
+`Command` stays `Copy`. The queue of 64 takes about 17 KB.
+
+### Retained variables
+
+The retain file, version 2, holds the symbols of the program that wrote it, the program time, and the bytes of the retained ranges. At start, `plan` with `Filter::Retained` on both sides gives the ranges to copy into the new machine. So a restart and an online change follow the same rules (R-3.5.3), with one piece of code. Files of version 1 are refused with a `WARN` event, and start values are used.
+
+## 10. Symbols and values
+
+```rust
+pub struct Symbols { pub types: Vec<TypeDef>, pub roots: Vec<Symbol> }     // global variables and the PROGRAM
+pub struct Symbol { pub name: String, pub ty: TypeId, pub place: Place, pub flags: Flags }
+pub enum Place { Byte(u32), Bit(u32, u8) }                                 // Bit only for AT %IX and %QX
+pub enum TypeDef {
+    Elementary(Elementary),
+    Text { max: u8 },
+    Enumeration { name: String, values: Vec<(String, i16)> },
+    Structure { name: String, kind: Kind, size: u32, members: Vec<Symbol> },   // Kind: Structure, Block, Program
+    Array { bounds: Vec<(i32, i32)>, element: TypeId, stride: u32 },
+}
+pub struct Flags { pub retain: bool, pub input: bool, pub output: bool, pub hidden: bool }
+impl Symbols {
+    pub fn find(&self, path: &str) -> Option<Leaf>;                        // Leaf: type, place, flags
+    pub fn leaves(&self, prefix: &str) -> impl Iterator<Item = (String, Leaf)>;
+}
+```
+
+- The PROGRAM is a structure at address 0, so the places of its members are full addresses. Inside other structures, `Byte` counts from the start of the structure.
+- Paths are those of R-3.6.1 to R-3.6.4. Hidden members have no path. They are only there for copying.
+- The table has one entry for each declaration, not for each element. An array of 100,000 elements costs one entry.
+
+| User | How it uses the symbols |
+|---|---|
+| monitoring, API, OPC UA, scenario files | `find` and `leaves`, then reads the bytes at the place |
+| trace of variables (PLAN 6.5) | a list of places, chosen outside the scan; the scan copies these bytes |
+| retained variables | leaves and parts with `retain`, as ranges |
+| online change | both tables, for the plan |
+| fault text | from an address to the path of the instance |
+
+### Reading values
+
+`Frame` stays small and `Copy`, and is published in every scan as today. It loses `vars`, and gets `generation` and `data_cycle`, the scan of the last copy of the data.
+
+The data itself goes through a triple buffer with three buffers, each with a generation, a cycle and a `Box<[u8]>` of the size of the data. They are allocated outside the scan, together with the `Machine`. The scan writes straight into its free buffer and then exchanges it. `plc-rt` gets this next to today's `publish`: `Writer::write_with(|buffer| ...)` and a constructor that takes the three buffers, so `T` needs no `Copy`.
+
+The scan makes a copy at the end of a scan when
+
+- a reader asked for one since the last copy (one `AtomicBool`), or
+- the state leaves RUN, or the scan ends. So the last values are always there, also for saving.
+
+A reader looks at the cycle of the newest frame, sets the flag, waits for a frame with a higher `data_cycle`, and reads the buffer. So a value that was written before the question is always in it. After the end of the scan it reads the last copy without waiting. The generation in the buffer tells which symbols belong to it. Only one thread owns the reader; the service keeps it behind its lock, as today.
+
+### `/api/variables`
+
+```text
+GET /api/variables?prefix=Main.pumps&offset=0&limit=1000
+{"total": 2310, "variables": [
+  {"name": "Main.pumps[1].Run", "type": "BOOL", "value": true, "retain": false}, ...]}
+```
+
+- The list has only variables of an elementary type, STRING or enumeration, each with its full path, in the order of declaration. Structures, arrays and instances appear as their members and elements.
+- `prefix` is a path. It gives that variable, or everything inside it. `limit` is 1,000 by default and at most 10,000. `total` counts everything under `prefix`, so a client sees when there is more.
+- `GET` and `PUT /api/variables/{path}` take one variable from this list. A path to a structure, array or instance gives 400. `[`, `]` and `,` may be percent-encoded.
+- A variable with `AT` can be read. Writing it gives 409: use a force or a simulated input.
+
+| Type | JSON |
+|---|---|
+| BOOL | `true`, `false` |
+| integers and bit strings up to 32 bits | number |
+| LINT, ULINT, LWORD | text with decimal digits, because JSON readers lose digits above 2^53 |
+| REAL, LREAL | number; NaN and infinity are `null` and can't be written |
+| TIME | text such as `"T#1m30s500ms"`, `"T#-5ms"`, `"T#0s"`: all parts that aren't 0. Every literal of R-1.5.1 to R-1.5.7 can be written |
+| STRING | text; byte `n` is character U+00`n`. A text that is too long or has other characters is refused with 400 |
+| enumeration | text, the name of the value: `"Auto"`. Another name is refused with 400 |
+
+Scenario files use the same paths and the same forms of values.
+
+## 11. Tests and rules
+
+- A test that proves a rule has a comment on the line above `#[test]`, with one or more numbers:
+
+```rust
+// R-6.3.3, R-6.4.2
+#[test]
+fn a_product_wraps_in_the_type_of_its_operands() {
+```
+
+- `cargo xtask rules` reads the rules from `docs/language.md`: a number in bold at the start of a line, list item or table row. It reads the comments in all `.rs` files under `crates/`. It fails when
+  - a rule has no test and isn't in `docs/rules-pending.txt`,
+  - a rule in that file has a test,
+  - a comment names a rule that doesn't exist, or stands above a test with `#[ignore]` or above something else,
+  - two rules have the same number,
+  - the codes in chapter 13 and in `plc_lang::diag` differ, except the retired ones and those of the project files.
+- `rules-pending.txt` starts with all rules, one on each line. So the tree is green from the first step, and each change takes out the rules it proves. Gate 3 needs an empty file.
+- The step only finds a missing test, not a bad one. A review compares the test with the text of the rule.
+- Rule tests that compile and run are in `crates/plc-lang/tests/rules/`, one file for each chapter. A helper compiles a text, runs scans with given inputs and gives values by path. Rules about the runtime (R-3.5.1, R-9.1.3, R-11.1.1, chapter 14) are tested in `plc-runtime` or `plc-vm`, those about files in `plc-project` or `plc-cli`.
+- The results in language.md, in tables and examples, are in the tests exactly as they stand there.
+- Beside the rules: random text into the compiler, random valid programs through compiler and VM, changed `.plcb` files, no allocation in `scan` and in the takeover, and the same programs through other compilers (PLAN 3.13, 3.14).
+
+## 12. Differences from the phase 1 contract
+
+[phase-1.md](phase-1.md) changes in the step "switch" (section 13), not before.
+
+| Phase 1 | Phase 3 |
+|---|---|
+| `main.st` without a PROGRAM | all `.st` files under `src/`, with one PROGRAM |
+| INT and DINT are the same, 32 bits; REAL has 64 bits | INT 16, DINT 32, REAL 32, LREAL 64 bits |
+| INT results stop at the limits | they wrap around (R-6.4.2) |
+| division by zero gives 0 | F0002 for integers (PLAN 2.3, 3.10), infinity or NaN for reals |
+| REAL assigned to INT rounds by itself | only with `REAL_TO_INT` |
+| a byte order mark is refused | accepted at the start of a file |
+| `TON(0, in, 20)`, block numbers, built-in `PID` | instances; a PID is a block in ST |
+| `%IW2` is channel 2, `%ENC0` | bytes: `%IW68`, `%ID80` (R-10.4.2) |
+| timers add the scan time at each call | the program time between two calls (R-9.1.4). The table of scans stays the same |
+| variable `Count` in the API, scenarios and retain file | `Main.Count` |
+| online change only with the same variables | by path, with a report |
+| a program that passes `verify` can only stop on the step budget | F0001 to F0004 |
+| `VmProgram`, `VarImage`, `VmState` are `Copy`; 512 instructions | section 5 |
+| `/api/variables` is a list | an object with `total` and `variables` |
+| request body up to 1 MiB | up to 64 MiB for `PUT /api/program`; the rest stays |
+| `.plcb` and retain file version 1 | version 2; version 1 is refused with a clear message |
+
+`plc_core::Hysteresis` and `Pid` have no user any more after the switch and are deleted then.
+
+## 13. Order of building
+
+Each step leaves `cargo xtask ci` green. Until the switch, the new code stands in `plc_lang::v2` and `plc_vm::v2`, next to the old, and only tests use it. A is the agent for `plc-lang`, B the one for `plc-vm`.
+
+| Step | Who | PLAN | Content | Ready when |
+|---|---|---|---|---|
+| 0 | one | 3.1 | `xtask rules` with the pending list. In `plc_vm::v2`: `op`, `program`, `symbols`, the layout of the standard blocks, `VmFault`, and the signatures of `Machine`. In `plc_lang::v2`: `SourceFile`, `Limits`, `Output`, `Diagnostic` with all codes | both crates compile. After this, a change of these types needs both agents |
+| A1 | A | 3.2 | `source`, `lexer` | tokens give back the exact text of any file; chapter 1 |
+| A2 | A | 3.2 | `ast`, `parser` | several errors from one file; random text gives no panic |
+| A3 | A | 3.3 | `names`, `types`, `consts`, `stdlib`, declarations | all errors of chapters 2 to 4 |
+| A4 | A | 3.3 | expressions, statements, calls, call graph | all errors of chapters 5 to 8 |
+| B1 | B | 3.8, 3.9 | `verify`, and `Machine` with memory, jumps, calls, integers and BOOL | hand-made programs run; changed ones are refused |
+| B2 | B | 3.8 | reals, `num`, `text`, `blocks` | exact results of chapters 5 and 9 on these functions; the timer table |
+| B3 | B | 3.9, 3.10 | `artifact` version 2, `Lines`, fault texts | a file goes out and in unchanged; random bytes give no panic |
+| B4 | B | 3.11, 3.12 | `find`, `leaves`, `plan`, `take_over` | chapter 14, with hand-made symbols |
+| B5 | B | 3.15 | benchmark | the target of section 8 on hand-made programs |
+| J1 | A, B | 3.4 to 3.7 | `layout`, `emit`: elementary types and statements first, then functions and blocks, then strings, structures and arrays. B tests, reviews, and prepares the runtime parts of J2 that can stand alone: `write_with`, `Change` | the rules of chapters 2 to 9 run |
+| J2 | one | 3.18 in part | **the switch**, below | both examples and all tools use the new compiler |
+| J3 | A, B | 3.12 | `plcctl deploy` shows the report; the remaining rules; more random tests | `rules-pending.txt` is empty |
+
+A1 to A4 and B1 to B5 run at the same time.
+
+**The switch** is one change, because half of it doesn't work:
+
+- `plc-project`: reads `src/`, `[limits]`, and addresses by the new map. `Address` keeps area, byte, bit and size.
+- `plc-testing`: `Machine`, paths and values of all types.
+- `plc-runtime`: `IoBytes`, `Change`, reading values, requests with a generation, retain file version 2, forces, simulated inputs and tags with the new addresses, fault texts, the API of section 10, MCP and OPC UA (a name for each variable of the list, up to 10,000).
+- `plcctl` and the web page: paths, new values, the new answer of `/api/variables`.
+- Both examples move to the new language, with their tests, tags and address texts. The PID of one of them becomes a block in ST.
+- The old compiler, VM, their tests and `v2` as a name go away. The files move one level up.
+- `phase-1.md`, `README.md` and `AGENTS.md` get the changes of section 12.
+
+After this the old dialect is gone, so what remains of PLAN 3.18 is done. The formatter (3.16) and the language server (3.17) can start after A4, because they only need `parse` and `check`.

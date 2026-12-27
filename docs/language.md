@@ -183,7 +183,7 @@ END_TYPE
 ### 3.2 Constants
 
 - **R-3.2.1** A variable in a CONSTANT section never changes. Writing it is refused (E0402). It must have a start value (E0403), except where its type gives one.
-- **R-3.2.2** A **constant expression** has only literals, constants of an elementary type, enumeration values, operators and brackets. It is needed for start values, array bounds, string lengths, enumeration values and CASE labels. Anything else there is refused (E0403), also a function call.
+- **R-3.2.2** A **constant expression** has only literals, constants of an elementary type, STRING or enumeration, enumeration values, operators and brackets. It is needed for start values, array bounds, string lengths, enumeration values and CASE labels. Anything else there is refused (E0403), also a function call.
 - **R-3.2.3** In a constant expression a result outside its type is refused (E0404), where the same calculation in a statement would wrap around: `VAR CONSTANT c : INT := INT#32767 + INT#1; END_VAR` is an error.
 - **R-3.2.4** Constants may refer to each other in any order. A circle is refused (E0308).
 - **R-3.2.5** A constant can't be an instance (E0305). It may be a structure, array or string.
@@ -265,7 +265,7 @@ A path is the full name of a variable for the API, scenario files, retained valu
 
 - **R-4.3.1** `(A, B := 5, C)` gives each name a number: the first is 0, each next one is one more than the one before, unless it has its own. Here 0, 5 and 6.
 - **R-4.3.2** The numbers are of type INT (E0404). The same name or the same number twice in one enumeration is refused (E0302).
-- **R-4.3.3** A value is written `Mode#Auto` or, as in TwinCAT, `Mode.Auto`. The name alone is refused (E0301). In `Mode.Auto`, a variable called `Mode` goes first.
+- **R-4.3.3** A value is written `Mode#Auto` or, as in TwinCAT, `Mode.Auto`. The name alone is refused (E0301). There are no blanks around the `#`. In `Mode.Auto`, a variable called `Mode` goes first.
 - **R-4.3.4** The start value of the type is its first value, or the one after the list: `TYPE Mode : (Off, Auto) := Auto; END_TYPE`. Inside the type the name stands alone.
 - **R-4.3.5** Two values of the same enumeration can be compared with `=` and `<>`, and assigned. Other operators, numbers and other enumerations are refused (E0401).
 - **R-4.3.6** `Mode_TO_INT(m)`, with the name of the type, gives the number. There is no conversion from a number to an enumeration, so a variable always holds a value of its list.
@@ -280,7 +280,7 @@ A path is the full name of a variable for the API, scenario files, retained valu
 
 - **R-4.5.1** `ARRAY[lo..hi] OF Type` has the elements `lo` to `hi`. Both are constant expressions within DINT, `lo` may be negative, and `lo` may not be above `hi` (E0405).
 - **R-4.5.2** `ARRAY[1..2, 0..9] OF Type` has two dimensions, used as `a[i, j]`. There are at most 6 (E0405). `a[i][j]` is for an array of arrays and doesn't fit here (E0411), nor the other way round.
-- **R-4.5.3** An index is any integer expression. A constant index outside the bounds is refused (E0404). Another one is checked at run time and gives F0001. Each dimension is checked on its own.
+- **R-4.5.3** An index is an integer of a type that converts to LINT by itself, or LINT. ULINT is refused (E0401). A constant index outside the bounds is refused (E0404). Another one is checked at run time and gives F0001. Each dimension is checked on its own.
 - **R-4.5.4** The elements may have any type, also instances: `t : ARRAY[1..4] OF TON;`.
 - **R-4.5.5** `ARRAY[*]` is refused (E0204).
 
@@ -517,7 +517,7 @@ END_CASE;
 
 - **R-7.5.1** The loop variable is an integer variable from `VAR` or `VAR_TEMP` of the same POU, without `AT`, index or member (E0413).
 - **R-7.5.2** `start` and `limit` convert by themselves to the type of the loop variable (E0401). `step` converts by itself to LINT or is LINT, so it can be negative for an unsigned loop variable.
-- **R-7.5.3** `start`, `limit` and `step` are evaluated once, in this order, before the loop. Later changes of their variables have no influence.
+- **R-7.5.3** `start`, `limit` and `step` are evaluated once, in this order, before the loop variable gets its first value: with `i` = 5, `FOR i := 1 TO i` makes 5 passes. Later changes of their variables have no influence.
 - **R-7.5.4** The loop variable gets `start`. Before each pass, also the first, the loop ends when the variable is above `limit` with a positive step, or below it with a negative step.
 - **R-7.5.5** After each pass, the step is added without wrap-around. When the sum doesn't fit the type of the loop variable, the loop ends and the variable keeps its last value.
 
@@ -959,7 +959,7 @@ An online change puts a new program in the place of the running one, between two
 - **R-14.2.3** New members of a structure or block, and new elements of an array, get their start value. The others keep theirs: when `ARRAY[1..5]` becomes `ARRAY[0..7]`, the elements 1 to 5 stay.
 - **R-14.2.4** Instances keep everything, also their hidden state. A running timer goes on as if there was no change, and an edge isn't seen twice or missed.
 - **R-14.2.5** Constants always have the value of the new program.
-- **R-14.2.6** Outputs keep their value until the new program writes them. A bit of an output that no statement of the new program writes goes to FALSE. Otherwise it would stay on with nothing to turn it off.
+- **R-14.2.6** Outputs keep their value until the new program writes them. A bit of an output that no statement of the new program writes goes to FALSE. Passing it to a `VAR_IN_OUT` counts as writing, also when the statement doesn't run. Otherwise it would stay on with nothing to turn it off.
 - **R-14.2.7** No scan is left out, and the new program starts at its first statement.
 - **R-14.2.8** Before the change, the tools can show which variables are kept, new, lost, or have another type.
 - **R-14.2.9** An online change is also allowed in STOP and FAULT, with the same rules. The state doesn't change.
