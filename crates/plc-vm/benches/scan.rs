@@ -5,8 +5,10 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
+use plc_vm::v2::plan::MAX_COPY_RANGES;
 use plc_vm::v2::{
-    verify, Block, Cmp, IntType, IoBytes, Machine, Math2, MemType, Op, Program, VmError,
+    verify, Artifact, Block, Cmp, CopyPlan, CopyRange, Flags, IntType, IoBytes, Kind, LineEntry,
+    Lines, Machine, Math2, MemType, Op, Place, Program, Symbol, Symbols, TypeDef, TypeId, VmError,
 };
 
 #[path = "../tests/v2/builder.rs"]
@@ -50,6 +52,105 @@ fn main() {
         b.op(Op::Ret);
         report(name, b.build());
     }
+    println!();
+    million_steps();
+    take_over("1 MiB in 1 range", 1, 1 << 20);
+    take_over("16,384 ranges of 64 bytes", MAX_COPY_RANGES as u32, 64);
+    load_file();
+}
+
+/// Prints the best and the median time of `work`.
+fn time(name: &str, times: usize, mut work: impl FnMut()) {
+    let mut found: Vec<f64> = (0..times)
+        .map(|_| {
+            let start = Instant::now();
+            work();
+            start.elapsed().as_secs_f64() * 1e6
+        })
+        .collect();
+    found.sort_by(f64::total_cmp);
+    let (best, median) = (found[0], found[times / 2]);
+    println!("{name:<40} best {best:>8.1} us, median {median:>8.1} us");
+}
+
+/// An endless loop, up to the step limit of a project that sets none.
+fn million_steps() {
+    let mut b = Builder::new();
+    let vars = dints(&mut b);
+    let again = b.here();
+    (0..100).for_each(|n| integer(&mut b, &vars, n));
+    b.op(Op::Jump { to: again });
+    let mut program = b.build();
+    program.steps_per_scan = 1_000_000;
+    verify(&program).expect("an endless loop");
+    let mut machine = Machine::new(Arc::new(program));
+    let mut io = IoBytes::default();
+    time("1,000,000 steps", 200, || {
+        let result = machine.scan(0, black_box(&mut io));
+        assert!(result.is_err());
+    });
+}
+
+/// The part of an online change that is in the scan.
+fn take_over(name: &str, count: u32, len: u32) {
+    let mut b = Builder::new();
+    let at = b.var(&vec![1; (count * (len + 8)) as usize]);
+    b.op(Op::Ret);
+    let program = Arc::new(b.build());
+    let old = Machine::new(program.clone());
+    let mut new = Machine::new(program);
+    // From the other end, so that no range follows the one before.
+    let range = |n| CopyRange {
+        from: at + n * (len + 8),
+        to: at + (count - 1 - n) * (len + 8),
+        len,
+    };
+    let plan = CopyPlan {
+        ranges: (0..count).map(range).collect(),
+    };
+    time(name, 500, || {
+        new.take_over(black_box(&old), black_box(&plan))
+    });
+}
+
+/// Outside the scan: reading and checking the file of the program `mix`.
+fn load_file() {
+    let mut b = Builder::new();
+    mix(&mut b);
+    b.op(Op::Ret);
+    let main = TypeDef::Structure {
+        name: "Main".to_string(),
+        kind: Kind::Program,
+        size: 0,
+        members: Vec::new(),
+    };
+    let root = Symbol {
+        name: "Main".to_string(),
+        ty: TypeId(0),
+        place: Place::Byte(0),
+        flags: Flags::NONE,
+    };
+    let artifact = Artifact {
+        program: Arc::new(b.build()),
+        symbols: Arc::new(Symbols {
+            types: vec![main],
+            roots: vec![root],
+        }),
+        lines: Arc::new(Lines {
+            files: vec!["src/main.st".to_string()],
+            entries: vec![LineEntry {
+                pc: 0,
+                file: 0,
+                line: 1,
+            }],
+        }),
+        source_hash: [0; 32],
+    };
+    let file = artifact.encode();
+    let name = format!("decode of {} instructions", artifact.program.code.len());
+    time(&name, 100, || {
+        drop(black_box(Artifact::decode(&file)).expect("a valid file"))
+    });
 }
 
 fn report(name: &str, mut program: Program) {
