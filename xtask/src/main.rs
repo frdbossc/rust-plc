@@ -10,9 +10,9 @@ use std::time::Instant;
 
 type Step = fn(&Path) -> Result<(), String>;
 
-// Phase 1 adds "names" to `ci`, once the demo words are gone.
 const CI: &[(&str, Step)] = &[
     ("fmt", fmt),
+    ("names", names),
     ("clippy", clippy),
     ("test", test),
     ("ethercat", ethercat),
@@ -31,13 +31,8 @@ fn main() -> ExitCode {
     if name == "ci" {
         return ci(root);
     }
-    let step = if name == "names" {
-        names as Step
-    } else {
-        match CI.iter().find(|(n, _)| *n == name) {
-            Some(&(_, step)) => step,
-            None => return usage(),
-        }
+    let Some((_, step)) = CI.iter().find(|(n, _)| *n == name) else {
+        return usage();
     };
     match step(root) {
         Ok(()) => ExitCode::SUCCESS,
@@ -116,23 +111,57 @@ fn ethercat(root: &Path) -> Result<(), String> {
     cargo(root, "build -p plc-runtime --features ethercat")
 }
 
-/// Runs the release runtime for 2 seconds with a 1 ms cycle.
+/// Tests, builds and runs each example project with the release programs.
 fn smoke(root: &Path) -> Result<(), String> {
-    cargo(root, "build --release --bin plc-runtime")?;
+    cargo(root, "build --release --bin plcctl --bin plc-runtime")?;
     // A relative CARGO_TARGET_DIR counts from the root, where cargo ran.
     let target = env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
-    let binary = root
-        .join(target)
-        .join("release")
-        .join(format!("plc-runtime{}", env::consts::EXE_SUFFIX));
-    let dir = env::temp_dir().join(format!("plc-smoke-{}", std::process::id()));
-    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let result = run(Command::new(binary)
-        .args("--headless --no-rt --period-us 1000 --duration-s 2 --retain-path".split(' '))
-        .arg(dir.join("retain.bin"))
-        .current_dir(&dir));
-    let _ = fs::remove_dir_all(&dir);
-    result
+    let release = root.join(target).join("release");
+    let program = |name| Command::new(release.join(format!("{name}{}", env::consts::EXE_SUFFIX)));
+
+    let examples = root.join("examples");
+    let entries =
+        fs::read_dir(&examples).map_err(|e| format!("cannot read {}: {e}", examples.display()))?;
+    let mut projects: Vec<PathBuf> = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.join("machine.toml").is_file())
+        .collect();
+    projects.sort();
+    if projects.is_empty() {
+        return Err("no example project".to_string());
+    }
+    for project in projects {
+        println!("--- {}", project.display());
+        // A copy, so nothing is left in the examples.
+        let dir = env::temp_dir().join(format!("plc-smoke-{}", std::process::id()));
+        let result = copy_folder(&project, &dir)
+            .map_err(|e| format!("cannot copy {}: {e}", project.display()))
+            .and_then(|()| run(program("plcctl").arg("test").arg(&dir)))
+            .and_then(|()| run(program("plcctl").arg("build").arg(&dir)))
+            .and_then(|()| {
+                run(program("plc-runtime")
+                    .arg("--project")
+                    .arg(&dir)
+                    .args("--fieldbus sim --no-rt --http off --duration-s 2".split(' ')))
+            });
+        let _ = fs::remove_dir_all(&dir);
+        result?;
+    }
+    Ok(())
+}
+
+fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_folder(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 const DEMO_WORDS: [&str; 4] = ["packaging", "conveyor", "heater", "sealing"];
