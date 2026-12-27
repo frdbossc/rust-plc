@@ -24,7 +24,7 @@ The compiler never runs inside `plc-runtime`. The runtime loads only a `.plcb` f
 | `plc-runtime` | all except `plc-lang` and `plc-testing` | yes |
 | `plc-cli` | `plc-lang`, `plc-project`, `plc-testing` | yes |
 
-`plc-runtime` may use `plc-lang` as a dev-dependency, for its tests.
+`plc-runtime` may use `plc-lang` as a dev-dependency, for its tests. Until the runtime loads `.plcb` files it's still a normal dependency.
 
 ## plc-vm
 
@@ -35,10 +35,14 @@ pub struct Artifact {
     pub symbols: Vec<Symbol>,    // in declaration order
     pub source_hash: [u8; 32],   // SHA-256 of main.st
 }
+/// SHA-256 of the bytes of main.st, to compare with `Artifact::source_hash`.
+pub fn source_hash(source: &[u8]) -> [u8; 32];
 pub enum VarType { Bool, Int, Real }
 pub struct Symbol { pub name: String, pub ty: VarType, pub index: u8, pub retain: bool }
 
 impl Artifact {
+    /// Puts the parts together and sets `program.crc32`.
+    pub fn new(program: VmProgram, symbols: Vec<Symbol>, source_hash: [u8; 32]) -> Artifact;
     pub fn encode(&self) -> Vec<u8>;
     /// Checks magic, format version, checksum, sizes, the bytecode (`VmProgram::verify`)
     /// and every symbol index. Never panics, whatever the input.
@@ -48,11 +52,23 @@ impl Artifact {
     pub fn same_layout(&self, other: &Artifact) -> bool; // same names, types, indexes, order, retain
 }
 
+#[derive(Copy, Clone)] pub struct VmProgram {
+    pub crc32: u32,              // checksum of the .plcb file; differs when the program differs
+    pub len: usize,
+    pub max_steps_per_scan: u32, // 1 to 65536
+    pub code: [Op; MAX_VM_OPS],
+}
+impl VmProgram {
+    pub fn verify(&self) -> Result<(), VmFault>;
+}
+
 /// The values a program can hold, small enough to publish from the scan.
 #[derive(Copy, Clone)] pub struct VarImage { pub bools: [bool; N], pub ints: [i32; N], pub reals: [f64; N] }
+impl VarImage { pub fn read(&self, ty: VarType, index: u8) -> Option<Value>; }
 
 impl VmState {
-    pub fn execute(&mut self, prog, period_ns, io) -> Result<(), VmFault>;
+    // io: &mut ProcessImage<8, 8, 8, 8, AXES>, so the type guarantees the sizes that verify() checked
+    pub fn execute<const AXES: usize>(&mut self, prog, period_ns, io) -> Result<(), VmFault>;
     pub fn vars(&self) -> VarImage;
     pub fn read(&self, ty: VarType, index: u8) -> Option<Value>;
     pub fn write(&mut self, ty: VarType, index: u8, v: Value) -> Result<(), VmError>; // type must match
@@ -63,6 +79,12 @@ pub struct VmFault { pub error: VmError, pub pc: u16 }
 
 `verify()` also checks I/O addresses against the process image (8 bytes DI, 8 bytes DQ, 8 AI, 8 AQ, 4 encoders) and the maximum stack depth and operand types of the program, so none of these can fail at run time. A program that passes `verify()` can only stop on the step budget.
 
+To see whether a new program arrived, the runtime compares `crc32`. There is no revision number.
+
+INT arithmetic saturates, also `-2147483648 / -1`. Division by zero gives 0. REAL to INT rounds to the nearest whole number, halves to the even one; it saturates outside the INT range and gives 0 for NaN.
+
+The `.plcb` format is described in `crates/plc-vm/src/artifact.rs`.
+
 ## plc-lang
 
 ```rust
@@ -70,7 +92,7 @@ pub fn compile(source: &str) -> Result<Artifact, Vec<Diagnostic>>;
 pub struct Diagnostic { pub code: &'static str, pub line: u32, pub message: String }
 ```
 
-`code` is stable, like `E0101`. Phase 1 may stop at the first error; the list is there for phase 3.
+`code` is stable, like `E0101`; `plc_lang::codes` lists them all. Phase 1 may stop at the first error; the list is there for phase 3.
 
 `VAR RETAIN ... END_VAR` marks variables as retained.
 

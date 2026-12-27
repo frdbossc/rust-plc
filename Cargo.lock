@@ -23,6 +23,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "allocation-counter"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beb9e990c0a33699f1984d85a6abead615ccc72dd8130bf3e15dcabe2ca149c9"
+
+[[package]]
 name = "anes"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1155,6 +1161,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "plc-lang"
+version = "0.1.0"
+dependencies = [
+ "plc-core",
+ "plc-vm",
+]
+
+[[package]]
 name = "plc-rt"
 version = "0.1.0"
 dependencies = [
@@ -1168,9 +1182,11 @@ dependencies = [
  "opcua-kit",
  "plc-core",
  "plc-fieldbus",
+ "plc-lang",
  "plc-rt",
  "plc-sim",
  "plc-testing",
+ "plc-vm",
 ]
 
 [[package]]
@@ -1185,6 +1201,15 @@ name = "plc-testing"
 version = "0.1.0"
 dependencies = [
  "plc-core",
+]
+
+[[package]]
+name = "plc-vm"
+version = "0.1.0"
+dependencies = [
+ "allocation-counter",
+ "plc-core",
+ "sha2 0.10.9",
 ]
 
 [[package]]

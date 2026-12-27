@@ -26,7 +26,6 @@ use crate::project_store::{
     append_tag_to_toml, list_and_read_files_json, load_hardware_json, save_hardware_from_json,
     save_project_file, validate_all_project_files,
 };
-use crate::st_compiler::compile_st;
 use crate::supervisory::SupervisoryPlane;
 
 const WORKBENCH_HTML: &str = include_str!("workbench/index.html");
@@ -226,7 +225,7 @@ fn handle_connection(mut stream: TcpStream, plane: &SupervisoryPlane) -> io::Res
                     return write_response(&mut stream, 400, "application/json", &msg, None);
                 }
             };
-            match compile_st(&src, 1) {
+            match plc_lang::compile(&src) {
                 Ok(out) => {
                     let resp = format!(
                         "{{\"ok\":true,\"ops\":{},\"symbols\":{},\"crc32\":\"0x{:08X}\",\"max_steps\":{}}}",
@@ -237,8 +236,11 @@ fn handle_connection(mut stream: TcpStream, plane: &SupervisoryPlane) -> io::Res
                     );
                     write_response(&mut stream, 200, "application/json", &resp, None)
                 }
-                Err(err) => {
-                    let resp = format!("{{\"ok\":false,\"error\":\"{}\"}}", escape_json(&err));
+                Err(errors) => {
+                    let resp = format!(
+                        "{{\"ok\":false,\"error\":\"{}\"}}",
+                        escape_json(&errors[0].to_string())
+                    );
                     write_response(&mut stream, 400, "application/json", &resp, None)
                 }
             }
