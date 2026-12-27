@@ -8,6 +8,7 @@ members = [
     "crates/plc-testing",
     "crates/plc-runtime",
     "crates/plc-cli",
+    "xtask",
 ]
 
 [workspace.package]

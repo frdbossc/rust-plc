@@ -1,0 +1,200 @@
+//! Project tasks. CI runs the same steps: `cargo xtask <step>`.
+
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::Instant;
+
+type Step = fn(&Path) -> Result<(), String>;
+
+// Phase 1 adds "names" to `ci`, once the demo words are gone.
+const CI: &[(&str, Step)] = &[
+    ("fmt", fmt),
+    ("clippy", clippy),
+    ("test", test),
+    ("ethercat", ethercat),
+    ("smoke", smoke),
+];
+
+fn main() -> ExitCode {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask lives in the workspace root");
+    let args: Vec<String> = env::args().skip(1).collect();
+    let name = match args.as_slice() {
+        [name] => name.as_str(),
+        _ => return usage(),
+    };
+    if name == "ci" {
+        return ci(root);
+    }
+    let step = if name == "names" {
+        names as Step
+    } else {
+        match CI.iter().find(|(n, _)| *n == name) {
+            Some(&(_, step)) => step,
+            None => return usage(),
+        }
+    };
+    match step(root) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{name}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn usage() -> ExitCode {
+    eprintln!("usage: cargo xtask <ci|fmt|clippy|test|ethercat|names|smoke>");
+    ExitCode::from(2)
+}
+
+/// Runs every step, also after a failure.
+fn ci(root: &Path) -> ExitCode {
+    let mut summary = Vec::new();
+    let mut failed = false;
+    for (name, step) in CI {
+        println!("\n=== {name}");
+        let start = Instant::now();
+        let result = step(root);
+        let secs = start.elapsed().as_secs_f64();
+        if let Err(e) = &result {
+            eprintln!("{name}: {e}");
+            failed = true;
+        }
+        let status = if result.is_ok() { "PASS" } else { "FAIL" };
+        summary.push(format!("{status} {name:<8} {secs:>6.1} s"));
+    }
+    println!("\n{}", summary.join("\n"));
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn run(command: &mut Command) -> Result<(), String> {
+    let status = command
+        .status()
+        .map_err(|e| format!("cannot start {command:?}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{command:?} failed with {status}"))
+    }
+}
+
+fn cargo(root: &Path, args: &str) -> Result<(), String> {
+    let program = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    run(Command::new(program)
+        .args(args.split_whitespace())
+        .current_dir(root))
+}
+
+fn fmt(root: &Path) -> Result<(), String> {
+    cargo(root, "fmt --all -- --check")
+}
+
+fn clippy(root: &Path) -> Result<(), String> {
+    cargo(
+        root,
+        "clippy --workspace --all-features --all-targets -- -D warnings",
+    )
+}
+
+fn test(root: &Path) -> Result<(), String> {
+    cargo(root, "test --workspace --all-features")
+}
+
+fn ethercat(root: &Path) -> Result<(), String> {
+    cargo(root, "build -p plc-runtime --features ethercat")
+}
+
+/// Runs the release runtime for 2 seconds with a 1 ms cycle.
+fn smoke(root: &Path) -> Result<(), String> {
+    cargo(root, "build --release --bin plc-runtime")?;
+    // A relative CARGO_TARGET_DIR counts from the root, where cargo ran.
+    let target = env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
+    let binary = root
+        .join(target)
+        .join("release")
+        .join(format!("plc-runtime{}", env::consts::EXE_SUFFIX));
+    let dir = env::temp_dir().join(format!("plc-smoke-{}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let result = run(Command::new(binary)
+        .args("--headless --no-rt --period-us 1000 --duration-s 2 --retain-path".split(' '))
+        .arg(dir.join("retain.bin"))
+        .current_dir(&dir));
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
+const DEMO_WORDS: [&str; 4] = ["packaging", "conveyor", "heater", "sealing"];
+const TEXT_EXTENSIONS: [&str; 6] = ["rs", "toml", "html", "css", "js", "md"];
+const MAX_HITS_SHOWN: usize = 20;
+
+fn has_demo_word(line: &str) -> bool {
+    let line = line.to_ascii_lowercase();
+    DEMO_WORDS.iter().any(|word| line.contains(word))
+}
+
+/// Fails when `crates/` still names the demo machine.
+fn names(root: &Path) -> Result<(), String> {
+    let mut files = Vec::new();
+    collect_text_files(&root.join("crates"), &mut files)
+        .map_err(|e| format!("cannot walk crates/: {e}"))?;
+    files.sort();
+    let mut hits = 0;
+    for file in files {
+        let bytes = fs::read(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        for (index, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+            if has_demo_word(line) {
+                hits += 1;
+                if hits <= MAX_HITS_SHOWN {
+                    let path = file.strip_prefix(root).unwrap_or(&file);
+                    println!("{}:{}", path.display(), index + 1);
+                }
+            }
+        }
+    }
+    if hits == 0 {
+        Ok(())
+    } else {
+        Err(format!("{hits} lines name the demo machine"))
+    }
+}
+
+fn collect_text_files(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            collect_text_files(&path, files)?;
+        } else if path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| TEXT_EXTENSIONS.iter().any(|t| ext.eq_ignore_ascii_case(t)))
+        {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_demo_word;
+
+    #[test]
+    fn finds_demo_words_in_any_case() {
+        assert!(has_demo_word("let x = Conveyor::new();"));
+        assert!(has_demo_word("examples/PACKAGING-cell"));
+        assert!(has_demo_word("heater_on, SealingBar"));
+        assert!(!has_demo_word("let axis = Axis::new(); // seal, heat, pack"));
+        assert!(!has_demo_word(""));
+    }
+}

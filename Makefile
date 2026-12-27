@@ -1,23 +1,15 @@
-.PHONY: all check fmt lint test twin build build-ethercat run hmi mcp bench clean
+.PHONY: all check fmt test build build-ethercat run hmi mcp bench clean
 
-all: check test build
+all: check build
 
 fmt:
 	cargo fmt --all
 
 check:
-	cargo fmt --all -- --check
-	cargo clippy --workspace --all-targets -- -D warnings
-	cargo clippy --workspace --all-features --all-targets -- -D warnings
-
-lint:
-	cargo clippy --workspace --all-features --all-targets -- -D warnings
+	cargo xtask ci
 
 test:
-	cargo test --workspace --all-features
-
-twin:
-	cargo test -p plc-runtime --test virtual_commissioning -- --nocapture
+	cargo xtask test
 
 build:
 	cargo build --release

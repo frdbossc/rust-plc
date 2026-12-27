@@ -1,0 +1,21 @@
+# Checked in CI by cargo-deny.
+
+[graph]
+# Also check the crates behind optional features.
+all-features = true
+
+[advisories]
+ignore = []
+
+[licenses]
+# Only what the dependency tree needs today.
+allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0"]
+
+[bans]
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
