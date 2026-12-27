@@ -108,7 +108,7 @@ END_IF;
 IF NOT %IX0.0 THEN
     %QX0.0 := FALSE; %QW0 := 0;
 ELSE
-    %QX0.0 := TOF(1, (%IW1 > 5) = FALSE OR TRUE, 20);
+    %QX0.0 := TOF(1, (%IW1 > 5) XOR FALSE OR TRUE, 20);
     a := PID(0, 85.0, %IW0, 2.5, 0.4, -1);
     %QW0 := a * 276.48; // scale
 END_IF;
@@ -207,28 +207,31 @@ fn random_expressions() {
 #[test]
 fn mutated_programs() {
     let mut rng = Rng(3);
-    let mut compiled = 0;
-    for _ in 0..40_000 {
-        let mut chars: Vec<char> = rng.pick(VALID).chars().collect();
-        for _ in 0..1 + rng.below(3) {
-            let at = rng.below(chars.len());
-            let end = (at + rng.below(12)).min(chars.len());
-            match rng.below(4) {
-                0 => drop(chars.drain(at..end)),
-                1 => {
-                    let part = chars[at..end].to_vec();
-                    let to = rng.below(chars.len());
-                    chars.splice(to..to, part);
+    for valid in VALID {
+        assert!(check(&mut rng, valid), "must compile:\n{valid}");
+        let mut compiled = 0;
+        for _ in 0..30_000 {
+            let mut chars: Vec<char> = valid.chars().collect();
+            for _ in 0..1 + rng.below(3) {
+                let at = rng.below(chars.len());
+                let end = (at + rng.below(12)).min(chars.len());
+                match rng.below(4) {
+                    0 => drop(chars.drain(at..end)),
+                    1 => {
+                        let part = chars[at..end].to_vec();
+                        let to = rng.below(chars.len());
+                        chars.splice(to..to, part);
+                    }
+                    2 => drop(chars.splice(at..at, rng.pick(WORDS).chars())),
+                    _ => chars[at] = char::from(rng.below(128) as u8),
                 }
-                2 => drop(chars.splice(at..at, rng.pick(WORDS).chars())),
-                _ => chars[at] = char::from(rng.below(128) as u8),
+                if chars.is_empty() {
+                    break;
+                }
             }
-            if chars.is_empty() {
-                break;
-            }
+            let source: String = chars.into_iter().collect();
+            compiled += usize::from(check(&mut rng, &source));
         }
-        let source: String = chars.into_iter().collect();
-        compiled += usize::from(check(&mut rng, &source));
+        assert!(compiled > 500, "{compiled}:\n{valid}");
     }
-    assert!(compiled > 1_000, "{compiled}");
 }
