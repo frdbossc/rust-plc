@@ -635,7 +635,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
     Fieldbus<DI, DO, AI, AO, AXES> for EtherCatAdapter
 {
     fn init(&mut self) -> Result<(), PlcError> {
-        self.config.validate::<DI, DO, AXES>()?;
+        self.config.validate::<DI, DO, AI, AO, AXES>()?;
 
         #[cfg(all(feature = "ethercat", target_os = "linux"))]
         {
