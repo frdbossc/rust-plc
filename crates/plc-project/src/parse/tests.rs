@@ -88,7 +88,8 @@ fn reads_all_fields() {
 
 #[test]
 fn fills_in_defaults() {
-    let config = machine("[plc]\nname = \"P\"\n[[rack.slots]]\nslot = 3\n").unwrap();
+    let text = "[plc]\nname = \"P\"\n[[rack.slots]]\nslot = 0\nmodule = \"CPU\"\n";
+    let config = machine(text).unwrap();
     assert_eq!(
         config.plc,
         PlcConfig {
@@ -100,7 +101,6 @@ fn fills_in_defaults() {
             dc_sync0: false,
         }
     );
-    assert_eq!(config.slots[0].module, "");
     assert_eq!(config.slots[0].description, "");
 
     let tag = &tags("[[tags]]\nname = \"A\"\ntype = \"BOOL\"\n").unwrap()[0];
@@ -201,16 +201,17 @@ fn fieldbus_names() {
 
 #[test]
 fn slot_numbers_are_unique() {
-    let good = plc("") + &slot(1, "a") + &slot(0, "b");
+    let good = plc("") + &slot(1, "EL1008") + &slot(0, "CPU");
     assert!(machine(&good).is_ok());
-    let bad = plc("") + &slot(1, "a") + &slot(1, "b");
-    assert_eq!(machine_error(&bad), "machine.toml:8: slot 1 is used twice");
+    let bad = plc("") + &slot(0, "CPU") + &slot(1, "EL1008") + &slot(1, "EL1008");
+    assert_eq!(machine_error(&bad), "machine.toml:11: slot 1 is used twice");
 }
 
 #[test]
 fn safety_terminals_are_refused() {
-    for module in ["EL1008", "EL2008", "EL6001", "EK1100", "XEL1904"] {
-        assert!(machine(&(plc("") + &slot(1, module))).is_ok(), "{module}");
+    for module in ["EL6001", "XEL1904"] {
+        let error = rack_error(&[module]);
+        assert!(!error.contains("safety"), "{error}");
     }
     for module in [
         "EL1904",
@@ -220,14 +221,154 @@ fn safety_terminals_are_refused() {
         "EL1008 / EL1904",
         "EL1008+EL6910",
     ] {
-        let error = machine_error(&(plc("") + &slot(1, module)));
+        let error = rack_error(&[module]);
         assert!(error.contains("is a safety terminal"), "{error}");
     }
     assert_eq!(
-        machine_error(&(plc("") + &slot(2, "EL1904"))),
-        "machine.toml:6: slot 2: module \"EL1904\" is a safety terminal. Safety terminals are \
+        rack_error(&["EL1904"]),
+        "machine.toml:9: slot 1: module \"EL1904\" is a safety terminal. Safety terminals are \
          not supported and must not be read as ordinary I/O"
     );
+}
+
+/// The CPU in slot 0, then the modules; `fieldbus` is at line 3.
+fn rack(fieldbus: &str, modules: &[&str]) -> String {
+    let mut text = plc(&format!("fieldbus = \"{fieldbus}\""));
+    for (number, module) in (0..).zip(std::iter::once(&"IPC-CPU").chain(modules)) {
+        text += &slot(number, module);
+    }
+    text
+}
+
+fn rack_error(modules: &[&str]) -> String {
+    machine_error(&rack("sim", modules))
+}
+
+#[test]
+fn only_couplers_without_own_io_are_couplers() {
+    for coupler in [
+        "EK1100",
+        "ek1101",
+        "EK1101-0080",
+        "EK1110",
+        "EK1122",
+        "EK1521",
+        "EK1541",
+    ] {
+        assert!(machine(&rack("ethercat", &[coupler])).is_ok(), "{coupler}");
+    }
+    for module in [
+        "EK1814",
+        "EK1818",
+        "EK1828",
+        "EK1200",
+        "EK1100-0030",
+        "EK1101-0008",
+    ] {
+        let error = rack_error(&[module]);
+        assert!(
+            error.contains("is not known") && error.contains("EK1101-0080"),
+            "{error}"
+        );
+    }
+    for module in ["EK1914", "EK1960", "ek1914-0000", "EL1008 / EK1960"] {
+        let error = rack_error(&[module]);
+        assert!(error.contains("is a safety terminal"), "{error}");
+        assert_eq!(error.lines().count(), 1, "{error}");
+    }
+}
+
+#[test]
+fn only_plain_digital_terminals_have_variants() {
+    for module in ["EL1008-0010", "EL2809-0015"] {
+        assert!(machine(&rack("ethercat", &[module])).is_ok(), "{module}");
+    }
+    for module in [
+        "EL1008-",
+        "EL1008-X",
+        "EL3004-0010",
+        "EL4004-0010",
+        "EL5101-0010",
+        "EL5001-0011",
+    ] {
+        let error = rack_error(&[module]);
+        assert!(error.contains("is not known"), "{error}");
+    }
+}
+
+#[test]
+fn a_module_has_to_be_known() {
+    let text = rack_error(&["EL9999", "EL1008 / EL2008", ""]);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(lines[0].starts_with("machine.toml:9: slot 1: module \"EL9999\" is not known"));
+    assert!(lines[2].starts_with("machine.toml:15: slot 3: module \"\""));
+    let missing = plc("") + "[[rack.slots]]\nslot = 0\n";
+    assert!(machine_error(&missing).starts_with("machine.toml:5: slot 0: module \"\""));
+}
+
+#[test]
+fn slots_count_up_from_the_cpu_without_gaps() {
+    let text = plc("") + &slot(0, "CPU") + &slot(2, "EL1008") + &slot(3, "EL1008");
+    assert_eq!(
+        machine_error(&text),
+        "machine.toml:8: slot 2: slot 1 is missing, slot numbers count up from 0 without gaps"
+    );
+    let no_cpu = plc("") + &slot(1, "EL1008");
+    assert!(machine_error(&no_cpu).contains("slot 0 is missing"));
+    assert!(machine_error(&(plc("") + &slot(0, "EL1008"))).contains("is not a CPU"));
+    assert!(rack_error(&["CPU"]).contains("slot 1: the CPU belongs in slot 0"));
+    assert!(machine(&plc("")).is_ok(), "an empty rack");
+}
+
+#[test]
+fn the_rack_has_to_fit_in_the_process_image() {
+    let cases: [(&[&str], &str); 6] = [
+        (
+            &["EL1809"; 5],
+            "slot 5: EL1809 does not fit. The PLC has 8 digital input bytes",
+        ),
+        (&["EL2809"; 5], "8 digital output bytes"),
+        (
+            &["EL3004"; 3],
+            "slot 3: EL3004 does not fit. The PLC has 8 analog inputs, and 8",
+        ),
+        (&["EL4004"; 3], "8 analog outputs"),
+        (&["EL5101"; 5], "4 encoders"),
+        (&["CiA402"; 3], "2 drives"),
+    ];
+    for (modules, expected) in cases {
+        let error = rack_error(modules);
+        assert!(error.contains(expected), "{error}");
+    }
+    assert!(machine(&rack("sim", &["EL1809"; 4])).is_ok());
+}
+
+#[test]
+fn modules_have_to_fit_the_fieldbus_of_the_project() {
+    let modbus = |address: &str| {
+        rack("modbus", &["Modbus TCP"]) + &format!("address_range = \"{address}\"\n")
+    };
+    assert!(machine(&modbus("10.0.0.5:502")).is_ok());
+    for address in ["", "plc:502", "10.0.0.5"] {
+        let error = machine_error(&modbus(address));
+        assert!(error.contains("expected IP:PORT"), "{error}");
+    }
+    let error = machine_error(&rack("modbus", &["EK1100"]));
+    assert!(
+        error.contains("slot 1: EK1100 is an EtherCAT module, but the fieldbus is modbus"),
+        "{error}"
+    );
+    let text = rack("ethercat", &["Modbus"]) + "address_range = \"10.0.0.5:502\"\n";
+    let error = machine_error(&text);
+    assert!(
+        error.contains("slot 1 is a Modbus device, but the fieldbus is ethercat"),
+        "{error}"
+    );
+    let device =
+        "[[rack.slots]]\nslot = 2\nmodule = \"Modbus\"\naddress_range = \"10.0.0.6:502\"\n";
+    let error = machine_error(&(modbus("10.0.0.5:502") + device));
+    assert!(error.contains("only one is supported"), "{error}");
 }
 
 #[test]
@@ -294,12 +435,17 @@ fn tag_address_must_fit_the_type() {
 #[test]
 fn all_check_errors_of_a_file_are_reported() {
     let text = "[plc]\nname = \"P\"\nscan_period_us = 1\nfieldbus = \"x\"\n".to_string()
+        + &slot(0, "CPU")
         + &slot(1, "EL1904")
         + &slot(1, "a");
     let error = machine(&text).unwrap_err();
     let lines: Vec<_> = error.problems.iter().map(|p| p.line).collect();
-    assert_eq!(lines, [Some(3), Some(4), Some(7), Some(9)], "{error}");
-    assert_eq!(error.to_string().lines().count(), 4);
+    assert_eq!(
+        lines,
+        [Some(3), Some(4), Some(10), Some(12), Some(13)],
+        "{error}"
+    );
+    assert_eq!(error.to_string().lines().count(), 5);
 
     let text = tag("", "%IX9.0", "WORD") + &tag("B", "%IW0", "BOOL");
     assert_eq!(tags(&text).unwrap_err().problems.len(), 4);

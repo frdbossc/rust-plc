@@ -27,7 +27,7 @@ pub enum Command {
     Check { dir: PathBuf },
     /// Check, then write build/program.plcb
     Build { dir: PathBuf },
-    /// Run tests/*.toml in simulated time
+    /// Run the .toml files under tests/ in simulated time
     Test { dir: PathBuf },
     /// Build, test, then send the program to the PLC
     Deploy {
@@ -35,6 +35,9 @@ pub enum Command {
         /// Send the program without running the tests
         #[arg(long)]
         skip_tests: bool,
+        /// Send it although the PLC has another name or scan period than the project
+        #[arg(long)]
+        other_machine: bool,
         #[command(flatten)]
         plc: PlcArgs,
     },

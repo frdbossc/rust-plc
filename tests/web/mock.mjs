@@ -63,6 +63,7 @@ export function createPlc({ hostile = false, fieldbus = "sim", start = "RUN" } =
     { slot: 3, module: "EL2008", part_number: "8x DO 24VDC", role: "Digital output", address_range: "%QX0.0 .. %QX0.7", description: "Lamps" },
   ];
   let name = "Demo_Cell_1";
+  let crc = 0x9a3f1c07; // of the program that runs
   if (hostile) {
     name = `${HOSTILE} Plant_with_a_very_long_project_name_that_has_no_place_to_break_${"x".repeat(80)}`;
     variables.push({ name: HOSTILE, type: "INT", value: 1, retain: false });
@@ -184,11 +185,15 @@ export function createPlc({ hostile = false, fieldbus = "sim", start = "RUN" } =
       period_us: PERIOD_US,
       fieldbus,
       active_forces: forces.size,
-      program: { crc: 0x9a3f1c07, ops: 214, layout_symbols: variables.length },
+      program: { crc, ops: 214, layout_symbols: variables.length },
       timing: { avg_exec_us: 19.6, max_exec_us: 41, p99_jitter_us: 22, max_jitter_us: 63, overruns },
       uptime_s: Math.floor((Date.now() - started) / 1000) + 93784,
     }),
     variables: () => variables,
+    setProgram(body) {
+      if (body.length < 8 || body.subarray(0, 4).toString() !== "PLCB") throw new ApiError(422, "Not a program file.");
+      crc = body.readUInt32LE(body.length - 4); // a program file ends with its checksum
+    },
     setVariable(variableName, body) {
       const variable = variables.find((v) => v.name.toLowerCase() === variableName.toLowerCase());
       if (!variable) throw new ApiError(404, `No variable named "${variableName}".`);
@@ -357,7 +362,7 @@ async function handle(plc, request, response) {
     return done();
   }
   if (route === "PUT /api/program") {
-    if (body.subarray(0, 4).toString() !== "PLCB") throw new ApiError(422, "Not a program file.");
+    api.setProgram(body);
     return done();
   }
   if (route === "POST /api/trace/rearm") {

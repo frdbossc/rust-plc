@@ -1,14 +1,20 @@
 //! `test` and `deploy`.
 
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
+use plc_project::Project;
 use plc_testing::report::ScenarioResult;
 use plc_testing::{runner, scenario};
 
-use crate::client::Plc;
+use crate::client::{Plc, Status};
 use crate::diagnostic::{Diagnostic, SCENARIO_FILE};
 use crate::output::Outcome;
 use crate::project::{check, report, write_atomically, Checked};
+
+/// Time for the PLC to report the program it was sent.
+const RUNS_WITHIN: Duration = Duration::from_secs(5);
 
 pub fn test_command(dir: &Path) -> Outcome {
     match check(dir) {
@@ -17,7 +23,7 @@ pub fn test_command(dir: &Path) -> Outcome {
     }
 }
 
-/// Runs every scenario file in name order. The flag is true when all passed.
+/// Runs every scenario file in path order. The flag is true when all passed.
 fn run_tests(dir: &Path, checked: &Checked) -> (Outcome, bool) {
     let outcome = Outcome::ok();
     let files = match scenario::files(dir) {
@@ -64,7 +70,10 @@ fn run_tests(dir: &Path, checked: &Checked) -> (Outcome, bool) {
         outcome = outcome.text(line);
     }
     if files.is_empty() {
-        let message = format!("no tests: there is no {}/tests/*.toml", dir.display());
+        let message = format!(
+            "no tests: there is no .toml file under {}/tests",
+            dir.display()
+        );
         return (outcome.fail(message), false);
     }
     outcome = outcome.text(format!("{} passed, {failed} failed", files.len() - failed));
@@ -97,7 +106,7 @@ fn describe(result: &ScenarioResult, lines: &mut Vec<String>) {
     }
 }
 
-pub fn deploy_command(dir: &Path, skip_tests: bool, url: &str) -> Outcome {
+pub fn deploy_command(dir: &Path, skip_tests: bool, other_machine: bool, url: &str) -> Outcome {
     let checked = match check(dir) {
         Ok(checked) => checked,
         Err(outcome) => return outcome,
@@ -124,9 +133,58 @@ pub fn deploy_command(dir: &Path, skip_tests: bool, url: &str) -> Outcome {
         .field("skipped_tests", skip_tests)
         .field("crc", checked.artifact.program.crc32);
     let plc = Plc::new(url);
-    if let Err(e) = plc.put_program(&bytes) {
+    let sent = plc.status().and_then(|status| {
+        if !other_machine {
+            same_machine(&plc, &status, &checked.project)?;
+        }
+        plc.put_program(&bytes)?;
+        wait_for_program(&plc, checked.artifact.program.crc32)
+    });
+    if let Err(e) = sent {
         return outcome.fail(e);
     }
     let line = format!("deployed {} to {}", path.display(), plc.url());
     outcome.field("url", plc.url()).text(line)
+}
+
+/// A program belongs to one machine: the PLC has to have the name and the scan period of the
+/// project.
+fn same_machine(plc: &Plc, status: &Status, project: &Project) -> Result<(), String> {
+    let ours = &project.config.plc;
+    if status.name == ours.name && status.period_us == Some(ours.scan_period_us) {
+        return Ok(());
+    }
+    let period = status
+        .period_us
+        .map_or_else(|| "unknown".to_string(), |us| format!("{us} us"));
+    Err(format!(
+        "the PLC at {} is \"{}\" with a scan period of {period}, the project is \"{}\" with \
+         {} us. Nothing was sent; --other-machine deploys anyway",
+        plc.url(),
+        status.name,
+        ours.name,
+        ours.scan_period_us
+    ))
+}
+
+/// Reads the status until the PLC runs the program with this checksum.
+fn wait_for_program(plc: &Plc, crc: u32) -> Result<(), String> {
+    let deadline = Instant::now() + RUNS_WITHIN;
+    let mut seen = "no status was read".to_string();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(format!(
+                "the PLC at {} does not run the new program {} s after it was sent: {seen}",
+                plc.url(),
+                RUNS_WITHIN.as_secs()
+            ));
+        }
+        match plc.status_within(left) {
+            Ok(status) if status.crc == u64::from(crc) => return Ok(()),
+            Ok(status) => seen = format!("it reports crc {}, not {crc}", status.crc),
+            Err(e) => seen = e,
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }

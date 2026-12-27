@@ -85,6 +85,17 @@ INT arithmetic saturates, also `-2147483648 / -1`. Division by zero gives 0. REA
 
 The `.plcb` format is described in `crates/plc-vm/src/artifact.rs`.
 
+### Timers
+
+`TON`, `TOF` and `TP` follow IEC 61131-3: the elapsed time is 0 in the scan that sees the edge of the input, and every later scan adds the scan time. With a 10 ms scan and the edge in scan 1:
+
+| Preset | `TON` comes on | `TOF` goes off | `TP` goes off |
+|---|---|---|---|
+| 0 ms | scan 1 | scan 1 | never on |
+| 10 ms | scan 2 | scan 2 | scan 2 |
+| 15 ms | scan 3 | scan 3 | scan 3 |
+| 20 ms | scan 3 | scan 3 | scan 3 |
+
 ## plc-lang
 
 ```rust
@@ -95,6 +106,8 @@ pub struct Diagnostic { pub code: &'static str, pub line: u32, pub message: Stri
 `code` is stable, like `E0101`; `plc_lang::codes` lists them all. Phase 1 may stop at the first error; the list is there for phase 3.
 
 `VAR RETAIN ... END_VAR` marks variables as retained.
+
+CR, LF and CR LF each end a line, so a lone CR ends a `//` comment. Some characters make code look different from what the compiler reads; they are an error (`E0101`) everywhere, also in comments: control characters other than the tab (among them vertical tab, form feed and U+0085), U+2028 and U+2029, zero-width and other invisible characters (U+00AD, U+180E, U+200B to U+200D, U+2060 to U+206F, U+FEFF, the tag characters) and the direction controls (U+061C, U+200E, U+200F, U+202A to U+202E). So a byte order mark is refused too. Between words only spaces and tabs are blank.
 
 ## plc-project
 
@@ -110,6 +123,20 @@ impl Project {
 ```
 
 Built on `serde` and `toml`. Unknown keys are errors that name the file and line.
+
+### Rack
+
+`Project::load` checks the rack of `machine.toml`, so `check`, `build`, `test`, `deploy` and the runtime give the same answer, with file and line. `plc_project::rack::check` holds the table of known modules and every check; `plc-runtime` only turns the result into the configuration of a fieldbus.
+
+- The rack may be empty. Otherwise the slot numbers count up from 0 without gaps or doubles.
+- Slot 0 is the CPU: its `module` contains `CPU`. No other slot does.
+- Slot `n` is the `n`th device on the EtherCAT line. One slot is one device. Addresses are given out in slot order.
+- `module` must be known: a terminal from the table in `crates/plc-project/src/rack.rs`, a drive (starts with `CiA402`), a Modbus device (contains `Modbus`, with `IP:PORT` as `address_range`; only one) or a coupler. `role` and `description` are only text.
+- Couplers are only those without I/O of their own: `EK1100`, `EK1101`, `EK1101-0080`, `EK1110`, `EK1122`, `EK1521`, `EK1541`. Others, such as `EK1814`, `EK1818` and `EK1828`, are refused.
+- A suffix such as `-0010` is accepted only on plain digital terminals. Of other types the process data may differ.
+- A module with a word that starts with `EK19`, `EL19`, `EL29` or `EL69` is a safety terminal and is refused.
+- The modules must fit in the process image: 8 bytes DI, 8 bytes DQ, 8 AI, 8 AQ, 4 encoders, 2 drives.
+- With the fieldbus `modbus` in the project there are no EtherCAT modules, and with `ethercat` no Modbus device.
 
 ## plc-runtime
 
@@ -145,13 +172,9 @@ After 1 a `reset` is possible. After the others the scan has ended.
 
 ### Fieldbus and rack
 
-The project chooses the fieldbus, `--fieldbus sim|ethercat|modbus` overrides it. The rack is checked at start with every fieldbus, also the simulator. Each problem stops the start with exit code 2:
+The project chooses the fieldbus, `--fieldbus sim|ethercat|modbus` overrides it. The rack is checked when the project is loaded (see `plc-project`), with every fieldbus, also the simulator. A problem stops the start with exit code 2. So does an override that the rack doesn't fit: EtherCAT modules can't be used with the fieldbus `modbus`, nor a Modbus device with `ethercat`.
 
-- Slot 0 is the CPU: its `module` contains `CPU`. No other slot does. The rack may also be empty.
-- Slot `n` is the `n`th device on the EtherCAT line. One slot is one device. Addresses are given out in slot order.
-- `module` must be known: a coupler (`EK1xxx`), a terminal from the table in `crates/plc-runtime/src/rack.rs`, a drive (starts with `CiA402`) or a Modbus device (contains `Modbus`, with `IP:PORT` as `address_range`). `role` and `description` are only text.
-- The modules must fit in the process image: 8 bytes DI, 8 bytes DQ, 8 AI, 8 AQ, 4 encoders, 2 drives.
-- EtherCAT modules can't be used with the fieldbus `modbus`, nor the other way round.
+The command line can supply two things, so `check` accepts a project without them and the runtime may still refuse it: the `interface` for EtherCAT (`--interface`) and the Modbus device of a `modbus` project (`--modbus-addr`).
 
 ### HTTP API (`axum`, non-real-time threads)
 
@@ -214,7 +237,7 @@ With `--opcua-port PORT`, on `127.0.0.1` only, read-only, updated every 50 ms. N
 
 ## Test files
 
-`tests/*.toml` in a project, run by `plcctl test` against the project's own compiled program in simulated time:
+Every `.toml` file under `tests/` of a project, run by `plcctl test` against the project's own compiled program in simulated time. The extension may be in any case. Files in subfolders and linked folders run too, all in path order. A `.toml` entry or a subfolder that can't be read is a failure, and so are a broken link and a folder whose name ends in `.toml`.
 
 ```toml
 name = "A part is counted once"
@@ -232,6 +255,7 @@ expect = { "SortedParts" = 1 }
 A step sets inputs, runs, then checks. Keys are addresses or variable names. `set` accepts inputs only. REAL values compare with `tolerance` (default 0.001). Inputs keep their value until they are set again.
 
 - `name` and at least one `[[step]]` are required. A step has `set`, `run_ms`, `expect` (at least one of them) and `tolerance`, which counts for that step only and is 0 or more.
+- At least one step of a file has `expect`: a file that checks nothing is an error. An empty `set` or `expect` table is an error too.
 - A key that starts with `%` is an address; any other key is a variable name, without regard to case. The same input or target twice in one table is an error.
 - Values: `true` or `false` for BOOL, a whole number of 32 bits for INT and `%IW`, `%QW`, `%ENC`, a finite number for REAL (also a whole one).
 - `run_ms` is a whole number from 0 to 3600000. The step takes `run_ms` divided by the scan period, rounded up, and at least one scan. Simulated time counts whole scans.
@@ -244,14 +268,15 @@ A step sets inputs, runs, then checks. Keys are addresses or variable names. `se
 |---|---|---|
 | `plcctl check DIR` | loads the project and compiles | 0 ok, 1 errors in the project |
 | `plcctl build DIR` | check, then writes `build/program.plcb` | same |
-| `plcctl test DIR` | runs `tests/*.toml` | 0 all passed, 1 failure or no tests |
-| `plcctl deploy DIR` | build, test, then `PUT /api/program` | 1 when the PLC refuses |
+| `plcctl test DIR` | runs the scenario files | 0 all passed, 1 failure or no tests |
+| `plcctl deploy DIR` | build, test, then `PUT /api/program` | 1 when the PLC is another machine, refuses or doesn't run the program |
 | `plcctl status`, `vars`, `set NAME VALUE`, `io`, `start`, `stop`, `reset`, `force`, `unforce`, `events`, `trace` | the HTTP API | 1 on an error from the PLC |
 
 All take `--json`. Commands that talk to a PLC, and `deploy`, take `--url` (default `http://127.0.0.1:8080`; `http://` may be left out; there is no TLS and no proxy). Exit code 2 is wrong usage.
 
 ```text
-plcctl deploy DIR [--skip-tests]     --skip-tests prints a warning
+plcctl deploy DIR [--skip-tests] [--other-machine]
+                                     --skip-tests prints a warning
 plcctl set NAME VALUE                asks the PLC for the type, refuses a wrong value without sending it
 plcctl force ADDRESS VALUE           such as `force IX0.0 1`; the `%` is optional
 plcctl unforce ADDRESS | --all
@@ -259,8 +284,11 @@ plcctl trace [--csv | --rearm]
 ```
 
 - A value that is wrong without asking the PLC (a bad address, or `force IW0 true`) is exit code 2. A value that doesn't fit the type the PLC reports, or an unknown variable, is exit code 1.
+- Before every change (`set`, `start`, `stop`, `reset`, `force`, `unforce`, `trace --rearm`, `deploy`) `plcctl` reads `/api/status`. A 2xx answer without a text `name`, a `state` of `STOP`, `RUN` or `FAULT` and a number `program.crc` fails with "this is not a PLC", and nothing is sent.
+- `deploy` sends nothing when the PLC's `name` or `period_us` differs from the project's `name` or `scan_period_us`; the error shows both. `--other-machine` sends the program anyway.
+- After sending, `deploy` reads the status until `program.crc` is the one of the file it sent, and fails after 5 s.
 - BOOL values are `true`, `false`, `1` or `0`.
-- `test` with no `tests/*.toml` fails. So does `deploy`, unless `--skip-tests` is given.
+- `test` without a scenario file fails. So does `deploy`, unless `--skip-tests` is given.
 - `deploy` compiles once: the bytes it tests are the bytes it writes to `build/program.plcb` and sends.
 
 ### Problems

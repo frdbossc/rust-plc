@@ -433,12 +433,13 @@ fn the_rack_is_checked_with_the_simulator_too() {
 #[test]
 fn the_project_chooses_the_fieldbus_and_the_options_can_override_it() {
     let project = Project::new(SOURCE);
-    let machine = common::MACHINE.replace("[plc]", "[plc]\nfieldbus = \"modbus\"");
+    let machine = common::MACHINE.replace("[plc]", "[plc]\nfieldbus = \"ethercat\"");
     project.write("machine.toml", machine.as_bytes());
     let mut options = project.options();
     options.bus.kind = None;
     let error = plc_runtime::Runtime::start(options.clone()).err().unwrap();
-    assert!(error.contains("the fieldbus is modbus"), "{error}");
+    // Which text depends on the build; both name the fieldbus of the project.
+    assert!(error.contains("EtherCAT"), "{error}");
     options.bus.kind = Some(BusKind::Sim);
     let plc = Plc::start(options);
     assert_eq!(plc.get("/api/status")["fieldbus"], "sim");

@@ -143,7 +143,8 @@ fn check(rng: &mut Rng, source: &str) -> bool {
             true
         }
         Err(errors) => {
-            let lines = source.lines().count().max(1);
+            // CR, LF and CR LF each end a line.
+            let lines = source.replace("\r\n", "\n").split(['\r', '\n']).count();
             assert!(!errors.is_empty(), "{source}");
             for e in errors {
                 assert_ne!(e.code, codes::INTERNAL, "{e}\n{source}");

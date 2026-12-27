@@ -27,6 +27,8 @@ plcctl vars
 plcctl deploy examples/conveyor-sorter    # test, then change the running program
 ```
 
+`deploy` sends nothing to a PLC with another name or scan time than the project, unless you add `--other-machine`.
+
 ## A project
 
 ```text

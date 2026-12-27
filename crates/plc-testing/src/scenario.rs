@@ -1,9 +1,9 @@
-//! Scenario files (`tests/*.toml`): reading them and checking them against the program.
+//! Scenario files (`.toml` under `tests/`): reading them and checking them against the program.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use plc_project::{Address, Problem};
 use plc_vm::{Artifact, Value, VarType};
@@ -61,37 +61,79 @@ type Entries = BTreeMap<Spanned<String>, Spanned<toml::Value>>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StepToml {
-    set: Option<Entries>,
+    set: Option<Spanned<Entries>>,
     run_ms: Option<Spanned<i64>>,
-    expect: Option<Entries>,
+    expect: Option<Spanned<Entries>>,
     tolerance: Option<Spanned<toml::Value>>,
 }
 
-/// The scenario files of a project, in name order: `tests/*.toml`.
-/// A project without a `tests` folder has none.
+/// The scenario files of a project in path order: everything under `tests` with the extension
+/// `.toml`, in any case. A project without a `tests` folder has none. What can't be read is in
+/// the list too, so that [`load`] reports it.
 pub fn files(project: &Path) -> io::Result<Vec<String>> {
-    let entries = match fs::read_dir(project.join("tests")) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    let mut names = Vec::new();
+    let mut found = Vec::new();
+    match walk(
+        &project.join("tests"),
+        Path::new("tests"),
+        &mut Vec::new(),
+        &mut found,
+    ) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    found.sort();
+    Ok(found
+        .iter()
+        .map(|path| {
+            let parts: Vec<_> = path.iter().map(|p| p.to_string_lossy()).collect();
+            parts.join("/")
+        })
+        .collect())
+}
+
+/// Adds the files of `dir`, which is called `name`. `above` holds the folders that lead here,
+/// so that a link back to one of them isn't followed again.
+fn walk(
+    dir: &Path,
+    name: &Path,
+    above: &mut Vec<PathBuf>,
+    found: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    let real = fs::canonicalize(dir)?;
+    if above.contains(&real) {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+    above.push(real);
     for entry in entries {
-        let path = entry?.path();
-        if path.is_file() && path.extension().is_some_and(|e| e == "toml") {
-            if let Some(name) = path.file_name() {
-                names.push(name.to_string_lossy().into_owned());
-            }
+        let path = entry.path();
+        let child = name.join(entry.file_name());
+        let is_toml = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+        // A broken link may have been a folder of tests, so it counts whatever its name.
+        let listed = match fs::metadata(&path) {
+            Ok(entry) if entry.is_dir() => walk(&path, &child, above, found).is_err() || is_toml,
+            Ok(_) => is_toml,
+            Err(_) => true,
+        };
+        if listed {
+            found.push(child);
         }
     }
-    names.sort();
-    Ok(names.into_iter().map(|n| format!("tests/{n}")).collect())
+    above.pop();
+    Ok(())
 }
 
 /// Reads one scenario file. `file` is relative to the project folder.
 pub fn load(project: &Path, file: &str, artifact: &Artifact) -> Result<Scenario, Vec<Problem>> {
-    let text = fs::read_to_string(project.join(file))
-        .map_err(|e| vec![problem(file, 1, format!("cannot read: {e}"))])?;
+    let path = project.join(file);
+    let unreadable = |e: io::Error| vec![problem(file, 1, format!("cannot read: {e}"))];
+    // Reading a pipe or a device would never end.
+    if !fs::metadata(&path).map_err(unreadable)?.is_file() {
+        return Err(unreadable(io::Error::other("not a file that can be read")));
+    }
+    let text = fs::read_to_string(&path).map_err(unreadable)?;
     parse(file, &text, artifact)
 }
 
@@ -114,6 +156,9 @@ pub fn parse(file: &str, text: &str, artifact: &Artifact) -> Result<Scenario, Ve
         reader
             .problems
             .push(problem(file, 1, "the file has no steps".to_string()));
+    } else if parsed.step.iter().all(|s| s.get_ref().expect.is_none()) {
+        let message = "no step has an expect, so the file checks nothing".to_string();
+        reader.problems.push(problem(file, 1, message));
     }
     let steps = parsed.step.into_iter().map(|s| reader.step(s)).collect();
     if reader.problems.is_empty() {
@@ -170,9 +215,23 @@ impl Reader<'_> {
         Step {
             run_ms: self.run_ms(step.run_ms),
             tolerance: self.tolerance(step.tolerance),
-            set: self.set(step.set),
-            expect: self.expect(step.expect),
+            set: {
+                let entries = self.not_empty("set", step.set);
+                self.set(entries)
+            },
+            expect: {
+                let entries = self.not_empty("expect", step.expect);
+                self.expect(entries)
+            },
         }
+    }
+
+    fn not_empty(&mut self, key: &str, table: Option<Spanned<Entries>>) -> Option<Entries> {
+        let table = table?;
+        if table.get_ref().is_empty() {
+            self.add(table.span().start, format!("{key} is empty"));
+        }
+        Some(table.into_inner())
     }
 
     fn run_ms(&mut self, run_ms: Option<Spanned<i64>>) -> u32 {

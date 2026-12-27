@@ -1,8 +1,5 @@
-//! Turns the rack of `machine.toml` into the configuration of a fieldbus.
-//!
-//! Slot 0 is the CPU. Slot `n` is the `n`th device on the EtherCAT line. Inputs and outputs get
-//! their addresses in slot order. A module that isn't known here is an error: ignoring it would
-//! shift the addresses behind it, or leave I/O dead.
+//! Turns the rack of `machine.toml`, checked by `plc_project::rack`, into the configuration of a
+//! fieldbus. Inputs and outputs get their addresses in slot order.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -11,71 +8,21 @@ use plc_fieldbus::{
     AnalogChannelFormat, AnalogSlaveMapping, DriveSlaveMapping, EncoderFormat, EncoderSlaveMapping,
     EtherCatConfig, IoSlaveMapping, ModbusTcpConfig,
 };
+use plc_project::rack::{self, Encoder, Module, Size};
 use plc_project::RackSlot;
 use plc_vm::{AI_CHANNELS, AQ_CHANNELS, DI_BYTES, DQ_BYTES, ENCODERS};
 
 use crate::AXES;
 
-const KNOWN: &str = "EK1xxx couplers; EL1002, EL1004, EL1008, EL1012, EL1014, EL1018, EL1809, \
-     EL1819; EL2002, EL2004, EL2008, EL2022, EL2024, EL2809; EL3002, EL3004, EL3008, EL3052, \
-     EL3054, EL3058, EL3062, EL3064, EL3068, EL3102, EL3104, EL3202, EL3204; EL4002, EL4004, \
-     EL4008, EL4032, EL4034, EL4038, EL4102, EL4104; EL5001, EL5101; CiA402 drives; Modbus \
-     devices";
-
-/// How much of the process image something takes. Digital in bytes, the rest in channels.
-#[derive(Copy, Clone, Default)]
-struct Size {
-    di: usize,
-    dq: usize,
-    ai: usize,
-    aq: usize,
-}
-
-enum Module {
-    Coupler,
-    Io(Size),
-    Encoder(EncoderFormat),
-    Drive,
-    /// Its address is in `address_range`.
-    Modbus,
-}
-
-fn module(name: &str) -> Option<Module> {
-    let upper = name.trim().to_ascii_uppercase();
-    if upper.starts_with("CIA402") {
-        return Some(Module::Drive);
-    }
-    if upper.contains("MODBUS") {
-        return Some(Module::Modbus);
-    }
-    // A variant such as EL1008-0010 has the same process data.
-    let base = match upper.split_once('-') {
-        Some((base, variant)) if variant.bytes().all(|b| b.is_ascii_digit()) => base,
-        Some(_) => return None,
-        None => &upper,
-    };
-    if let Some(number) = base.strip_prefix("EK1") {
-        let known = number.len() == 3 && number.bytes().all(|b| b.is_ascii_digit());
-        return known.then_some(Module::Coupler);
-    }
-    let none = Size::default();
-    let size = match base {
-        "EL1002" | "EL1004" | "EL1008" | "EL1012" | "EL1014" | "EL1018" => Size { di: 1, ..none },
-        "EL1809" | "EL1819" => Size { di: 2, ..none },
-        "EL2002" | "EL2004" | "EL2008" | "EL2022" | "EL2024" => Size { dq: 1, ..none },
-        "EL2809" => Size { dq: 2, ..none },
-        "EL3002" | "EL3052" | "EL3062" | "EL3102" | "EL3202" => Size { ai: 2, ..none },
-        "EL3004" | "EL3054" | "EL3064" | "EL3104" | "EL3204" => Size { ai: 4, ..none },
-        "EL3008" | "EL3058" | "EL3068" => Size { ai: 8, ..none },
-        "EL4002" | "EL4032" | "EL4102" => Size { aq: 2, ..none },
-        "EL4004" | "EL4034" | "EL4104" => Size { aq: 4, ..none },
-        "EL4008" | "EL4038" => Size { aq: 8, ..none },
-        "EL5001" => return Some(Module::Encoder(EncoderFormat::BeckhoffEl5001)),
-        "EL5101" => return Some(Module::Encoder(EncoderFormat::BeckhoffEl5101)),
-        _ => return None,
-    };
-    Some(Module::Io(size))
-}
+// The process image that the project is checked against is the one of the program.
+const _: () = assert!(
+    rack::DI_BYTES == DI_BYTES
+        && rack::DQ_BYTES == DQ_BYTES
+        && rack::AI_CHANNELS == AI_CHANNELS
+        && rack::AQ_CHANNELS == AQ_CHANNELS
+        && rack::ENCODERS == ENCODERS
+        && rack::DRIVES == AXES
+);
 
 /// What the EtherCAT configuration needs besides the rack.
 pub struct EtherCatSettings {
@@ -97,84 +44,46 @@ pub struct Rack {
     /// The first EtherCAT device, for messages.
     ethercat: Option<String>,
     /// Slot and address.
-    modbus: Option<(u32, String)>,
+    modbus: Option<(u32, SocketAddr)>,
 }
 
 impl Rack {
     /// The error has one line per problem.
     pub fn new(slots: &[RackSlot]) -> Result<Rack, String> {
-        let mut slots: Vec<&RackSlot> = slots.iter().collect();
-        slots.sort_by_key(|slot| slot.slot);
+        let devices = rack::check(slots, None).map_err(|problems| {
+            let lines: Vec<String> = problems
+                .iter()
+                .map(|p| format!("machine.toml: {}", p.message))
+                .collect();
+            lines.join("\n")
+        })?;
 
         let mut rack = Rack::default();
         let mut used = Size::default();
-        let mut problems = Vec::new();
-        for slot in slots {
-            if let Err(problem) = rack.add(slot, &mut used) {
-                problems.push(format!("machine.toml: slot {}: {problem}", slot.slot));
+        for device in devices {
+            // Slots count up without gaps, and slot 1 is the first device on the line.
+            let position =
+                u16::try_from(device.slot - 1).map_err(|_| "the slot number is too high")?;
+            if !matches!(device.module, Module::Modbus(_)) {
+                rack.ethercat
+                    .get_or_insert_with(|| format!("slot {}: {}", device.slot, device.name));
             }
-        }
-        if problems.is_empty() {
-            Ok(rack)
-        } else {
-            Err(problems.join("\n"))
-        }
-    }
-
-    fn add(&mut self, slot: &RackSlot, used: &mut Size) -> Result<(), String> {
-        let name = slot.module.trim();
-        let is_cpu = name.to_ascii_uppercase().contains("CPU");
-        let Some(position) = slot.slot.checked_sub(1) else {
-            return if is_cpu {
-                Ok(())
-            } else {
-                Err(format!(
-                    "module {name:?} is not a CPU, but slot 0 is its place"
-                ))
-            };
-        };
-        if is_cpu {
-            return Err("the CPU belongs in slot 0".to_string());
-        }
-        let position = u16::try_from(position).map_err(|_| "the slot number is too high")?;
-        let module = module(name)
-            .ok_or_else(|| format!("module {name:?} is not known. Known are: {KNOWN}"))?;
-        if !matches!(module, Module::Modbus) {
-            self.ethercat
-                .get_or_insert_with(|| format!("slot {}: {name}", slot.slot));
-        }
-
-        match module {
-            Module::Coupler => {}
-            Module::Modbus => {
-                if let Some((other, _)) = self.modbus {
-                    return Err(format!(
-                        "slot {other} is a Modbus device already, and only one is supported"
-                    ));
-                }
-                self.modbus = Some((slot.slot, slot.address_range.trim().to_string()));
-            }
-            Module::Drive => {
-                check(self.drives.len(), 1, AXES, name, "drives")?;
-                self.drives.push(position);
-            }
-            Module::Encoder(format) => {
-                check(self.encoders.len(), 1, ENCODERS, name, "encoders")?;
-                self.encoders.push(EncoderSlaveMapping {
+            match device.module {
+                Module::Coupler => {}
+                Module::Modbus(address) => rack.modbus = Some((device.slot, address)),
+                Module::Drive => rack.drives.push(position),
+                Module::Encoder(encoder) => rack.encoders.push(EncoderSlaveMapping {
                     position,
-                    encoder_index: self.encoders.len(),
-                    format,
-                });
-            }
-            Module::Io(size) => {
-                check(used.di, size.di, DI_BYTES, name, "digital input bytes")?;
-                check(used.dq, size.dq, DQ_BYTES, name, "digital output bytes")?;
-                check(used.ai, size.ai, AI_CHANNELS, name, "analog inputs")?;
-                check(used.aq, size.aq, AQ_CHANNELS, name, "analog outputs")?;
-                self.add_io(position, size, used);
+                    encoder_index: rack.encoders.len(),
+                    format: match encoder {
+                        Encoder::El5001 => EncoderFormat::BeckhoffEl5001,
+                        Encoder::El5101 => EncoderFormat::BeckhoffEl5101,
+                    },
+                }),
+                Module::Io(size) => rack.add_io(position, size, &mut used),
             }
         }
-        Ok(())
+        Ok(rack)
     }
 
     fn add_io(&mut self, position: u16, size: Size, used: &mut Size) {
@@ -256,12 +165,14 @@ impl Rack {
                 "machine.toml: {device} is an EtherCAT module, but the fieldbus is modbus"
             ));
         }
-        let address = address
-            .or(self.modbus.map(|(_, address)| address))
-            .ok_or("no Modbus device. Add a slot for it in machine.toml, or use --modbus-addr")?;
-        let remote_addr: SocketAddr = address
-            .parse()
-            .map_err(|_| format!("{address:?} is not a Modbus address, expected IP:PORT"))?;
+        let remote_addr = match address {
+            Some(text) => text
+                .parse()
+                .map_err(|_| format!("{text:?} is not a Modbus address, expected IP:PORT"))?,
+            None => self.modbus.map(|(_, address)| address).ok_or(
+                "no Modbus device. Add a slot for it in machine.toml, or use --modbus-addr",
+            )?,
+        };
         Ok(ModbusTcpConfig {
             remote_addr,
             unit_id: 1,
@@ -278,16 +189,6 @@ impl Rack {
             max_comm_errors,
         })
     }
-}
-
-/// Does `more` fit behind `used`?
-fn check(used: usize, more: usize, limit: usize, name: &str, what: &str) -> Result<(), String> {
-    if used + more <= limit {
-        return Ok(());
-    }
-    Err(format!(
-        "{name} does not fit. The PLC has {limit} {what}, and {used} are in use"
-    ))
 }
 
 #[cfg(test)]

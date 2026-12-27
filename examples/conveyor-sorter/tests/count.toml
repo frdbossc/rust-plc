@@ -3,7 +3,7 @@ name = "A part is counted once, after 20 ms"
 # A bounce shorter than the debounce time is not a part.
 [[step]]
 set = { "%IX0.0" = true, "%IX0.1" = true }
-run_ms = 19
+run_ms = 20
 expect = { "%QX0.0" = true, "PartDetected" = false, "SortedParts" = 0 }
 
 [[step]]
@@ -13,7 +13,7 @@ expect = { "SortedParts" = 0 }
 
 [[step]]
 set = { "%IX0.1" = true }
-run_ms = 20
+run_ms = 21
 expect = { "PartDetected" = true, "SortedParts" = 1 }
 
 # The part stays in front of the photoeye.

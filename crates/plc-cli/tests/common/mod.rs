@@ -109,8 +109,6 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
-type Handler = fn(&Request) -> (u16, String);
-
 /// A PLC that records every request and answers what the handler says.
 pub struct Stub {
     pub url: String,
@@ -118,7 +116,7 @@ pub struct Stub {
 }
 
 impl Stub {
-    pub fn start(handler: Handler) -> Stub {
+    pub fn start(handler: impl Fn(&Request) -> (u16, String) + Send + 'static) -> Stub {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -126,7 +124,7 @@ impl Stub {
         // The thread ends with the test process.
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                serve(stream, handler, &seen);
+                serve(stream, &handler, &seen);
             }
         });
         Stub { url, requests }
@@ -146,12 +144,19 @@ impl Stub {
             .collect()
     }
 
-    pub fn last_body(&self) -> Vec<u8> {
-        self.requests.lock().unwrap().last().unwrap().body.clone()
+    /// The body of the last program that was sent.
+    pub fn program(&self) -> Vec<u8> {
+        let requests = self.requests.lock().unwrap();
+        let sent = requests.iter().rev().find(|r| r.path == "/api/program");
+        sent.unwrap().body.clone()
     }
 }
 
-fn serve(stream: TcpStream, handler: Handler, seen: &Mutex<Vec<Request>>) {
+fn serve(
+    stream: TcpStream,
+    handler: &dyn Fn(&Request) -> (u16, String),
+    seen: &Mutex<Vec<Request>>,
+) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();

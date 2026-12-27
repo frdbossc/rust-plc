@@ -32,6 +32,48 @@ fn reading_the_text() {
 }
 
 #[test]
+fn cr_lf_and_crlf_each_end_one_line() {
+    for end in ["\n", "\r", "\r\n"] {
+        let source = format!("// a{end}{end}%QW0 := ?;");
+        check(codes::UNEXPECTED_CHARACTER, 3, &source);
+    }
+}
+
+#[test]
+fn characters_that_can_hide_code_are_refused() {
+    for c in [
+        '\u{0}',
+        '\u{b}',
+        '\u{c}',
+        '\u{1b}',
+        '\u{85}',
+        '\u{ad}',
+        '\u{61c}',
+        '\u{180e}',
+        '\u{200b}',
+        '\u{200d}',
+        '\u{200e}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{202e}',
+        '\u{2060}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{feff}',
+        '\u{e0041}',
+    ] {
+        let name = format!("U+{:04X}", u32::from(c));
+        for source in [format!("\n%QW0 := 1;{c}"), format!("\n// a{c}%QW0 := 1;")] {
+            let e = error(&source);
+            assert_eq!((e.code, e.line), (codes::UNEXPECTED_CHARACTER, 2), "{name}");
+            assert!(e.message.contains(&name), "{e}");
+        }
+    }
+    // Text in a comment that is what it looks like stays allowed.
+    compile("\t// 20 °C – é µ ✓\n%QW0 := 1;\t// ⚠\u{fe0f}").unwrap();
+}
+
+#[test]
 fn the_lowest_int_needs_its_minus() {
     check(codes::BAD_NUMBER, 2, "\n%QW0 := 2147483648;");
     check(codes::BAD_NUMBER, 2, "\n%QW0 := 1 - 2147483648;");

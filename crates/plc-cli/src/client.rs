@@ -13,6 +13,28 @@ pub struct Plc {
     agent: ureq::Agent,
 }
 
+/// What `plcctl` needs of `GET /api/status`.
+pub struct Status {
+    pub name: String,
+    pub period_us: Option<u64>,
+    /// The checksum of the program that runs.
+    pub crc: u64,
+}
+
+impl Status {
+    /// `None` when the answer is not the status of a PLC.
+    fn read(answer: &Value) -> Option<Status> {
+        if !matches!(answer["state"].as_str()?, "STOP" | "RUN" | "FAULT") {
+            return None;
+        }
+        Some(Status {
+            name: answer["name"].as_str()?.to_string(),
+            period_us: answer["period_us"].as_u64(),
+            crc: answer["program"]["crc"].as_u64()?,
+        })
+    }
+}
+
 impl Plc {
     /// `url` may leave out `http://`.
     pub fn new(url: &str) -> Plc {
@@ -46,6 +68,26 @@ impl Plc {
 
     pub fn get_text(&self, path: &str) -> Result<String, String> {
         self.answer(self.agent.get(self.full(path)).call())
+    }
+
+    /// Asks for the status and checks that it is one of a PLC. Every change starts with this.
+    pub fn status(&self) -> Result<Status, String> {
+        self.status_within(TIMEOUT)
+    }
+
+    pub fn status_within(&self, timeout: Duration) -> Result<Status, String> {
+        let request = self.agent.get(self.full("/api/status"));
+        let request = request.config().timeout_global(Some(timeout)).build();
+        let text = self.answer(request.call())?;
+        serde_json::from_str(&text)
+            .ok()
+            .and_then(|answer| Status::read(&answer))
+            .ok_or_else(|| {
+                format!(
+                    "this is not a PLC: {}/api/status did not answer with the status of one",
+                    self.base
+                )
+            })
     }
 
     pub fn put_json(&self, path: &str, body: &Value) -> Result<(), String> {

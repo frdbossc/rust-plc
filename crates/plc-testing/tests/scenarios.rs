@@ -1,9 +1,11 @@
 //! Loading and running scenario files.
 
+use std::fs;
+
 use plc_lang::compile;
 use plc_testing::report::{Reading, ScenarioResult};
 use plc_testing::runner::{run, scans};
-use plc_testing::scenario::{parse, Scenario};
+use plc_testing::scenario::{files, load, parse, Scenario};
 use plc_vm::{Artifact, Op, VmProgram};
 
 const SOURCE: &str = "
@@ -47,7 +49,9 @@ fn problems(text: &str) -> Vec<String> {
 
 #[track_caller]
 fn refused(body: &str, line: usize, part: &str) {
-    let text = format!("name = \"x\"\n[[step]]\n{body}\n");
+    // The second step checks something, as every file has to.
+    let text =
+        format!("name = \"x\"\n[[step]]\n{body}\n[[step]]\nexpect = {{ \"%QX0.0\" = false }}\n");
     let found = problems(&text);
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(
@@ -104,6 +108,68 @@ fn file_level_rules() {
 }
 
 #[test]
+fn a_scenario_has_to_check_something() {
+    let text = "name = \"x\"\n[[step]]\nset = { \"%IX0.0\" = true }\nrun_ms = 5\n";
+    assert_eq!(
+        problems(text),
+        ["1: no step has an expect, so the file checks nothing"]
+    );
+    refused("expect = {}", 3, "expect is empty");
+    refused("run_ms = 1\nset = {}", 4, "set is empty");
+    refused("[step.expect]", 3, "expect is empty");
+}
+
+#[test]
+fn every_toml_file_under_tests_is_found() {
+    let dir = std::env::temp_dir().join(format!("plc-testing-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("tests/sub/deeper")).unwrap();
+    for file in [
+        "a.toml",
+        "B.TOML",
+        "sub/c.Toml",
+        "sub/deeper/e.toml",
+        "sub-x.toml",
+        "notes.md",
+    ] {
+        fs::write(dir.join("tests").join(file), "").unwrap();
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("nowhere", dir.join("tests/d.toml")).unwrap();
+        std::os::unix::fs::symlink(".", dir.join("tests/sub/loop")).unwrap();
+        std::os::unix::fs::symlink("nowhere", dir.join("tests/z-folder")).unwrap();
+    }
+    fs::create_dir(dir.join("tests/empty.toml")).unwrap();
+    let found = files(&dir).unwrap();
+    let broken: Vec<_> = ["tests/d.toml", "tests/empty.toml"]
+        .iter()
+        .map(|file| load(&dir, file, &program()).unwrap_err())
+        .collect();
+    fs::remove_dir_all(&dir).unwrap();
+
+    let mut expected = vec![
+        "tests/B.TOML",
+        "tests/a.toml",
+        "tests/empty.toml",
+        "tests/sub/c.Toml",
+        "tests/sub/deeper/e.toml",
+        "tests/sub-x.toml",
+    ];
+    if cfg!(unix) {
+        expected.insert(2, "tests/d.toml");
+        expected.push("tests/z-folder");
+    }
+    assert_eq!(found, expected);
+    for problems in broken {
+        assert!(
+            problems[0].message.starts_with("cannot read"),
+            "{problems:?}"
+        );
+    }
+}
+
+#[test]
 fn all_semantic_problems_are_reported() {
     let text = "name = \"x\"\n[[step]]\nrun_ms = -1\n\n[[step]]\nexpect = { \"A\" = 1,\n}\n";
     assert_eq!(problems(text).len(), 2, "{:?}", problems(text));
@@ -111,7 +177,10 @@ fn all_semantic_problems_are_reported() {
 
 #[test]
 fn run_ms_boundaries_are_accepted() {
-    scenario("name = \"x\"\n[[step]]\nrun_ms = 0\n[[step]]\nrun_ms = 3600000\n");
+    scenario(
+        "name = \"x\"\n[[step]]\nrun_ms = 0\n[[step]]\nrun_ms = 3600000\n\
+         expect = { \"Done\" = false }\n",
+    );
 }
 
 #[test]
@@ -127,7 +196,7 @@ fn scans_round_up_and_are_at_least_one() {
 
 #[test]
 fn simulated_time_counts_whole_scans() {
-    let text = "name = \"x\"\n[[step]]\nrun_ms = 10\n[[step]]\nset = {}\n";
+    let text = "name = \"x\"\n[[step]]\nrun_ms = 10\n[[step]]\nexpect = { \"Done\" = false }\n";
     assert_eq!(result(text, 3000).simulated_ms, 15.0);
     assert_eq!(result(text, 250).simulated_ms, 10.25);
 }
@@ -141,7 +210,7 @@ set = { "%IX0.0" = true }
 run_ms = 30
 expect = { "%QX0.0" = false }
 [[step]]
-run_ms = 19
+run_ms = 20
 expect = { "%QX0.0" = false }
 [[step]]
 run_ms = 1
@@ -152,7 +221,7 @@ expect = { "%QX0.0" = false }
 "#;
     let result = result(text, 1000);
     assert!(result.passed, "{:?}", result.failures);
-    assert_eq!(result.simulated_ms, 51.0);
+    assert_eq!(result.simulated_ms, 52.0);
 }
 
 #[test]
@@ -224,7 +293,7 @@ fn a_run_time_error_fails_with_the_simulated_time() {
     let mut vm = VmProgram::empty();
     vm.push(Op::Jump(0)).unwrap();
     let artifact = Artifact::new(vm, Vec::new(), [0; 32]);
-    let text = "name = \"x\"\n[[step]]\nrun_ms = 100\n";
+    let text = "name = \"x\"\n[[step]]\nrun_ms = 100\nexpect = { \"%QX0.0\" = false }\n";
     let scenario = parse("tests/a.toml", text, &artifact).unwrap();
     let result = run(&scenario, &artifact, 2000);
     assert!(!result.passed);

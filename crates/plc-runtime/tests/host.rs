@@ -112,7 +112,8 @@ fn an_online_change_keeps_a_running_timer_and_the_outputs() {
     let source = |delay: &str| format!("%QX0.0 := TON(0, %IX0.0, {delay}); %QX0.1 := TRUE;");
     let mut bench = Bench::new(&compile(&source("10")), State::Run);
     bench.image.di.set(0, 0, true);
-    for _ in 0..6 {
+    // The first scan sees the edge, so these are 6 ms.
+    for _ in 0..7 {
         assert_eq!(bench.scan().image.dq.byte(0), 0b10);
     }
     // 6 of the 8 ms have passed.

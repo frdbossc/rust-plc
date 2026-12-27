@@ -6,6 +6,7 @@
 mod address;
 mod error;
 mod parse;
+pub mod rack;
 
 use std::fs;
 use std::io;
@@ -78,7 +79,8 @@ pub struct Tag {
 }
 
 impl Project {
-    /// Loads `machine.toml` and `tags.toml` and checks that `main.st` exists.
+    /// Loads `machine.toml` and `tags.toml`, checks them and the rack, and checks that `main.st`
+    /// exists.
     /// Without `tags.toml` the tag list is empty.
     pub fn load(dir: &Path) -> Result<Project, ProjectError> {
         let config = parse::machine(&read(dir, MACHINE_FILE)?)?;

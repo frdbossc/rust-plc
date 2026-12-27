@@ -65,13 +65,24 @@ const SYMBOLS: [&str; 16] = [
 pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
     let mut tokens = Vec::new();
     let mut last_line = 1;
-    for (line, text) in (1..).zip(source.lines()) {
-        let mut rest = text.split("//").next().unwrap_or_default().trim_start();
+    for (line, text) in (1..).zip(lines(source)) {
+        if let Some(c) = text.chars().find(|&c| hides_text(c)) {
+            return fail(
+                codes::UNEXPECTED_CHARACTER,
+                line,
+                format!(
+                    "the character U+{:04X} is not allowed, also not in a comment: an editor \
+                     doesn't show it, or shows a new line where there is none",
+                    u32::from(c)
+                ),
+            );
+        }
+        let mut rest = skip_blanks(text.split("//").next().unwrap_or_default());
         while let Some(first) = rest.chars().next() {
             let (tok, len) = next_token(rest, first, line)?;
             tokens.push(Token { tok, line });
             last_line = line;
-            rest = rest[len..].trim_start();
+            rest = skip_blanks(&rest[len..]);
         }
     }
     tokens.push(Token {
@@ -79,6 +90,34 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
         line: last_line,
     });
     Ok(tokens)
+}
+
+/// The lines of the source. CR, LF and CR LF each end one line.
+fn lines(source: &str) -> impl Iterator<Item = &str> {
+    source
+        .split("\r\n")
+        .flat_map(|part| part.split(['\r', '\n']))
+}
+
+/// Characters that can make code look different from what the compiler reads: controls, line and
+/// paragraph separators, and characters that are invisible or change the direction of the text.
+fn hides_text(c: char) -> bool {
+    (c.is_control() && c != '\t')
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+fn skip_blanks(text: &str) -> &str {
+    text.trim_start_matches([' ', '\t'])
 }
 
 /// Reads the token at the start of `text` and returns it with its length in bytes.

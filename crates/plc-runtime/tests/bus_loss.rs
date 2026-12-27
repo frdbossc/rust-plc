@@ -72,6 +72,7 @@ fn modbus_project(address: SocketAddr) -> Project {
     let project = Project::new("VAR RETAIN Seen : INT; END_VAR %QX0.0 := %IX0.7; Seen := %IW0;");
     let machine = format!(
         "[plc]\nname = \"P\"\nscan_period_us = 5000\nfieldbus = \"modbus\"\n\
+         [[rack.slots]]\nslot = 0\nmodule = \"CPU\"\n\
          [[rack.slots]]\nslot = 1\nmodule = \"Modbus TCP\"\naddress_range = \"{address}\"\n"
     );
     project.write("machine.toml", machine.as_bytes());
