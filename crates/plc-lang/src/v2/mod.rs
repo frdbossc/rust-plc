@@ -131,8 +131,8 @@ fn make(files: &[SourceFile], limits: &Limits) -> (Option<Artifact>, Vec<Diagnos
         .collect();
     match emit::emit(checked, &sources, limits, source_hash(&texts)) {
         Ok(artifact) => (Some(artifact), diagnostics),
-        Err(problem) => {
-            diagnostics.extend(sources.diagnostics(vec![problem]));
+        Err(problems) => {
+            diagnostics.extend(sources.diagnostics(problems));
             (None, diagnostics)
         }
     }
