@@ -107,6 +107,8 @@ pub struct Diagnostic { pub code: &'static str, pub line: u32, pub message: Stri
 
 `VAR RETAIN ... END_VAR` marks variables as retained.
 
+CR, LF and CR LF each end a line, so a lone CR ends a `//` comment. Some characters make code look different from what the compiler reads; they are an error (`E0101`) everywhere, also in comments: control characters other than the tab (among them vertical tab, form feed and U+0085), U+2028 and U+2029, zero-width and other invisible characters (U+00AD, U+180E, U+200B to U+200D, U+2060 to U+206F, U+FEFF, the tag characters) and the direction controls (U+061C, U+200E, U+200F, U+202A to U+202E). So a byte order mark is refused too. Between words only spaces and tabs are blank.
+
 ## plc-project
 
 Reads a project folder. The only code that parses project files.

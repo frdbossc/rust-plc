@@ -287,6 +287,13 @@ fn off_delay_and_falling_edge() {
 }
 
 #[test]
+fn code_after_a_lone_cr_is_not_part_of_the_comment() {
+    let mut plc = Plc::new("%QX0.0 := TRUE; // all off\r%QX0.0 := FALSE;");
+    plc.scan();
+    assert!(!plc.io.dq.get(0, 0));
+}
+
+#[test]
 fn pid_drives_the_output_with_int_and_real_arguments() {
     let mut plc = Plc::new(
         "VAR Out : REAL; END_VAR

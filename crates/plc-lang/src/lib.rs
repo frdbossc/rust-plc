@@ -13,7 +13,9 @@
 //! - `TON(id, in, pt_ms)`, `TOF(id, in, pt_ms)`, `R_TRIG(id, clk)`, `F_TRIG(id, clk)` and
 //!   `PID(id, setpoint, value, kp, ki, kd)`, with an output from 0 to 100. The ID is a constant.
 //!   Each call needs its own ID within its kind of block.
-//! - Comments that start with `//`.
+//! - Comments that start with `//`. CR, LF and CR LF end a line. Control characters other than
+//!   the tab, line separators, and invisible or direction-changing characters are refused,
+//!   also in comments. Between words only spaces and tabs are blank.
 //!
 //! INT becomes REAL where an expression needs it. REAL becomes INT only when it is assigned to an
 //! INT or `%QW`; it is rounded as `plc-vm` describes. BOOL never becomes a number.
