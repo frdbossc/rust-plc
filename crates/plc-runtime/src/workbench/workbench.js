@@ -731,7 +731,7 @@ function main() {
     const title = `${status.name} \u2013 PLC Workbench`;
     if (document.title !== title) document.title = title;
 
-    const symbols = { RUN: "\u25b6", STOP: "\u25a0", FAULT: "\u25b2" };
+    const symbols = { RUN: "\u25b6", STOP: "\u25a0", FAULT: "\u25b2", STARTING: "\u25cc" };
     setText($("stateBadge"), `${symbols[status.state] || "?"} ${status.state}`);
     setClass($("stateBadge"), "state state-" + String(status.state).toLowerCase());
 
@@ -971,8 +971,10 @@ function main() {
         ["Project", (s) => s.name],
         ["State", (s) => s.state],
         ["Fault", (s) => (s.fault ? `${s.fault.code}: ${s.fault.message}` : "None")],
+        ["Recovery", (s) => (s.recovery ? `${s.recovery.then}${s.recovery.in_s != null ? ` in ${s.recovery.in_s} s` : ""}` : "None")],
         ["Fieldbus", (s) => s.fieldbus],
         ["Outputs confirmed off", (s) => (s.outputs_off ? "Yes" : "No")],
+        ["Lost frames", (s) => (s.lost_frames !== undefined ? s.lost_frames : 0)],
         ["Forced points", (s) => s.active_forces],
         ["Uptime", (s) => formatDuration(s.uptime_s)],
         ["Cycle", (s) => s.cycle],
@@ -1074,6 +1076,7 @@ function main() {
     if (activeBlock) state.activeBlockId = activeBlock.id;
 
     const fileInput = el("input", { type: "file", accept: ".st,.scl,.txt", hidden: true });
+    const plcbInput = el("input", { type: "file", accept: ".plcb", hidden: true });
     const statusBanner = el("div", { class: "st-status", hidden: !state.stStatus.text }, state.stStatus.text);
     if (state.stStatus.kind) statusBanner.classList.add(state.stStatus.kind);
 
@@ -1092,35 +1095,46 @@ function main() {
       poll();
     }
 
-    async function downloadProgram() {
-      const linked = linkProgramBlocks(state.programFolders);
-      if (!linked.ok) {
-        setStStatus("err", linked.error);
-        addLog("Link error: " + linked.error);
-        return;
-      }
+    async function deployPlcbBytes(bytes, label) {
       state.stErrorLine = null;
-      setStStatus("", `Linking ${linked.blockCount} block(s) and downloading to PLC...`);
+      setStStatus("", `Deploying compiled ${label} (${bytes.byteLength} bytes) to PLC...`);
       state.revision++;
       try {
-        const res = await request("PUT", "/api/program", { source: linked.source });
-        const newCrc = res && res.program ? res.program.crc : (res && res.crc);
+        const res = await fetch("/api/program", {
+          method: "PUT",
+          cache: "no-store",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: bytes,
+        });
+        const text = await res.text();
+        let data = null;
+        try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+        if (!res.ok) {
+          throw new Error((data && data.error) || text.trim().slice(0, 200) || `HTTP ${res.status}`);
+        }
+        const newCrc = data && data.program ? data.program.crc : (data && data.crc);
         captureOnlineBaseline(newCrc);
         updateSyncBadge();
-        const msg = `Hot-reload active (${linked.blockCount} blocks linked, CRC ${formatCrc(newCrc)}).`;
+        const msg = `Online change active (${label}, CRC ${formatCrc(newCrc)}).`;
         setStStatus("ok", msg);
         addLog(msg);
         showError("");
         if (state.stViewMode === "compare") remountProgram();
       } catch (e) {
-        const lm = String(e.message).match(/line\s+(\d+)/i);
-        state.stErrorLine = lm ? Number(lm[1]) : null;
-        setStStatus("err", "Download rejected: " + e.message);
-        addLog("Download failed: " + e.message);
+        setStStatus("err", "Deploy rejected: " + e.message);
+        addLog("Deploy failed: " + e.message);
       }
       state.revision++;
       poll();
     }
+
+    plcbInput.addEventListener("change", async () => {
+      const f = plcbInput.files && plcbInput.files[0];
+      if (!f) return;
+      const buf = await f.arrayBuffer();
+      plcbInput.value = "";
+      await deployPlcbBytes(buf, f.name);
+    });
 
     function saveLocal() {
       const linked = linkProgramBlocks(state.programFolders);
@@ -1175,8 +1189,9 @@ function main() {
 
     root.append(
       fileInput,
+      plcbInput,
       el("div", { class: "toolbar" },
-        el("button", { type: "button", class: "sbtn sbtn-primary", onclick: downloadProgram }, "Download All (Hot-Reload)"),
+        el("button", { type: "button", class: "sbtn sbtn-primary", onclick: () => plcbInput.click(), title: "Deploy compiled .plcb bytecode via PUT /api/program" }, "Deploy .plcb"),
         modeSeg,
         el("button", { type: "button", class: "sbtn", onclick: addProgramFolder }, "+ Folder"),
         el("button", { type: "button", class: "sbtn", onclick: () => addProgramBlock(activeFolder && activeFolder.id) }, "+ Block"),
@@ -1326,7 +1341,8 @@ function main() {
       const impactBox = el("div", { class: "impact-box" + (impact.safetyTouched.length ? " has-safety" : "") },
         el("div", { class: "impact-row" },
           el("strong", null, hasChanges ? `Online vs. Offline Diff: +${impact.added} added, -${impact.removed} removed` : "Online and Offline programs are identical (0 differences)."),
-          el("button", { type: "button", class: "sbtn sbtn-primary", onclick: downloadProgram }, "Approve & Download (Hot-Reload)"),
+          el("button", { type: "button", class: "sbtn sbtn-primary", onclick: () => plcbInput.click() }, "Deploy compiled .plcb"),
+          el("button", { type: "button", class: "sbtn", onclick: saveLocal }, "Export .st"),
           el("button", {
             type: "button",
             class: "sbtn",
