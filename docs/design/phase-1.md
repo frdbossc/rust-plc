@@ -20,9 +20,9 @@ The compiler never runs inside `plc-runtime`. The runtime loads only a `.plcb` f
 | `plc-lang` | `plc-vm`, `plc-core` | yes |
 | `plc-project` | nothing of ours | yes |
 | `plc-rt`, `plc-fieldbus`, `plc-sim` | `plc-core` (fieldbus also `plc-rt`) | yes |
-| `plc-testing` | `plc-vm`, `plc-lang`, `plc-project`, `plc-core` | yes |
+| `plc-testing` | `plc-vm`, `plc-project`, `plc-core` (`plc-lang` for its tests) | yes |
 | `plc-runtime` | all except `plc-lang` and `plc-testing` | yes |
-| `plc-cli` | `plc-lang`, `plc-project`, `plc-testing` | yes |
+| `plc-cli` | `plc-lang`, `plc-project`, `plc-testing`, `plc-vm` | yes |
 
 `plc-runtime` may use `plc-lang` as a dev-dependency, for its tests. Until the runtime loads `.plcb` files it's still a normal dependency.
 
@@ -199,4 +199,50 @@ A step sets inputs, runs, then checks. Keys are addresses or variable names. `se
 | `plcctl deploy DIR` | build, test, then `PUT /api/program` | 1 when the PLC refuses |
 | `plcctl status`, `vars`, `set NAME VALUE`, `io`, `start`, `stop`, `reset`, `force`, `unforce`, `events`, `trace` | the HTTP API | 1 on an error from the PLC |
 
-All take `--json`. Commands that talk to a PLC take `--url` (default `http://127.0.0.1:8080`). Exit code 2 is wrong usage.
+All take `--json`. Commands that talk to a PLC, and `deploy`, take `--url` (default `http://127.0.0.1:8080`; `http://` may be left out; there is no TLS and no proxy). Exit code 2 is wrong usage.
+
+```text
+plcctl deploy DIR [--skip-tests]     --skip-tests prints a warning
+plcctl set NAME VALUE                asks the PLC for the type, refuses a wrong value without sending it
+plcctl force ADDRESS VALUE           such as `force IX0.0 1`; the `%` is optional
+plcctl unforce ADDRESS | --all
+plcctl trace [--csv | --rearm]
+```
+
+- A value that is wrong without asking the PLC (a bad address, or `force IW0 true`) is exit code 2. A value that doesn't fit the type the PLC reports, or an unknown variable, is exit code 1.
+- BOOL values are `true`, `false`, `1` or `0`.
+- `test` with no `tests/*.toml` fails. So does `deploy`, unless `--skip-tests` is given.
+- `deploy` compiles once: the bytes it tests are the bytes it writes to `build/program.plcb` and sends.
+
+### Problems
+
+`check` prints one problem per line on stderr as `file:line: [CODE] text`, with the file relative to the project folder. The line is left out when it isn't known. `build`, `test` and `deploy` check first and report the same way.
+
+| Code | Meaning |
+|---|---|
+| `E0001` | a project file (`machine.toml`, `tags.toml`) or a missing or unreadable `main.st` |
+| `E0002` | a scenario file |
+| `E0101` to `E0901` | the compiler, see `plc_lang::codes` |
+| `W0001` | warning: a tag address that an earlier tag uses too. It has no line, because `plc-project` doesn't report where a tag is |
+
+A warning is shown as `file: [W0001] warning: text` and leaves the exit code at 0.
+
+### `--json`
+
+stdout gets exactly one JSON object on one line, also on failure and on wrong usage; nothing else goes to stdout. Messages for people go to stderr. Every object has `ok` (true exactly when the exit code is 0); a failure has `error`, a text. A field is left out when the command didn't get that far.
+
+A problem is `{"severity": "error"/"warning", "file", "line": number or null, "code", "message"}`.
+
+| Command | Fields besides `ok` and `error` |
+|---|---|
+| `check` | `problems` |
+| `build` | `problems`, `artifact` (path), `bytes`, `crc` |
+| `test` | `problems` (project warnings and scenario files that didn't load), `scenarios` |
+| `deploy` | those of `test` (only `problems` with `--skip-tests`), `skipped_tests`, `crc`, `url` |
+| `status`, `vars`, `io`, `events`, `trace` | `data`: the body of the API answer |
+| `trace --csv` | `data`: `{"csv": text}` |
+| `set` | `data`: `{"name", "type", "value"}` |
+| `start`, `stop`, `reset`, `force`, `unforce`, `trace --rearm` | none |
+| `--help`, `--version` | `help` (text) |
+
+One entry of `scenarios`: `{"file", "name", "passed", "simulated_ms", "failures": [{"step", "line", "target", "expected", "actual"}], "error": text or null}`. `step` counts from 1, `expected` and `actual` are booleans or numbers, and `error` is a run-time error of the program.
