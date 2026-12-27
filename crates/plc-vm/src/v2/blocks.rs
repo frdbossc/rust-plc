@@ -216,19 +216,20 @@ fn timer(block: Block, m: &mut [u8; 32], now_ns: i64) {
         Block::Tof => {
             let mut t = Tof::from_parts(pt, et, q, last_input);
             t.update(input, dt);
-            (t.q, t.et_ns, !input && (last_input || q))
+            (t.q, t.et_ns, input != last_input || (!input && q))
         }
         _ => {
             let mut t = Tp::from_parts(pt, et, q, last_input);
             t.update(input, dt);
-            (t.q, t.et_ns, q || (input && !last_input))
+            (t.q, t.et_ns, input != last_input || q)
         }
     };
     m[1] = u8::from(q);
     m[2] = u8::from(input);
     // ET is never above PT or its old value, which both came from an i64.
     m[16..24].copy_from_slice(&(et as i64).to_le_bytes());
-    // A timer that rests doesn't write a new time.
+    // TON keeps the time while IN is TRUE, TOF and TP while they run or see an edge. A timer
+    // that rests doesn't write a new one.
     if keep_time {
         m[24..32].copy_from_slice(&now_ns.to_le_bytes());
     }

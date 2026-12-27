@@ -287,12 +287,13 @@ fn a_timer_that_rests_keeps_its_time() {
             Block::Tof,
             &[
                 (false, 10, 0),
-                (true, 20, 0),
+                (true, 20, 20),
+                (true, 25, 20),
                 (false, 30, 30),
                 (false, 40, 40),
                 (false, 90, 90),
                 (false, 99, 90),
-                (true, 120, 90),
+                (true, 120, 120),
             ],
         ),
         (
@@ -303,7 +304,8 @@ fn a_timer_that_rests_keeps_its_time() {
                 (true, 30, 30),
                 (true, 90, 90),
                 (true, 99, 90),
-                (false, 120, 90),
+                (false, 120, 120),
+                (false, 130, 120),
             ],
         ),
     ];
