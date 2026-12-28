@@ -2,4 +2,5 @@
 build/
 retain.bin
 retain.bin.tmp
+retain.bin.kept-*
 *.swp

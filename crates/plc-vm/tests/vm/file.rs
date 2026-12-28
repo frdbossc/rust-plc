@@ -111,7 +111,8 @@ fn a_file_goes_out_and_in_unchanged() {
 /// code, functions, numbers, indexes, cases, refs, image, types, roots, files and lines.
 fn file_with(list: usize, count: usize, item: &[u8]) -> Vec<u8> {
     let mut file = b"PLCB\x02\x00".to_vec();
-    file.extend([0; 32 + 4 * 4]);
+    // The hash of the source, steps_per_scan, memory_len and data_end.
+    file.extend([0; 32 + 3 * 4]);
     for i in 0..11 {
         if i == 7 {
             file.extend([0; 80]);
@@ -123,8 +124,8 @@ fn file_with(list: usize, count: usize, item: &[u8]) -> Vec<u8> {
     sealed(file)
 }
 
-/// What is small in the file and large in memory: the first is refused by a check of the whole,
-/// the second because a list is too long.
+/// What is small in the file and large in memory. Some lists are read to their end, and the file
+/// is refused afterwards. The others have too many items, and are refused before that.
 #[test]
 fn the_memory_for_a_file_is_a_few_times_its_length() {
     const LEN: usize = 32 * 1024 * 1024;
@@ -136,23 +137,24 @@ fn the_memory_for_a_file_is_a_few_times_its_length() {
         item
     };
     let (many, one) = (enumeration(1_000), enumeration(LEN / 6));
-    let cases: [(usize, &[u8]); 14] = [
-        (0, &[0]),
-        (1, &[0; 16]),
-        (2, &[0; 8]),
-        (3, &[0; 12]),
-        (4, &[0; 9]),
-        (5, &[0; 4]),
-        (6, &[0]),
-        (7, &[0, 0]),
-        (7, &[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-        (7, &many),
-        (7, &one),
-        (8, &[0; 14]),
-        (9, &[0; 4]),
-        (10, &[0; 10]),
+    // The last field: the list is read to its end.
+    let cases: [(usize, &[u8], bool); 14] = [
+        (0, &[0], false),
+        (1, &[0; 16], false),
+        (2, &[0; 8], true),
+        (3, &[0; 12], true),
+        (4, &[0; 9], false),
+        (5, &[0; 4], true),
+        (6, &[0], true),
+        (7, &[0, 0], false),
+        (7, &[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], false),
+        (7, &many, false),
+        (7, &one, false),
+        (8, &[0; 14], false),
+        (9, &[0; 4], false),
+        (10, &[0; 10], true),
     ];
-    for (list, item) in cases {
+    for (list, item, is_read) in cases {
         let file = file_with(list, (LEN / item.len()).max(1), item);
         let mut result = None;
         let used = measure(|| result = Some(Artifact::decode(&file).map(drop)));
@@ -164,13 +166,38 @@ fn the_memory_for_a_file_is_a_few_times_its_length() {
             "list {list}: {} bytes",
             used.bytes_max
         );
+        assert_eq!(
+            used.bytes_max >= file.len() as u64 / 4 * 3,
+            is_read,
+            "list {list}: {} bytes",
+            used.bytes_max
+        );
+    }
+    // As many items as are allowed.
+    let most: [(usize, usize, &[u8]); 6] = [
+        (0, 1_000_000, &[0]),
+        (1, 65_536, &[0; 16]),
+        (4, 65_536, &[0; 9]),
+        (7, 65_536, &[0, 0]),
+        (7, 1, &enumeration(249_999)),
+        (8, 250_000, &[0; 14]),
+    ];
+    for (list, count, item) in most {
+        let file = file_with(list, count, item);
+        let used = measure(|| assert!(Artifact::decode(&file).is_err()));
+        assert!(
+            (1024 * 1024..32 * 1024 * 1024).contains(&used.bytes_max),
+            "{count} in list {list}: {} bytes",
+            used.bytes_max
+        );
     }
     // A number of items that aren't there.
     for list in 0..11 {
         let mut file = without_crc(&file_with(list, 0, &[]));
-        let end = file.len() - 4;
-        file[end..].copy_from_slice(&u32::MAX.to_le_bytes());
-        let used = measure(|| assert!(Artifact::decode(&sealed(file.clone())).is_err()));
+        let at = 6 + 32 + 3 * 4 + 4 * list + if list >= 7 { 80 } else { 0 };
+        file[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let file = sealed(file);
+        let used = measure(|| assert!(Artifact::decode(&file).is_err()));
         assert!(used.bytes_max < 10_000);
     }
 }
