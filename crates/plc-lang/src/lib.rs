@@ -8,6 +8,7 @@ mod complete;
 pub mod consts;
 pub mod diag;
 mod emit;
+pub mod explain;
 mod layout;
 pub mod lexer;
 pub mod literal;
@@ -24,6 +25,7 @@ use plc_vm::{source_hash, verify, Artifact};
 
 pub use check::check;
 pub use diag::{codes, Diagnostic, Severity};
+pub use explain::{explain, CodeKind, Explanation};
 pub use parser::{parse, Parsed};
 pub use source::{FileId, LineIndex, Problem, Sources, Span};
 pub use tree::Checked;

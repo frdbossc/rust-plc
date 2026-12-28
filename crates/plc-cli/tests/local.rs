@@ -498,3 +498,60 @@ END_PROGRAM";
         assert!(refused.contains("machine.toml:5: [E0001] "), "{refused}");
     }
 }
+
+#[test]
+fn explain_describes_every_code_and_refuses_unknown_ones() {
+    let run = plcctl(&["explain", "E0401"]);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""));
+    assert!(
+        run.stdout
+            .starts_with("E0401 (error): a value of the wrong type\n"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.lines().count() > 3, "{}", run.stdout);
+
+    // Case-insensitive and JSON output.
+    let run = plcctl(&["explain", "w0102", "--json"]);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""));
+    let json = run.json();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["code"], "W0102");
+    assert_eq!(json["kind"], "warning");
+    assert_eq!(json["summary"], "an instance that is never called");
+    assert!(!json["explanation"].as_str().unwrap().trim().is_empty());
+
+    // Project, runtime fault and retired codes.
+    for (code, kind) in [
+        ("E0001", "error"),
+        ("E0002", "error"),
+        ("W0001", "warning"),
+        ("W0002", "warning"),
+        ("F0001", "fault"),
+        ("F0005", "fault"),
+        ("E0304", "retired"),
+        ("E0504", "retired"),
+    ] {
+        let run = plcctl(&["explain", code, "--json"]);
+        assert_eq!(run.code, 0, "{code}: {}", run.stderr);
+        let json = run.json();
+        assert_eq!(json["ok"], true, "{code}");
+        assert_eq!(json["code"], code);
+        assert_eq!(json["kind"], kind, "{code}");
+        assert!(
+            !json["explanation"].as_str().unwrap().trim().is_empty(),
+            "{code}"
+        );
+    }
+
+    // Unknown code fails with exit code 1.
+    let run = plcctl(&["explain", "E9999"]);
+    assert_eq!((run.code, run.stdout.as_str()), (1, ""));
+    assert!(run.stderr.contains("E9999"), "{}", run.stderr);
+
+    let run = plcctl(&["explain", "E9999", "--json"]);
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["ok"], false);
+    assert!(json["error"].as_str().unwrap().contains("E9999"));
+}

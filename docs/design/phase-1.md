@@ -371,6 +371,7 @@ A step restarts the PLC when it says so, sets inputs, runs, then checks. Keys ar
 | `plcctl check DIR` | loads the project and compiles. Shows all errors and warnings | 0 ok, 1 errors in the project |
 | `plcctl build DIR` | check, then writes `build/program.plcb` | same |
 | `plcctl test DIR` | runs the scenario files | 0 all passed, 1 failure or no tests |
+| `plcctl explain CODE` | prints the full explanation of a compiler, project or fault code (e.g. `E0401`, `W0102`, `F0002`) | 0 ok, 1 unknown code |
 | `plcctl deploy DIR` | test, send the program to the PLC, write `build/program.plcb`, and look whether it runs. See [Deploy](#deploy) | 1 when the PLC is another machine, refuses the program or goes to FAULT with it |
 | `plcctl status`, `vars [PREFIX]`, `set NAME VALUE`, `io`, `start`, `stop`, `reset`, `force`, `unforce`, `events`, `trace` | the HTTP API | 1 on an error from the PLC |
 
@@ -439,6 +440,7 @@ A problem is `{"severity": "error"/"warning", "file", "line": number or null, "c
 | `check` | `problems` |
 | `build` | `problems`, `artifact` (path), `bytes`, `crc` |
 | `test` | `problems` (project warnings and scenario files that didn't load), `scenarios` |
+| `explain` | `code`, `kind` (`"error"`, `"warning"`, `"fault"` or `"retired"`), `summary`, `explanation` |
 | `deploy` | those of `test` (only `problems` with `--skip-tests`), `skipped_tests`, `crc`, `url`, `change`: the report of the PLC (left out when it gave none), `state` and `fault`: as in the status, after the change |
 | `deploy --plan` | `problems`, `url`, `change` |
 | `status`, `vars`, `io`, `events`, `trace` | `data`: the body of the API answer |
