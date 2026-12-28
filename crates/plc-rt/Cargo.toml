@@ -6,3 +6,6 @@ license.workspace = true
 
 [dependencies]
 plc-core = { path = "../plc-core" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

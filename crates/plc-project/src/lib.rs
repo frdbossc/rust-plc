@@ -19,6 +19,16 @@ pub use address::{Address, AddressError};
 pub use error::{Problem, ProjectError};
 pub use sources::{SourceError, SourceFile};
 
+/// Parses and validates `machine.toml` text in memory.
+pub fn parse_machine(text: &str) -> Result<MachineConfig, ProjectError> {
+    parse::machine(text)
+}
+
+/// Parses and validates `tags.toml` text in memory.
+pub fn parse_tags(text: &str) -> Result<Vec<Tag>, ProjectError> {
+    parse::tags(text)
+}
+
 const MACHINE_FILE: &str = "machine.toml";
 const TAGS_FILE: &str = "tags.toml";
 

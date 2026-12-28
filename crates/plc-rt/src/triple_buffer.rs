@@ -4,9 +4,9 @@
 //! in `state` are always a permutation of `{0, 1, 2}`, so producer and consumer
 //! never access the same slot concurrently. Neither side ever blocks or retries.
 
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use crate::sync::atomic::{AtomicU8, Ordering};
+use crate::sync::cell::UnsafeCell;
+use crate::sync::Arc;
 
 const IDX_MASK: u8 = 0b0011;
 const DIRTY_BIT: u8 = 0b1000;
@@ -73,7 +73,7 @@ impl<T> Writer<T> {
     pub fn write_with(&mut self, write: impl FnOnce(&mut T)) {
         // SAFETY: only this writer uses the slot `write_idx`, see the top of the file, and
         // `&mut self` makes this the only call. When `write` panics nothing is published.
-        write(unsafe { &mut *self.shared.slots[self.write_idx as usize].get() });
+        self.shared.slots[self.write_idx as usize].with_mut(|ptr| write(unsafe { &mut *ptr }));
         let prev = self
             .shared
             .state
@@ -83,19 +83,33 @@ impl<T> Writer<T> {
 }
 
 impl<T> Reader<T> {
+    /// Swaps in a newer slot if the writer published one, then passes a reference to `read`.
+    /// Wait-free.
+    #[inline]
+    pub fn read_with<R>(&mut self, read: impl FnOnce(&T) -> R) -> R {
+        self.refresh();
+        self.shared.slots[self.read_idx as usize].with(|ptr| read(unsafe { &*ptr }))
+    }
+
     /// Returns a reference to the latest consistent snapshot.
     /// Wait-free: swaps in a newer slot only if the writer published one.
+    #[cfg(not(loom))]
     #[inline]
     pub fn read(&mut self) -> &T {
+        self.refresh();
+        unsafe { &*self.shared.slots[self.read_idx as usize].get_raw() }
+    }
+
+    #[inline]
+    fn refresh(&mut self) {
         if (self.shared.state.load(Ordering::Acquire) & DIRTY_BIT) != 0 {
             let prev = self.shared.state.swap(self.read_idx, Ordering::AcqRel);
             self.read_idx = prev & IDX_MASK;
         }
-        unsafe { &*self.shared.slots[self.read_idx as usize].get() }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 
@@ -107,7 +121,7 @@ mod tests {
         w.publish(2);
         w.publish(3);
         assert_eq!(*r.read(), 3);
-        assert_eq!(*r.read(), 3);
+        assert_eq!(r.read_with(|v| *v), 3);
         w.publish(42);
         assert_eq!(*r.read(), 42);
     }
@@ -129,7 +143,11 @@ mod tests {
 
     #[test]
     fn a_reader_never_sees_a_slot_that_is_half_written() {
+        #[cfg(miri)]
+        const LAST: u64 = 128;
+        #[cfg(not(miri))]
         const LAST: u64 = 200_000;
+
         let slot = || vec![0u64; 64].into_boxed_slice();
         let (mut w, mut r) = triple_buffer_of([slot(), slot(), slot()]);
         std::thread::scope(|scope| {
