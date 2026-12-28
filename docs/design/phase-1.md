@@ -86,6 +86,8 @@ Built on `serde` and `toml`. Unknown keys are errors that name the file and line
 
 `[safe_outputs]` in `machine.toml`, optional: maps output addresses (`%QXb.n` to a boolean, `%QW64`..`%QW78` to an `i16`) to the safe value applied when the PLC latches `FAULT`. Unlisted outputs default to off (`false` / `0`), and all axes always stop.
 
+JSON Schemas (Draft 2020-12) for editor and agent completion live in `schemas/` (`machine.schema.json`, `tags.schema.json`, `scenario.schema.json`), tested against every example project by `crates/plc-project/tests/schemas.rs`.
+
 ### Rack
 
 `Project::load` checks the rack of `machine.toml`, so `check`, `build`, `test`, `deploy` and the runtime give the same answer, with file and line. `plc_project::rack::check` holds the table of known modules and every check; `plc-runtime` only turns the result into the configuration of a fieldbus.

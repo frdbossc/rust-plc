@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/frdbossc/rust-plc/main/schemas/tags.schema.json",
+  "title": "rust-plc tags.toml",
+  "description": "Symbolic PLC tags bound either to an I/O address or to a program variable path.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "tags": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "object",
+        "required": ["name", "type"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Unique tag name (case-insensitive). When address is omitted, matches a program variable path (e.g. Main.Pump.Speed)."
+          },
+          "address": {
+            "type": "string",
+            "description": "Optional direct I/O address (%IX0.0..%IX7.7, %QX0.0..%QX7.7, %IW64..%IW78, %QW64..%QW78, %ID80..%ID92).",
+            "pattern": "^($|%?([IiQq][Xx]?[0-7]\\.[0-7]|[IiQq][Ww](64|66|68|70|72|74|76|78)|[Ii][Dd](80|84|88|92)))$"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "BOOL",
+              "BYTE",
+              "WORD",
+              "DWORD",
+              "LWORD",
+              "SINT",
+              "USINT",
+              "INT",
+              "UINT",
+              "DINT",
+              "UDINT",
+              "LINT",
+              "ULINT",
+              "REAL",
+              "LREAL",
+              "TIME",
+              "STRING"
+            ],
+            "description": "IEC 61131-3 elementary type or STRING (also used for enumerations)."
+          },
+          "safety": {
+            "type": "boolean",
+            "default": false,
+            "description": "Marks a tag as safety-relevant for UI/agent visibility."
+          },
+          "comment": {
+            "type": "string",
+            "default": "",
+            "description": "Human-readable engineering description."
+          }
+        }
+      }
+    }
+  }
+}

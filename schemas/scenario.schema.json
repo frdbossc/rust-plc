@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/frdbossc/rust-plc/main/schemas/scenario.schema.json",
+  "title": "rust-plc test scenario (tests/*.toml)",
+  "description": "Deterministic simulated-time test scenario run by `plcctl test`.",
+  "type": "object",
+  "required": ["name", "step"],
+  "additionalProperties": false,
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable name of the scenario."
+    },
+    "step": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Ordered simulation steps; at least one step must contain `expect`.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "anyOf": [
+          { "required": ["restart"] },
+          { "required": ["set"] },
+          { "required": ["run_ms"] },
+          { "required": ["expect"] }
+        ],
+        "properties": {
+          "restart": {
+            "type": "string",
+            "enum": ["stop", "power"],
+            "description": "`stop` cycles STOP->RUN keeping all variables; `power` restarts keeping only RETAIN variables."
+          },
+          "set": {
+            "type": "object",
+            "minProperties": 1,
+            "description": "Input addresses (%IX, %IW, %ID) to set before running the step.",
+            "additionalProperties": {
+              "type": ["boolean", "integer", "number", "string"]
+            }
+          },
+          "run_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 3600000,
+            "description": "Simulated milliseconds to advance (rounded up to whole scans, at least 1)."
+          },
+          "expect": {
+            "type": "object",
+            "minProperties": 1,
+            "description": "Expected values of output/input addresses or program variable paths after the step.",
+            "additionalProperties": {
+              "type": ["boolean", "integer", "number", "string"]
+            }
+          },
+          "tolerance": {
+            "type": "number",
+            "minimum": 0,
+            "default": 0.001,
+            "description": "Comparison tolerance for REAL/LREAL values in this step."
+          }
+        }
+      }
+    }
+  }
+}
