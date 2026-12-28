@@ -248,7 +248,8 @@ describe("mock against the contract", () => {
 
   test("status, variables, io, tags, hardware, events and trace have the contract's fields", async () => {
     const status = await get("/api/status");
-    assert.deepEqual(keys(status), ["active_forces", "cycle", "fault", "fieldbus", "lost_frames", "name", "outputs_off", "period_us", "program", "recovery", "state", "timing", "uptime_s"]);
+    assert.deepEqual(keys(status), ["active_forces", "alarms", "cycle", "fault", "fieldbus", "lost_frames", "name", "outputs_off", "period_us", "program", "recovery", "state", "timing", "uptime_s"]);
+    assert.deepEqual(keys(status.alarms), ["active", "waiting"]);
     assert.deepEqual(keys(status.program), ["crc", "layout_symbols", "ops"]);
     assert.deepEqual(keys(status.timing), ["avg_exec_us", "max_exec_us", "max_jitter_us", "overruns", "p99_jitter_us"]);
     const varsPage = await get("/api/variables");
@@ -363,6 +364,23 @@ describe("mock against the contract", () => {
     assert.equal(applied.status, 200);
     assert.equal((await mock.call("GET", "/api/status")).body.program.crc, 0x04030201);
     refused(await mock.call("GET", "/api/nothing"), 404);
+  });
+
+  test("alarms list, history, and acknowledgement follow the contract", async () => {
+    const active = await get("/api/alarms");
+    assert.equal(active.total, 1);
+    assert.equal(active.alarms[0].name, "Main.HighLevel");
+    assert.equal(active.alarms[0].waiting, true);
+    const all = await get("/api/alarms?all=true");
+    assert.equal(all.total, 2);
+    const ack = await mock.call("POST", "/api/alarms/Main.HighLevel/ack");
+    assert.equal(ack.status, 200);
+    const status = await get("/api/status");
+    assert.equal(status.alarms.waiting, 0);
+    const hist = await get("/api/alarms/history?limit=10");
+    assert.ok(hist.some((h) => h.change === "ack" && h.name === "Main.HighLevel"));
+    refused(await mock.call("POST", "/api/alarms/Nothing/ack"), 404);
+    assert.equal((await mock.call("POST", "/api/alarms/ack")).status, 200);
   });
 
   test("answers 409 for inputs without the simulator, and keeps hostile names as data", async () => {
