@@ -5,6 +5,7 @@
 mod args;
 mod client;
 mod diagnostic;
+mod explain;
 mod output;
 mod project;
 mod remote;
@@ -29,6 +30,7 @@ fn main() -> ExitCode {
         Command::Check { dir } => project::check_command(&dir),
         Command::Build { dir } => project::build_command(&dir),
         Command::Test { dir } => testing::test_command(&dir),
+        Command::Explain { code } => explain::explain_command(&code),
         Command::Deploy {
             dir,
             other_machine,

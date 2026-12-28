@@ -29,6 +29,8 @@ pub enum Command {
     Build { dir: PathBuf },
     /// Run the .toml files under tests/ in simulated time
     Test { dir: PathBuf },
+    /// Explain an error, warning or fault code, such as E0401
+    Explain { code: String },
     /// Build, test, then send the program to the PLC
     Deploy {
         dir: PathBuf,

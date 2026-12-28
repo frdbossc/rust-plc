@@ -238,7 +238,7 @@ flowchart LR
 
 *Compiler*
 - [x] 3.2 New front end with a real syntax tree that keeps positions in the source. Today bytecode is written while reading, so there is nothing to check, format or show.
-- [ ] 3.3 Type checker without silent conversions that lose data. It reports all errors at once, with code, file, line and a suggested fix. `plcctl explain E0123` gives the full explanation. Built, except `explain`.
+- [x] 3.3 Type checker without silent conversions that lose data. It reports all errors at once, with code, file, line and a suggested fix. `plcctl explain E0123` gives the full explanation. *Proof: `crates/plc-lang/src/explain.rs`, `crates/plc-cli/tests/local.rs` (`explain_describes_every_code_and_refuses_unknown_ones`).*
 - [x] 3.4 Data types: all integer sizes, `BYTE` to `LWORD`, `REAL`, `LREAL`, `TIME`, `STRING`, enumerations, structures, arrays.
 - [x] 3.5 `PROGRAM`, `FUNCTION` and `FUNCTION_BLOCK` with named instances, all `VAR` kinds, constants, start values, global variables, several files. Addresses for bit, byte, word and double word (`%IX`, `%IB`, `%IW`, `%ID` and the same for `%Q`), used directly or with `AT`. Outputs can be read back.
 - [x] 3.6 `CASE`, `FOR`, `WHILE`, `REPEAT`, `EXIT`, `RETURN`, `T#` times, `(* *)` comments.
