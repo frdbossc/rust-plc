@@ -396,18 +396,20 @@ impl RetainFile {
         }
     }
 
-    /// Whether another program has fewer retained variables than the file.
-    fn look_at_program(&mut self, symbols: &Arc<Symbols>, told: &mut Told) {
+    /// To be called with the program that runs. Keeps the file when this one has fewer retained
+    /// variables, and tells it.
+    pub fn look_at_program(&mut self, symbols: &Arc<Symbols>) -> Told {
+        let mut told = Told::default();
         if self.seen.as_ref().is_some_and(|seen| seen == symbols) {
-            return;
+            return told;
         }
         self.seen = Some(Arc::clone(symbols));
         let Some(in_file) = self.in_file.as_ref().filter(|old| *old != symbols) else {
-            return;
+            return told;
         };
         // Without a limit on the ranges this doesn't fail.
         let Ok((_, report)) = plan(in_file, symbols, Filter::Retained) else {
-            return;
+            return told;
         };
         let retyped = report.retyped.into_iter().map(|variable| variable.path);
         let gone = report.lost.into_iter().chain(retyped);
@@ -426,14 +428,14 @@ impl RetainFile {
                 named(gone.len(), what, gone.iter())
             ));
         }
+        told
     }
 
     /// Saves the retained variables when there is something new. See [`TIME_INTERVAL`] for what
     /// that is. A failure is told when it is the first one in a row, or on the last occasion.
     pub fn save(&mut self, values: &Values, occasion: Occasion, now: Instant) -> Told {
-        let mut told = Told::default();
         let symbols = &values.artifact.symbols;
-        self.look_at_program(symbols, &mut told);
+        let mut told = self.look_at_program(symbols);
         if symbols.retained().is_empty() {
             return told;
         }

@@ -158,3 +158,16 @@ fn a_save_that_waits_for_another_one_reads_its_values_afterwards() {
     assert_eq!(saved, Some(plc_vm::Value::Int(2)));
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn without_a_retained_variable_the_scan_makes_no_copy_to_save() {
+    scanning(setup(compile("VAR a : INT; END_VAR")), |service| {
+        service.variable("Main.a").unwrap();
+        let before = service.frame().program.data_turn;
+        for occasion in [Occasion::Often, Occasion::Last] {
+            assert!(service.save_retained(occasion));
+        }
+        service.settle().unwrap();
+        assert_eq!(service.frame().program.data_turn, before);
+    });
+}

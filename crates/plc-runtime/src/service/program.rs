@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use plc_project::Tag;
 use plc_vm::memory::DATA_START;
-use plc_vm::{Artifact, ArtifactError, TypeDef};
+use plc_vm::{Artifact, ArtifactError, Symbols, TypeDef};
 use serde_json::Value as Json;
 
 use crate::desk::{Page, Scan, Values, VariableView};
@@ -189,19 +189,27 @@ impl Service {
         Ok(new)
     }
 
+    /// `None` when nothing is retained. The scan doesn't need to make a copy then.
+    fn values_to_save(&self, symbols: &Symbols) -> Result<Option<Values>> {
+        match symbols.retained().is_empty() {
+            true => Ok(None),
+            false => self.values().map(Some),
+        }
+    }
+
     /// Saves the retained variables. False when that is not possible.
     pub fn save_retained(&self, occasion: Occasion) -> bool {
         // Before the values are read. Otherwise somebody with older ones could be the last.
         let mut file = lock(&self.retain);
-        let told = match self.values() {
-            Ok(values) => file.save(&values, occasion, Instant::now()),
+        let symbols = self.artifact().symbols;
+        let told = match self.values_to_save(&symbols) {
+            Ok(None) => file.look_at_program(&symbols),
+            Ok(Some(values)) => file.save(&values, occasion, Instant::now()),
             // The scan is busy or hangs. The next time is soon, or never.
             Err(ServiceError::NoAnswer(_)) if occasion == Occasion::Often => return true,
             Err(e) => {
                 let mut told = Told::default();
-                if !self.artifact().symbols.retained().is_empty() {
-                    file.fail(e.text(), occasion, &mut told);
-                }
+                file.fail(e.text(), occasion, &mut told);
                 told
             }
         };
