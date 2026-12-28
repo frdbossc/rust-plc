@@ -72,7 +72,10 @@ impl<'a> Checker<'a, '_> {
             Expr::Chain { first, rest } => {
                 let mut left = self.expression(first);
                 for (op, right) in rest {
-                    let value = self.expression(right);
+                    let value = match &left {
+                        Operand::Typed(left) => self.wanting(left.ty, |c| c.expression(right)),
+                        _ => self.expression(right),
+                    };
                     left = self.binary(left, op, value, right.span);
                 }
                 left

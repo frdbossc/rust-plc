@@ -114,8 +114,8 @@ struct VarInfo<'a> {
     value: Lazy<Outcome<Constant>>,
     /// Most constants and types that need each other in a row, with this constant.
     depth: usize,
-    /// An instance that is called or passed on.
-    used: bool,
+    /// The POUs that call this instance or pass it on.
+    used_in: Vec<usize>,
 }
 
 struct PouInfo<'a> {
@@ -162,6 +162,8 @@ struct Checker<'a, 's> {
     called: HashSet<(usize, usize)>,
     /// Names without a declaration that have an error already, by POU.
     undeclared: HashMap<(Option<usize>, NoCase<'a>), Reported>,
+    /// The type that the value at this place gets, when that is known.
+    wanted: Option<TypeId>,
     /// The result of `call_order`.
     order: Vec<PouId>,
     /// "Did you mean" is a search over all names, so not for each of a thousand errors.
@@ -190,6 +192,7 @@ impl<'a, 's> Checker<'a, 's> {
             loops: 0,
             called: HashSet::new(),
             undeclared: HashMap::new(),
+            wanted: None,
             order: Vec::new(),
             suggestions: MAX_SUGGESTIONS,
         }
@@ -315,6 +318,14 @@ impl<'a, 's> Checker<'a, 's> {
         (self.file, self.pou) = (file, pou);
         let result = inner(self);
         (self.file, self.pou) = before;
+        result
+    }
+
+    /// Checks a value that `ty` is known for. It only makes the help of an error better.
+    fn wanting<T>(&mut self, ty: TypeId, inner: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.wanted.replace(ty);
+        let result = inner(self);
+        self.wanted = before;
         result
     }
 
@@ -478,17 +489,33 @@ impl<'a, 's> Checker<'a, 's> {
         }
     }
 
+    /// The POUs that the PROGRAM calls, directly or through others, and itself (R-12.1.8).
+    fn running_pous(&self) -> Vec<bool> {
+        let mut runs = vec![false; self.pous.len()];
+        let is_program = |i: &usize| self.pous[*i].ast.kind == PouKind::Program;
+        let mut open: Vec<usize> = (0..self.pous.len()).filter(is_program).collect();
+        while let Some(pou) = open.pop() {
+            if !std::mem::replace(&mut runs[pou], true) {
+                open.extend(self.pous[pou].calls.iter().map(|(callee, _)| *callee));
+            }
+        }
+        runs
+    }
+
     /// Instances that nothing calls (R-8.4.9). Only without errors: a call may be in a
     /// statement that could not be read.
     fn unused_instances(&mut self) {
+        let runs = self.running_pous();
+        // Only its own POU can call a local one, so it counts whether that runs or not.
         let locals = self.pous.iter().flat_map(|pou| &pou.variables);
-        let unused: Vec<_> = self
-            .globals
-            .iter()
+        let locals = locals.filter(|v| v.used_in.is_empty());
+        let globals = self.globals.iter();
+        let globals = globals.filter(|v| !v.used_in.iter().any(|pou| runs[*pou]));
+        let unused: Vec<_> = globals
             .chain(locals)
             .filter(|v| {
                 let is_instance = matches!(v.ty, Lazy::Done(ty) if self.types.has_block(ty));
-                !v.used && v.class == Class::Var && is_instance
+                v.class == Class::Var && is_instance
             })
             .map(|v| (v.file, v.name.span, v.name.text.clone(), v.alarm.is_some()))
             .collect();

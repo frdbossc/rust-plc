@@ -14,7 +14,7 @@ use super::memory::{
     MAX_TYPE_DEPTH, OUTPUTS_START, OUTPUT_BYTES,
 };
 use super::symbols::is_name;
-use super::{Elementary, Kind, Place, Symbol, Symbols, TypeDef, TypeId};
+use super::{Block, Elementary, Kind, Place, Symbol, Symbols, TypeDef, TypeId};
 
 /// What is wrong, and with which variable or type.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +87,32 @@ impl Symbols {
             used.extend(place.map_err(|reason| error(&symbol.name, reason))?);
         }
         apart(used).map_err(|reason| error("", reason))
+    }
+}
+
+impl Symbols {
+    /// Whether only the standard blocks have their names. Not a part of [`Symbols::check`]: the
+    /// file with the retained variables can be from before a block was there.
+    pub(super) fn check_standard_names(&self) -> Result<(), SymbolError> {
+        for ty in &self.types {
+            let Some(name) = ty.declared_name() else {
+                continue;
+            };
+            let block = Block::ALL
+                .iter()
+                .find(|block| block.name().eq_ignore_ascii_case(name));
+            let kind = match ty {
+                TypeDef::Structure { kind, .. } => Some(*kind),
+                _ => None,
+            };
+            if block.is_some_and(|block| kind != Some(Kind::Block) || block.name() != name) {
+                return Err(SymbolError {
+                    name: name.to_string(),
+                    reason: "only a standard block has this name",
+                });
+            }
+        }
+        Ok(())
     }
 }
 

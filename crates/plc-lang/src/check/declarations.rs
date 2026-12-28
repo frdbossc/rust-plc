@@ -5,6 +5,7 @@ use std::sync::Arc;
 use plc_vm::memory::{MAX_DIMENSIONS, MAX_MEMORY, MAX_TEXT, MAX_TYPE_DEPTH};
 use plc_vm::Block;
 
+use super::alarms::ALARM_EXAMPLE;
 use super::*;
 use crate::ast::{Declaration, Part, Section, TypeBody, TypeExpr};
 use crate::stdlib::{is_standard, split_conversion};
@@ -217,7 +218,7 @@ impl<'a> Checker<'a, '_> {
             alarm: None,
             value: Lazy::NotYet,
             depth: 0,
-            used: false,
+            used_in: Vec::new(),
         }
     }
 
@@ -262,15 +263,18 @@ impl<'a> Checker<'a, '_> {
             }
         }
         for declaration in &section.declarations {
-            if let (Some(start), InOut | External) = (&declaration.start, section.kind) {
-                let message =
-                    format!("a {keyword} has no start value: it is a variable of someone else");
-                self.report(codes::BAD_SECTION, start.span, message);
+            if let (Some(start), External) = (&declaration.start, section.kind) {
+                self.no_start_value(keyword, start.span);
             }
             if let Some(at) = &declaration.at {
                 self.check_at(section, declaration, at.span, pou);
             }
         }
+    }
+
+    fn no_start_value(&mut self, keyword: &str, span: Span) {
+        let message = format!("a {keyword} has no start value: it is a variable of someone else");
+        self.report(codes::BAD_SECTION, span, message);
     }
 
     /// R-3.7.2, without the type.
@@ -393,6 +397,15 @@ impl<'a> Checker<'a, '_> {
         let result = || pou.and_then(|pou| self.pous[pou].ast.result.as_ref());
         let node = info.declaration.map(|d| &d.ty).or_else(result);
         let kind = pou.map(|pou| self.pous[pou].ast.kind);
+        // An ALARM can't stand here at all, so its start value is no second mistake.
+        let start = info
+            .declaration
+            .filter(|d| class == Class::InOut && std::ptr::eq(&d.names[0], info.name))
+            .and_then(|d| d.start.as_ref())
+            .filter(|_| !self.is_alarm(ty));
+        if let Some(start) = start {
+            self.elsewhere(file, pou, |c| c.no_start_value("VAR_IN_OUT", start.span));
+        }
         let Some(node) = node else {
             return;
         };
@@ -452,7 +465,7 @@ impl<'a> Checker<'a, '_> {
                     alarm: None,
                     value: Lazy::NotYet,
                     depth: 0,
-                    used: false,
+                    used_in: Vec::new(),
                 };
                 self.pous[index].variables.push(info);
                 self.pous[index]
@@ -1210,6 +1223,19 @@ impl<'a> Checker<'a, '_> {
         let id = self.type_by_index(index, span);
         let start = match (&declaration.body, id) {
             (_, Err(reported)) => Err(reported),
+            // Each variable has a start value of its own, with its text. This one would be lost.
+            (
+                TypeBody::Alias {
+                    start: Some(start), ..
+                },
+                Ok(id),
+            ) if self.is_alarm(id) => self.elsewhere(file, None, |c| {
+                let message = "an ALARM has its start value where the variable is declared, \
+                                   not in a TYPE";
+                let reported = c.report(codes::BAD_PROPERTY, start.span, message);
+                c.help(ALARM_EXAMPLE);
+                Err(reported)
+            }),
             (TypeBody::Alias { ty, start }, Ok(id)) => {
                 self.elsewhere(file, None, |c| match start {
                     Some(start) => c.start_value(start, id, ty),

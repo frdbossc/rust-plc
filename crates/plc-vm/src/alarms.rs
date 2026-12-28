@@ -36,6 +36,11 @@ pub fn is_text_char(c: char) -> bool {
     u32::from(c) <= 0xFF && !c.is_control()
 }
 
+/// Whether a text says nothing: it has no characters, or only ones that nobody can see.
+pub fn is_blank(text: &str) -> bool {
+    text.chars().all(|c| c.is_whitespace() || c == '\u{AD}')
+}
+
 /// The declaration of an `ALARM`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlarmText {
@@ -44,7 +49,7 @@ pub struct AlarmText {
     /// Position in the members of the owner, or in [`Symbols::roots`].
     pub member: u32,
     pub class: AlarmClass,
-    /// 1 to 254 characters, each one that [`is_text_char`] accepts.
+    /// 1 to 254 characters, each one that [`is_text_char`] accepts, and not only blanks.
     pub text: Arc<str>,
 }
 
@@ -116,7 +121,8 @@ impl Alarms {
             .is_sorted_by(|a, b| (a.owner, a.member) < (b.owner, b.member));
         let is_right = |alarm: &AlarmText| {
             let is_text = (1..=usize::from(MAX_TEXT)).contains(&alarm.text.chars().count())
-                && alarm.text.chars().all(is_text_char);
+                && alarm.text.chars().all(is_text_char)
+                && !is_blank(&alarm.text);
             let members = match alarm.owner {
                 None => Some(&symbols.roots),
                 Some(owner) => symbols.get(owner).and_then(members),

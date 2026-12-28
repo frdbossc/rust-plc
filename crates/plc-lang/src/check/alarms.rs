@@ -3,7 +3,7 @@
 
 use std::sync::LazyLock;
 
-use plc_vm::alarms::is_text_char;
+use plc_vm::alarms::{is_blank, is_text_char};
 use plc_vm::memory::MAX_TEXT;
 use plc_vm::{AlarmClass, Block};
 
@@ -15,6 +15,10 @@ use crate::types::Type;
 
 /// Where [`Checker::declare_alarm_class`] puts it in [`Checker::type_infos`].
 pub(super) const ALARM_CLASS_INDEX: usize = 0;
+
+/// How to declare one, for the help of an error.
+pub(super) const ALARM_EXAMPLE: &str =
+    "write Fault : ALARM := (Text := 'What is wrong', Delay := T#1s);";
 
 const PROPERTIES: [&str; 3] = ["Text", "Class", "NeedsAck"];
 
@@ -137,10 +141,6 @@ impl<'a> Checker<'a, '_> {
             TypeId::BOOL
         };
         match self.single_start(expression, value.span, ty)? {
-            Start::Value(Value::Text(text)) if text.is_empty() => {
-                let message = "the text of an ALARM can't be empty";
-                return Err(self.report(codes::BAD_PROPERTY, value.span, message));
-            }
             Start::Value(Value::Text(text)) => {
                 // A character of a string is one byte (R-1.6.2).
                 let text: String = text.iter().map(|b| char::from(*b)).collect();
@@ -150,6 +150,10 @@ impl<'a> Checker<'a, '_> {
                          ${:02X}",
                         u32::from(wrong)
                     );
+                    return Err(self.report(codes::BAD_PROPERTY, value.span, message));
+                }
+                if is_blank(&text) {
+                    let message = "the text of an ALARM can't be empty";
                     return Err(self.report(codes::BAD_PROPERTY, value.span, message));
                 }
                 properties.text = Some(text);

@@ -107,7 +107,9 @@ fn main_with(parts: &str, variables: &str, statements: &str) -> [SourceFile; 1] 
 /// The codes in the order of the alphabet, or `ok`.
 fn codes(diagnostics: &[Diagnostic]) -> String {
     let all = diagnostics.iter().map(|d| d.code);
-    let mut all: Vec<_> = all.filter(|code| *code != "W0102").collect();
+    let mut all: Vec<_> = all
+        .filter(|code| !matches!(*code, "W0102" | "W0103"))
+        .collect();
     all.sort_unstable();
     if all.is_empty() {
         return "ok".to_string();
@@ -117,7 +119,10 @@ fn codes(diagnostics: &[Diagnostic]) -> String {
 
 /// For a difference: what the user would see.
 fn shown(diagnostics: &[Diagnostic]) -> String {
-    let lines = diagnostics.iter().filter(|d| d.code != "W0102").take(6);
+    let lines = diagnostics
+        .iter()
+        .filter(|d| !matches!(d.code, "W0102" | "W0103"))
+        .take(6);
     let lines = lines.map(|d| {
         format!(
             "\n      {} {}:{}:{} {}",
