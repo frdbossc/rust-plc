@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use plc_runtime::args::Args;
 use plc_runtime::state::State;
-use plc_runtime::{log, mcp, Runtime};
+use plc_runtime::{log, mcp, systemd, Runtime};
 
 const CHECK_INTERVAL: Duration = Duration::from_millis(20);
 /// For the last lines on stderr. A stderr that nobody reads takes all of it.
@@ -47,6 +47,8 @@ fn run(args: &Args) -> Result<ExitCode, String> {
     let (waiter, signal) = watch_signals().map_err(|e| format!("cannot wait for signals: {e}"))?;
     let runtime = Runtime::start(args.options())?;
     let service = Arc::clone(runtime.service());
+    systemd::ready();
+    let sd_watchdog = systemd::watchdog_interval();
 
     let stdin_closed = Arc::new(AtomicBool::new(false));
     if args.mcp_stdio {
@@ -71,16 +73,24 @@ fn run(args: &Args) -> Result<ExitCode, String> {
         run_is_over || failed_test_run || stdin_closed.load(Ordering::Acquire)
     };
     waiter.block_on(async {
+        let mut last_ping = Instant::now();
         tokio::select! {
             () = signal => {}
             () = async {
                 while !done() {
+                    if let Some(interval) = sd_watchdog {
+                        if last_ping.elapsed() >= interval {
+                            systemd::watchdog();
+                            last_ping = Instant::now();
+                        }
+                    }
                     tokio::time::sleep(CHECK_INTERVAL).await;
                 }
             } => {}
         }
     });
 
+    systemd::stopping();
     let was_normal = runtime.shutdown();
     let test_run_failed = end.is_some() && service.frame().state == State::Fault;
     Ok(if was_normal && !test_run_failed {
