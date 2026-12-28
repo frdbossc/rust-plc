@@ -904,26 +904,32 @@ fn deploy_refuses_another_machine() {
     }
 }
 
+/// Elsewhere `TZ` doesn't set the time zone of a program.
+#[cfg(unix)]
 #[test]
 fn alarms_are_a_table_for_people() {
     let stub = Stub::start(plc());
-    let run = call(&stub, &["alarms"]);
+    let in_india = |args: &[&str]| {
+        let args = [args, &["--url", &stub.url]].concat();
+        common::plcctl_with(&args, &[("TZ", "IST-5:30")])
+    };
+    let run = in_india(&["alarms"]);
     let expected = "\
-came (UTC)           state           class    alarm
-2026-12-28 17:13:20  active, waiting Error    Main.v[2].t: wrong [2J
-2026-12-28 15:00:00  gone, waiting   Error    Main.w: wrong [2J
+came (UTC+05:30)     state           class    alarm
+2026-12-28 22:43:20  active, waiting Error    Main.v[2].t: wrong [2J
+2026-12-28 20:30:00  gone, waiting   Error    Main.w: wrong [2J
 ... 2 of 3
 ";
     assert_eq!((run.code, run.stdout.as_str()), (0, expected));
-    let run = call(&stub, &["alarms", "--all"]);
+    let run = in_india(&["alarms", "--all"]);
     assert!(run
         .stdout
         .ends_with("\n-                    -               Info     Main.n: n\n"));
-    let run = call(&stub, &["alarms", "--history"]);
+    let run = in_india(&["alarms", "--history"]);
     let expected = "\
-time (UTC)           change       class    alarm
-2026-12-28 17:13:20  missing      -        7 changes
-2026-12-28 17:13:19  came         Error    Main.w: wrong
+time (UTC+05:30)     change       class    alarm
+2026-12-28 22:43:20  missing      -        7 changes
+2026-12-28 22:43:19  came         Error    Main.w: wrong
 ";
     assert_eq!((run.code, run.stdout.as_str()), (0, expected));
     let json = call(&stub, &["alarms", "--json"]).json();

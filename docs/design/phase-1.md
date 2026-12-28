@@ -386,7 +386,7 @@ plcctl vars [PREFIX]                 such as `vars Main.Pump`; at most 10000
 plcctl set NAME VALUE                asks the PLC for the type, refuses a wrong value without sending it
 plcctl force ADDRESS VALUE           such as `force IX0.0 1`; the `%` is optional
 plcctl unforce ADDRESS | --all
-plcctl alarms [--all | --history]    those that are active or waiting, all, or the last 1000 changes; times in UTC
+plcctl alarms [--all | --history]    those that are active or waiting, all, or the last 1000 changes; in the time of this computer
 plcctl ack NAME | --all              such as `ack Main.Pump.Overload`; says when an alarm is still active
 plcctl trace [--csv | --rearm]
 ```

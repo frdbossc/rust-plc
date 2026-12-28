@@ -363,8 +363,8 @@ fn acknowledging_works_in_every_state_and_twice_is_no_error() {
     }
     let (desk, bench) = ready(State::Run);
     for (name, part) in [
-        ("Main.x", "no variable"),
-        ("Main.A", "not an alarm"),
+        ("Main.x", "no alarm"),
+        ("Main.A", "no alarm"),
         ("a_", "Main.a_"),
     ] {
         let Err(ServiceError::NotFound(text)) = desk.acknowledge(&bench, Some(name)) else {

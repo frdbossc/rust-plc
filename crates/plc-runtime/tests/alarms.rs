@@ -124,10 +124,22 @@ fn wrong_requests_say_what_is_wrong() {
     let project = Project::new(SOURCE);
     let plc = project.start();
     for (path, part) in [
-        ("Main.Valves[4].Timeout", "no variable"),
-        ("Main.Valves[1]", "is not an alarm"),
-        ("Main.Valves[1].Timeout.Active", "is not an alarm"),
-        ("Valves[1].Timeout", "there is Main.Valves[1].Timeout"),
+        // Another element, a typing mistake, a part of the path, and too much.
+        (
+            "Main.Valves[4].Timeout",
+            ", but there is Main.Valves[1].Timeout",
+        ),
+        (
+            "main.valves[3].timeuot",
+            ", but there is Main.Valves[3].Timeout",
+        ),
+        ("Slow", ", but there is Main.Valves[1].Slow"),
+        ("Main.Valves[2]", ", but there is Main.Valves[2].Timeout"),
+        (
+            "Main.Valves[2].Slow.Active",
+            ", but there is Main.Valves[2].Slow",
+        ),
+        ("Main.Pump", "there is no alarm \\\"Main.Pump\\\"\""),
     ] {
         let path = format!("/api/alarms/{path}/ack");
         let text = plc.call("POST", &path, b"").refused(404);

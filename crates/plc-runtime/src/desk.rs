@@ -443,14 +443,17 @@ impl Desk {
     /// The number of an alarm in the program that runs.
     fn alarm(&self, scan: &dyn Scan, path: &str) -> Result<(u32, u16)> {
         self.active(scan, |version| {
-            let alarms = version.alarms.iter();
-            let mut numbers = (0u16..).zip(alarms);
+            let mut numbers = (0u16..).zip(version.alarms.iter());
             match numbers.find(|(_, alarm)| alarm.path.eq_ignore_ascii_case(path)) {
                 Some((number, _)) => Ok((version.generation, number)),
-                None => Err(match version.artifact.symbols.find(path) {
-                    Some(_) => ServiceError::NotFound(format!("{path} is not an alarm")),
-                    None => unknown(&version.artifact.symbols, path),
-                }),
+                None => {
+                    let hint = match alarms::nearest(&version.alarms, path) {
+                        Some(near) => format!(", but there is {near}"),
+                        None => String::new(),
+                    };
+                    let text = format!("there is no alarm {path:?}{hint}");
+                    Err(ServiceError::NotFound(text))
+                }
             }
         })
     }

@@ -124,6 +124,34 @@ pub fn fitting<T: Size>(items: impl Iterator<Item = T>, mut room: usize) -> Vec<
     fitting
 }
 
+/// For a message about an alarm that doesn't exist: the one that somebody may have meant.
+pub fn nearest<'a>(alarms: &'a [Arc<Alarm>], path: &str) -> Option<&'a str> {
+    let wanted = path.to_ascii_lowercase();
+    let mut best: Option<(usize, &str)> = None;
+    for alarm in alarms {
+        let known = alarm.path.to_ascii_lowercase();
+        // A part of the path is enough, such as the name without the block around it.
+        let difference = match known.contains(&wanted) {
+            true => 0,
+            false => difference(known.as_bytes(), wanted.as_bytes()),
+        };
+        let is_near = difference <= wanted.len() / 3;
+        if is_near && best.is_none_or(|(least, _)| difference < least) {
+            best = Some((difference, &alarm.path));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// How much is left of the longer one without the same start and the same end.
+fn difference(a: &[u8], b: &[u8]) -> usize {
+    let start = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&a[start..], &b[start..]);
+    let ends = a.iter().rev().zip(b.iter().rev());
+    let end = ends.take_while(|(a, b)| a == b).count();
+    a.len().max(b.len()) - end
+}
+
 /// Which alarms somebody wants to see.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Which {

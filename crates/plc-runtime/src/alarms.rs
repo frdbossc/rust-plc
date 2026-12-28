@@ -18,7 +18,9 @@ use plc_rt::{spsc_channel, SpscConsumer, SpscProducer};
 use plc_vm::{Alarm, CopyPlan};
 
 pub use book::{Acknowledged, Book, Entry, HISTORY};
-pub use list::{fitting, page, AcknowledgedView, AlarmPage, AlarmView, HistoryView, Which};
+pub use list::{
+    fitting, nearest, page, AcknowledgedView, AlarmPage, AlarmView, HistoryView, Which,
+};
 pub use scan::{Moment, Watch};
 
 /// All alarms of a program, in the order of the variables. Paths can be long, so everybody shares
