@@ -348,13 +348,13 @@ function buildCrossReference(symbol, { folders, tags, alarms, watchTables, hmiSc
   }
 
   for (const a of alarms || []) {
-    const trig = String(a.trigger || "").trim();
+    const trig = String(a.trigger || a.name || "").trim();
     const matchTrig = trig.toLowerCase() === normQ.toLowerCase() || (trig.startsWith("%") && ("%" + normAddress(trig)).toLowerCase() === normQ.toLowerCase());
     if (matchTrig) {
       refs.push({
         where: "PLC Alarm",
-        location: `Alarm #${a.id} (${a.area || "General"})`,
-        access: "Trigger",
+        location: a.name ? `${a.name} (${a.class || "Alarm"})` : `Alarm #${a.id} (${a.area || "General"})`,
+        access: a.name ? "Alarm" : "Trigger",
         context: a.text || "",
         jump: { page: "alarms" },
       });
@@ -658,64 +658,6 @@ function main() {
     store("plc_hmi_screens_v2", JSON.stringify(state.hmiScreens));
   }
 
-  const DEFAULT_ALARM_CONFIG = {
-    classes: [
-      { id: "error", name: "Errors", severity: "FAULT", ack_required: true },
-      { id: "warning", name: "Warnings", severity: "WARN", ack_required: false },
-      { id: "info", name: "Operator info", severity: "INFO", ack_required: false },
-    ],
-    alarms: [
-      {
-        id: 1001,
-        kind: "discrete",
-        class: "error",
-        trigger: "%IX0.7",
-        when: true,
-        operator: "==",
-        limit: 0,
-        deadband: 0,
-        area: "Safety",
-        text: "Emergency stop circuit open \u2014 check safety relay K1 and reset",
-      },
-      {
-        id: 1002,
-        kind: "discrete",
-        class: "warning",
-        trigger: "%IX0.6",
-        when: true,
-        operator: "==",
-        limit: 0,
-        deadband: 0,
-        area: "Drives",
-        text: "Drive thermal warning active \u2014 check cabinet cooling fan",
-      },
-      {
-        id: 2001,
-        kind: "analog",
-        class: "warning",
-        trigger: "%IW64",
-        when: true,
-        operator: ">",
-        limit: 25000,
-        deadband: 500,
-        area: "Analog",
-        text: "Analog input %IW64 exceeded high warning limit (25000)",
-      },
-    ],
-  };
-
-  function loadAlarmConfig() {
-    try {
-      const parsed = JSON.parse(stored("plc_alarms_v2"));
-      if (parsed && Array.isArray(parsed.classes) && Array.isArray(parsed.alarms)) return parsed;
-    } catch { /* fallback */ }
-    return JSON.parse(JSON.stringify(DEFAULT_ALARM_CONFIG));
-  }
-
-  function saveAlarmConfig() {
-    store("plc_alarms_v2", JSON.stringify(state.alarmConfig));
-  }
-
   const state = {
     online: null,
     pollEnabled: true,
@@ -775,17 +717,21 @@ function main() {
     hasContextCard: false,
     contextTitle: "Catalog",
     addModalKind: "FC",
-    alarmConfig: loadAlarmConfig(),
-    alarmTab: "active", // "active" | "discrete" | "analog" | "classes"
-    alarmRuntime: new Map(), // id -> { active, acked, since_ms, since_cycle, liveText }
+    alarmTab: "active", // "active" | "all" | "history"
     activeAlarms: [],
-    runtimeAlarmsMode: null,
+    allAlarms: [],
+    alarmHistory: [],
     varsOffset: 0,
     varsLimit: 200,
     varsTotal: 0,
     varsPrefix: "",
     staleValues: false,
     pendingPlan: null, // { fileName, bytes, report }
+    project: null, // populated when served via `plcctl serve` (GET /api/project)
+    projectOnline: { state: "unknown", crc: null, plc_crc: null, reason: null },
+    openProjectFile: null, // { path, text, hash, dirty }
+    projectPlan: null, // { crc, change } from POST /api/project/plan
+    projectOutput: null, // { kind, text } from check / test / deploy
   };
 
   function captureOnlineBaseline(crc) {
@@ -800,16 +746,79 @@ function main() {
     const btn = $("btnSync");
     const treeDot = $("treeSyncDot");
     if (!btn) return;
-    if (state.sourceVerifiedOnline) {
+    const onlineState = state.project ? (state.projectOnline && state.projectOnline.state) || "unknown" : "unknown";
+    state.sourceVerifiedOnline = onlineState === "same";
+    if (onlineState === "same") {
       setClass(btn, "sync-link");
       setText($("syncDot"), "\u25cf");
-      setText($("syncLabel"), "Source verified");
+      setText($("syncLabel"), "Source matches PLC");
+      setAttr(btn, "title", "Verified by plcctl serve: the PLC runs these exact project files.");
       if (treeDot) { setClass(treeDot, "tree-sync ok"); setText(treeDot, "\u25cf"); }
+    } else if (onlineState === "different") {
+      setClass(btn, "sync-link is-diff");
+      setText($("syncDot"), "\u25d0");
+      setText($("syncLabel"), "Source differs \u2014 Plan");
+      setAttr(btn, "title", "Project files on disk differ from the running PLC. Click to plan or deploy.");
+      if (treeDot) { setClass(treeDot, "tree-sync diff"); setText(treeDot, "\u25d0"); }
+    } else if (onlineState === "other_machine") {
+      setClass(btn, "sync-link is-diff");
+      setText($("syncDot"), "\u25b2");
+      setText($("syncLabel"), "Other machine");
+      setAttr(btn, "title", (state.projectOnline && state.projectOnline.reason) || "Connected PLC has a different name or scan period than this project.");
+      if (treeDot) { setClass(treeDot, "tree-sync diff"); setText(treeDot, "\u25b2"); }
     } else {
       setClass(btn, "sync-link");
       setText($("syncDot"), "\u25cb");
       setText($("syncLabel"), "Source unknown");
+      setAttr(btn, "title", (state.projectOnline && state.projectOnline.reason) || "The PLC runs compiled bytecode without source. Click to plan or deploy a .plcb file.");
       if (treeDot) { setClass(treeDot, "tree-sync"); setText(treeDot, "\u25cb"); }
+    }
+  }
+
+  async function refreshProjectOnline() {
+    if (!state.project) return;
+    try {
+      const res = await request("GET", "/api/project/online");
+      state.projectOnline = res || { state: "unknown", crc: null, plc_crc: null, reason: null };
+    } catch {
+      state.projectOnline = { state: "unknown", crc: null, plc_crc: null, reason: "Could not check project status" };
+    }
+    updateSyncBadge();
+  }
+
+  async function probeProjectService() {
+    try {
+      const proj = await request("GET", "/api/project");
+      if (proj && Array.isArray(proj.files)) {
+        state.project = proj;
+        await refreshProjectOnline();
+        renderProgramTree();
+        addLog(`Connected to project service (${proj.name || proj.root})`);
+      }
+    } catch {
+      state.project = null;
+      updateSyncBadge();
+    }
+  }
+
+  async function openProjectFile(filePath) {
+    try {
+      const doc = await request("GET", "/api/project/files/" + filePath.split("/").map(encodeURIComponent).join("/"));
+      state.openProjectFile = { path: doc.path, text: doc.text, hash: doc.hash, dirty: false };
+      state.stViewMode = "edit";
+      if (state.page === "program") {
+        const root = $("page");
+        root.replaceChildren();
+        state.view = programPage(root);
+        updateDocHeader();
+        renderTabs();
+        renderProgramTree();
+        poll();
+      } else {
+        openPage("program", false);
+      }
+    } catch (e) {
+      showError(`Could not open ${filePath}: ${e.message}`);
     }
   }
 
@@ -1021,13 +1030,8 @@ function main() {
       if (needSimIo && !data.io) {
         await fetchSafe("io", "/api/io");
       }
-      if (status.alarms_enabled && !data.alarms) {
+      if (status.alarms && !data.alarms) {
         await fetchSafe("alarms", "/api/alarms");
-        state.runtimeAlarmsMode = true;
-      } else {
-        state.runtimeAlarmsMode = false;
-        if (!data.variables) await fetchSafe("variables", "/api/variables?limit=1000");
-        if (!data.io) await fetchSafe("io", "/api/io");
       }
       if (state.kioskOpen) {
         if (!data.variables) await fetchSafe("variables", "/api/variables?limit=1000");
@@ -1046,7 +1050,7 @@ function main() {
         }
         if (data.tags) state.lastTags = data.tags;
         if (data.io) state.lastIo = data.io;
-        refreshPlcAlarms(data);
+        refreshPlcAlarms(data, status);
         if (view && state.monitor) view.update(data);
         if (state.kioskOpen && state.kioskUpdater) state.kioskUpdater.update(data);
         if (state.drawerOpen && state.drawerTab === "events") renderDrawer();
@@ -1307,9 +1311,9 @@ function main() {
       build: tagsPage,
     },
     alarms: {
-      title: "PLC supervisions & alarms",
+      title: "PLC alarms",
       short: "PLC alarms",
-      desc: "Configure PLC-resident discrete & analog alarms, alarm classes, acknowledgment rules, and export alarms.toml.",
+      desc: "Active and waiting ALARM blocks from the running PLC program, operator acknowledgment, and alarm history.",
       build: alarmsPage,
     },
     hardware: {
@@ -1432,6 +1436,18 @@ function main() {
     const host = $("progTreeHost");
     if (!host) return;
     host.replaceChildren();
+    if (state.project && Array.isArray(state.project.files)) {
+      const stFiles = state.project.files.filter((f) => /\.st$/i.test(f.path));
+      for (const f of stFiles) {
+        const isAct = state.page === "program" && state.openProjectFile && state.openProjectFile.path === f.path;
+        host.append(el("button", {
+          type: "button",
+          class: "pf-block" + (isAct ? " active" : ""),
+          onclick: () => openProjectFile(f.path),
+        }, el("span", { class: "t-tag t-st" }, "ST"), el("span", { class: "pf-block-name" }, f.path.replace(/^src\//, ""))));
+      }
+      return;
+    }
     for (const folder of state.programFolders) {
       const fBtn = el("button", {
         type: "button",
@@ -1873,6 +1889,169 @@ function main() {
   }
 
   function programPage(root) {
+    // WHEN SERVED VIA `plcctl serve`, EDIT REAL PROJECT FILES WITH CHECK / TEST / PLAN / DEPLOY
+    if (state.project) {
+      const pf = state.openProjectFile;
+      const outBox = el("div", { class: "st-status", hidden: !(state.projectOutput && state.projectOutput.text) }, (state.projectOutput && state.projectOutput.text) || "");
+      if (state.projectOutput && state.projectOutput.kind) outBox.classList.add(state.projectOutput.kind);
+
+      function setProjOut(kind, text) {
+        state.projectOutput = { kind, text };
+        outBox.hidden = !text;
+        setClass(outBox, "st-status" + (kind ? " " + kind : ""));
+        setText(outBox, text);
+      }
+
+      function remountProj() {
+        const p = $("page");
+        p.replaceChildren();
+        state.view = programPage(p);
+        renderProgramTree();
+        poll();
+      }
+
+      async function saveProjectFile() {
+        if (!pf) return;
+        try {
+          const res = await request("PUT", "/api/project/files/" + pf.path.split("/").map(encodeURIComponent).join("/"), { text: pf.text, hash: pf.hash });
+          pf.hash = res.hash;
+          pf.dirty = false;
+          setProjOut("ok", `Saved ${pf.path} to disk.`);
+          addLog(`Saved ${pf.path}`);
+          await refreshProjectOnline();
+          remountProj();
+        } catch (e) {
+          setProjOut("err", `Save failed (${e.status || "error"}): ${e.message}`);
+        }
+      }
+
+      async function runProjectCmd(endpoint, body, label) {
+        setProjOut("", `Running ${label}...`);
+        try {
+          const res = await request("POST", endpoint, body);
+          if (endpoint === "/api/project/plan" && res.ok) {
+            state.projectPlan = { crc: res.crc || (res.change && res.change.crc), change: res.change || res };
+            const rep = state.projectPlan.change;
+            setProjOut("ok", `Plan ready (CRC ${formatCrc(state.projectPlan.crc)}): ${rep.kept ?? 0} kept, ${(rep.new || []).length} new, ${(rep.lost || []).length} lost, ${(rep.retyped || []).length} retyped.`);
+            remountProj();
+            return;
+          }
+          if (endpoint === "/api/project/deploy" && res.ok) {
+            state.projectPlan = null;
+            await refreshProjectOnline();
+            setProjOut("ok", `Deployed project (CRC ${formatCrc(res.crc)}).`);
+            addLog(`Deployed project via plcctl serve (CRC ${formatCrc(res.crc)})`);
+            poll();
+            return;
+          }
+          const probs = (res.problems || []).map((p) => `${p.file || ""}${p.line ? ":" + p.line : ""}: [${p.code || ""}] ${p.message}`).join("\n");
+          const scens = (res.scenarios || []).map((s) => `${s.passed ? "PASS" : "FAIL"} ${s.name} (${s.simulated_ms} ms)`).join("\n");
+          const summary = res.ok
+            ? (scens || `${label} passed (0 errors).`)
+            : (res.error || probs || scens || `${label} failed.`);
+          setProjOut(res.ok ? "ok" : "err", summary);
+          addLog(`${label}: ${res.ok ? "OK" : "FAILED"}`);
+        } catch (e) {
+          setProjOut("err", `${label} error: ${e.message}`);
+        }
+      }
+
+      const tb = el("div", { class: "toolbar" },
+        pf ? el("button", { type: "button", class: "sbtn sbtn-primary", onclick: saveProjectFile }, pf.dirty ? "Save *" : "Save") : null,
+        el("button", { type: "button", class: "sbtn", onclick: () => runProjectCmd("/api/project/check", undefined, "Check") }, "Check"),
+        el("button", { type: "button", class: "sbtn", onclick: () => runProjectCmd("/api/project/test", undefined, "Test") }, "Test"),
+        el("button", { type: "button", class: "sbtn", onclick: () => runProjectCmd("/api/project/plan", undefined, "Plan") }, "Plan"),
+        el("button", {
+          type: "button",
+          class: "sbtn sbtn-primary",
+          onclick: () => runProjectCmd("/api/project/deploy", state.projectPlan ? { crc: state.projectPlan.crc } : {}, "Deploy"),
+        }, state.projectPlan ? `Deploy (${formatCrc(state.projectPlan.crc)})` : "Deploy"),
+        state.sourceVerifiedOnline && pf
+          ? el("button", {
+              type: "button",
+              class: "sbtn" + (state.stLiveMonitor ? " sbtn-ok" : ""),
+              onclick: () => { state.stLiveMonitor = !state.stLiveMonitor; remountProj(); },
+            }, state.stLiveMonitor ? "\u25c9 Monitor ON" : "\u25cb Monitor")
+          : null,
+        el("span", { class: "tb-spacer" }),
+        pf ? el("button", { type: "button", class: "sbtn", onclick: () => openProjectFile(pf.path) }, "Reload") : null,
+      );
+      root.append(tb);
+
+      if (!pf) {
+        root.append(
+          el("div", { class: "impact-box" },
+            el("strong", null, `Project folder: ${state.project.name || state.project.root}`),
+            el("div", { class: "muted" }, "Select any .st file in the Project Tree to edit, or run Check, Test, Plan, or Deploy above."),
+          ),
+          outBox,
+        );
+        return { paths: () => ({}), update() {} };
+      }
+
+      if (state.sourceVerifiedOnline && state.stLiveMonitor) {
+        const lines = pf.text.split(/\r?\n/);
+        const wrap = el("div", { class: "scl-wrap" },
+          el("div", { class: "scl-head" }, el("div", null, "#"), el("div", null, pf.path), el("div", null, "Online value (verified)")),
+        );
+        const monRefs = [];
+        lines.forEach((line, idx) => {
+          const monCell = el("div", { class: "scl-mon" }, "");
+          wrap.append(el("div", { class: "scl-row" },
+            el("div", { class: "scl-ln" }, String(idx + 1).padStart(2, "0")),
+            el("div", { class: "scl-code" }, buildHighlightedLine(line)),
+            monCell,
+          ));
+          const tokens = (line.split("//")[0].match(/%[A-Za-z0-9_.]+|\b[A-Za-z_][A-Za-z0-9_.]*\b/g) || [])
+            .filter((t) => !ST_KEYWORDS.has(t.toUpperCase()) && !/^(T|TIME)#/i.test(t));
+          if (tokens.length) monRefs.push({ monCell, tokens });
+        });
+        root.append(wrap, outBox);
+        return {
+          paths: () => ({ variables: "/api/variables?limit=1000", io: "/api/io" }),
+          update({ variables, io }) {
+            const list = Array.isArray(variables) ? variables : extractVariables(variables).variables;
+            const varMap = new Map(list.map((v) => [v.name.toLowerCase(), v]));
+            for (const ref of monRefs) {
+              const parts = [];
+              let anyTrue = false;
+              for (const tok of ref.tokens) {
+                const r = resolveSymbolValue(tok, varMap, io);
+                if (r && !parts.some((p) => p.startsWith(tok + "="))) {
+                  parts.push(`${tok}=${r.text}`);
+                  if (r.isBool && r.value) anyTrue = true;
+                }
+              }
+              setText(ref.monCell, parts.slice(0, 2).join("  "));
+              setClass(ref.monCell, "scl-mon" + (anyTrue ? " v-on" : parts.length ? " v-num" : ""));
+            }
+          },
+        };
+      }
+
+      const gutter = el("div", { class: "st-gutter" });
+      const ta = el("textarea", { class: "st-ta", spellcheck: "false", "aria-label": pf.path });
+      ta.value = pf.text;
+      const drawGutter = () => {
+        const n = Math.max(1, ta.value.split("\n").length);
+        gutter.replaceChildren();
+        for (let i = 1; i <= n; i++) gutter.append(el("div", null, String(i).padStart(2, "0")));
+      };
+      drawGutter();
+      ta.addEventListener("input", () => { pf.text = ta.value; pf.dirty = true; drawGutter(); });
+      ta.addEventListener("scroll", () => { gutter.scrollTop = ta.scrollTop; });
+      ta.addEventListener("keydown", (e) => { if (e.ctrlKey && e.key.toLowerCase() === "s") { e.preventDefault(); saveProjectFile(); } });
+
+      root.append(
+        el("div", { class: "st-editor-only" },
+          el("div", { class: "st-col-head" }, el("span", null, pf.path), el("span", { class: "mono muted" }, `hash ${String(pf.hash || "").slice(0, 10)}`)),
+          el("div", { class: "st-ed-body" }, gutter, ta),
+        ),
+        outBox,
+      );
+      return { paths: () => ({}), update() {} };
+    }
+
     const found = findBlock(state.activeBlockId);
     const activeFolder = found ? found.folder : null;
     const activeBlock = found ? found.block : null;
@@ -2380,9 +2559,10 @@ function main() {
     );
 
     return {
-      paths: () => ({ variables: "/api/variables", io: "/api/io", forces: "/api/forces" }),
+      paths: () => ({ variables: "/api/variables?limit=1000", io: "/api/io", forces: "/api/forces" }),
       update({ variables, io, forces }) {
-        const varMap = new Map((variables || []).map((v) => [v.name.toLowerCase(), v]));
+        const list = Array.isArray(variables) ? variables : extractVariables(variables).variables;
+        const varMap = new Map(list.map((v) => [v.name.toLowerCase(), v]));
         const forceMap = new Map((forces || []).map((f) => [normAddress(f.address), f]));
         sync(
           wt.items,
@@ -2391,6 +2571,8 @@ function main() {
             const valPill = el("span", { class: "pill mono" }, "\u2014");
             const stPill = el("span", { class: "muted" }, "Normal");
             const acts = el("div", { class: "inline-actions" });
+            let modInput = null;
+            let modToggle = null;
             if (it.kind === "io" && !it.ref.startsWith("ID")) {
               if (it.ref.startsWith("IX") || it.ref.startsWith("QX")) {
                 acts.append(
@@ -2399,6 +2581,26 @@ function main() {
                 );
               }
               acts.append(el("button", { type: "button", class: "sbtn", onclick: () => send("DELETE", "/api/forces/" + it.ref, undefined, `Released %${it.ref}`) }, "Release"));
+            } else if (it.kind === "var") {
+              modToggle = el("button", { type: "button", class: "sbtn", hidden: true }, "Toggle");
+              modInput = el("input", { class: "value-input mono", style: "width:110px;", placeholder: "Modify...", hidden: true, autocomplete: "off", spellcheck: "false" });
+              const writeBtn = el("button", { type: "button", class: "sbtn", hidden: true }, "Write");
+              const writeVar = async () => {
+                const live = rowRef.liveVar;
+                if (!live) return;
+                const parsed = parseValue(live.type, modInput.value);
+                if (!parsed.ok) { modInput.setAttribute("aria-invalid", "true"); showError(`${live.name}: ${parsed.error}`); return; }
+                modInput.removeAttribute("aria-invalid");
+                await send("PUT", "/api/variables/" + encodeURIComponent(live.name), { value: parsed.value }, `Watch: Set ${live.name} = ${parsed.value}`);
+              };
+              modToggle.addEventListener("click", () => {
+                const live = rowRef.liveVar;
+                if (live) send("PUT", "/api/variables/" + encodeURIComponent(live.name), { value: !live.value }, `Watch: Set ${live.name} = ${!live.value}`);
+              });
+              modInput.addEventListener("keydown", (e) => { if (e.key === "Enter") writeVar(); });
+              writeBtn.addEventListener("click", writeVar);
+              acts.append(modToggle, modInput, writeBtn);
+              var rowWriteBtn = writeBtn;
             }
             acts.append(el("button", {
               type: "button",
@@ -2416,12 +2618,37 @@ function main() {
               el("td", null, stPill),
               el("td", null, acts),
             );
-            return { node, valPill, stPill };
+            const rowRef = { node, valPill, stPill, modToggle, modInput, writeBtn: typeof rowWriteBtn !== "undefined" ? rowWriteBtn : null, liveVar: null };
+            return rowRef;
           },
           (row, it) => {
             const r = resolveSymbolValue(it.kind === "io" ? "%" + it.ref : it.ref, varMap, io);
             setText(row.valPill, r ? r.text : "\u2014");
             setClass(row.valPill, "pill mono" + (r && r.isBool && r.value ? " pill-ok" : ""));
+            if (it.kind === "var") {
+              let live = varMap.get(it.ref.toLowerCase());
+              if (!live) {
+                const suf = "." + it.ref.toLowerCase();
+                for (const [k, v] of varMap) if (k.endsWith(suf)) { live = v; break; }
+              }
+              row.liveVar = live || null;
+              if (row.modToggle && row.modInput && row.writeBtn) {
+                if (!live) {
+                  row.modToggle.hidden = true;
+                  row.modInput.hidden = true;
+                  row.writeBtn.hidden = true;
+                } else if (live.type === "BOOL") {
+                  row.modToggle.hidden = false;
+                  row.modInput.hidden = true;
+                  row.writeBtn.hidden = true;
+                  setText(row.modToggle, live.value ? "Set FALSE" : "Set TRUE");
+                } else {
+                  row.modToggle.hidden = true;
+                  row.modInput.hidden = false;
+                  row.writeBtn.hidden = false;
+                }
+              }
+            }
             const f = it.kind === "io" ? forceMap.get(it.ref) : null;
             if (f) {
               setText(row.stPill, "FORCED " + formatValue(r && r.isBool ? "BOOL" : "INT", f.value));
@@ -2851,197 +3078,56 @@ function main() {
     };
   }
 
-  // ---------- page: PLC Supervisions & Alarms (alarms.toml + ISA-18.2 Live Engine)
+  // ---------- page: PLC Alarms (ST ALARM blocks via /api/alarms, /api/alarms/history)
 
-  function serializeAlarmsToml(cfg) {
-    const esc = (s) => String(s || "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-    const out = ["# PLC-Resident Supervisions & Alarms (alarms.toml)"];
-    for (const c of cfg.classes || []) {
-      out.push(
-        "",
-        "[[classes]]",
-        `id = "${esc(c.id)}"`,
-        `name = "${esc(c.name)}"`,
-        `severity = "${esc(c.severity)}"`,
-        `ack_required = ${c.ack_required ? "true" : "false"}`,
-      );
-    }
-    for (const a of cfg.alarms || []) {
-      out.push(
-        "",
-        "[[alarms]]",
-        `id = ${Number(a.id) || 1000}`,
-        `kind = "${esc(a.kind || "discrete")}"`,
-        `class = "${esc(a.class || "error")}"`,
-        `trigger = "${esc(a.trigger)}"`,
-      );
-      if ((a.kind || "discrete") === "discrete") {
-        out.push(`when = ${a.when !== false ? "true" : "false"}`);
-      } else {
-        out.push(
-          `operator = "${esc(a.operator || ">")}"`,
-          `limit = ${Number(a.limit) || 0}`,
-          `deadband = ${Number(a.deadband) || 0}`,
-        );
-      }
-      out.push(
-        `area = "${esc(a.area || "General")}"`,
-        `text = "${esc(a.text)}"`,
-      );
-    }
-    return out.join("\n") + "\n";
+  function alarmClassStyle(cls) {
+    const c = String(cls || "").toLowerCase();
+    if (c.includes("err") || c.includes("fault")) return "pill pill-err";
+    if (c.includes("warn")) return "pill pill-warn";
+    return "pill pill-ok";
   }
 
-  function parseAlarmsToml(raw) {
-    const classes = [];
-    const alarms = [];
-    let cur = null;
-    const unq = (v) => {
-      const t = v.trim();
-      return t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\") : t;
-    };
-    for (const line of String(raw).split(/\r?\n/)) {
-      const t = line.split("#")[0].trim();
-      if (!t) continue;
-      if (t === "[[classes]]") {
-        cur = { _sec: "cls", id: "error", name: "Errors", severity: "FAULT", ack_required: true };
-        classes.push(cur);
-        continue;
-      }
-      if (t === "[[alarms]]") {
-        cur = { _sec: "alm", id: 1000 + alarms.length + 1, kind: "discrete", class: "error", trigger: "%IX0.0", when: true, operator: ">", limit: 0, deadband: 0, area: "General", text: "" };
-        alarms.push(cur);
-        continue;
-      }
-      if (t.startsWith("[")) { cur = null; continue; }
-      const eq = t.indexOf("=");
-      if (eq < 0 || !cur) continue;
-      const k = t.slice(0, eq).trim();
-      const v = t.slice(eq + 1).trim();
-      if (cur._sec === "cls") {
-        if (k === "id" || k === "name" || k === "severity") cur[k] = unq(v);
-        else if (k === "ack_required") cur.ack_required = v === "true";
-      } else if (cur._sec === "alm") {
-        if (["kind", "class", "trigger", "operator", "area", "text"].includes(k)) cur[k] = unq(v);
-        else if (k === "id") cur.id = parseInt(v, 10) || cur.id;
-        else if (k === "when") cur.when = v === "true";
-        else if (k === "limit" || k === "deadband") cur[k] = Number(v) || 0;
-      }
-    }
-    for (const x of classes) delete x._sec;
-    for (const x of alarms) delete x._sec;
-    return { classes: classes.length ? classes : DEFAULT_ALARM_CONFIG.classes, alarms };
+  function alarmStateLabel(al) {
+    if (al.active && al.waiting) return "Active (Waiting ack)";
+    if (al.active) return "Active";
+    if (al.waiting) return "Cleared (Waiting ack)";
+    return "Normal";
   }
 
-  function evalSingleAlarmCondition(alarm, prevActive, varMap, io) {
-    const res = resolveSymbolValue(alarm.trigger, varMap, io);
-    if (!res) return { triggered: false, liveText: "Not found" };
-    if ((alarm.kind || "discrete") === "discrete") {
-      const bit = Boolean(res.value);
-      return { triggered: bit === Boolean(alarm.when !== false), liveText: res.text };
+  function refreshPlcAlarms(data, status) {
+    if (data && data.alarms) {
+      state.activeAlarms = Array.isArray(data.alarms.alarms) ? data.alarms.alarms : (Array.isArray(data.alarms) ? data.alarms : []);
     }
-    const val = Number(res.value);
-    if (!Number.isFinite(val)) return { triggered: false, liveText: res.text };
-    const lim = Number(alarm.limit) || 0;
-    const db = Math.max(0, Number(alarm.deadband) || 0);
-    const op = alarm.operator || ">";
-    let triggered = false;
-    if (op === ">") triggered = prevActive ? val > lim - db : val > lim;
-    else if (op === ">=") triggered = prevActive ? val >= lim - db : val >= lim;
-    else if (op === "<") triggered = prevActive ? val < lim + db : val < lim;
-    else if (op === "<=") triggered = prevActive ? val <= lim + db : val <= lim;
-    return { triggered, liveText: res.text };
-  }
-
-  function refreshPlcAlarms(data) {
-    if (state.runtimeAlarmsMode && Array.isArray(data && data.alarms)) {
-      state.activeAlarms = data.alarms;
-    } else {
-      const variables = (data && data.variables) || state.lastVariables || [];
-      const io = (data && data.io) || state.lastIo;
-      const varMap = new Map(variables.map((v) => [v.name.toLowerCase(), v]));
-      const clsMap = new Map((state.alarmConfig.classes || []).map((c) => [c.id, c]));
-      const activeList = [];
-
-      for (const a of state.alarmConfig.alarms || []) {
-        const cls = clsMap.get(a.class) || { id: a.class, name: a.class, severity: "WARN", ack_required: false };
-        let rt = state.alarmRuntime.get(a.id);
-        if (!rt) {
-          rt = { active: false, acked: true, since_ms: 0, since_cycle: 0, liveText: "\u2014" };
-          state.alarmRuntime.set(a.id, rt);
-        }
-        const ev = evalSingleAlarmCondition(a, rt.active, varMap, io);
-        rt.liveText = ev.liveText;
-        if (ev.triggered && !rt.active) {
-          rt.active = true;
-          rt.acked = !cls.ack_required;
-          rt.since_ms = Date.now();
-          rt.since_cycle = state.status ? state.status.cycle : 0;
-        } else if (!ev.triggered && rt.active) {
-          rt.active = false;
-          if (!cls.ack_required) rt.acked = true;
-        }
-        if (rt.active || (cls.ack_required && !rt.acked)) {
-          const state_label = rt.active
-            ? (rt.acked ? (cls.ack_required ? "Active (Acked)" : "Active") : "Incoming (Unacked)")
-            : "Cleared (Unacked)";
-          activeList.push({
-            id: a.id,
-            state_label,
-            active: rt.active,
-            acked: rt.acked,
-            ack_required: Boolean(cls.ack_required),
-            class_name: cls.name,
-            severity: cls.severity || "WARN",
-            area: a.area || "General",
-            trigger: a.trigger,
-            text: a.text,
-            since_ms: rt.since_ms || Date.now(),
-            since_cycle: rt.since_cycle,
-          });
-        }
-      }
-      activeList.sort((x, y) => eventRank(y.severity) - eventRank(x.severity) || y.since_ms - x.since_ms);
-      state.activeAlarms = activeList;
-    }
-
     const badge = $("treeAlarmCount");
     if (badge) {
-      const count = state.activeAlarms.length;
+      const fromStatus = status && status.alarms ? Math.max(Number(status.alarms.active) || 0, Number(status.alarms.waiting) || 0) : 0;
+      const count = status && status.alarms ? Math.max(fromStatus, state.activeAlarms.length) : 0;
       badge.hidden = count === 0;
       setClass(badge, "al-badge");
       setText(badge, String(count));
     }
   }
 
-  async function acknowledgePlcAlarm(id) {
-    if (state.runtimeAlarmsMode) {
-      await send("POST", `/api/alarms/${encodeURIComponent(id)}/ack`, {}, `Acknowledged PLC alarm ${id}`);
-      return;
-    }
-    const rt = state.alarmRuntime.get(id);
-    if (rt) rt.acked = true;
-    refreshPlcAlarms({});
-    addLog(`Acknowledged PLC alarm #${id}`);
-    if (state.page === "alarms" && state.view) state.view.update({});
-    if (state.kioskOpen && state.kioskUpdater) {
-      state.kioskUpdater.update({ variables: state.lastVariables, io: state.lastIo, events: state.lastEvents });
-    }
+  async function acknowledgePlcAlarm(path) {
+    await send("POST", `/api/alarms/${encodeURIComponent(path)}/ack`, {}, `Acknowledged alarm ${path}`);
   }
 
   async function acknowledgeAllPlcAlarms() {
-    if (state.runtimeAlarmsMode) {
-      await send("POST", "/api/alarms/ack", {}, "Acknowledged all PLC alarms");
-      return;
-    }
-    for (const rt of state.alarmRuntime.values()) rt.acked = true;
-    refreshPlcAlarms({});
-    addLog("Acknowledged all PLC alarms");
-    if (state.page === "alarms" && state.view) state.view.update({});
+    await send("POST", "/api/alarms/ack", {}, "Acknowledged all waiting PLC alarms");
   }
 
   function alarmsPage(root) {
-    const importInput = el("input", { type: "file", accept: ".toml,.txt", hidden: true });
+    const hasApi = Boolean(state.status && state.status.alarms);
+    if (!hasApi) {
+      root.append(
+        el("div", { class: "impact-box" },
+          el("strong", null, "PLC alarm API (/api/alarms) is not active on this runtime"),
+          el("div", { class: "muted" }, "Alarms are defined as ALARM blocks directly in your ST program (e.g. Timeout : ALARM). Once the runtime includes the /api/alarms endpoints (status.alarms), active alarms, operator acknowledgment, and history appear here automatically."),
+        ),
+      );
+      return { paths: () => ({}), update() {} };
+    }
+
     function remountAlarms() {
       const p = $("page");
       p.replaceChildren();
@@ -3049,34 +3135,10 @@ function main() {
       poll();
     }
 
-    importInput.addEventListener("change", async () => {
-      const f = importInput.files && importInput.files[0];
-      if (!f) return;
-      const parsed = parseAlarmsToml(await f.text());
-      if (parsed.alarms.length) {
-        state.alarmConfig = parsed;
-        state.alarmRuntime.clear();
-        saveAlarmConfig();
-        refreshPlcAlarms({});
-        remountAlarms();
-        addLog(`Imported ${parsed.alarms.length} PLC alarms from ${f.name}`);
-      } else {
-        showError(`No [[alarms]] entries found in ${f.name}`);
-      }
-      importInput.value = "";
-    });
-
-    function exportAlarmsToml() {
-      const href = "data:text/plain;charset=utf-8," + encodeURIComponent(serializeAlarmsToml(state.alarmConfig));
-      el("a", { href, download: "alarms.toml" }).click();
-      addLog(`Exported alarms.toml (${state.alarmConfig.alarms.length} alarms)`);
-    }
-
     const tabs = [
-      ["active", `Active alarms (${state.activeAlarms.length})`],
-      ["discrete", "Discrete alarms"],
-      ["analog", "Analog supervisions"],
-      ["classes", "Alarm classes"],
+      ["active", `Active & waiting (${state.activeAlarms.length})`],
+      ["all", "All program alarms"],
+      ["history", "History"],
     ];
     const seg = el("div", { class: "seg" },
       ...tabs.map(([k, lbl]) => el("button", {
@@ -3086,326 +3148,76 @@ function main() {
       }, lbl)),
     );
 
-    const ackAllBtn = state.alarmTab === "active"
+    const ackAllBtn = state.alarmTab !== "history"
       ? el("button", { type: "button", class: "sbtn sbtn-primary", onclick: acknowledgeAllPlcAlarms }, "Acknowledge all")
       : null;
 
-    root.append(
-      importInput,
-      el("div", { class: "toolbar" },
-        seg,
-        ackAllBtn,
-        el("span", { class: "tb-spacer" }),
-        el("button", { type: "button", class: "sbtn", title: "Import alarms.toml", onclick: () => importInput.click() }, "Import"),
-        el("button", { type: "button", class: "sbtn", title: "Export alarms.toml", onclick: exportAlarmsToml }, "Export .toml"),
-      ),
-    );
+    root.append(el("div", { class: "toolbar" }, seg, ackAllBtn));
 
-    // SUB-TAB 1: LIVE ACTIVE & LATCHED PLC ALARMS
-    if (state.alarmTab === "active") {
-      const activeBtnRef = seg.children[0];
-      const view = table("Active PLC alarms", ["ID", "State", "Class", "Area", "Trigger", "Time / Cycle", "Alarm text", "Action"]);
-      const emptyNote = el("p", { class: "note" }, "No active or unacknowledged PLC alarms. (Tip: toggle %IX0.7 or %IX0.6 or set %IW64 > 25000 in Online tools \u2192 PLCSIM to test live triggering & latching.)");
+    if (state.alarmTab === "history") {
+      const view = table("PLC alarm history", ["#", "Time", "Cycle", "Event", "Class", "Alarm", "Text"]);
+      const emptyNote = el("p", { class: "note" }, "No alarm transitions recorded yet.");
       root.append(view.node, emptyNote);
+      return {
+        paths: () => ({ history: "/api/alarms/history?limit=100" }),
+        update({ history }) {
+          const list = Array.isArray(history) ? history : [];
+          state.alarmHistory = list;
+          view.body.replaceChildren();
+          emptyNote.hidden = list.length > 0;
+          for (const h of list) {
+            view.body.append(el("tr", null,
+              el("td", { class: "mono" }, String(h.seq)),
+              el("td", { class: "mono nowrap" }, new Date(h.unix_ms).toTimeString().slice(0, 8)),
+              el("td", { class: "mono" }, String(h.cycle)),
+              el("td", { class: "mono" }, h.change),
+              el("td", null, el("span", { class: alarmClassStyle(h.class) }, h.class)),
+              el("td", { class: "mono name" }, h.name),
+              el("td", null, h.text),
+            ));
+          }
+        },
+      };
+    }
 
-      function renderActive() {
-        setText(activeBtnRef, `Active alarms (${state.activeAlarms.length})`);
+    const isAll = state.alarmTab === "all";
+    const activeTabBtn = seg.children[0];
+    const view = table("PLC alarms", ["Alarm", "State", "Class", "Came (Time / Cycle)", "Gone", "Text", "Action"]);
+    const emptyNote = el("p", { class: "note" }, isAll ? "No ALARM blocks declared in the running program." : "No active or unacknowledged PLC alarms.");
+    root.append(view.node, emptyNote);
+
+    return {
+      paths: () => ({ alarms: isAll ? "/api/alarms?all=true&offset=0&limit=1000" : "/api/alarms" }),
+      update({ alarms }) {
+        const list = alarms && Array.isArray(alarms.alarms) ? alarms.alarms : (Array.isArray(alarms) ? alarms : []);
+        if (!isAll) setText(activeTabBtn, `Active & waiting (${list.length})`);
         view.body.replaceChildren();
-        emptyNote.hidden = state.activeAlarms.length > 0;
-        for (const al of state.activeAlarms) {
-          const rank = eventRank(al.severity);
-          const clsPill = el("span", { class: "pill " + (rank === 2 ? "pill-err" : rank === 1 ? "pill-warn" : "pill-ok") }, al.class_name);
-          const stPill = el("span", { class: "pill " + (!al.acked ? "pill-warn" : al.active ? "pill-err" : "") }, al.state_label);
-          const ackCell = el("td");
-          if (!al.acked) {
-            ackCell.append(el("button", {
+        emptyNote.hidden = list.length > 0;
+        for (const al of list) {
+          const stCls = al.waiting ? "pill pill-warn" : al.active ? "pill pill-err" : "pill";
+          const actCell = el("td");
+          if (al.waiting) {
+            actCell.append(el("button", {
               type: "button",
               class: "sbtn sbtn-primary",
-              onclick: () => acknowledgePlcAlarm(al.id),
+              onclick: () => acknowledgePlcAlarm(al.name),
             }, "Acknowledge"));
           } else {
-            ackCell.append(el("span", { class: "muted" }, "Acked"));
+            actCell.append(el("button", { type: "button", class: "xref-btn", onclick: () => openCrossReference(al.name) }, "Refs"));
           }
+          const cameTxt = al.came_ms ? `${new Date(al.came_ms).toTimeString().slice(0, 8)} (cyc ${al.came_cycle})` : "\u2014";
+          const goneTxt = al.gone_ms ? new Date(al.gone_ms).toTimeString().slice(0, 8) : "\u2014";
           view.body.append(el("tr", null,
-            el("td", { class: "mono name" }, String(al.id)),
-            el("td", null, stPill),
-            el("td", null, clsPill),
-            el("td", null, al.area),
-            el("td", { class: "mono" }, al.trigger),
-            el("td", { class: "mono nowrap" }, `${new Date(al.since_ms).toTimeString().slice(0, 8)} (cyc ${al.since_cycle})`),
+            el("td", { class: "mono name" }, al.name),
+            el("td", null, el("span", { class: stCls }, alarmStateLabel(al))),
+            el("td", null, el("span", { class: alarmClassStyle(al.class) }, al.class)),
+            el("td", { class: "mono nowrap" }, cameTxt),
+            el("td", { class: "mono nowrap muted" }, goneTxt),
             el("td", { class: "name" }, al.text),
-            ackCell,
+            actCell,
           ));
         }
-      }
-      renderActive();
-      return {
-        paths: () => ({ variables: "/api/variables", io: "/api/io" }),
-        update() { renderActive(); },
-      };
-    }
-
-    // SUB-TAB 2: DISCRETE ALARMS EDITOR
-    if (state.alarmTab === "discrete") {
-      const nextId = () => Math.max(1000, ...state.alarmConfig.alarms.map((a) => Number(a.id) || 0)) + 1;
-      const inId = el("input", { class: "in-sm mono", type: "number", value: String(nextId()), style: "width:74px;", placeholder: "ID" });
-      const inCls = el("select", { class: "in-sm" }, ...state.alarmConfig.classes.map((c) => el("option", { value: c.id }, c.name)));
-      const inTrig = el("input", { class: "in-sm mono", placeholder: "Trigger (%IX0.2 or Var)", style: "width:155px;" });
-      const inWhen = el("select", { class: "in-sm" },
-        el("option", { value: "true" }, "When = TRUE"),
-        el("option", { value: "false" }, "When = FALSE"),
-      );
-      const inArea = el("input", { class: "in-sm", placeholder: "Area (e.g. Safety)", style: "width:120px;" });
-      const inText = el("input", { class: "in-sm", placeholder: "Operator alarm text...", style: "flex:1; min-width:180px;" });
-
-      const addRow = el("div", { class: "tag-add-row" },
-        inId, inCls, inTrig, inWhen, inArea, inText,
-        el("button", {
-          type: "button",
-          class: "sbtn sbtn-primary",
-          onclick: () => {
-            if (!inTrig.value.trim() || !inText.value.trim()) { showError("Trigger and alarm text are required."); return; }
-            state.alarmConfig.alarms.push({
-              id: Number(inId.value) || nextId(),
-              kind: "discrete",
-              class: inCls.value,
-              trigger: inTrig.value.trim(),
-              when: inWhen.value === "true",
-              operator: "==",
-              limit: 0,
-              deadband: 0,
-              area: inArea.value.trim() || "General",
-              text: inText.value.trim(),
-            });
-            saveAlarmConfig();
-            refreshPlcAlarms({});
-            remountAlarms();
-            addLog(`Added discrete PLC alarm #${inId.value}`);
-          },
-        }, "+ Add alarm"),
-      );
-
-      const view = table("Discrete PLC alarms", ["ID", "Class", "Trigger", "Condition", "Area", "Alarm text", "Live signal", ""]);
-      const liveCells = [];
-      for (const a of state.alarmConfig.alarms.filter((x) => (x.kind || "discrete") === "discrete")) {
-        const clsSel = el("select", { class: "in-sm" }, ...state.alarmConfig.classes.map((c) => el("option", { value: c.id }, c.name)));
-        clsSel.value = a.class;
-        clsSel.addEventListener("change", () => { a.class = clsSel.value; saveAlarmConfig(); refreshPlcAlarms({}); });
-
-        const trigIn = el("input", { class: "in-sm mono", value: a.trigger, style: "width:120px;" });
-        trigIn.addEventListener("change", () => { a.trigger = trigIn.value.trim(); saveAlarmConfig(); refreshPlcAlarms({}); });
-
-        const whenSel = el("select", { class: "in-sm" }, el("option", { value: "true" }, "= TRUE"), el("option", { value: "false" }, "= FALSE"));
-        whenSel.value = a.when !== false ? "true" : "false";
-        whenSel.addEventListener("change", () => { a.when = whenSel.value === "true"; saveAlarmConfig(); refreshPlcAlarms({}); });
-
-        const areaIn = el("input", { class: "in-sm", value: a.area || "", style: "width:100px;" });
-        areaIn.addEventListener("change", () => { a.area = areaIn.value.trim(); saveAlarmConfig(); });
-
-        const txtIn = el("input", { class: "in-sm", value: a.text || "", style: "width:100%; min-width:200px;" });
-        txtIn.addEventListener("change", () => { a.text = txtIn.value; saveAlarmConfig(); refreshPlcAlarms({}); });
-
-        const livePill = el("span", { class: "pill mono" }, "\u2014");
-        liveCells.push([a, livePill]);
-
-        view.body.append(el("tr", null,
-          el("td", { class: "mono name" }, String(a.id)),
-          el("td", null, clsSel),
-          el("td", null, trigIn),
-          el("td", null, whenSel),
-          el("td", null, areaIn),
-          el("td", null, txtIn),
-          el("td", null, livePill),
-          el("td", null, el("button", {
-            type: "button",
-            class: "sbtn sbtn-err",
-            onclick: () => {
-              state.alarmConfig.alarms = state.alarmConfig.alarms.filter((x) => x.id !== a.id);
-              state.alarmRuntime.delete(a.id);
-              saveAlarmConfig();
-              refreshPlcAlarms({});
-              remountAlarms();
-            },
-          }, "Delete")),
-        ));
-      }
-      root.append(addRow, view.node);
-      return {
-        paths: () => ({ variables: "/api/variables", io: "/api/io" }),
-        update() {
-          for (const [a, pill] of liveCells) {
-            const rt = state.alarmRuntime.get(a.id);
-            setText(pill, rt ? rt.liveText : "\u2014");
-            setClass(pill, "pill mono" + (rt && rt.active ? " pill-err" : ""));
-          }
-        },
-      };
-    }
-
-    // SUB-TAB 3: ANALOG SUPERVISIONS EDITOR
-    if (state.alarmTab === "analog") {
-      const nextId = () => Math.max(2000, ...state.alarmConfig.alarms.map((a) => Number(a.id) || 0)) + 1;
-      const inId = el("input", { class: "in-sm mono", type: "number", value: String(nextId()), style: "width:74px;" });
-      const inCls = el("select", { class: "in-sm" }, ...state.alarmConfig.classes.map((c) => el("option", { value: c.id }, c.name)));
-      const inTrig = el("input", { class: "in-sm mono", placeholder: "Signal (%IW64 or Var)", style: "width:140px;" });
-      const inOp = el("select", { class: "in-sm mono" }, ...[">", ">=", "<", "<="].map((op) => el("option", { value: op }, op)));
-      const inLim = el("input", { class: "in-sm mono", type: "number", value: "25000", style: "width:88px;", placeholder: "Limit" });
-      const inDb = el("input", { class: "in-sm mono", type: "number", value: "500", style: "width:76px;", placeholder: "Deadband" });
-      const inArea = el("input", { class: "in-sm", placeholder: "Area", style: "width:100px;" });
-      const inText = el("input", { class: "in-sm", placeholder: "Operator alarm text...", style: "flex:1; min-width:160px;" });
-
-      const addRow = el("div", { class: "tag-add-row" },
-        inId, inCls, inTrig, inOp, inLim, inDb, inArea, inText,
-        el("button", {
-          type: "button",
-          class: "sbtn sbtn-primary",
-          onclick: () => {
-            if (!inTrig.value.trim() || !inText.value.trim()) { showError("Signal and alarm text are required."); return; }
-            state.alarmConfig.alarms.push({
-              id: Number(inId.value) || nextId(),
-              kind: "analog",
-              class: inCls.value,
-              trigger: inTrig.value.trim(),
-              when: true,
-              operator: inOp.value,
-              limit: Number(inLim.value) || 0,
-              deadband: Math.max(0, Number(inDb.value) || 0),
-              area: inArea.value.trim() || "Analog",
-              text: inText.value.trim(),
-            });
-            saveAlarmConfig();
-            refreshPlcAlarms({});
-            remountAlarms();
-            addLog(`Added analog supervision #${inId.value}`);
-          },
-        }, "+ Add supervision"),
-      );
-
-      const view = table("Analog PLC supervisions", ["ID", "Class", "Signal", "Op", "Limit", "Deadband", "Area", "Alarm text", "Live", ""]);
-      const liveCells = [];
-      for (const a of state.alarmConfig.alarms.filter((x) => x.kind === "analog")) {
-        const clsSel = el("select", { class: "in-sm" }, ...state.alarmConfig.classes.map((c) => el("option", { value: c.id }, c.name)));
-        clsSel.value = a.class;
-        clsSel.addEventListener("change", () => { a.class = clsSel.value; saveAlarmConfig(); refreshPlcAlarms({}); });
-
-        const trigIn = el("input", { class: "in-sm mono", value: a.trigger, style: "width:105px;" });
-        trigIn.addEventListener("change", () => { a.trigger = trigIn.value.trim(); saveAlarmConfig(); refreshPlcAlarms({}); });
-
-        const opSel = el("select", { class: "in-sm mono" }, ...[">", ">=", "<", "<="].map((op) => el("option", { value: op }, op)));
-        opSel.value = a.operator || ">";
-        opSel.addEventListener("change", () => { a.operator = opSel.value; saveAlarmConfig(); refreshPlcAlarms({}); });
-
-        const limIn = el("input", { class: "in-sm mono", type: "number", value: String(a.limit ?? 0), style: "width:82px;" });
-        limIn.addEventListener("change", () => { a.limit = Number(limIn.value) || 0; saveAlarmConfig(); refreshPlcAlarms({}); });
-
-        const dbIn = el("input", { class: "in-sm mono", type: "number", value: String(a.deadband ?? 0), style: "width:72px;" });
-        dbIn.addEventListener("change", () => { a.deadband = Math.max(0, Number(dbIn.value) || 0); saveAlarmConfig(); refreshPlcAlarms({}); });
-
-        const areaIn = el("input", { class: "in-sm", value: a.area || "", style: "width:92px;" });
-        areaIn.addEventListener("change", () => { a.area = areaIn.value.trim(); saveAlarmConfig(); });
-
-        const txtIn = el("input", { class: "in-sm", value: a.text || "", style: "width:100%; min-width:170px;" });
-        txtIn.addEventListener("change", () => { a.text = txtIn.value; saveAlarmConfig(); refreshPlcAlarms({}); });
-
-        const livePill = el("span", { class: "pill mono" }, "\u2014");
-        liveCells.push([a, livePill]);
-
-        view.body.append(el("tr", null,
-          el("td", { class: "mono name" }, String(a.id)),
-          el("td", null, clsSel),
-          el("td", null, trigIn),
-          el("td", null, opSel),
-          el("td", null, limIn),
-          el("td", null, dbIn),
-          el("td", null, areaIn),
-          el("td", null, txtIn),
-          el("td", null, livePill),
-          el("td", null, el("button", {
-            type: "button",
-            class: "sbtn sbtn-err",
-            onclick: () => {
-              state.alarmConfig.alarms = state.alarmConfig.alarms.filter((x) => x.id !== a.id);
-              state.alarmRuntime.delete(a.id);
-              saveAlarmConfig();
-              refreshPlcAlarms({});
-              remountAlarms();
-            },
-          }, "Delete")),
-        ));
-      }
-      root.append(addRow, view.node);
-      return {
-        paths: () => ({ variables: "/api/variables", io: "/api/io" }),
-        update() {
-          for (const [a, pill] of liveCells) {
-            const rt = state.alarmRuntime.get(a.id);
-            setText(pill, rt ? rt.liveText : "\u2014");
-            setClass(pill, "pill mono" + (rt && rt.active ? " pill-warn" : ""));
-          }
-        },
-      };
-    }
-
-    // SUB-TAB 4: ALARM CLASSES EDITOR
-    const inCid = el("input", { class: "in-sm mono", placeholder: "Class ID (e.g. safety)", style: "width:150px;" });
-    const inCname = el("input", { class: "in-sm", placeholder: "Display name (e.g. Safety Fault)", style: "width:200px;" });
-    const inCsev = el("select", { class: "in-sm" }, ...SEVERITIES.map((s) => el("option", { value: s }, s)));
-    const inCack = el("input", { type: "checkbox" });
-    inCack.checked = true;
-
-    const addClsRow = el("div", { class: "tag-add-row" },
-      inCid, inCname, inCsev,
-      el("label", { class: "hw-check" }, inCack, "Operator acknowledgment required"),
-      el("button", {
-        type: "button",
-        class: "sbtn sbtn-primary",
-        onclick: () => {
-          const id = inCid.value.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
-          if (!id || !inCname.value.trim()) { showError("Class ID and display name are required."); return; }
-          if (state.alarmConfig.classes.some((c) => c.id === id)) { showError(`Class '${id}' already exists.`); return; }
-          state.alarmConfig.classes.push({ id, name: inCname.value.trim(), severity: inCsev.value, ack_required: inCack.checked });
-          saveAlarmConfig();
-          remountAlarms();
-          addLog(`Added alarm class '${id}'`);
-        },
-      }, "+ Add class"),
-    );
-
-    const clsView = table("PLC alarm classes", ["Class ID", "Display name", "Severity", "Acknowledgment", ""]);
-    for (const c of state.alarmConfig.classes) {
-      const nameIn = el("input", { class: "in-sm", value: c.name });
-      nameIn.addEventListener("change", () => { c.name = nameIn.value.trim() || c.id; saveAlarmConfig(); refreshPlcAlarms({}); });
-
-      const sevSel = el("select", { class: "in-sm" }, ...SEVERITIES.map((s) => el("option", { value: s }, s)));
-      sevSel.value = c.severity || "WARN";
-      sevSel.addEventListener("change", () => { c.severity = sevSel.value; saveAlarmConfig(); refreshPlcAlarms({}); });
-
-      const ackChk = el("input", { type: "checkbox" });
-      ackChk.checked = Boolean(c.ack_required);
-      ackChk.addEventListener("change", () => { c.ack_required = ackChk.checked; saveAlarmConfig(); refreshPlcAlarms({}); });
-
-      clsView.body.append(el("tr", null,
-        el("td", { class: "mono name" }, c.id),
-        el("td", null, nameIn),
-        el("td", null, sevSel),
-        el("td", null, el("label", { class: "hw-check" }, ackChk, "Require Ack (latch until acknowledged)")),
-        el("td", null, state.alarmConfig.classes.length > 1
-          ? el("button", {
-              type: "button",
-              class: "sbtn sbtn-err",
-              onclick: () => {
-                state.alarmConfig.classes = state.alarmConfig.classes.filter((x) => x.id !== c.id);
-                saveAlarmConfig();
-                remountAlarms();
-              },
-            }, "Delete")
-          : el("span", { class: "muted" }, "Default")),
-      ));
-    }
-    root.append(addClsRow, clsView.node);
-    return {
-      paths: () => ({}),
-      update() {},
+      },
     };
   }
 
@@ -3927,17 +3739,16 @@ function main() {
             r.list.replaceChildren();
             if (state.activeAlarms.length) {
               for (const al of state.activeAlarms.slice(0, 8)) {
-                const rank = eventRank(al.severity);
                 const row = el("div", { class: "hmi-alarm-row" },
-                  el("span", { class: "pill " + (rank === 2 ? "pill-err" : rank === 1 ? "pill-warn" : "pill-ok") }, al.class_name),
-                  el("span", { class: "mono muted" }, new Date(al.since_ms).toTimeString().slice(0, 8)),
-                  el("span", { style: "flex:1;" }, `[${al.area || "PLC"}] ${al.text}`),
+                  el("span", { class: alarmClassStyle(al.class) }, al.class || "Alarm"),
+                  el("span", { class: "mono muted" }, al.came_ms ? new Date(al.came_ms).toTimeString().slice(0, 8) : ""),
+                  el("span", { style: "flex:1;" }, `${al.name}: ${al.text}`),
                 );
-                if (interactive && !al.acked) {
+                if (interactive && al.waiting) {
                   row.append(el("button", {
                     type: "button",
                     class: "sbtn",
-                    onclick: (e) => { e.stopPropagation(); acknowledgePlcAlarm(al.id); },
+                    onclick: (e) => { e.stopPropagation(); acknowledgePlcAlarm(al.name); },
                   }, "Ack"));
                 }
                 r.list.append(row);
@@ -4256,6 +4067,28 @@ function main() {
     const syncValues = keyed(values.body);
     let trace = null;
     let hoverIdx = null;
+    let viewStart = 0;
+    let viewEnd = 1;
+
+    function clampView(s, e) {
+      const span = Math.max(0.05, Math.min(1, e - s));
+      const start = Math.max(0, Math.min(1 - span, s));
+      viewStart = start;
+      viewEnd = start + span;
+    }
+
+    function zoomTrace(factor, centerFrac) {
+      const c = centerFrac === undefined ? (viewStart + viewEnd) / 2 : centerFrac;
+      const newSpan = Math.max(0.05, Math.min(1, (viewEnd - viewStart) * factor));
+      clampView(c - newSpan / 2, c + newSpan / 2);
+      draw();
+    }
+
+    function panTrace(deltaFrac) {
+      const shift = (viewEnd - viewStart) * deltaFrac;
+      clampView(viewStart + shift, viewEnd + shift);
+      draw();
+    }
 
     function setSignals(list) {
       state.signals = list;
@@ -4280,20 +4113,34 @@ function main() {
       if (!trace || !trace.samples || trace.samples.length < 2) { hoverIdx = null; return; }
       const rect = canvas.getBoundingClientRect();
       const frac = Math.min(Math.max((ev.clientX - rect.left) / rect.width, 0), 1);
-      hoverIdx = Math.round(frac * (trace.samples.length - 1));
+      const all = trace.samples;
+      const i0 = Math.floor(viewStart * (all.length - 1));
+      const i1 = Math.max(i0 + 1, Math.ceil(viewEnd * (all.length - 1)));
+      hoverIdx = Math.round(frac * (i1 - i0));
       draw();
     });
     canvas.addEventListener("mouseleave", () => { hoverIdx = null; draw(); });
+    canvas.addEventListener("wheel", (ev) => {
+      ev.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const frac = Math.min(Math.max((ev.clientX - rect.left) / rect.width, 0), 1);
+      const center = viewStart + frac * (viewEnd - viewStart);
+      zoomTrace(ev.deltaY > 0 ? 1.35 : 0.72, center);
+    }, { passive: false });
 
     function draw() {
       if (!trace) return;
-      const samples = trace.samples || [];
-      if (!state.signals && samples.length) {
-        state.signals = defaultSignals(samples);
+      const allSamples = trace.samples || [];
+      if (!state.signals && allSamples.length) {
+        state.signals = defaultSignals(allSamples);
         renderChips();
       }
+      const i0 = allSamples.length > 1 ? Math.floor(viewStart * (allSamples.length - 1)) : 0;
+      const i1 = allSamples.length > 1 ? Math.max(i0 + 1, Math.ceil(viewEnd * (allSamples.length - 1))) : allSamples.length - 1;
+      const samples = allSamples.length > 1 ? allSamples.slice(i0, i1 + 1) : allSamples;
       const list = state.signals || defaultSignals(samples);
-      const statusText = trace.frozen ? `FROZEN @ cycle ${trace.trigger_cycle}` : `LIVE (${samples.length} samples)`;
+      const zoomPct = Math.round(100 / Math.max(0.05, viewEnd - viewStart));
+      const statusText = trace.frozen ? `FROZEN @ cycle ${trace.trigger_cycle}` : `LIVE (${samples.length}/${allSamples.length} samples · ${zoomPct}%)`;
       const cursorSample = hoverIdx !== null && samples[hoverIdx] ? samples[hoverIdx] : samples[samples.length - 1];
       setText(info, cursorSample ? `${statusText} | Cycle ${cursorSample.cycle}` : statusText);
 
@@ -4405,6 +4252,11 @@ function main() {
             if (!list.includes(picker.value)) setSignals(list.concat(picker.value));
           },
         }, "Add"),
+        el("button", { type: "button", class: "sbtn", onclick: () => zoomTrace(0.6), title: "Zoom in" }, "Zoom +"),
+        el("button", { type: "button", class: "sbtn", onclick: () => zoomTrace(1.6), title: "Zoom out" }, "Zoom \u2212"),
+        el("button", { type: "button", class: "sbtn", onclick: () => panTrace(-0.25), title: "Pan left" }, "\u2190"),
+        el("button", { type: "button", class: "sbtn", onclick: () => panTrace(0.25), title: "Pan right" }, "\u2192"),
+        el("button", { type: "button", class: "sbtn", onclick: () => { viewStart = 0; viewEnd = 1; draw(); }, title: "Reset zoom" }, "Reset"),
         el("button", { type: "button", class: "sbtn", onclick: () => send("POST", "/api/trace/rearm", undefined, "Rearmed 1 kHz trace trigger") }, "Rearm trigger"),
         el("a", { class: "sbtn", href: "/api/trace.csv", download: "trace.csv" }, "Export CSV"),
         info,
@@ -4538,7 +4390,7 @@ function main() {
       const refs = buildCrossReference(xrefQuery, {
         folders: state.programFolders,
         tags: state.tagsDraft || state.lastTags,
-        alarms: state.alarmConfig.alarms,
+        alarms: state.activeAlarms,
         watchTables: state.watchTables,
         hmiScreens: state.hmiScreens,
       });
@@ -4869,6 +4721,7 @@ function main() {
   renderProgramTree();
   renderWatchTree();
   renderHmiTree();
+  probeProjectService();
   openPage(location.hash.slice(1) || "overview", false);
 }
 

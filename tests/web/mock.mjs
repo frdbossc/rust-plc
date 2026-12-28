@@ -92,6 +92,39 @@ export function createPlc({ hostile = false, fieldbus = "sim", start = "RUN" } =
   inputs.di[0] = 1;
   const forces = new Map();
   const events = [];
+  const alarmHistory = [];
+  let alarmSeq = 0;
+  const alarms = [
+    {
+      name: "Main.HighLevel",
+      active: true,
+      waiting: true,
+      class: "Alarm",
+      text: "Tank level above high threshold",
+      came_ms: Date.now() - 5000,
+      came_cycle: 100,
+      gone_ms: null,
+    },
+    {
+      name: "Main.LowFlow",
+      active: false,
+      waiting: false,
+      class: "Warning",
+      text: "Supply flow below nominal",
+      came_ms: null,
+      came_cycle: null,
+      gone_ms: null,
+    },
+  ];
+  alarmHistory.push({
+    seq: ++alarmSeq,
+    name: "Main.HighLevel",
+    change: "came",
+    class: "Alarm",
+    text: "Tank level above high threshold",
+    cycle: 100,
+    unix_ms: Date.now() - 5000,
+  });
   let samples = [];
   let plcState = start;
   let fault = null;
@@ -212,6 +245,10 @@ export function createPlc({ hostile = false, fieldbus = "sim", start = "RUN" } =
       lost_frames: lostFrames,
       active_forces: forces.size,
       program: { crc, ops: 214, layout_symbols: variables.length },
+      alarms: {
+        active: alarms.filter((a) => a.active).length,
+        waiting: alarms.filter((a) => a.waiting).length,
+      },
       timing: { avg_exec_us: 19.6, max_exec_us: 41, p99_jitter_us: 22, max_jitter_us: 63, overruns },
       uptime_s: Math.floor((Date.now() - started) / 1000) + 93784,
     }),
@@ -313,6 +350,53 @@ export function createPlc({ hostile = false, fieldbus = "sim", start = "RUN" } =
       tick(100);
     },
     events: () => events,
+    alarms(params) {
+      const all = params && params.get("all") === "true";
+      const offset = Math.max(0, Number((params && params.get("offset")) || 0) || 0);
+      const limit = Math.min(10000, Math.max(1, Number((params && params.get("limit")) || 1000) || 1000));
+      const matched = all ? alarms : alarms.filter((a) => a.active || a.waiting);
+      return { total: matched.length, alarms: matched.slice(offset, offset + limit) };
+    },
+    alarmHistory(params) {
+      const limit = Math.min(1000, Math.max(1, Number((params && params.get("limit")) || 100) || 100));
+      return alarmHistory.slice(-limit);
+    },
+    ackAlarm(alarmPath) {
+      const found = alarms.find((a) => a.name.toLowerCase() === alarmPath.toLowerCase());
+      if (!found) throw new ApiError(404, `No alarm named "${alarmPath}".`);
+      if (found.waiting) {
+        found.waiting = false;
+        alarmHistory.push({
+          seq: ++alarmSeq,
+          name: found.name,
+          change: "ack",
+          class: found.class,
+          text: found.text,
+          cycle,
+          unix_ms: Date.now(),
+        });
+      }
+      return { acked: found.name };
+    },
+    ackAllAlarms() {
+      let count = 0;
+      for (const a of alarms) {
+        if (a.waiting) {
+          a.waiting = false;
+          count++;
+          alarmHistory.push({
+            seq: ++alarmSeq,
+            name: a.name,
+            change: "ack",
+            class: a.class,
+            text: a.text,
+            cycle,
+            unix_ms: Date.now(),
+          });
+        }
+      }
+      return { acked: count };
+    },
   };
   return { api, tick, trip };
 }
@@ -371,6 +455,13 @@ async function handle(plc, request, response) {
   const body = await readBody(request);
   const done = () => send(response, 200, {});
   if (route === "GET /api/variables") return send(response, 200, api.variables(url.searchParams));
+  if (route === "GET /api/alarms") return send(response, 200, api.alarms(url.searchParams));
+  if (route === "GET /api/alarms/history") return send(response, 200, api.alarmHistory(url.searchParams));
+  if (route === "POST /api/alarms/ack") return send(response, 200, api.ackAllAlarms());
+  const alarmAckMatch = /^\/api\/alarms\/(.+)\/ack$/.exec(path);
+  if (alarmAckMatch && method === "POST") {
+    return send(response, 200, api.ackAlarm(decodeURIComponent(alarmAckMatch[1])));
+  }
   const get = {
     "/api/status": api.status,
     "/api/io": api.io,
