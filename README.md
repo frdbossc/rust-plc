@@ -75,7 +75,7 @@ After a crash, SIGKILL or a power failure, nothing here can turn an output off a
 ## Not there yet
 
 - No methods, interfaces or pointers in the language, and one PROGRAM in each project.
-- The web page does not show the variables of the new language yet. Use `plcctl vars`.
+- The program tab of the web page shows blocks that are stored in the browser, not the program of the PLC. Don't trust its "Code in sync", its compare view and its safety check yet. Use `plcctl deploy --plan`, which asks the PLC.
 - Programs can't move servo axes.
 - The API has no login. It listens on this computer only, unless you change that. Don't open it to a network.
 
