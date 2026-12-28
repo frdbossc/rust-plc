@@ -1,0 +1,13 @@
+name = "A start button that is stuck at power-up starts nothing"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.2" = true, "%IX0.3" = true, "%IW64" = 16383 }
+run_ms = 1000
+expect = { "%QX0.0" = false, "%QW64" = 0 }
+
+[[step]]
+set = { "%IX0.2" = false }
+
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = true }

@@ -1,0 +1,316 @@
+# Chapters 1 to 4 and 7: what can be read, and the errors of what can not.
+
+=== chapter 1
+@source ok (* a (* b *) c *)
+@source ok (* /* *)
+@source ok /* (* // */
+@source ok /* /* */ */
+@source E0202 (* (* *)
+@source E0202 /* a
+@source ok // (* hello
+@source ok // x\rVAR_GLOBAL a : INT; END_VAR
+@source ok (**) (***) /**/ /***/
+@source ok VAR_GLOBAL(* x *)a : INT; END_VAR
+@source ok VAR_GLOBAL s : STRING := '(* a // b'; END_VAR
+@source E0101 VAR_GLOBAL é : INT; END_VAR
+@source ok // é € ü
+@source E0101 // a​b
+@source E0105 VAR_GLOBAL s : STRING := '€'; END_VAR
+@source ok VAR_GLOBAL s : STRING := 'é$E9$$$'$L$n$p$R$t'; END_VAR
+@source E0105 VAR_GLOBAL s : STRING := '$X'; END_VAR
+@source E0105 VAR_GLOBAL s : STRING := '$4'; END_VAR
+@source E0105 VAR_GLOBAL s : STRING := 'a; END_VAR
+@source ok VAR_GLOBAL s : STRING := ''; END_VAR
+@source ok VAR_GLOBAL _a, a__b, a_, _1 : INT; END_VAR
+@source E0201 VAR_GLOBAL _ : INT; END_VAR
+@source E0201 VAR_GLOBAL ___ : INT; END_VAR
+@source E0108 VAR_GLOBAL #a : INT; END_VAR
+@source E0108 VAR_GLOBAL "a" : INT; END_VAR
+@source E0303 VAR_GLOBAL if : INT; END_VAR
+@source E0303 VAR_GLOBAL Goto : INT; END_VAR
+@source E0303 VAR_GLOBAL dt : INT; END_VAR
+@source ok VAR_GLOBAL STEP, ACTION, TASK, ON, T, D, LEFT, TON, INT_TO_DINT, Q, IN : INT; END_VAR
+@source E0303 FUNCTION LEFT : INT END_FUNCTION
+@source E0303 FUNCTION INT_TO_DINT : INT END_FUNCTION
+@source E0303 TYPE ton : INT; END_TYPE
+@source ok TYPE INT_TO_INT : INT; END_TYPE
+@source E0302 VAR_GLOBAL a : INT; A : INT; END_VAR
+@source E0204 VAR_GLOBAL x : LTIME; END_VAR
+@source E0204 METHOD foo\nEND_METHOD
+@source ok VAR_GLOBAL a : INT := 007; b : INT := 2#1010; c : INT := 8#17; d : INT := 16#fF; e : UINT := 16#FF_FF; f : DINT := 1_000_000; END_VAR
+@source E0102 VAR_GLOBAL a : INT := 1__0; END_VAR
+@source E0102 VAR_GLOBAL a : INT := 1_; END_VAR
+@source E0102 VAR_GLOBAL a : INT := 3#1; END_VAR
+@source E0102 VAR_GLOBAL a : INT := 16#_F; END_VAR
+@source E0102 VAR_GLOBAL a : INT := 16#FG; END_VAR
+@source E0102 VAR_GLOBAL a : INT := 2#12; END_VAR
+@source E0102 VAR_GLOBAL a : INT := 12ab; END_VAR
+@source E0102 VAR_GLOBAL a : REAL := 1.; END_VAR
+@source E0201 VAR_GLOBAL a : REAL := .5; END_VAR
+@source E0102 VAR_GLOBAL a : REAL := 1E3; END_VAR
+@source ok VAR_GLOBAL a : REAL := 1.5E3; b : REAL := 1.5e-3; c : REAL := 1.0E+3; d : LREAL := 1.0E-400; END_VAR
+@source E0102 VAR_GLOBAL a : LREAL := 1.0E400; END_VAR
+@source E0404 VAR_GLOBAL a : REAL := 1.0E39; END_VAR
+@source E0102 VAR_GLOBAL a : REAL := REAL#1.0E39; END_VAR
+@source E0102 VAR_GLOBAL a : ULINT := 18446744073709551616; END_VAR
+@source ok VAR_GLOBAL a : ULINT := 18446744073709551615; END_VAR
+@source E0102 VAR_GLOBAL a : INT := INT#40000; END_VAR
+@source ok VAR_GLOBAL a : INT := INT#-32768; b : UINT := UINT#16#FFFF; c : WORD := WORD#2#11; d : LREAL := LREAL#-2.0E3; e : REAL := REAL#5; f : BOOL := BOOL#1; g : BOOL := bool#false; END_VAR
+@source E0102 VAR_GLOBAL a : BOOL := BOOL#2; END_VAR
+@source E0401 VAR_GLOBAL a : BOOL := 1; END_VAR
+@source E0102 VAR_GLOBAL a : USINT := USINT#-1; END_VAR
+@source E0102 VAR_GLOBAL a : INT := INT#5.0; END_VAR
+@source E0102 VAR_GLOBAL a : INT := INT#+5; END_VAR
+@source E0404 VAR_GLOBAL a : INT := 32768; END_VAR
+@source ok VAR_GLOBAL a : INT := -32768; END_VAR
+@source ok VAR_GLOBAL a : TIME := T#1h2m3.5s; b : TIME := time#90m; c : TIME := T#36h5m; d : TIME := T#1h_30m; e : TIME := T#10_000ms; f : TIME := T#-1m30s; g : TIME := T#1.5s; h : TIME := T#0s; END_VAR
+@source E0106 VAR_GLOBAL a : TIME := T#1.5h2m; END_VAR
+@source E0106 VAR_GLOBAL a : TIME := T#1h90m; END_VAR
+@source E0106 VAR_GLOBAL a : TIME := T#1h60m; END_VAR
+@source E0106 VAR_GLOBAL a : TIME := T#1s1m; END_VAR
+@source E0106 VAR_GLOBAL a : TIME := T#1s1s; END_VAR
+@source E0106 VAR_GLOBAL a : TIME := T#0.5ns; END_VAR
+# Half a nanosecond (R-1.5.7).
+@source E0106 VAR_GLOBAL a : TIME := T#0.0005us; END_VAR
+@source E0106 VAR_GLOBAL a : TIME := T#1h__30m; END_VAR
+@source E0106 VAR_GLOBAL a : TIME := T#_1h; END_VAR
+@source E0106 VAR_GLOBAL a : TIME := T#1h_; END_VAR
+@source E0106 VAR_GLOBAL a : TIME := T#5; END_VAR
+@source E0106 VAR_GLOBAL a : TIME := T#300000d; END_VAR
+@source E0204 {attribute 'x'}\nVAR_GLOBAL a : TIME; END_VAR
+@source E0101 VAR_GLOBAL a : INT; ? END_VAR
+@source ok ﻿VAR_GLOBAL a : INT; END_VAR
+@source E0101 VAR_GLOBAL a : INT; ﻿ END_VAR
+
+=== chapter 2 and 3
+@source E0201 ;
+@source ok VAR_GLOBAL a : INT; END_VAR;
+@source ok TYPE A : INT; END_TYPE;
+@source ok PROGRAM Main END_PROGRAM;
+@source E0201 PROGRAM Main END_PROGRAM;;
+@source ok FUNCTION F : INT END_FUNCTION;\nPROGRAM Main END_PROGRAM
+@source E0201 a := 5;
+@source E0309 VAR a : INT; END_VAR
+@source E0307 PROGRAM Main END_PROGRAM PROGRAM B END_PROGRAM
+@source E0307 // no program at all PROGRAM
+@source E0302 PROGRAM Main END_PROGRAM VAR_GLOBAL Main : INT; END_VAR
+@source E0302 TYPE A : INT; END_TYPE FUNCTION A : INT END_FUNCTION
+@source E0305 TYPE Fb1 : T1; END_TYPE
+@source E0305 FUNCTION F : TON END_FUNCTION
+@source E0305 FUNCTION_BLOCK B END_FUNCTION_BLOCK FUNCTION F : B END_FUNCTION
+@source E0308 TYPE A : STRUCT b : A; END_STRUCT; END_TYPE
+@source E0308 TYPE A : ARRAY[1..2] OF B; B : STRUCT a : A; END_STRUCT; END_TYPE
+@source E0308 TYPE A : A; END_TYPE
+@source E0308 FUNCTION_BLOCK B VAR b2 : B; END_VAR END_FUNCTION_BLOCK
+@source E0204 TYPE A : INT(0..100); END_TYPE
+@source ok TYPE END_TYPE
+@source ok TYPE A : STRUCT a : INT; END_STRUCT END_TYPE
+@source ok TYPE A : STRUCT a : INT; END_STRUCT; B : INT; END_TYPE
+@source E0309 PROGRAM Main VAR_INPUT a : INT; END_VAR END_PROGRAM
+@source E0309 PROGRAM Main VAR_OUTPUT a : INT; END_VAR END_PROGRAM
+@source E0309 PROGRAM Main VAR_IN_OUT a : INT; END_VAR END_PROGRAM
+@source E0309 PROGRAM Main VAR_GLOBAL a : INT; END_VAR END_PROGRAM
+@source E0309 VAR_EXTERNAL a : INT; END_VAR
+@source E0309 PROGRAM Main VAR_TEMP CONSTANT a : INT := 1; END_VAR END_PROGRAM
+@source E0309 PROGRAM Main VAR CONSTANT RETAIN a : INT := 1; END_VAR END_PROGRAM
+@source E0309 PROGRAM Main VAR RETAIN CONSTANT a : INT := 1; END_VAR END_PROGRAM
+@source E0309 FUNCTION F : INT VAR RETAIN a : INT; END_VAR END_FUNCTION PROGRAM Main END_PROGRAM
+@source E0309 PROGRAM Main VAR_TEMP RETAIN a : INT; END_VAR END_PROGRAM
+@source E0309 FUNCTION_BLOCK F VAR_INPUT RETAIN a : INT; END_VAR END_FUNCTION_BLOCK PROGRAM Main END_PROGRAM
+@source E0201 PROGRAM Main VAR a : INT; END_VAR a := 1; VAR b : INT; END_VAR END_PROGRAM
+@source E0302 PROGRAM Main VAR a : INT; END_VAR VAR_TEMP A : INT; END_VAR END_PROGRAM
+@source E0302 PROGRAM Main VAR main : INT; END_VAR END_PROGRAM
+@source W0101 VAR_GLOBAL a : INT; END_VAR PROGRAM Main VAR a : INT; END_VAR END_PROGRAM
+@source W0101 VAR_GLOBAL a : INT; END_VAR FUNCTION F : INT VAR_INPUT a : INT; END_VAR END_FUNCTION PROGRAM Main END_PROGRAM
+@source E0310 PROGRAM Main VAR_EXTERNAL a : INT; END_VAR END_PROGRAM
+@source ok VAR_GLOBAL a : INT; END_VAR PROGRAM Main VAR_EXTERNAL a : INT; END_VAR a := 1; END_PROGRAM
+@source E0310 VAR_GLOBAL a : INT; END_VAR PROGRAM Main VAR_EXTERNAL a : DINT; END_VAR END_PROGRAM
+@source E0310 VAR_GLOBAL CONSTANT a : INT := 1; END_VAR PROGRAM Main VAR_EXTERNAL a : INT; END_VAR END_PROGRAM
+@source ok VAR_GLOBAL CONSTANT a : INT := 1; END_VAR PROGRAM Main VAR_EXTERNAL CONSTANT a : INT; END_VAR END_PROGRAM
+@source E0402 VAR_GLOBAL CONSTANT a : INT := 1; END_VAR PROGRAM Main VAR_EXTERNAL CONSTANT a : INT; END_VAR a := 2; END_PROGRAM
+@source E0309 VAR_GLOBAL a : INT; END_VAR PROGRAM Main VAR_EXTERNAL a : INT := 5; END_VAR END_PROGRAM
+@source E0403 VAR_GLOBAL CONSTANT a : INT; END_VAR
+@source ok TYPE S : INT := 5; END_TYPE VAR_GLOBAL CONSTANT a : S; END_VAR
+@source ok TYPE S : STRUCT a : INT := 5; END_STRUCT END_TYPE VAR_GLOBAL CONSTANT a : S := (a := 1); END_VAR
+@source E0403 TYPE S : STRUCT a : INT := 5; END_STRUCT END_TYPE VAR_GLOBAL CONSTANT a : S; END_VAR
+@source E0305 VAR_GLOBAL CONSTANT t : TON := (PT := T#1s); END_VAR
+@source E0403 VAR_GLOBAL a : INT; b : INT := a; END_VAR
+@source E0403 VAR_GLOBAL b : INT := ABS(5); END_VAR
+@source E0403 VAR_GLOBAL b : INT := DINT_TO_INT(5); END_VAR
+@source E0403 VAR_GLOBAL b : BOOL := %IX0.0; END_VAR
+@source E0403 VAR_GLOBAL CONSTANT m : ARRAY[1..2] OF INT := [1, 2]; END_VAR VAR_GLOBAL b : INT := m[1]; END_VAR
+@source E0403 VAR_GLOBAL a : INT; b : ARRAY[1..a] OF INT; END_VAR
+@source ok VAR_GLOBAL CONSTANT w : WORD := 8; b : BOOL := w.3; END_VAR
+@source E0401 VAR_GLOBAL i : INT := 5.0; END_VAR
+@source ok VAR_GLOBAL i : REAL := 5; END_VAR
+@source E0406 VAR_GLOBAL a : ARRAY[1..2] OF INT := [1,2,3]; END_VAR
+@source E0406 VAR_GLOBAL a : ARRAY[1..2] OF INT := [3(1)]; END_VAR
+@source E0406 VAR_GLOBAL a : ARRAY[1..2] OF INT := 5; END_VAR
+@source E0406 VAR_GLOBAL a : INT := [5]; END_VAR
+@source E0412 TYPE S : STRUCT a : INT; END_STRUCT END_TYPE VAR_GLOBAL s1 : S := (b := 1); END_VAR
+@source E0406 TYPE S : STRUCT a : INT; END_STRUCT END_TYPE VAR_GLOBAL s1 : S := (a := 1, A := 2); END_VAR
+@source E0412 VAR_GLOBAL t1 : TON := (Q := TRUE); END_VAR
+@source E0404 VAR_GLOBAL a : ARRAY[1..2] OF INT := [0(1)]; END_VAR
+@source ok VAR_GLOBAL a : ARRAY[1..2] OF INT := [2(1)]; END_VAR
+@source ok VAR_GLOBAL CONSTANT n : INT := 2; END_VAR VAR_GLOBAL a : ARRAY[1..2] OF INT := [N(1)]; END_VAR
+@source E0309 FUNCTION F : INT VAR_IN_OUT a : INT := 5; END_VAR END_FUNCTION PROGRAM Main END_PROGRAM
+@source E0309 VAR_GLOBAL a AT %QW0 : INT := 5; END_VAR
+@source E0305 PROGRAM Main VAR_TEMP t : TON; END_VAR END_PROGRAM
+@source E0305 FUNCTION F : INT VAR t : TON; END_VAR END_FUNCTION PROGRAM Main END_PROGRAM
+@source E0305 FUNCTION F : INT VAR_INPUT t : TON; END_VAR END_FUNCTION PROGRAM Main END_PROGRAM
+@source E0305 FUNCTION_BLOCK F VAR_OUTPUT t : ARRAY[1..2] OF TON; END_VAR END_FUNCTION_BLOCK PROGRAM Main END_PROGRAM
+@source E0305 TYPE S : STRUCT t : TON; END_STRUCT END_TYPE
+@source ok TYPE S : TON; END_TYPE VAR_GLOBAL a : S; END_VAR
+@source ok TYPE S : ARRAY[1..3] OF TON; END_TYPE VAR_GLOBAL a : S; END_VAR
+@source E0311 PROGRAM Main VAR_TEMP a AT %IX0.0 : BOOL; END_VAR END_PROGRAM
+@source E0311 FUNCTION_BLOCK F VAR a AT %IX0.0 : BOOL; END_VAR END_FUNCTION_BLOCK PROGRAM Main END_PROGRAM
+@source E0311 VAR_GLOBAL RETAIN a AT %QW0 : INT; END_VAR
+@source E0311 VAR_GLOBAL a, b AT %QW0 : INT; END_VAR
+@source E0311 VAR_GLOBAL a AT %QW0 : DINT; END_VAR
+@source E0311 VAR_GLOBAL a AT %QX0.0 : BYTE; END_VAR
+@source E0311 VAR_GLOBAL a AT %QB0 : BOOL; END_VAR
+@source E0311 VAR_GLOBAL a AT %QW0 : ARRAY[1..1] OF INT; END_VAR
+@source E0311 TYPE E : (A, B); END_TYPE VAR_GLOBAL a1 AT %QW0 : E; END_VAR
+@source ok TYPE E : REAL := 5.0; END_TYPE VAR_GLOBAL a1 AT %QD64 : E; END_VAR
+@source E0103 VAR_GLOBAL a AT %QX0 : BOOL; END_VAR
+@source E0103 VAR_GLOBAL a AT %QX00.0 : BOOL; END_VAR
+@source ok VAR_GLOBAL a AT %Q0.7 : BOOL; b AT %iw65 : INT; END_VAR
+
+=== chapter 4
+@source ok VAR_GLOBAL s : STRING[254]; t1 : STRING[1]; END_VAR
+@source E0405 VAR_GLOBAL s : STRING[0]; END_VAR
+@source E0405 VAR_GLOBAL s : STRING[255]; END_VAR
+@source E0201 VAR_GLOBAL s : STRING(5); END_VAR
+@source E0411 PROGRAM Main VAR s : STRING; c : STRING; END_VAR c := s[1]; END_PROGRAM
+@source E0302 TYPE E : (A, B, a); END_TYPE
+@source E0302 TYPE E : (A, B := 0); END_TYPE
+@source E0302 TYPE E : (A := 1, B := 0, C); END_TYPE
+@source E0404 TYPE E : (A := 32767, B); END_TYPE
+@source ok TYPE E : (A := -32768, B); END_TYPE
+@source E0404 TYPE E : (A := 40000); END_TYPE
+@source E0401 TYPE E : (A := 1.0); END_TYPE
+@source E0204 TYPE E : (A, B) DINT; END_TYPE
+@source E0204 VAR_GLOBAL e : (A, B); END_VAR
+@source E0204 VAR_GLOBAL e : STRUCT a : INT; END_STRUCT; END_VAR
+@source E0201 TYPE E : (A, B) := E#A; END_TYPE
+@source E0301 TYPE E : (A, B) := C; END_TYPE
+@source ok TYPE E : (A, B) := b; END_TYPE
+@source ok TYPE T : (A, B); END_TYPE PROGRAM Main VAR x : T; END_VAR x := T.A; END_PROGRAM
+# `T#` is always a time (R-4.3.3).
+@source E0106 TYPE T : (A, B); END_TYPE PROGRAM Main VAR x : T; END_VAR x := T#A; END_PROGRAM
+@source ok TYPE T : (A, B); END_TYPE PROGRAM Main VAR x : T; END_VAR x := T.A; END_PROGRAM
+@source ok TYPE D : (A, B); END_TYPE PROGRAM Main VAR x : D; END_VAR x := D#A; END_PROGRAM
+@source E0301 TYPE E : (A, B); END_TYPE PROGRAM Main VAR x : E; END_VAR x := A; END_PROGRAM
+@source ok TYPE E : (x1, y1); END_TYPE VAR_GLOBAL CONSTANT n : INT := 3; END_VAR TYPE F : (a := n, b := n + 4); END_TYPE
+@source E0405 VAR_GLOBAL a : ARRAY[2..1] OF INT; END_VAR
+@source ok VAR_GLOBAL a : ARRAY[-2..-2] OF INT; END_VAR
+@source E0405 VAR_GLOBAL a : ARRAY[0..2147483648] OF INT; END_VAR
+@source E0405 VAR_GLOBAL a : ARRAY[1..1,1..1,1..1,1..1,1..1,1..1,1..1] OF INT; END_VAR
+@source ok VAR_GLOBAL a : ARRAY[1..1,1..1,1..1,1..1,1..1,1..2] OF INT; END_VAR
+@source ok VAR_GLOBAL a : ARRAY[2147483647..2147483647] OF INT; b : ARRAY[-2147483648..-2147483647] OF INT; END_VAR
+@source E0204 VAR_GLOBAL a : ARRAY[*] OF INT; END_VAR
+# Both bounds are wrong.
+@source E0401+E0401 VAR_GLOBAL a : ARRAY[1.0..2.0] OF INT; END_VAR
+@source E0603 VAR_GLOBAL a : ARRAY[1..1048577] OF BYTE; END_VAR
+@source E0603 VAR_GLOBAL a : ARRAY[1..100000000] OF BYTE; END_VAR
+@source E0603 VAR_GLOBAL a : ARRAY[-2147483648..2147483647, -2147483648..2147483647] OF LREAL; END_VAR
+@source ok VAR_GLOBAL a : ARRAY[1..1048576] OF BYTE; END_VAR
+@source ok TYPE A : ARRAY[1..2] OF INT; B : ARRAY[1..2] OF INT; END_TYPE PROGRAM Main VAR x : A; y : B; z : ARRAY[1..2] OF INT; END_VAR x := y; y := z; END_PROGRAM
+@source E0401 PROGRAM Main VAR x : ARRAY[1..2] OF INT; y : ARRAY[0..1] OF INT; END_VAR x := y; END_PROGRAM
+@source E0401 TYPE A : STRUCT a : INT; END_STRUCT; B : STRUCT a : INT; END_STRUCT; END_TYPE PROGRAM Main VAR x : A; y : B; END_VAR x := y; END_PROGRAM
+@source E0401 PROGRAM Main VAR x : ARRAY[1..2] OF STRING[4]; y : ARRAY[1..2] OF STRING[5]; END_VAR x := y; END_PROGRAM
+@source E0401 PROGRAM Main VAR x : ARRAY[1..2] OF INT; b : BOOL; END_VAR b := x = x; END_PROGRAM
+@source E0401 PROGRAM Main VAR x : ARRAY[1..2] OF TON; y : ARRAY[1..2] OF TON; END_VAR x := y; END_PROGRAM
+@source E0401 TYPE A : STRUCT a : INT; END_STRUCT END_TYPE PROGRAM Main VAR x : A; b : BOOL; END_VAR b := x = x; END_PROGRAM
+@source E0411 PROGRAM Main VAR x : ARRAY[1..2] OF ARRAY[1..2] OF INT; END_VAR x[1,1] := 1; END_PROGRAM
+@source E0411 PROGRAM Main VAR x : ARRAY[1..2, 1..2] OF INT; END_VAR x[1][1] := 1; END_PROGRAM
+@source ok PROGRAM Main VAR x : ARRAY[1..2] OF ARRAY[1..2] OF INT; END_VAR x[1] := x[2]; x[1][2] := 1; END_PROGRAM
+@source ok TYPE S : STRUCT Left : INT; Mode : INT; Q : BOOL; S : INT; END_STRUCT END_TYPE PROGRAM Main VAR x : S; END_VAR x.S := x.Left; END_PROGRAM
+@source E0201 TYPE S : STRUCT END_STRUCT END_TYPE
+@source E0302 TYPE S : STRUCT a : INT; a : INT; END_STRUCT END_TYPE
+
+=== chapter 8 hides instance array
+# An array of instances is no instance (R-8.1.1).
+@source ok FUNCTION F : INT VAR_INPUT a : INT; END_VAR END_FUNCTION PROGRAM Main VAR F : ARRAY[1..2] OF TON; x : INT; END_VAR x := F(1); END_PROGRAM
+@source ok FUNCTION F : INT VAR_INPUT a : INT; END_VAR END_FUNCTION PROGRAM Main VAR F : ARRAY[1..2] OF INT; x : INT; END_VAR x := F(1); END_PROGRAM
+
+=== lexical expressions
+a : INT := 5; b : INT := 2; w : WORD := 16#9; r : REAL := 2.0; t : TIME := T#3s; bo : BOOL := TRUE; st : ARRAY[1..2] OF WORD := [1, 2];
+@gives 16#1E-3 ==> DINT 27
+@gives INT#16#1E-3 ==> INT 27
+@gives 2-1 ==> DINT 1
+@gives a-1 ==> INT 4
+@gives a -1 ==> INT 4
+@gives a--1 ==> INT 6
+@gives a+-1 ==> INT 4
+@gives a*-1 ==> INT -5
+@gives 2**-1 ==> LREAL 0.5
+@gives a/*x*//b ==> INT 2
+@gives a*(* c *) b ==> INT 10
+@gives a(* x *)*b ==> INT 10
+@gives 5MOD 3 ==> E0102
+@gives 5 MOD(3) ==> DINT 2
+@gives NOT(bo) ==> BOOL FALSE
+@gives bo AND(a>b) ==> BOOL TRUE
+@gives a<>b ==> BOOL TRUE
+@gives a>=b=bo ==> BOOL TRUE
+@gives w.0=TRUE ==> BOOL TRUE
+@gives w.3AND w.0 ==> E0102
+@gives st[1].0 ==> BOOL TRUE
+@gives st[2].0 OR st[2].1 ==> BOOL TRUE
+@gives T#1s-T#500ms ==> TIME 500000000ns
+@gives t#1S ==> TIME 1000000000ns
+@gives TIME#1s ==> TIME 1000000000ns
+@gives T#1.5s ==> TIME 1500000000ns
+@gives T#1h_30m ==> TIME 5400000000000ns
+@gives 1.0E+3 ==> LREAL 1000.0
+@gives 1.0E3-1.0 ==> LREAL 999.0
+@gives REAL#1.5E-3 ==> REAL 0.0015
+@gives int#5 ==> INT 5
+@gives BOOL#TRUE ==> BOOL TRUE
+@gives LEN('$'') ==> INT 1
+@gives LEN('a$$') ==> INT 2
+@gives '$41$'' = 'A$27' ==> BOOL TRUE
+@gives LEN('$$41') ==> INT 3
+@gives LEN('(* a // b') ==> INT 9
+@gives LEN('é') ==> INT 1
+@gives a==5 ==> E0201
+@gives a!=5 ==> E0201
+@gives bo && bo ==> E0201
+@gives 0.1 + 0.2 ==> LREAL 0.30000000000000004
+@gives r * 0.1 ==> REAL 0.2
+@gives 1.0 / 3.0 ==> LREAL 0.3333333333333333
+@gives REAL#1.0 / 3.0 ==> REAL 0.33333334
+@gives REAL#16777216.0 + 1.0 ==> REAL 16777216.0
+@gives 16777217 = REAL#16777216.0 ==> BOOL TRUE
+
+=== statements forms
+b : BOOL := TRUE; i : INT; n : INT := 3; w : WORD;
+@statement ok IF b THEN i := 1; ELSE IF b THEN i := 2; END_IF END_IF
+@statement E0202 IF b THEN i := 1; ELSE IF b THEN i := 2; END_IF
+@statement ok IF b THEN END_IF;;; ;
+@statement ok IF b THEN ; END_IF i := 2;
+@statement ok FOR i := 1 TO 3 DO END_FOR i := 2;
+@statement ok CASE n OF 1..2: ; INT#3..INT#4, 9: i := 1; END_CASE i := 2;
+@statement ok CASE n OF 16#1..16#2: ; END_CASE
+@statement ok CASE n OF END_CASE
+@statement ok CASE n OF ELSE i := 1; END_CASE
+@statement ok CASE n OF 1: ELSE END_CASE
+@statement E0201 i := 1
+@statement E0201 RETURN
+@statement E0201 REPEAT i := 1; UNTIL b END_REPEAT i := 1
+@statement E0201 i := [1];
+@statement E0201 i := (a := 1);
+@statement E0204 GOTO x;
+@statement E0204 b := b AND_THEN b;
+@statement E0201 x: i := 1;
+@statement ok ABS(5); MAX(1, 2); TIME();
+@statement E0401 IF i THEN ; ELSIF b THEN ; END_IF
+@statement E0301 zz := 1; zz := 2; zz := 3;
+@statement E0301+E0301 zz := yy;
+
+=== constant label value
+PROGRAM Main VAR CONSTANT A : INT := 3; B : INT := A + 1; END_VAR VAR n : INT := 4; r : INT; END_VAR
+CASE n OF A: r := 1; B: r := 2; B + 1..B * 2: r := 3; END_CASE
+END_PROGRAM
+@then Main.r = 2

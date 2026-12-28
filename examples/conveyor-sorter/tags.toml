@@ -1,29 +1,73 @@
-# Conveyor Sorter Symbolic I/O Tags
+# Names for the inputs and outputs, and for the variables that people want to see.
 
 [[tags]]
-name = "Safety.EStopHealthy"
+name = "Safety.RelayOn"
 address = "%IX0.0"
 type = "BOOL"
 safety = true
-comment = "External safety relay auxiliary healthy contact"
+comment = "Contact of the external safety relay"
 
 [[tags]]
-name = "Conveyor.PartPhotoeye"
+name = "Conveyor.BeamFree"
 address = "%IX0.1"
 type = "BOOL"
-safety = false
-comment = "Infeed part detection photoeye"
+comment = "Photoeye: off when a part is in front of it, or when its wire is broken"
+
+[[tags]]
+name = "Panel.Start"
+address = "%IX0.2"
+type = "BOOL"
+comment = "Start button"
+
+[[tags]]
+name = "Panel.StopNotPressed"
+address = "%IX0.3"
+type = "BOOL"
+comment = "Stop button, normally closed: off when pressed"
+
+[[tags]]
+name = "Panel.Reset"
+address = "%IX0.4"
+type = "BOOL"
+comment = "Reset button for an alarm"
+
+[[tags]]
+name = "Conveyor.BeltPosition"
+address = "%ID80"
+type = "DINT"
+comment = "Belt encoder, in counts"
 
 [[tags]]
 name = "Conveyor.MotorRun"
 address = "%QX0.0"
 type = "BOOL"
-safety = false
-comment = "Belt drive motor run command"
+comment = "Belt motor contactor"
 
 [[tags]]
-name = "Diverter.ValveCmd"
+name = "Diverter.Valve"
 address = "%QX0.1"
 type = "BOOL"
-safety = false
-comment = "Pneumatic diverter solenoid"
+comment = "Pneumatic diverter valve"
+
+[[tags]]
+name = "Panel.AlarmLamp"
+address = "%QX0.2"
+type = "BOOL"
+comment = "On until the reset button"
+
+[[tags]]
+name = "Panel.RunLamp"
+address = "%QX0.3"
+type = "BOOL"
+comment = "On while the program runs"
+
+# Without an address a tag shows the variable with its name.
+[[tags]]
+name = "Main.PartsSeen"
+type = "UDINT"
+comment = "Parts at the photoeye since the machine was built"
+
+[[tags]]
+name = "Main.PartsPushed"
+type = "UDINT"
+comment = "Parts that the diverter has pushed off the belt"

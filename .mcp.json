@@ -9,9 +9,11 @@
         "--bin",
         "plc-runtime",
         "--",
+        "--project",
+        "examples/conveyor-sorter",
+        "--fieldbus",
+        "sim",
         "--no-rt",
-        "--period-us",
-        "1000",
         "--mcp-stdio"
       ]
     }

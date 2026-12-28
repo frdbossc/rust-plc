@@ -1,0 +1,26 @@
+name = "After a STOP and START of the PLC, pump and heater stay off until somebody starts"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 16383 }
+
+[[step]]
+set = { "%IX0.1" = true, "%IX0.2" = true }
+run_ms = 5000
+
+[[step]]
+set = { "%IX0.2" = false }
+tolerance = 0.1
+expect = { "%QX0.0" = true, "Main.Heater.Output" = 45.0 }
+
+[[step]]
+restart = "stop"
+expect = { "%QX0.0" = false, "%QW64" = 0 }
+
+[[step]]
+run_ms = 1000
+expect = { "%QX0.0" = false, "%QW64" = 0 }
+
+# Nothing is left of the integral.
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = true, "Main.Heater.Output" = 25.005 }

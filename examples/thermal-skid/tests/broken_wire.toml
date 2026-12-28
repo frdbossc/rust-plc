@@ -1,0 +1,56 @@
+name = "The wire of the transmitter breaks: heater off at once, alarm until a reset and a start"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 16383 }
+
+[[step]]
+set = { "%IX0.1" = true, "%IX0.2" = true }
+run_ms = 100
+
+[[step]]
+set = { "%IX0.2" = false, "%IW64" = 0 }
+expect = { "%QW64" = 0, "%QX0.0" = true, "%QX0.1" = false }
+
+# A disturbance of less than a second gives no alarm.
+[[step]]
+run_ms = 500
+
+[[step]]
+set = { "%IW64" = 16383 }
+expect = { "%QX0.1" = false, "Main.Heater.Output" = 25.005 }
+
+# An input that is open can also show a little less than 0 V.
+[[step]]
+set = { "%IW64" = -200 }
+run_ms = 1001
+expect = { "%QW64" = 0, "%QX0.0" = true, "%QX0.1" = true, "Main.SignalAlarm.Active" = true, "Main.SignalAlarm.Waiting" = true }
+
+# No reset before the wire is back, not even for one scan. Somebody has seen the alarm, but it is
+# still there.
+[[step]]
+set = { "%IX0.4" = true }
+expect = { "%QX0.1" = true, "Main.SignalAlarm.Active" = true, "Main.SignalAlarm.Waiting" = false }
+
+[[step]]
+set = { "%IX0.4" = false, "%IW64" = 16383 }
+run_ms = 1000
+expect = { "%QW64" = 0, "%QX0.1" = true }
+
+[[step]]
+set = { "%IX0.4" = true }
+run_ms = 100
+expect = { "%QW64" = 0, "%QX0.1" = false, "Main.SignalAlarm.Active" = false }
+
+# The reset button sticks. The next alarm stays all the same.
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "Main.Heater.Output" = 25.005 }
+
+[[step]]
+set = { "%IW64" = 0 }
+run_ms = 1001
+
+[[step]]
+set = { "%IW64" = 16383 }
+run_ms = 1000
+expect = { "%QW64" = 0, "%QX0.1" = true }

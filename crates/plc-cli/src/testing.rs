@@ -1,0 +1,275 @@
+//! `test` and `deploy`.
+
+use std::path::Path;
+
+use plc_project::Project;
+use plc_testing::report::ScenarioResult;
+use plc_testing::{runner, scenario};
+use serde_json::Value;
+
+use crate::client::{Plc, Status};
+use crate::diagnostic::{Diagnostic, SCENARIO_FILE};
+use crate::output::Outcome;
+use crate::project::{check, report, write_atomically, Checked};
+use crate::remote::show;
+use crate::watch;
+
+pub fn test_command(dir: &Path) -> Outcome {
+    match check(dir) {
+        Ok(checked) => run_tests(dir, &checked).0,
+        Err(outcome) => outcome,
+    }
+}
+
+/// Runs every scenario file in path order. The flag is true when all passed.
+fn run_tests(dir: &Path, checked: &Checked) -> (Outcome, bool) {
+    let outcome = Outcome::ok();
+    let files = match scenario::files(dir) {
+        Ok(files) => files,
+        Err(e) => {
+            let message = format!("cannot read {}: {e}", dir.join("tests").display());
+            return (report(outcome, &checked.warnings).fail(message), false);
+        }
+    };
+
+    let mut problems = Vec::new();
+    let mut results = Vec::new();
+    let mut lines = Vec::new();
+    let mut failed = 0;
+    let period_us = checked.project.config.plc.scan_period_us;
+    for file in &files {
+        match scenario::load(dir, file, &checked.artifact) {
+            Ok(loaded) => {
+                let result = runner::run(&loaded, &checked.artifact, period_us);
+                failed += usize::from(!result.passed);
+                describe(&result, &mut lines);
+                results.push(result);
+            }
+            Err(found) => {
+                failed += 1;
+                lines.push(format!("FAIL  {file}: not run"));
+                for problem in found {
+                    let problem = Diagnostic::error(SCENARIO_FILE, problem);
+                    lines.push(format!("      {problem}"));
+                    problems.push(problem);
+                }
+            }
+        }
+    }
+
+    // Not `report` for the whole list: the problems of scenario files are already in `lines`.
+    let mut outcome = outcome;
+    for warning in &checked.warnings {
+        outcome.note(&warning.to_string());
+    }
+    let all: Vec<&Diagnostic> = checked.warnings.iter().chain(&problems).collect();
+    outcome = outcome.field("problems", all).field("scenarios", &results);
+    for line in lines {
+        outcome = outcome.text(line);
+    }
+    if files.is_empty() {
+        let message = format!(
+            "no tests: there is no .toml file under {}/tests",
+            dir.display()
+        );
+        return (outcome.fail(message), false);
+    }
+    outcome = outcome.text(format!("{} passed, {failed} failed", files.len() - failed));
+    if failed > 0 {
+        let message = format!("{failed} of {} scenario files failed", files.len());
+        return (outcome.fail(message), false);
+    }
+    (outcome, true)
+}
+
+fn describe(result: &ScenarioResult, lines: &mut Vec<String>) {
+    let status = if result.passed { "PASS" } else { "FAIL" };
+    lines.push(format!(
+        "{status}  {}: {} ({} ms)",
+        result.file, result.name, result.simulated_ms
+    ));
+    for failure in &result.failures {
+        lines.push(format!(
+            "      {}:{}: step {}: {} is {}, expected {}",
+            result.file,
+            failure.line,
+            failure.step,
+            failure.target,
+            failure.actual,
+            failure.expected
+        ));
+    }
+    if let Some(error) = &result.error {
+        lines.push(format!("      {error}"));
+    }
+}
+
+pub fn deploy_command(dir: &Path, skip_tests: bool, other_machine: bool, url: &str) -> Outcome {
+    let checked = match check(dir) {
+        Ok(checked) => checked,
+        Err(outcome) => return outcome,
+    };
+    let mut outcome = if skip_tests {
+        let mut outcome = report(Outcome::ok(), &checked.warnings);
+        outcome.note("warning: the tests were skipped, this program is not tested");
+        outcome
+    } else {
+        let (outcome, passed) = run_tests(dir, &checked);
+        if !passed {
+            return outcome;
+        }
+        outcome
+    };
+
+    // The bytes that were tested are the bytes that are sent and written.
+    let bytes = &checked.bytes;
+    let crc = checked.artifact.program.id;
+    let plc = Plc::new(url);
+    outcome = outcome
+        .field("skipped_tests", skip_tests)
+        .field("crc", crc)
+        .field("url", plc.url());
+    // First what will happen, so that it is on the screen also when the change goes wrong.
+    let before = match ready(&plc, &checked, other_machine) {
+        Ok(status) => status,
+        Err(e) => return outcome.fail(e),
+    };
+    let plan = match plc.plan_program(bytes) {
+        Ok(plan) => plan,
+        Err(e) => return outcome.fail(e),
+    };
+    outcome = outcome.text(show::change("this change keeps", &plan));
+
+    let change = match plc.put_program(bytes) {
+        Ok(change) => Some(change),
+        Err(failure) if failure.is_open => {
+            outcome.note(&format!("warning: {}", failure.text));
+            None
+        }
+        Err(failure) => return outcome.fail(failure.text),
+    };
+    if let Err(e) = watch::for_program(&plc, crc) {
+        return outcome.fail(match change {
+            Some(_) => e,
+            None => format!("{e}. When it still comes later, deploy again to write it to disk too"),
+        });
+    }
+    let done = match &change {
+        None => "the PLC has the new program, but did not say what it kept".to_string(),
+        Some(change) if *change == plan => "the PLC has done exactly this".to_string(),
+        // Somebody else changed the program in between.
+        Some(change) => show::change("the PLC has kept", change),
+    };
+    outcome = outcome.text(done);
+    let kept = change.as_ref().unwrap_or(&plan)["kept"].clone();
+    if let Some(change) = change {
+        outcome = outcome.field("change", change);
+    }
+
+    // Only now, because `plc-runtime` loads this file when it starts: a program that the PLC
+    // refused must not run then.
+    let path = checked.project.artifact_path();
+    let written = write_atomically(&path, bytes);
+    let mut problems = Vec::new();
+    match watch::some_scans(&plc) {
+        Err(e) => problems.push(e),
+        Ok(after) => {
+            outcome = outcome
+                .text(state_after(&before, &after))
+                .field("state", &after.state)
+                .field("fault", &after.fault);
+            if after.is_in("FAULT") && !before.is_in("FAULT") {
+                problems.push(why_it_stopped(&after, &kept));
+            }
+        }
+    }
+    if let Err(e) = written {
+        let path = path.display();
+        problems.push(format!(
+            "the PLC has the new program, but {path} can't be written, so a restart loads the \
+             one before: {e}"
+        ));
+    }
+    match problems.is_empty() {
+        true => outcome.text(format!("deployed {} to {}", path.display(), plc.url())),
+        false => outcome.fail(problems.join(". ")),
+    }
+}
+
+/// The state after a change, and what the program needs to run.
+fn state_after(before: &Status, after: &Status) -> String {
+    match after.state.as_str() {
+        "FAULT" if before.is_in("FAULT") => format!(
+            "the PLC is in FAULT, as before: {}\n\
+             the new program runs after `plcctl reset` and `plcctl start`",
+            after.fault_text()
+        ),
+        "STOP" => "the PLC is in STOP, the new program runs after `plcctl start`".to_string(),
+        "STARTING" => "the PLC is in STARTING, no program runs yet".to_string(),
+        state => format!("the PLC is in {state}"),
+    }
+}
+
+/// The program that was sent is in the PLC, and the PLC isn't in RUN any more.
+fn why_it_stopped(after: &Status, kept: &Value) -> String {
+    let fault = after.fault_text();
+    let mut text = format!("the PLC has the new program and went to FAULT: {fault}");
+    // Only a program error can come from a value.
+    if after.fault["code"] == 1 && *kept != 0 {
+        text += &format!(
+            ". A value that the PLC kept may be the reason ({kept} kept): the tests start \
+             without them. `plcctl vars` shows them. Correct it with `plcctl set NAME VALUE`, \
+             then `plcctl reset` and `plcctl start`. Or start plc-runtime again: then only \
+             RETAIN variables keep their value"
+        );
+    }
+    text
+}
+
+/// `deploy --plan`: what the change would do. The PLC works it out, because it knows its own
+/// variables.
+pub fn plan_command(dir: &Path, other_machine: bool, url: &str) -> Outcome {
+    let checked = match check(dir) {
+        Ok(checked) => checked,
+        Err(outcome) => return outcome,
+    };
+    let outcome = report(Outcome::ok(), &checked.warnings);
+    let plc = Plc::new(url);
+    let plan = ready(&plc, &checked, other_machine).and_then(|_| plc.plan_program(&checked.bytes));
+    match plan {
+        Ok(plan) => outcome
+            .text(show::change("this change would keep", &plan))
+            .field("url", plc.url())
+            .field("change", plan),
+        Err(e) => outcome.fail(e),
+    }
+}
+
+/// The status before the change, of the right machine.
+fn ready(plc: &Plc, checked: &Checked, other_machine: bool) -> Result<Status, String> {
+    let status = plc.status()?;
+    if !other_machine {
+        same_machine(plc, &status, &checked.project)?;
+    }
+    Ok(status)
+}
+
+/// A program belongs to one machine: the PLC has to have the name and the scan period of the
+/// project.
+fn same_machine(plc: &Plc, status: &Status, project: &Project) -> Result<(), String> {
+    let ours = &project.config.plc;
+    if status.name == ours.name && status.period_us == Some(ours.scan_period_us) {
+        return Ok(());
+    }
+    let period = status
+        .period_us
+        .map_or_else(|| "unknown".to_string(), |us| format!("{us} us"));
+    Err(format!(
+        "the PLC at {} is \"{}\" with a scan period of {period}, the project is \"{}\" with \
+         {} us. Nothing was sent; --other-machine deploys anyway",
+        plc.url(),
+        status.name,
+        ours.name,
+        ours.scan_period_us
+    ))
+}

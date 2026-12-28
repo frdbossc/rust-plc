@@ -1,23 +1,22 @@
-//! Deterministic cyclic scan engine combining RT thread setup, absolute
-//! monotonic timing, Distributed Clocks (DC) phase-lock steering, IO forcing,
-//! software + hardware `/dev/watchdog` supervision, 1 kHz fault trace recording,
-//! jitter histograms, and safe shutdown.
+//! The scan loop: absolute timing, forces, watchdogs, trace, jitter and a safe end.
 
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use plc_core::{
-    Fieldbus, ForceTable, PlcError, PlcProgram, ProcessImage, ScanContext, SoftwareWatchdog,
-};
+use plc_core::{Fieldbus, ForceTable, PlcError, PlcProgram, ProcessImage, ScanContext};
 
 use crate::clock::{monotonic_now_ns, sleep_until_ns};
+use crate::error_limit::ErrorLimit;
 use crate::hw_watchdog::HardwareWatchdog;
 use crate::jitter::{JitterSnapshot, JitterStats};
-use crate::linux::{apply_rt_settings, RtApplyReport, RtConfig};
+use crate::pulse::Pulse;
 use crate::trace::{TraceCapture, TraceRecorder, TraceSample};
 use crate::triple_buffer::{Reader as TripleBufferReader, Writer as TripleBufferWriter};
+
+/// The longest time a bus may need to stop. A bus that takes longer hangs, and the hardware
+/// watchdog then resets the PC.
+const BUS_STOP_LIMIT: Duration = Duration::from_secs(60);
 
 /// Policy when a scan cycle finishes past its next scheduled deadline.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -30,25 +29,21 @@ pub enum OverrunPolicy {
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
-    /// Nominal scan cycle duration (e.g., 1 ms = `1_000_000` ns).
+    /// Nominal scan cycle duration.
     pub period: Duration,
-    /// Software scan watchdog timeout (should be several cycle periods).
+    /// Longest time of one scan, and between the end of one and the start of the next.
     pub watchdog_timeout: Duration,
-    /// Optional Linux hardware watchdog device (e.g., `/dev/watchdog`) and timeout in seconds.
-    pub hw_watchdog_device: Option<(PathBuf, u32)>,
-    /// Optional stop after N cycles (useful for automated benchmarks).
+    /// A scan that takes longer than this never returns. For the thread that watches the pulse.
+    pub hang_timeout: Duration,
+    /// Optional stop after N cycles.
     pub max_cycles: Option<u64>,
-    /// Publish a telemetry snapshot every `telemetry_divider` cycles.
-    pub telemetry_divider: u64,
-    /// Linux RT scheduling/affinity/memory policy.
-    pub rt: RtConfig,
+    /// The trace is copied out every this many cycles.
+    pub trace_divider: u64,
     /// Behavior on cycle overrun.
     pub overrun_policy: OverrunPolicy,
-    /// Consecutive transient fieldbus read/write errors tolerated before tripping
-    /// to safe state (default: 3). `PlcError::CommunicationLost` always trips immediately.
+    /// This many scans in a row with a bus error end the scan. `PlcError::CommunicationLost` does so at once.
     pub max_consecutive_bus_errors: u32,
-    /// Optional limit on consecutive scan-cycle overruns before tripping to safe state.
-    /// Set to `Some(5)` on real `PREEMPT_RT` production machines; `None` for non-RT dev runs.
+    /// This many overruns in a row end the scan. `None` means no limit.
     pub max_consecutive_overruns: Option<u32>,
 }
 
@@ -57,10 +52,9 @@ impl Default for EngineConfig {
         Self {
             period: Duration::from_micros(1_000),
             watchdog_timeout: Duration::from_millis(20),
-            hw_watchdog_device: None,
+            hang_timeout: Duration::from_secs(1),
             max_cycles: None,
-            telemetry_divider: 50,
-            rt: RtConfig::default(),
+            trace_divider: 50,
             overrun_policy: OverrunPolicy::SkipMissedCycles,
             max_consecutive_bus_errors: 3,
             max_consecutive_overruns: None,
@@ -68,482 +62,360 @@ impl Default for EngineConfig {
     }
 }
 
-/// Optional commissioning channels attached to the cyclic RT loop.
-pub struct CommissioningChannels<const DI: usize, const DO: usize, const AI: usize, const AO: usize>
-{
-    pub force_reader: TripleBufferReader<ForceTable<DI, DO, AI, AO>>,
-    pub trace_writer: TripleBufferWriter<TraceCapture>,
-    pub trace_rearm_flag: Arc<AtomicBool>,
+/// The scan's side of the lock-free buffers to the other threads.
+pub struct ScanChannels<T, const DI: usize, const DO: usize, const AI: usize, const AO: usize> {
+    /// Gets one frame per scan, and a last one at the end.
+    pub frames: TripleBufferWriter<T>,
+    pub forces: TripleBufferReader<ForceTable<DI, DO, AI, AO>>,
+    pub trace: TripleBufferWriter<TraceCapture<DI, DO, AI, AO>>,
+    /// Set by another thread to start a new trace.
+    pub trace_rearm: Arc<AtomicBool>,
 }
 
 /// Summary returned when the cyclic engine exits.
 #[derive(Clone, Debug)]
 pub struct EngineReport {
-    pub rt_report: RtApplyReport,
-    pub hw_watchdog_armed: bool,
     pub jitter: JitterSnapshot,
     pub total_bus_errors: u64,
+    /// Why the engine ended by itself. `None` after a normal stop.
     pub exit_error: Option<PlcError>,
 }
 
-/// Fixed-period cyclic PLC runtime loop.
-pub struct CyclicEngine {
-    cfg: EngineConfig,
+/// Counts the scans with a bus error and says when there are too many.
+struct BusErrors {
+    limit: ErrorLimit,
+    in_this_scan: bool,
+    total: u64,
 }
 
-impl CyclicEngine {
-    pub fn new(cfg: EngineConfig) -> Self {
-        Self { cfg }
+impl BusErrors {
+    /// Passes on the error when the scan must end.
+    fn check(&mut self, result: Result<(), PlcError>) -> Result<bool, PlcError> {
+        let Err(error) = result else {
+            return Ok(true);
+        };
+        // A read and a write that fail in the same scan count as one.
+        let is_first = !std::mem::replace(&mut self.in_this_scan, true);
+        let too_many = is_first && self.limit.add();
+        self.total = self.total.saturating_add(u64::from(is_first));
+        if error == PlcError::CommunicationLost || too_many {
+            return Err(error);
+        }
+        Ok(false)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_with_commissioning<
-        const DI: usize,
-        const DO: usize,
-        const AI: usize,
-        const AO: usize,
-        const AXES: usize,
-        F,
-        P,
-        T,
-        S,
-        Tr,
-    >(
-        &self,
+    fn end_of_scan(&mut self) {
+        if !std::mem::take(&mut self.in_this_scan) {
+            self.limit.clear();
+        }
+    }
+}
+
+/// What the bus gave and what the program wrote, without forces, and what the scans so far were
+/// like. All of it outlives a run, so it can go on after the bus was started again.
+pub struct CyclicEngine<
+    const DI: usize,
+    const DO: usize,
+    const AI: usize,
+    const AO: usize,
+    const AXES: usize,
+> {
+    cfg: EngineConfig,
+    pulse: Arc<Pulse>,
+    image: ProcessImage<DI, DO, AI, AO, AXES>,
+    stats: JitterStats,
+    trace: TraceRecorder<DI, DO, AI, AO>,
+    /// The number of the next scan.
+    cycle: u64,
+}
+
+impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const AXES: usize>
+    CyclicEngine<DI, DO, AI, AO, AXES>
+{
+    /// `pulse` beats once per scan and once per `idle`.
+    pub fn new(cfg: EngineConfig, pulse: Arc<Pulse>) -> Self {
+        Self {
+            cfg,
+            pulse,
+            image: ProcessImage::new(),
+            stats: JitterStats::new(),
+            trace: TraceRecorder::new(),
+            cycle: 0,
+        }
+    }
+
+    /// What the bus gave last and what the program wrote last, without forces.
+    pub fn image(&self) -> &ProcessImage<DI, DO, AI, AO, AXES> {
+        &self.image
+    }
+
+    /// Scans with a bus that has started, until `stop` is set or the engine must end by itself.
+    /// In both cases the outputs are off and the bus is stopped when this returns. A bus that
+    /// can't reach its device may still be busy with that in the background.
+    ///
+    /// The program runs from the first scan on that has read the inputs. Until then the outputs
+    /// are off.
+    ///
+    /// `open_watchdog` is called just before the first scan.
+    ///
+    /// `make_frame` builds what other threads see of a scan. It runs in the scan, so it must not
+    /// allocate or block.
+    pub fn run<F, P, T, M, W>(
+        &mut self,
         fieldbus: &mut F,
         program: &mut P,
-        stop_flag: Arc<AtomicBool>,
-        mut telemetry_writer: TripleBufferWriter<T>,
-        mut commissioning: Option<CommissioningChannels<DI, DO, AI, AO>>,
-        mut build_telemetry: S,
-        mut extract_trace_sample: Tr,
+        stop: &AtomicBool,
+        open_watchdog: W,
+        channels: &mut ScanChannels<T, DI, DO, AI, AO>,
+        mut make_frame: M,
     ) -> EngineReport
     where
-        F: Fieldbus<DI, DO, AI, AO, AXES>,
+        F: Fieldbus<DI, DO, AI, AO, AXES> + ?Sized,
         P: PlcProgram<DI, DO, AI, AO, AXES>,
         T: Copy,
-        S: FnMut(u64, &ProcessImage<DI, DO, AI, AO, AXES>, &P, &JitterSnapshot, usize) -> T,
-        Tr: FnMut(u64, &ProcessImage<DI, DO, AI, AO, AXES>, &P, i64, u64) -> TraceSample,
+        M: FnMut(u64, &ProcessImage<DI, DO, AI, AO, AXES>, &P, &JitterSnapshot) -> T,
+        W: FnOnce() -> HardwareWatchdog,
     {
-        let mut rt_report = apply_rt_settings(&self.cfg.rt);
-
-        let mut hw_wdt = match &self.cfg.hw_watchdog_device {
-            Some((path, timeout_s)) => match HardwareWatchdog::open_device(path, *timeout_s) {
-                Ok(w) => w,
-                Err(warn) => {
-                    rt_report
-                        .warnings
-                        .push(format!("hardware watchdog disabled ({warn})"));
-                    HardwareWatchdog::disabled()
-                }
-            },
-            None => HardwareWatchdog::disabled(),
-        };
-        let hw_watchdog_armed = hw_wdt.is_active();
-
-        let period_ns = self.cfg.period.as_nanos().max(1) as u64;
-        let max_dc_steer_ns = (period_ns / 10).max(1_000) as i64;
-        let dt_secs = period_ns as f64 / 1_000_000_000.0;
-        let watchdog_ns = self.cfg.watchdog_timeout.as_nanos().max(period_ns as u128) as u64;
-        let divider = self.cfg.telemetry_divider.max(1);
-        let hw_wdt_divider =
-            ((Duration::from_millis(250).as_nanos() / period_ns as u128).max(1)) as u64;
-
-        let mut image = ProcessImage::<DI, DO, AI, AO, AXES>::new();
-        let mut stats = JitterStats::new();
-        let mut watchdog = SoftwareWatchdog::new(watchdog_ns);
-        let mut trace_recorder = TraceRecorder::new();
-
-        if let Err(err) = fieldbus.init() {
-            fieldbus.safe_stop();
-            hw_wdt.disarm_and_close();
-            return EngineReport {
-                rt_report,
-                hw_watchdog_armed,
-                jitter: stats.snapshot(),
-                total_bus_errors: 1,
-                exit_error: Some(err),
-            };
-        }
-
         program.init();
+        let mut hw_watchdog = open_watchdog();
+        self.pulse.allow(self.cfg.hang_timeout);
+        let mut bus_errors = BusErrors {
+            limit: ErrorLimit::new(self.cfg.max_consecutive_bus_errors),
+            in_this_scan: false,
+            total: 0,
+        };
+        let exit_error = self
+            .scan(
+                fieldbus,
+                program,
+                stop,
+                &mut hw_watchdog,
+                &mut bus_errors,
+                channels,
+                &mut make_frame,
+            )
+            .err();
 
-        let mut cycle: u64 = 0;
+        // What follows makes everything safe.
+        self.pulse.allow(BUS_STOP_LIMIT + self.cfg.hang_timeout);
+        self.image.clear_outputs();
+        let _ = fieldbus.write_outputs(&self.image);
+        hw_watchdog.keep_alive_during(BUS_STOP_LIMIT, || fieldbus.safe_stop());
+        hw_watchdog.disarm_and_close();
+        self.pulse.allow(self.cfg.hang_timeout);
+
+        if let Some(error) = exit_error {
+            program.on_engine_fault(error);
+            let code = program.fault_code();
+            self.trace
+                .record(TraceSample::of_scan(self.cycle, &self.image, code, 0, 0));
+            self.trace.freeze();
+            channels.trace.publish(self.trace.snapshot());
+        }
+        program.on_engine_end(&self.image);
+        let jitter = self.stats.snapshot();
+        channels
+            .frames
+            .publish(make_frame(self.cycle, &self.image, program, &jitter));
+
+        EngineReport {
+            jitter,
+            total_bus_errors: bus_errors.total,
+            exit_error,
+        }
+    }
+
+    /// Takes requests and forces while no bus runs. The program must not be in a state in which
+    /// it wants outputs on: all of them stay off.
+    pub fn idle<P, T, M>(
+        &mut self,
+        program: &mut P,
+        channels: &mut ScanChannels<T, DI, DO, AI, AO>,
+        mut make_frame: M,
+    ) where
+        P: PlcProgram<DI, DO, AI, AO, AXES>,
+        T: Copy,
+        M: FnMut(u64, &ProcessImage<DI, DO, AI, AO, AXES>, &P, &JitterSnapshot) -> T,
+    {
+        self.pulse.beat();
+        self.image.clear_outputs();
+        let mut forced = self.image;
+        channels.forces.read().apply_inputs(&mut forced);
+        let ctx = self.context(monotonic_now_ns(), self.period_ns(), false);
+        program.step(&ctx, &mut forced);
+        forced.clear_outputs();
+        if channels.trace_rearm.swap(false, Ordering::AcqRel) {
+            self.trace.rearm();
+            channels.trace.publish(self.trace.snapshot());
+        }
+        let jitter = self.stats.snapshot();
+        channels
+            .frames
+            .publish(make_frame(self.cycle, &forced, program, &jitter));
+    }
+
+    fn period_ns(&self) -> u64 {
+        u64::try_from(self.cfg.period.as_nanos().max(1)).unwrap_or(u64::MAX)
+    }
+
+    fn context(&self, now_ns: u64, elapsed_ns: u64, overrun: bool) -> ScanContext {
+        let period_ns = self.period_ns();
+        ScanContext {
+            cycle: self.cycle,
+            period_ns,
+            elapsed_ns,
+            monotonic_ns: now_ns,
+            dt_secs: elapsed_ns as f64 / 1_000_000_000.0,
+            overrun,
+        }
+    }
+
+    /// An error ends the scan.
+    #[allow(clippy::too_many_arguments)] // the parts of `run`
+    fn scan<F, P, T, M>(
+        &mut self,
+        fieldbus: &mut F,
+        program: &mut P,
+        stop: &AtomicBool,
+        hw_watchdog: &mut HardwareWatchdog,
+        bus_errors: &mut BusErrors,
+        channels: &mut ScanChannels<T, DI, DO, AI, AO>,
+        make_frame: &mut M,
+    ) -> Result<(), PlcError>
+    where
+        F: Fieldbus<DI, DO, AI, AO, AXES> + ?Sized,
+        P: PlcProgram<DI, DO, AI, AO, AXES>,
+        T: Copy,
+        M: FnMut(u64, &ProcessImage<DI, DO, AI, AO, AXES>, &P, &JitterSnapshot) -> T,
+    {
+        let period_ns = self.period_ns();
+        let max_dc_steer_ns = (period_ns / 10).max(1_000) as i64;
+        let watchdog_ns = self
+            .cfg
+            .watchdog_timeout
+            .as_nanos()
+            .max(u128::from(period_ns)) as u64;
+        let trace_divider = self.cfg.trace_divider.max(1);
+        let hw_watchdog_divider = (250_000_000 / period_ns).max(1);
+
+        let mut inputs_are_known = false;
         let mut prev_overrun = false;
         let mut consecutive_overruns: u32 = 0;
-        let mut consecutive_bus_errors: u32 = 0;
-        let mut total_bus_errors: u64 = 0;
-        let max_bus_errors = self.cfg.max_consecutive_bus_errors.max(1);
-        let mut exit_error: Option<PlcError> = None;
+        let mut last_end_ns = None;
+        let mut last_scan_start_ns: Option<u64> = None;
         let mut next_deadline_ns = monotonic_now_ns().saturating_add(period_ns);
-        let mut active_forces = 0usize;
 
-        while !stop_flag.load(Ordering::Relaxed) {
-            if let Some(limit) = self.cfg.max_cycles {
-                if cycle >= limit {
-                    break;
-                }
-            }
-
-            sleep_until_ns(next_deadline_ns);
-            let scan_start_ns = monotonic_now_ns();
-            let wakeup_jitter_ns = scan_start_ns as i128 - next_deadline_ns as i128;
-            let wakeup_jitter_i64 =
-                wakeup_jitter_ns.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-
-            if !watchdog.check(scan_start_ns) {
-                program.on_fault(&mut image);
-                image.clear_outputs();
-                let _ = fieldbus.write_outputs(&image);
-                exit_error = Some(PlcError::WatchdogTimeout);
+        while !stop.load(Ordering::Relaxed) {
+            let cycle = self.cycle;
+            if self.cfg.max_cycles.is_some_and(|limit| cycle >= limit) {
                 break;
             }
 
-            let mut scan_bus_error = false;
-            if let Err(err) = fieldbus.read_inputs(&mut image) {
-                scan_bus_error = true;
-                total_bus_errors = total_bus_errors.saturating_add(1);
-                consecutive_bus_errors = consecutive_bus_errors.saturating_add(1);
-                if err == PlcError::CommunicationLost || consecutive_bus_errors >= max_bus_errors {
-                    program.on_fault(&mut image);
-                    image.clear_outputs();
-                    let _ = fieldbus.write_outputs(&image);
-                    exit_error = Some(err);
-                    break;
-                }
+            sleep_until_ns(next_deadline_ns);
+            self.pulse.beat();
+            let scan_start_ns = monotonic_now_ns();
+            let elapsed_ns = last_scan_start_ns
+                .map_or(period_ns, |prev| scan_start_ns.saturating_sub(prev).max(1));
+            last_scan_start_ns = Some(scan_start_ns);
+            let wakeup_jitter_ns =
+                i64::try_from(i128::from(scan_start_ns) - i128::from(next_deadline_ns))
+                    .unwrap_or(i64::MAX);
+            let pause_ns = last_end_ns.map_or(0, |end| scan_start_ns.saturating_sub(end));
+            if pause_ns > watchdog_ns {
+                return Err(PlcError::ScanLate { us: us(pause_ns) });
             }
 
-            // Apply forced inputs (if any commissioning forces are active).
-            if let Some(ref mut comm) = commissioning {
-                if comm.trace_rearm_flag.swap(false, Ordering::AcqRel) {
-                    trace_recorder.rearm();
-                }
-                let forces = comm.force_reader.read();
-                active_forces = forces.active_count();
-                if active_forces > 0 {
-                    forces.apply_inputs(&mut image);
-                }
+            inputs_are_known |= bus_errors.check(fieldbus.read_inputs(&mut self.image))?;
+
+            // Forces go on a copy, so nothing of them is left when they are removed.
+            let forces = channels.forces.read();
+            let mut forced = self.image;
+            forces.apply_inputs(&mut forced);
+
+            if inputs_are_known {
+                program.step(
+                    &self.context(scan_start_ns, elapsed_ns, prev_overrun),
+                    &mut forced,
+                );
             }
 
-            let ctx = ScanContext {
-                cycle,
-                period_ns,
-                monotonic_ns: scan_start_ns,
-                dt_secs,
-                overrun: prev_overrun,
-            };
-            program.step(&ctx, &mut image);
-
-            // Apply forced outputs before transmitting to fieldbus.
-            if let Some(ref mut comm) = commissioning {
-                if active_forces > 0 {
-                    comm.force_reader.read().apply_outputs(&mut image);
-                }
+            if inputs_are_known && program.outputs_enabled() {
+                self.image.copy_outputs_from(&forced);
+                forces.apply_outputs(&mut forced);
+            } else {
+                program.apply_safe_outputs(&mut self.image);
+                program.apply_safe_outputs(&mut forced);
             }
 
-            if let Err(err) = fieldbus.write_outputs(&image) {
-                scan_bus_error = true;
-                total_bus_errors = total_bus_errors.saturating_add(1);
-                consecutive_bus_errors = consecutive_bus_errors.saturating_add(1);
-                if err == PlcError::CommunicationLost || consecutive_bus_errors >= max_bus_errors {
-                    program.on_fault(&mut image);
-                    image.clear_outputs();
-                    let _ = fieldbus.write_outputs(&image);
-                    exit_error = Some(err);
-                    break;
-                }
-            }
-
-            if !scan_bus_error {
-                consecutive_bus_errors = 0;
-            }
+            bus_errors.check(fieldbus.write_outputs(&forced))?;
+            bus_errors.end_of_scan();
 
             let scan_end_ns = monotonic_now_ns();
             let exec_ns = scan_end_ns.saturating_sub(scan_start_ns);
-            watchdog.kick(scan_end_ns);
-
-            if cycle.is_multiple_of(hw_wdt_divider) {
-                hw_wdt.keepalive();
+            last_end_ns = Some(scan_end_ns);
+            if cycle.is_multiple_of(hw_watchdog_divider) {
+                hw_watchdog.keepalive();
             }
 
             let planned_next = next_deadline_ns.saturating_add(period_ns);
             let overrun = scan_end_ns > planned_next;
-            stats.record(wakeup_jitter_i64, exec_ns, overrun);
-
+            self.stats.record(wakeup_jitter_ns, exec_ns, overrun);
+            if exec_ns > watchdog_ns {
+                return Err(PlcError::ScanTooLong { us: us(exec_ns) });
+            }
             if overrun {
                 consecutive_overruns = consecutive_overruns.saturating_add(1);
-                if let Some(limit) = self.cfg.max_consecutive_overruns {
-                    if limit > 0 && consecutive_overruns >= limit {
-                        program.on_fault(&mut image);
-                        image.clear_outputs();
-                        let _ = fieldbus.write_outputs(&image);
-                        exit_error = Some(PlcError::ScanOverrunLimit {
-                            consecutive: consecutive_overruns,
-                        });
-                        break;
-                    }
+                if self
+                    .cfg
+                    .max_consecutive_overruns
+                    .is_some_and(|limit| consecutive_overruns >= limit.max(1))
+                {
+                    return Err(PlcError::ScanOverrunLimit {
+                        consecutive: consecutive_overruns,
+                    });
                 }
             } else {
                 consecutive_overruns = 0;
             }
 
-            if let Some(ref mut comm) = commissioning {
-                let sample =
-                    extract_trace_sample(cycle, &image, program, wakeup_jitter_i64, exec_ns);
-                let newly_frozen = trace_recorder.record(sample);
-                if newly_frozen || cycle.is_multiple_of(divider) {
-                    comm.trace_writer.publish(trace_recorder.snapshot());
-                }
+            let rearmed = channels.trace_rearm.swap(false, Ordering::AcqRel);
+            if rearmed {
+                self.trace.rearm();
             }
-
-            if cycle.is_multiple_of(divider) {
-                let snap = stats.snapshot();
-                let frame = build_telemetry(cycle, &image, program, &snap, active_forces);
-                telemetry_writer.publish(frame);
+            let froze = self.trace.record(TraceSample::of_scan(
+                cycle,
+                &forced,
+                program.fault_code(),
+                wakeup_jitter_ns,
+                exec_ns,
+            ));
+            let due = !self.trace.is_frozen() && cycle.is_multiple_of(trace_divider);
+            if rearmed || froze || due {
+                channels.trace.publish(self.trace.snapshot());
             }
+            channels
+                .frames
+                .publish(make_frame(cycle, &forced, program, &self.stats.snapshot()));
 
             // Apply bounded Distributed Clocks (DC) phase correction when synchronized.
-            let dc_adj = fieldbus
+            let dc_adjust_ns = fieldbus
                 .clock_sync_offset()
                 .adjust_ns
                 .clamp(-max_dc_steer_ns, max_dc_steer_ns);
-            let steered_next = if dc_adj >= 0 {
-                planned_next.saturating_add(dc_adj as u64)
-            } else {
-                planned_next.saturating_sub(dc_adj.unsigned_abs())
-            };
-
             next_deadline_ns = match (overrun, self.cfg.overrun_policy) {
                 (true, OverrunPolicy::SkipMissedCycles) => scan_end_ns.saturating_add(period_ns),
-                _ => steered_next,
+                _ => planned_next.saturating_add_signed(dc_adjust_ns),
             };
             prev_overrun = overrun;
-            cycle = cycle.saturating_add(1);
+            self.cycle = cycle.saturating_add(1);
         }
-
-        // Always leave physical outputs and drives in a safe de-energized state on exit
-        // (clear_outputs deliberately overrides any commissioning output forces on shutdown).
-        image.clear_outputs();
-        let _ = fieldbus.write_outputs(&image);
-        fieldbus.safe_stop();
-
-        if exit_error != Some(PlcError::WatchdogTimeout) {
-            hw_wdt.disarm_and_close();
-        }
-
-        let final_snap = stats.snapshot();
-        if let Some(ref mut comm) = commissioning {
-            comm.trace_writer.publish(trace_recorder.snapshot());
-        }
-        let final_frame = build_telemetry(cycle, &image, program, &final_snap, active_forces);
-        telemetry_writer.publish(final_frame);
-
-        EngineReport {
-            rt_report,
-            hw_watchdog_armed,
-            jitter: final_snap,
-            total_bus_errors,
-            exit_error,
-        }
+        Ok(())
     }
+}
+
+fn us(ns: u64) -> u32 {
+    u32::try_from(ns / 1_000).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::triple_buffer::triple_buffer;
-
-    struct FaultInjectBus {
-        cycle: u64,
-        fail_on_cycles: Vec<(u64, PlcError)>,
-        safe_stopped: bool,
-        last_dq0: u8,
-    }
-
-    impl Fieldbus<1, 1, 1, 1, 1> for FaultInjectBus {
-        fn init(&mut self) -> Result<(), PlcError> {
-            Ok(())
-        }
-        fn read_inputs(&mut self, _image: &mut ProcessImage<1, 1, 1, 1, 1>) -> Result<(), PlcError> {
-            let cur = self.cycle;
-            self.cycle += 1;
-            if let Some((_, err)) = self.fail_on_cycles.iter().find(|(c, _)| *c == cur) {
-                return Err(*err);
-            }
-            Ok(())
-        }
-        fn write_outputs(&mut self, image: &ProcessImage<1, 1, 1, 1, 1>) -> Result<(), PlcError> {
-            self.last_dq0 = u8::from(image.dq.get(0, 0));
-            Ok(())
-        }
-        fn is_operational(&self) -> bool {
-            !self.safe_stopped
-        }
-        fn name(&self) -> &str {
-            "FaultInjectBus"
-        }
-        fn safe_stop(&mut self) {
-            self.safe_stopped = true;
-        }
-    }
-
-    struct DummyProgram {
-        faulted: bool,
-        sleep_per_step_us: u64,
-    }
-
-    impl PlcProgram<1, 1, 1, 1, 1> for DummyProgram {
-        fn step(&mut self, _ctx: &ScanContext, image: &mut ProcessImage<1, 1, 1, 1, 1>) {
-            image.dq.set(0, 0, true);
-            if self.sleep_per_step_us > 0 {
-                std::thread::sleep(Duration::from_micros(self.sleep_per_step_us));
-            }
-        }
-        fn on_fault(&mut self, image: &mut ProcessImage<1, 1, 1, 1, 1>) {
-            self.faulted = true;
-            image.clear_outputs();
-        }
-    }
-
-    #[test]
-    fn tolerates_transient_bus_glitch_but_trips_on_consecutive_errors() {
-        // 1 transient glitch on cycle 1 -> tolerated when threshold is 3.
-        let cfg = EngineConfig {
-            period: Duration::from_micros(200),
-            max_cycles: Some(6),
-            rt: RtConfig {
-                cpu_core: None,
-                fifo_priority: None,
-                lock_memory: false,
-                prefault_stack_bytes: 0,
-            },
-            max_consecutive_bus_errors: 3,
-            ..EngineConfig::default()
-        };
-        let mut bus = FaultInjectBus {
-            cycle: 0,
-            fail_on_cycles: vec![(1, PlcError::FieldbusFault)],
-            safe_stopped: false,
-            last_dq0: 0,
-        };
-        let mut prog = DummyProgram {
-            faulted: false,
-            sleep_per_step_us: 0,
-        };
-        let (tx, _rx) = triple_buffer(0u64);
-        let rep = CyclicEngine::new(cfg.clone()).run_with_commissioning(
-            &mut bus,
-            &mut prog,
-            Arc::new(AtomicBool::new(false)),
-            tx,
-            None,
-            |c, _, _, _, _| c,
-            |_, _, _, _, _| TraceSample::default(),
-        );
-        assert_eq!(rep.exit_error, None);
-        assert_eq!(rep.total_bus_errors, 1);
-        assert!(!prog.faulted);
-        assert_eq!(bus.last_dq0, 0, "shutdown must de-energize outputs");
-
-        // 3 consecutive errors (cycles 1, 2, 3) -> must trip to safe state.
-        let mut bus2 = FaultInjectBus {
-            cycle: 0,
-            fail_on_cycles: vec![
-                (1, PlcError::FieldbusFault),
-                (2, PlcError::FieldbusFault),
-                (3, PlcError::FieldbusFault),
-            ],
-            safe_stopped: false,
-            last_dq0: 0,
-        };
-        let mut prog2 = DummyProgram {
-            faulted: false,
-            sleep_per_step_us: 0,
-        };
-        let (tx2, _rx2) = triple_buffer(0u64);
-        let rep2 = CyclicEngine::new(cfg).run_with_commissioning(
-            &mut bus2,
-            &mut prog2,
-            Arc::new(AtomicBool::new(false)),
-            tx2,
-            None,
-            |c, _, _, _, _| c,
-            |_, _, _, _, _| TraceSample::default(),
-        );
-        assert_eq!(rep2.exit_error, Some(PlcError::FieldbusFault));
-        assert!(prog2.faulted);
-        assert!(bus2.safe_stopped);
-        assert_eq!(bus2.last_dq0, 0);
-    }
-
-    #[test]
-    fn communication_lost_and_overrun_limit_trip_to_safe_state() {
-        let cfg = EngineConfig {
-            period: Duration::from_micros(200),
-            max_cycles: Some(10),
-            rt: RtConfig {
-                cpu_core: None,
-                fifo_priority: None,
-                lock_memory: false,
-                prefault_stack_bytes: 0,
-            },
-            max_consecutive_bus_errors: 5,
-            max_consecutive_overruns: Some(2),
-            ..EngineConfig::default()
-        };
-
-        // Immediate CommunicationLost trip (ignores threshold of 5).
-        let mut bus = FaultInjectBus {
-            cycle: 0,
-            fail_on_cycles: vec![(1, PlcError::CommunicationLost)],
-            safe_stopped: false,
-            last_dq0: 0,
-        };
-        let mut prog = DummyProgram {
-            faulted: false,
-            sleep_per_step_us: 0,
-        };
-        let (tx, _rx) = triple_buffer(0u64);
-        let rep = CyclicEngine::new(cfg.clone()).run_with_commissioning(
-            &mut bus,
-            &mut prog,
-            Arc::new(AtomicBool::new(false)),
-            tx,
-            None,
-            |c, _, _, _, _| c,
-            |_, _, _, _, _| TraceSample::default(),
-        );
-        assert_eq!(rep.exit_error, Some(PlcError::CommunicationLost));
-        assert!(prog.faulted);
-        assert!(bus.safe_stopped);
-
-        // Consecutive overrun trip: step sleeps 500 us inside a 200 us period.
-        let mut bus_ovr = FaultInjectBus {
-            cycle: 0,
-            fail_on_cycles: vec![],
-            safe_stopped: false,
-            last_dq0: 0,
-        };
-        let mut prog_ovr = DummyProgram {
-            faulted: false,
-            sleep_per_step_us: 500,
-        };
-        let (tx2, _rx2) = triple_buffer(0u64);
-        let rep_ovr = CyclicEngine::new(cfg).run_with_commissioning(
-            &mut bus_ovr,
-            &mut prog_ovr,
-            Arc::new(AtomicBool::new(false)),
-            tx2,
-            None,
-            |c, _, _, _, _| c,
-            |_, _, _, _, _| TraceSample::default(),
-        );
-        assert_eq!(
-            rep_ovr.exit_error,
-            Some(PlcError::ScanOverrunLimit { consecutive: 2 })
-        );
-        assert!(prog_ovr.faulted);
-        assert!(bus_ovr.safe_stopped);
-        assert_eq!(bus_ovr.last_dq0, 0);
-    }
-}
+mod tests;

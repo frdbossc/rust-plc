@@ -1,0 +1,41 @@
+name = "Each part is counted once, after 20 ms at the photoeye"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.1" = true, "%IX0.3" = true }
+
+[[step]]
+set = { "%IX0.2" = true }
+
+# A bounce that is shorter than the filter time is no part.
+[[step]]
+set = { "%IX0.1" = false }
+run_ms = 20
+expect = { "Main.Infeed.Present" = false, "Main.PartsSeen" = 0 }
+
+[[step]]
+set = { "%IX0.1" = true }
+run_ms = 5
+expect = { "Main.PartsSeen" = 0 }
+
+[[step]]
+set = { "%IX0.1" = false }
+run_ms = 21
+expect = { "Main.Infeed.Present" = true, "Main.Infeed.Arrived" = true, "Main.PartsSeen" = 1 }
+
+[[step]]
+expect = { "Main.Infeed.Arrived" = false }
+
+# The part takes its time.
+[[step]]
+run_ms = 500
+expect = { "Main.PartsSeen" = 1 }
+
+[[step]]
+set = { "%IX0.1" = true }
+run_ms = 5
+
+# The first part is still on its way, so nobody will push the second one.
+[[step]]
+set = { "%IX0.1" = false }
+run_ms = 25
+expect = { "Main.PartsSeen" = 2, "Main.PartsPushed" = 0 }

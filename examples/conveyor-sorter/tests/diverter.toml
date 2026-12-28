@@ -1,0 +1,35 @@
+name = "The diverter pushes a part 10000 counts after the photoeye, for 150 ms"
+
+# Without a part the belt can move as far as it likes.
+[[step]]
+set = { "%IX0.0" = true, "%IX0.1" = true, "%IX0.3" = true }
+
+[[step]]
+set = { "%IX0.2" = true, "%ID80" = 20000 }
+run_ms = 50
+expect = { "%QX0.1" = false, "Main.Pusher.Step" = "Idle" }
+
+[[step]]
+set = { "%IX0.1" = false, "%ID80" = 20500 }
+run_ms = 25
+expect = { "Main.Pusher.Step" = "Tracking", "%QX0.1" = false }
+
+[[step]]
+set = { "%IX0.1" = true, "%ID80" = 30499 }
+expect = { "Main.Pusher.Step" = "Tracking", "%QX0.1" = false }
+
+[[step]]
+set = { "%ID80" = 30500 }
+expect = { "Main.Pusher.Step" = "Pushing", "%QX0.1" = true, "%QX0.0" = true }
+
+[[step]]
+run_ms = 150
+expect = { "%QX0.1" = true, "Main.PartsPushed" = 0 }
+
+[[step]]
+expect = { "Main.Pusher.Step" = "Idle", "%QX0.1" = false, "Main.PartsPushed" = 1 }
+
+# It counts once, and there is no alarm, however long it takes until the next part.
+[[step]]
+run_ms = 60000
+expect = { "Main.PartsPushed" = 1, "%QX0.0" = true, "%QX0.2" = false }

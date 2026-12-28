@@ -2,12 +2,16 @@
 resolver = "2"
 members = [
     "crates/plc-core",
+    "crates/plc-vm",
+    "crates/plc-lang",
     "crates/plc-rt",
     "crates/plc-sim",
     "crates/plc-fieldbus",
+    "crates/plc-project",
     "crates/plc-testing",
     "crates/plc-runtime",
     "crates/plc-cli",
+    "xtask",
 ]
 
 [workspace.package]
@@ -19,7 +23,6 @@ license = "MIT OR Apache-2.0"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-panic = "abort"
 debug = false
 
 [profile.dev]

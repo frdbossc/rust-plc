@@ -1,23 +1,17 @@
-.PHONY: all check fmt lint test twin build build-ethercat run hmi mcp bench clean
+.PHONY: all check fmt test build build-ethercat run bench clean
 
-all: check test build
+PROJECT ?= examples/conveyor-sorter
+
+all: check build
 
 fmt:
 	cargo fmt --all
 
 check:
-	cargo fmt --all -- --check
-	cargo clippy --workspace --all-targets -- -D warnings
-	cargo clippy --workspace --all-features --all-targets -- -D warnings
-
-lint:
-	cargo clippy --workspace --all-features --all-targets -- -D warnings
+	cargo xtask ci
 
 test:
-	cargo test --workspace --all-features
-
-twin:
-	cargo test -p plc-runtime --test virtual_commissioning -- --nocapture
+	cargo xtask test
 
 build:
 	cargo build --release
@@ -25,18 +19,13 @@ build:
 build-ethercat:
 	cargo build --release --bin plc-runtime --features plc-runtime/ethercat
 
+# Builds the project and runs it on the simulator, with the web page on http://127.0.0.1:8080
 run:
-	cargo run --release --bin plc-runtime -- --project examples/packaging-cell --period-us 1000 --no-rt
-
-hmi:
-	cargo run --release --bin plc-runtime -- --project examples/packaging-cell --period-us 1000 --no-rt --http 127.0.0.1:8080 --opcua-port 4840
-
-mcp:
-	cargo run --release --bin plc-runtime -- --period-us 1000 --no-rt --mcp-stdio
+	cargo run --release --bin plcctl -- build $(PROJECT)
+	cargo run --release --bin plc-runtime -- --project $(PROJECT) --fieldbus sim --no-rt
 
 bench:
-	cargo run --release --bin plc-runtime -- --headless --no-rt --period-us 500 --duration-s 5
+	cargo xtask bench
 
 clean:
 	cargo clean
-	rm -f plc_retain.bin plc_retain.bin.tmp

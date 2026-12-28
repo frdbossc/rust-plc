@@ -1,29 +1,73 @@
-# Thermal Skid Symbolic I/O Tags
+# Names for the inputs and outputs, and for the variables that people want to see.
 
 [[tags]]
-name = "Safety.EStopHealthy"
+name = "Safety.RelayOn"
 address = "%IX0.0"
 type = "BOOL"
 safety = true
-comment = "External safety relay auxiliary healthy contact"
+comment = "Contact of the external safety relay"
 
 [[tags]]
-name = "Pump.Enable"
-address = "%QX0.0"
+name = "Pump.Flow"
+address = "%IX0.1"
 type = "BOOL"
-safety = false
-comment = "Circulation pump contactor"
+comment = "Flow switch, on when the water flows"
+
+[[tags]]
+name = "Panel.Start"
+address = "%IX0.2"
+type = "BOOL"
+comment = "Start button"
+
+[[tags]]
+name = "Panel.StopNotPressed"
+address = "%IX0.3"
+type = "BOOL"
+comment = "Stop button, normally closed: off when pressed"
+
+[[tags]]
+name = "Panel.Reset"
+address = "%IX0.4"
+type = "BOOL"
+comment = "Reset button for an alarm"
 
 [[tags]]
 name = "Heater.TempRaw"
-address = "%IW0"
+address = "%IW64"
 type = "INT"
-safety = false
-comment = "Process temperature analog input"
+comment = "Temperature transmitter, 2..10 V = 0..200 C, raw 6553..32767"
+
+[[tags]]
+name = "Pump.Run"
+address = "%QX0.0"
+type = "BOOL"
+comment = "Circulation pump contactor"
+
+[[tags]]
+name = "Panel.AlarmLamp"
+address = "%QX0.1"
+type = "BOOL"
+comment = "On until the reset button"
+
+[[tags]]
+name = "Panel.RunLamp"
+address = "%QX0.2"
+type = "BOOL"
+comment = "On while the program runs"
 
 [[tags]]
 name = "Heater.SsrCmd"
-address = "%QW0"
+address = "%QW64"
 type = "INT"
-safety = false
-comment = "0..10V SSR proportional command"
+comment = "Heater power, 0..10 V = 0..100 %"
+
+# Without an address a tag shows the variable with its name.
+[[tags]]
+name = "Main.Temperature"
+type = "REAL"
+comment = "Degrees Celsius"
+
+[[tags]]
+name = "Main.Heater.Output"
+type = "REAL"
+comment = "Percent"

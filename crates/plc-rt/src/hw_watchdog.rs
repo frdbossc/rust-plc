@@ -1,14 +1,16 @@
-//! Linux `/dev/watchdog` hardware watchdog interface.
+//! The hardware watchdog of the PC, `/dev/watchdog` on Linux.
 //!
-//! When armed on an industrial PC with a hardware WDT (`iTCO_wdt`, `sp5100_tco`,
-//! Kontron/Advantech WDT, or ARM SoC WDT), a kernel hang or `panic = "abort"`
-//! resets the system and drops the external watchdog safety relay.
-//! Intentional clean runtime shutdown writes the Linux magic `'V'` character
-//! before closing so planned stops disarm cleanly.
+//! From the moment the device is open, something must write to it now and then, otherwise the
+//! hardware resets the PC. Only a `V` before the device closes turns it off.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, Thread};
+use std::time::{Duration, Instant};
 
 pub struct HardwareWatchdog {
     file: Option<File>,
@@ -19,10 +21,7 @@ pub struct HardwareWatchdog {
 mod sys {
     use core::ffi::{c_int, c_ulong};
 
-    // Linux <linux/watchdog.h> ioctl numbers:
-    // _IOR('W', 5, int)  = 0x8004_5705
-    // _IOWR('W', 6, int) = 0xC004_5706
-    pub const WDIOC_KEEPALIVE: c_ulong = 0x8004_5705;
+    // _IOWR('W', 6, int) of <linux/watchdog.h>
     pub const WDIOC_SETTIMEOUT: c_ulong = 0xC004_5706;
 
     extern "C" {
@@ -38,8 +37,7 @@ impl HardwareWatchdog {
         }
     }
 
-    /// Opens a Linux watchdog device (typically `/dev/watchdog`) and configures
-    /// its hardware reset timeout in seconds.
+    /// Opens the device. The watchdog runs from here on.
     pub fn open_device(path: &Path, timeout_secs: u32) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         {
@@ -71,33 +69,67 @@ impl HardwareWatchdog {
         }
     }
 
-    #[inline]
     pub fn is_active(&self) -> bool {
         self.file.is_some()
     }
 
-    #[inline]
+    /// The PC gets a reset when this much time passes without `keepalive`.
     pub fn timeout_secs(&self) -> u32 {
         self.timeout_secs
     }
 
-    /// Sends `WDIOC_KEEPALIVE` (`ioctl`, zero allocation) from the RT loop.
-    #[inline]
+    /// Doesn't allocate.
     pub fn keepalive(&mut self) {
-        #[cfg(target_os = "linux")]
-        if let Some(ref f) = self.file {
-            use std::os::fd::AsRawFd;
-            let mut dummy: core::ffi::c_int = 0;
-            let _ = unsafe { sys::ioctl(f.as_raw_fd(), sys::WDIOC_KEEPALIVE, &mut dummy) };
+        if let Some(file) = &mut self.file {
+            let _ = file.write(&[0]);
         }
     }
 
-    /// Writes the Linux magic close byte `'V'` and closes the file descriptor
-    /// so an intentional clean shutdown does not trigger a board reset.
-    pub fn disarm_and_close(&mut self) {
-        if let Some(mut f) = self.file.take() {
-            let _ = f.write_all(b"V");
-            let _ = f.flush();
+    /// Runs `work`, which may take longer than the watchdog allows. After `limit` the watchdog is
+    /// no longer kept alive, so work that hangs still resets the PC.
+    pub fn keep_alive_during(&mut self, limit: Duration, work: impl FnOnce()) {
+        if self.file.is_none() {
+            return work();
         }
+        let interval = Duration::from_secs(self.timeout_secs.into()) / 4;
+        let done = AtomicBool::new(false);
+        let start = Instant::now();
+        self.keepalive();
+        thread::scope(|scope| {
+            // Without the thread the work has one timeout to finish.
+            let helper = thread::Builder::new()
+                .name("plc-watchdog".to_string())
+                .spawn_scoped(scope, || {
+                    while !done.load(Ordering::Acquire) && start.elapsed() < limit {
+                        self.keepalive();
+                        thread::park_timeout(interval);
+                    }
+                });
+            let _end = helper.as_ref().ok().map(|helper| EndHelper {
+                done: &done,
+                helper: helper.thread().clone(),
+            });
+            work();
+        });
+    }
+
+    /// Turns the watchdog off.
+    pub fn disarm_and_close(&mut self) {
+        if let Some(mut file) = self.file.take() {
+            let _ = file.write_all(b"V");
+        }
+    }
+}
+
+/// Ends the helper, also when the work panics.
+struct EndHelper<'a> {
+    done: &'a AtomicBool,
+    helper: Thread,
+}
+
+impl Drop for EndHelper<'_> {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        self.helper.unpark();
     }
 }

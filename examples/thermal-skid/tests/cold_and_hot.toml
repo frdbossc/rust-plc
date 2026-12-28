@@ -1,0 +1,16 @@
+name = "Full output when cold, none above the setpoint"
+
+# Raw 9174 is 20 C.
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 9174 }
+
+[[step]]
+set = { "%IX0.1" = true, "%IX0.2" = true }
+run_ms = 100
+expect = { "Main.Temperature" = 19.997, "%QX0.0" = true, "Main.Heater.Output" = 100.0, "%QW64" = 32767 }
+
+# Raw 18349 is 90 C.
+[[step]]
+set = { "%IW64" = 18349 }
+run_ms = 2000
+expect = { "Main.Temperature" = 89.998, "%QX0.0" = true, "Main.Heater.Output" = 0.0, "%QW64" = 0, "%QX0.1" = false }

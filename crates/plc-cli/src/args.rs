@@ -1,0 +1,123 @@
+//! The command line.
+
+use std::path::PathBuf;
+
+use clap::{ArgGroup, Args, Parser, Subcommand};
+use plc_project::Address;
+
+const DEFAULT_URL: &str = "http://127.0.0.1:8080";
+
+#[derive(Parser)]
+#[command(
+    name = "plcctl",
+    version,
+    about = "Build, test and operate a PLC project"
+)]
+pub struct Cli {
+    /// Print one JSON document on stdout
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Load the project and compile it
+    Check { dir: PathBuf },
+    /// Check, then write build/program.plcb
+    Build { dir: PathBuf },
+    /// Run the .toml files under tests/ in simulated time
+    Test { dir: PathBuf },
+    /// Explain an error, warning or fault code, such as E0401
+    Explain { code: String },
+    /// Build, test, then send the program to the PLC
+    Deploy {
+        dir: PathBuf,
+        /// Send the program without running the tests
+        #[arg(long)]
+        skip_tests: bool,
+        /// Send it although the PLC has another name or scan period than the project
+        #[arg(long)]
+        other_machine: bool,
+        /// Only show what would happen to the variables. Runs no tests, writes and sends nothing
+        #[arg(long, conflicts_with = "skip_tests")]
+        plan: bool,
+        #[command(flatten)]
+        plc: PlcArgs,
+    },
+    #[command(flatten)]
+    Remote(Remote),
+}
+
+#[derive(Args)]
+pub struct PlcArgs {
+    /// Address of the PLC
+    #[arg(long, default_value = DEFAULT_URL)]
+    pub url: String,
+}
+
+/// The commands that talk to a PLC.
+#[derive(Subcommand)]
+pub enum Remote {
+    /// State, fault and timing of the PLC
+    Status(PlcArgs),
+    /// Variables of the running program
+    Vars {
+        /// Only this one and what is inside it, such as Main.Pump
+        prefix: Option<String>,
+        #[command(flatten)]
+        plc: PlcArgs,
+    },
+    /// Set a variable
+    Set {
+        /// The full path, such as Main.Pump.Speed
+        name: String,
+        /// true, false, 1 or 0 for BOOL; a number; T#1m30s for TIME; text for STRING; the name
+        /// of the value for an enumeration
+        #[arg(allow_negative_numbers = true)]
+        value: String,
+        #[command(flatten)]
+        plc: PlcArgs,
+    },
+    /// Process image
+    Io(PlcArgs),
+    /// Go to RUN
+    Start(PlcArgs),
+    /// Go to STOP
+    Stop(PlcArgs),
+    /// Leave FAULT, and start the fieldbus again when it is stopped
+    Reset(PlcArgs),
+    /// Force an input or output
+    Force {
+        /// Such as IX0.0, QW64 or ID80
+        address: Address,
+        /// true, false, 1 or 0 for a bit; a whole number otherwise
+        #[arg(allow_negative_numbers = true)]
+        value: String,
+        #[command(flatten)]
+        plc: PlcArgs,
+    },
+    /// Remove a force, or all of them
+    #[command(group(ArgGroup::new("what").required(true).args(["address", "all"])))]
+    Unforce {
+        address: Option<Address>,
+        #[arg(long)]
+        all: bool,
+        #[command(flatten)]
+        plc: PlcArgs,
+    },
+    /// Event log
+    Events(PlcArgs),
+    /// Recorded scans
+    Trace {
+        /// Print the trace as CSV
+        #[arg(long, conflicts_with = "rearm")]
+        csv: bool,
+        /// Start recording again after a fault froze the trace
+        #[arg(long)]
+        rearm: bool,
+        #[command(flatten)]
+        plc: PlcArgs,
+    },
+}

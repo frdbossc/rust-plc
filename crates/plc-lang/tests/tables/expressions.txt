@@ -1,0 +1,509 @@
+# Chapters 5, 6 and 9: types and values of expressions.
+
+=== precedence
+i : INT := 7; j : INT := 3; k : INT := 2; b : BOOL := TRUE; f : BOOL; g : BOOL; r : REAL := 2.0; w : WORD := 16#00F0; yt : BYTE := 16#3C; t : TIME := T#3s; u : USINT := 200; s : SINT := -100; ui : UINT := 40000; d : DINT := 100000; ud : UDINT := 4000000000; l : LINT := 5; ul : ULINT := 18446744073709551615; lr : LREAL := 0.5; us : UINT := 1;
+@gives 10 - 4 - 3 ==> DINT 3
+@gives i - j - k ==> INT 2
+@gives i - (j - k) ==> INT 6
+@gives i / j * k ==> INT 4
+@gives i * k / j ==> INT 4
+@gives i MOD j * k ==> INT 2
+@gives i + j * k ==> INT 13
+@gives -i + j ==> INT -4
+@gives -i MOD j ==> INT -1
+@gives -(i MOD j) ==> INT -1
+@gives i MOD -j ==> INT 1
+@gives -i / k ==> INT -3
+@gives i - -j ==> INT 10
+@gives - -i ==> INT 7
+@gives - - -i ==> INT -7
+@gives +i ==> INT 7
+@gives NOT b = f ==> BOOL TRUE
+@gives NOT (b = f) ==> BOOL TRUE
+@gives NOT f = f ==> BOOL FALSE
+@gives NOT (f = b) ==> BOOL TRUE
+@gives NOT b = b ==> BOOL FALSE
+@gives b OR f AND f ==> BOOL TRUE
+@gives (b OR f) AND f ==> BOOL FALSE
+@gives b XOR b OR b ==> BOOL TRUE
+@gives b XOR b AND f ==> BOOL TRUE
+@gives (b XOR b) AND f ==> BOOL FALSE
+@gives b OR b XOR b ==> BOOL TRUE
+@gives b & f OR b ==> BOOL TRUE
+@gives i > j = b ==> BOOL TRUE
+@gives b = i > j ==> BOOL TRUE
+@gives f = i < j ==> BOOL TRUE
+@gives i < j <> b ==> BOOL TRUE
+@gives i = 7 = b ==> BOOL TRUE
+@gives i > j AND j > k ==> BOOL TRUE
+@gives i < j < k ==> E0401
+@gives i ** 2 ==> REAL 49.0
+@gives 2 * i ** 2 ==> REAL 98.0
+@gives i ** 2 * 2 ==> REAL 98.0
+@gives -i ** 2 ==> E0205
+@gives -(i ** 2) ==> REAL -49.0
+@gives (-i) ** 2 ==> REAL 49.0
+@gives i ** -j ==> REAL 0.0029154518
+@gives 2 ** 3 ** 2 ==> E0205
+@gives -2.0 ** 2.0 ==> E0205
+@gives +2.0 ** 2.0 ==> E0205
+@gives 2 ** -1 ==> LREAL 0.5
+@gives i * j ** 2 ** 1 ==> E0205
+@gives r ** r + r ==> REAL 6.0
+@gives r + r ** r * r ==> REAL 10.0
+@gives w AND 16#30 OR 1 ==> WORD 49
+@gives w OR 1 AND 3 ==> E0401
+@gives w OR yt AND 16#0F ==> WORD 252
+@gives w XOR yt OR 16#100 ==> WORD 460
+@gives NOT w AND 16#FF ==> WORD 15
+@gives NOT yt ==> BYTE 195
+@gives NOT NOT yt ==> BYTE 60
+@gives 16#F0 AND yt ==> BYTE 48
+@gives 16#1F0 AND yt ==> E0404
+@gives yt = 16#3C ==> BOOL TRUE
+@gives yt > 59 ==> BOOL TRUE
+@gives w > yt ==> BOOL TRUE
+@gives w AND b ==> E0401
+@gives i AND 1 ==> E0401
+@gives NOT i ==> E0401
+@gives -yt ==> E0401
+@gives yt + 1 ==> E0401
+@gives -u ==> E0401
+@gives +u ==> USINT 200
+@gives u + 100 ==> USINT 44
+@gives u + 256 ==> E0404
+@gives u - 201 ==> USINT 255
+@gives s - 100 ==> SINT 56
+@gives s * 2 ==> SINT 56
+@gives u + s ==> INT 100
+@gives ui + i ==> DINT 40007
+@gives ui + ui ==> UINT 14464
+@gives ui + u ==> UINT 40200
+@gives ui + u + s ==> DINT 40100
+@gives d * d ==> DINT 1410065408
+@gives d + ud ==> LINT 4000100000
+@gives ud + ud ==> UDINT 3705032704
+@gives ud * 2 ==> UDINT 3705032704
+@gives ul + l ==> E0401
+@gives ul + 1 ==> ULINT 0
+@gives ul + us ==> ULINT 0
+@gives l + r ==> E0401
+@gives l * 0.5 ==> E0401
+@gives l + 0.0 ==> E0401
+@gives i * 0.5 ==> REAL 3.5
+@gives d * 0.5 ==> LREAL 50000.0
+@gives i + r ==> REAL 9.0
+@gives d + r ==> LREAL 100002.0
+@gives d + lr ==> LREAL 100000.5
+@gives r + lr ==> LREAL 2.5
+@gives ud + r ==> LREAL 4000000002.0
+@gives i + 1 ==> INT 8
+@gives i + 40000 ==> E0404
+@gives i > 40000 ==> E0404
+@gives i > -40000 ==> E0404
+@gives i = 7.0 ==> BOOL TRUE
+@gives i > 7.5 ==> BOOL FALSE
+@gives 7.5 > i ==> BOOL TRUE
+@gives 100 * 1000 ==> DINT 100000
+@gives 7 / 2 ==> DINT 3
+@gives -7 / 2 ==> DINT -3
+@gives -7 MOD 3 ==> DINT -1
+@gives 7 MOD -3 ==> DINT 1
+@gives 7 / 2.0 ==> LREAL 3.5
+@gives 7 / 2 * 2.0 ==> LREAL 6.0
+@gives 7.0 MOD 2 ==> E0401
+@gives i MOD 2.0 ==> E0401
+@gives r MOD r ==> E0401
+@gives 1 / 3 * 3 ==> DINT 0
+@gives 3000000000 ==> LINT 3000000000
+@gives 2147483647 ==> DINT 2147483647
+@gives 2147483648 ==> LINT 2147483648
+@gives -2147483648 ==> DINT -2147483648
+@gives -2147483649 ==> LINT -2147483649
+@gives 9223372036854775808 ==> ULINT 9223372036854775808
+@gives -9223372036854775808 ==> LINT -9223372036854775808
+@gives -9223372036854775809 ==> E0404
+@gives 18446744073709551615 + 1 ==> E0404
+@gives 18446744073709551615 - 18446744073709551615 ==> DINT 0
+@gives 5 > 4 ==> BOOL TRUE
+@gives 1 = 1.0 ==> BOOL TRUE
+@gives 9007199254740993 = 9007199254740992.0 ==> BOOL FALSE
+@gives 1 / 0 ==> E0410
+@gives 1.0 / 0.0 ==> E0410
+@gives 1 MOD 0 ==> E0410
+@gives 0.0 / 0.0 ==> E0410
+@gives i / 0 ==> E0410
+@gives i MOD 0 ==> E0410
+@gives i / 0.0 ==> REAL inf
+@gives r / 0.0 ==> REAL inf
+@gives r / 0 ==> REAL inf
+@gives i / (3 - 3) ==> E0410
+@gives i / (j - j) ==> F0002
+@gives 5 AND 3 ==> E0401
+@gives NOT 5 ==> E0401
+@gives TRUE AND 1 ==> E0401
+@gives b = 1 ==> E0401
+@gives b > f ==> E0401
+@gives t * 2 ==> TIME 6000000000ns
+@gives 2 * t ==> TIME 6000000000ns
+@gives t / 2 ==> TIME 1500000000ns
+@gives t * 0.5 ==> TIME 1500000000ns
+@gives 0.5 * t ==> TIME 1500000000ns
+@gives t / 0.5 ==> TIME 6000000000ns
+@gives 2 / t ==> E0401
+@gives t / t ==> E0401
+@gives t + 5 ==> E0401
+@gives t MOD 2 ==> E0401
+@gives t ** 2 ==> E0401
+@gives t * t ==> E0401
+@gives -t ==> TIME -3000000000ns
+@gives +t ==> TIME 3000000000ns
+@gives t - T#1s - T#1s ==> TIME 1000000000ns
+@gives t + T#1s * 2 ==> TIME 5000000000ns
+@gives t * i / 7 ==> TIME 3000000000ns
+@gives t * ul ==> E0401
+@gives t * ud ==> TIME -6446744073709551616ns
+@gives t / 0 ==> E0410
+@gives t / (i - 7) ==> F0002
+@gives t / 0.0 ==> TIME 9223372036854775807ns
+@gives t > T#2s ==> BOOL TRUE
+@gives t > 2 ==> E0401
+@gives t = T#3000ms ==> BOOL TRUE
+@gives T#1s * 2 * 3 ==> TIME 6000000000ns
+@gives 2 * 3 * T#1s ==> TIME 6000000000ns
+@gives T#1s / 3 ==> TIME 333333333ns
+@gives T#1ns * 0.5 ==> TIME 0ns
+@gives T#3ns * 0.5 ==> TIME 2ns
+@gives T#-1s / 3 ==> TIME -333333333ns
+@gives 'ab' < 'abc' ==> BOOL TRUE
+@gives 'B' < 'a' ==> BOOL TRUE
+@gives '' < 'a' ==> BOOL TRUE
+@gives 'a' = 'A' ==> BOOL FALSE
+@gives 'abc' > 'abb' ==> BOOL TRUE
+@gives '$FF' > 'a' ==> BOOL TRUE
+@gives 'a' = 1 ==> E0401
+@gives 'a' AND 'b' ==> E0401
+@gives 'a' + 'b' ==> E0401
+@gives w.4 ==> BOOL TRUE
+@gives w.3 ==> BOOL FALSE
+@gives w.%X7 ==> BOOL TRUE
+@gives w.16 ==> E0404
+@gives yt.8 ==> E0404
+@gives i.0 ==> E0412
+@gives w.%B0 ==> E0204
+@gives NOT w.4 ==> BOOL FALSE
+@gives w.4 AND yt.2 ==> BOOL TRUE
+@gives w.4.1 ==> E0412
+@gives i + 1.0 + d ==> LREAL 100008.0
+@gives i + j > 9.5 ==> BOOL TRUE
+@gives i * i * i * i * i * i ==> INT -13423
+@gives i * i * i * i * i * i * d ==> DINT -1342300000
+@gives d / 3 ==> DINT 33333
+@gives 1000 / i ==> INT 142
+@gives 32768 / i ==> E0404
+@gives -32768 / i ==> INT -4681
+@gives r = 0.1 ==> BOOL FALSE
+@gives i <> 7 ==> BOOL FALSE
+@gives (i) ==> INT 7
+@gives ((i + 1)) * 2 ==> INT 16
+
+=== lowest values
+i : INT := -32768; m : INT := -1; l : LINT := -9223372036854775808; lm : LINT := -1; s : SINT := -128; t : TIME; r : REAL; z : REAL := -0.0; pz : REAL; nan : REAL; d : DINT := -2147483648;
+@before nan := pz / pz; t := LINT_TO_TIME(0);
+@gives i / m ==> INT -32768
+@gives i MOD m ==> INT 0
+@gives i / -1 ==> INT -32768
+@gives -i ==> INT -32768
+@gives i * m ==> INT -32768
+@gives ABS(i) ==> INT -32768
+@gives ABS(s) ==> SINT -128
+@gives l / lm ==> LINT -9223372036854775808
+@gives l MOD lm ==> LINT 0
+@gives -l ==> LINT -9223372036854775808
+@gives l - 1 ==> LINT 9223372036854775807
+@gives d / m ==> DINT -2147483648
+@gives i - 1 ==> INT 32767
+@gives z ==> REAL -0.0
+@gives -pz ==> REAL -0.0
+@gives z = pz ==> BOOL TRUE
+@gives nan = nan ==> BOOL FALSE
+@gives nan <> nan ==> BOOL TRUE
+@gives nan < 1.0 ==> BOOL FALSE
+@gives nan >= 1.0 ==> BOOL FALSE
+@gives NOT (nan < 1.0) ==> BOOL TRUE
+@gives INT#-32768 / INT#-1 ==> INT -32768
+@gives INT#32767 + INT#1 ==> INT -32768
+@gives INT#32767 + 1 ==> INT -32768
+@gives ABS(INT#-32768) ==> INT -32768
+@gives -INT#-32768 ==> INT -32768
+@gives 1.0 / z ==> REAL -inf
+@gives -0.0 ==> LREAL -0.0
+@gives MIN(z, pz) ==> REAL -0.0
+@gives MIN(pz, z) ==> REAL 0.0
+@gives MAX(pz, z) ==> REAL 0.0
+@gives MAX(z, pz) ==> REAL -0.0
+@gives MIN(nan, 1.0) ==> REAL 1.0
+@gives MIN(1.0, nan) ==> REAL 1.0
+@gives MAX(nan, nan) ==> REAL NaN
+@gives LIMIT(1.0, nan, 5.0) ==> REAL 1.0
+@gives LIMIT(5, INT#3, 1) ==> INT 1
+# R-6.4.10
+@gives INT#5 / (INT#32767 + INT#1 + INT#-32768) ==> E0410
+
+=== int conversions
+@gives DINT_TO_INT(70000) ==> INT 4464
+@gives UINT_TO_INT(40000) ==> INT -25536
+@gives INT_TO_UINT(-1) ==> UINT 65535
+@gives INT_TO_DWORD(-1) ==> DWORD 4294967295
+@gives BYTE_TO_SINT(16#80) ==> SINT -128
+@gives BYTE_TO_INT(16#80) ==> INT 128
+@gives INT_TO_LWORD(-1) ==> LWORD 18446744073709551615
+@gives LWORD_TO_LINT(16#FFFFFFFFFFFFFFFF) ==> LINT -1
+@gives ULINT_TO_LINT(18446744073709551615) ==> LINT -1
+@gives LINT_TO_ULINT(-1) ==> ULINT 18446744073709551615
+@gives SINT_TO_USINT(-1) ==> USINT 255
+@gives SINT_TO_UDINT(-1) ==> UDINT 4294967295
+@gives DWORD_TO_BYTE(16#12345678) ==> BYTE 120
+@gives WORD_TO_INT(16#FFFF) ==> INT -1
+@gives DINT_TO_REAL(16777217) ==> REAL 16777216.0
+@gives DINT_TO_REAL(16777219) ==> REAL 16777220.0
+@gives ULINT_TO_REAL(18446744073709551615) ==> REAL 1.8446744e19
+@gives ULINT_TO_LREAL(18446744073709551615) ==> LREAL 1.8446744073709552e19
+@gives LINT_TO_LREAL(9007199254740993) ==> LREAL 9007199254740992.0
+@gives REAL_TO_INT(2.5) ==> INT 2
+@gives REAL_TO_INT(3.5) ==> INT 4
+@gives REAL_TO_INT(-2.5) ==> INT -2
+@gives REAL_TO_INT(1.0E10) ==> INT 32767
+@gives REAL_TO_USINT(-3.0) ==> USINT 0
+@gives REAL_TO_INT(-1.0E10) ==> INT -32768
+@gives LREAL_TO_ULINT(1.0E30) ==> ULINT 18446744073709551615
+@gives LREAL_TO_LINT(-1.0E30) ==> LINT -9223372036854775808
+@gives LREAL_TO_INT(32767.5) ==> INT 32767
+@gives LREAL_TO_INT(-32768.5) ==> INT -32768
+@gives LREAL_TO_USINT(254.5) ==> USINT 254
+@gives LREAL_TO_USINT(255.5) ==> USINT 255
+@gives LREAL_TO_REAL(1.0E39) ==> REAL inf
+@gives LREAL_TO_REAL(0.1) ==> REAL 0.1
+@gives REAL_TO_LREAL(0.1) ==> LREAL 0.10000000149011612
+@gives INT_TO_BOOL(2) ==> BOOL TRUE
+@gives INT_TO_BOOL(0) ==> BOOL FALSE
+@gives ULINT_TO_BOOL(9223372036854775808) ==> BOOL TRUE
+@gives BOOL_TO_INT(TRUE) ==> INT 1
+@gives BOOL_TO_LWORD(TRUE) ==> LWORD 1
+@gives BOOL_TO_REAL(TRUE) ==> E0501
+@gives REAL_TO_BOOL(1.0) ==> E0501
+@gives REAL_TO_DWORD(1.0) ==> E0501
+@gives WORD_TO_REAL(1) ==> E0501
+@gives WORD_TO_STRING(1) ==> E0501
+@gives TIME_TO_STRING(T#1s) ==> E0501
+@gives TIME_TO_BOOL(T#1s) ==> E0501
+@gives TIME_TO_DWORD(T#1s) ==> E0501
+@gives DWORD_TO_TIME(1) ==> E0501
+@gives STRING_TO_TIME('1') ==> E0501
+@gives STRING_TO_WORD('1') ==> E0501
+@gives INT_TO_INT(1) ==> E0501
+@gives TIME_TO_DINT(T#1.9ms) ==> DINT 1
+@gives TIME_TO_DINT(T#-1.9ms) ==> DINT -1
+@gives TIME_TO_INT(T#40000ms) ==> INT -25536
+@gives TIME_TO_USINT(T#-1ms) ==> USINT 255
+@gives INT_TO_TIME(1500) ==> TIME 1500000000ns
+@gives INT_TO_TIME(-1500) ==> TIME -1500000000ns
+@gives UDINT_TO_TIME(4294967295) ==> TIME 4294967295000000ns
+@gives TIME_TO_LREAL(T#1500us) ==> LREAL 1.5
+@gives TIME_TO_REAL(T#1500us) ==> REAL 1.5
+@gives REAL_TO_TIME(0.5) ==> TIME 500000ns
+@gives LREAL_TO_TIME(1.0E300) ==> TIME 9223372036854775807ns
+@gives LREAL_TO_TIME(-1.0E300) ==> TIME -9223372036854775808ns
+@gives BOOL_TO_STRING(TRUE) ==> STRING[24] 'TRUE'
+@gives BOOL_TO_STRING(FALSE) ==> STRING[24] 'FALSE'
+@gives INT_TO_STRING(-5) ==> STRING[24] '-5'
+@gives ULINT_TO_STRING(18446744073709551615) ==> STRING[24] '18446744073709551615'
+@gives LINT_TO_STRING(-9223372036854775808) ==> STRING[24] '-9223372036854775808'
+@gives REAL_TO_STRING(0.1) ==> STRING[24] '0.1'
+@gives LREAL_TO_STRING(100.0) ==> STRING[24] '100.0'
+@gives LREAL_TO_STRING(-0.0) ==> STRING[24] '-0.0'
+@gives LREAL_TO_STRING(1.0E16) ==> STRING[24] '1.0E16'
+@gives LREAL_TO_STRING(1.0E15) ==> STRING[24] '1000000000000000.0'
+@gives LREAL_TO_STRING(9999999999999998.0) ==> STRING[24] '9999999999999998.0'
+@gives LREAL_TO_STRING(0.00005) ==> STRING[24] '5.0E-5'
+@gives LREAL_TO_STRING(0.0001) ==> STRING[24] '0.0001'
+@gives REAL_TO_STRING(1.0E-4) ==> STRING[24] '0.0001'
+@gives LREAL_TO_STRING(1.7976931348623157E308) ==> STRING[24] '1.7976931348623157E308'
+@gives LREAL_TO_STRING(-2.2250738585072014E-308) ==> STRING[24] '-2.2250738585072014E-308'
+@gives LREAL_TO_STRING(123456.789) ==> STRING[24] '123456.789'
+@gives LREAL_TO_STRING(12345678901234567890.0) ==> STRING[24] '1.2345678901234567E19'
+@gives STRING_TO_INT(' -12 ') ==> INT -12
+@gives STRING_TO_INT('12x') ==> INT 0
+@gives STRING_TO_INT('') ==> INT 0
+@gives STRING_TO_INT('40000') ==> INT 0
+@gives STRING_TO_INT('+7') ==> INT 7
+@gives STRING_TO_INT('- 7') ==> INT 0
+@gives STRING_TO_INT('1_000') ==> INT 0
+@gives STRING_TO_INT('-32768') ==> INT -32768
+@gives STRING_TO_UINT('-0') ==> UINT 0
+@gives STRING_TO_ULINT('18446744073709551615') ==> ULINT 18446744073709551615
+@gives STRING_TO_INT('$T5') ==> INT 0
+@gives STRING_TO_REAL('1.5e3') ==> REAL 1500.0
+@gives STRING_TO_REAL('1') ==> REAL 1.0
+@gives STRING_TO_REAL('1.') ==> REAL 0.0
+@gives STRING_TO_REAL('.5') ==> REAL 0.0
+@gives STRING_TO_REAL('INF') ==> REAL 0.0
+@gives STRING_TO_REAL('1.0E39') ==> REAL 0.0
+@gives STRING_TO_LREAL(' +2E-1 ') ==> LREAL 0.2
+@gives STRING_TO_LREAL('-0') ==> LREAL -0.0
+@gives STRING_TO_BOOL(' true ') ==> BOOL TRUE
+@gives STRING_TO_BOOL('1') ==> BOOL TRUE
+@gives STRING_TO_BOOL('2') ==> BOOL FALSE
+@gives STRING_TO_BOOL('01') ==> BOOL FALSE
+@gives INT_TO_STRING(40000) ==> E0404
+@gives INT_TO_DINT(1.0) ==> E0401
+@gives int_to_dint(5) ==> DINT 5
+@gives INT_TO_REAL(IN := 5) ==> REAL 5.0
+@gives INT_TO_REAL(X := 5) ==> E0505
+@gives INT_TO_REAL() ==> E0506
+@gives INT_TO_REAL(1, 2) ==> E0507
+
+=== library
+i : INT := 5; d : DINT := 7; ud : UDINT := 9; lr : LREAL := 1.5; r : REAL := 2.5; b : BOOL; yt : BYTE := 16#81; w : WORD := 16#8001; s : STRING := 'ABCDE'; e : STRING[3]; t : TIME := T#1s; ul : ULINT := 4; l : LINT := 3; u : USINT := 250; si : SINT := -5; ar : ARRAY[1..3] OF INT := [1,2,3];
+@gives MIN(3, 5) ==> DINT 3
+@gives MAX(1, 2, 3, 9, 4) ==> DINT 9
+@gives MAX(d, ud, lr) ==> LREAL 9.0
+@gives MAX(d, lr, ud) ==> LREAL 9.0
+@gives MAX(lr, d, ud) ==> LREAL 9.0
+@gives MAX(d, ud) ==> LINT 9
+@gives MAX(d, l, ud) ==> LINT 9
+@gives MAX(ul, l) ==> E0401
+@gives MAX(ul, u, lr) ==> E0401
+@gives MAX(u, si) ==> INT 250
+@gives MAX(u, i, 0.5) ==> REAL 250.0
+@gives MAX(0.5, i) ==> REAL 5.0
+@gives MAX(i, 40000) ==> E0404
+@gives MAX(40000, i) ==> E0404
+@gives MAX(u, i, 300) ==> INT 300
+@gives MAX(300, u, i) ==> INT 300
+@gives MAX(300, u) ==> E0404
+@gives MIN(t, T#500ms) ==> TIME 500000000ns
+@gives MIN(t, 5) ==> E0401
+@gives MIN(i) ==> E0506
+@gives MIN(b, b) ==> E0401
+@gives MIN(yt, yt) ==> E0401
+@gives MIN(s, s) ==> E0401
+@gives LIMIT(0, i, 3) ==> INT 3
+@gives LIMIT(MX := 3, IN := i, MN := 0) ==> INT 3
+@gives LIMIT(MX := 10, IN := 20, MN := 0) ==> DINT 10
+@gives SEL(b, 1, 2) ==> DINT 1
+@gives SEL(NOT b, 1, 2) ==> DINT 2
+@gives SEL(G := TRUE, IN1 := 1, IN0 := 2) ==> DINT 1
+@gives SEL(b, i, 2.5) ==> REAL 5.0
+@gives SEL(b, s, 'x') ==> STRING[80] 'ABCDE'
+@gives SEL(b, 'xyz', 'a') ==> STRING[3] 'xyz'
+@gives SEL(b, yt, w) ==> WORD 129
+@gives SEL(b, b, TRUE) ==> BOOL FALSE
+@gives SEL(b, 1, TRUE) ==> E0401
+@gives SEL(1, 1, 2) ==> E0401
+@gives SEL(b, ar, ar) ==> E0401
+@gives SEL(b, 1, 2) * 10 ==> DINT 10
+@gives i + SEL(b, 1, 2) ==> INT 6
+@gives SEL(b, 1, 2) + i ==> INT 6
+@gives i + SEL(b, 1, 40000) ==> E0404
+@gives -SEL(b, 1, 2) + i ==> DINT 4
+@gives r + SEL(b, 1, 2) ==> REAL 3.5
+@gives r + SEL(b, 1, 2.5) ==> REAL 3.5
+@gives i + SEL(b, 1, 2.5) ==> REAL 6.0
+@gives l + SEL(b, 1, 2.5) ==> E0401
+@gives SEL(b, 1, 2) = i ==> BOOL FALSE
+@gives t * SEL(b, 1, 2) ==> TIME 1000000000ns
+@gives MUX(1, 10, 20, 30) ==> DINT 20
+@gives MUX(-1, 10, 20, 30) ==> DINT 10
+@gives MUX(9, 10, 20, 30) ==> DINT 30
+@gives MUX(i, 'a', 'bcd') ==> STRING[3] 'bcd'
+@gives MUX(0, i) ==> INT 5
+@gives MUX(IN1 := 5, K := 1, IN0 := 3) ==> DINT 5
+@gives MUX(K := 0, IN0 := 1, IN2 := 3) ==> E0506
+@gives MUX(ul, 1, 2) ==> E0401
+@gives MOVE(i) ==> INT 5
+@gives MOVE('abc') ==> STRING[3] 'abc'
+@gives MOVE(ar) ==> E0401
+@gives ABS(-5) ==> DINT 5
+@gives ABS(-5.5) ==> LREAL 5.5
+@gives ABS(si) ==> SINT 5
+@gives ABS(u) ==> USINT 250
+@gives ABS(t) ==> E0401
+@gives ABS(MIN(-5, 3)) ==> DINT 5
+@gives i + ABS(MIN(-5, 3)) ==> INT 10
+@gives i + ABS(MIN(-40000, 3)) ==> E0404
+@gives SQRT(4) ==> LREAL 2.0
+@gives SQRT(INT#4) ==> REAL 2.0
+@gives SQRT(d + 9) ==> LREAL 4.0
+@gives SQRT(l) ==> E0401
+@gives SQRT(-1.0) ==> LREAL NaN
+@gives LN(0.0) ==> LREAL -inf
+@gives LOG(1000.0) ==> LREAL 3.0
+@gives EXPT(2, 10) ==> LREAL 1024.0
+@gives EXPT(i, 2) ==> REAL 25.0
+@gives EXPT(r, lr) ==> LREAL 3.952847075210474
+@gives (-2.0) ** 3.0 ==> LREAL -8.0
+@gives (-2.0) ** 0.5 ==> E0404
+@gives (-r) ** 0.5 ==> REAL NaN
+@gives 0.0 ** 0.0 ==> LREAL 1.0
+@gives ATAN2(0, -1) ==> LREAL 3.141592653589793
+@gives ATAN2(X := 0, Y := 1) ==> LREAL 1.5707963267948966
+@gives TRUNC(2.7) ==> DINT 2
+@gives TRUNC(-2.7) ==> DINT -2
+@gives TRUNC(1.0E20) ==> DINT 2147483647
+@gives TRUNC(i) ==> E0401
+@gives TRUNC(r) ==> DINT 2
+@gives SHL(yt, 1) ==> BYTE 2
+@gives SHR(yt, 1) ==> BYTE 64
+@gives ROL(yt, 1) ==> BYTE 3
+@gives ROR(yt, 1) ==> BYTE 192
+@gives ROL(yt, 9) ==> BYTE 3
+@gives SHL(yt, 8) ==> BYTE 0
+@gives SHL(yt, -1) ==> BYTE 129
+@gives ROR(yt, -1) ==> BYTE 129
+@gives SHL(1, 3) ==> E0401
+@gives SHL(i, 1) ==> E0401
+@gives SHL(LWORD#1, 63) ==> LWORD 9223372036854775808
+@gives ROR(LWORD#1, 1) ==> LWORD 9223372036854775808
+@gives SHR(LWORD#16#8000000000000000, 63) ==> LWORD 1
+@gives SHL(N := 1, IN := yt) ==> BYTE 2
+@gives w OR SHL(yt, 1) ==> WORD 32771
+@gives LEN(s) ==> INT 5
+@gives LEN('') ==> INT 0
+@gives LEFT(s, 2) ==> STRING[254] 'AB'
+@gives RIGHT(s, 2) ==> STRING[254] 'DE'
+@gives MID(s, 2, 3) ==> STRING[254] 'CD'
+@gives MID(P := 3, L := 2, IN := s) ==> STRING[254] 'CD'
+@gives CONCAT(s, 'X', 'Y') ==> STRING[254] 'ABCDEXY'
+@gives INSERT(s, 'X', 2) ==> STRING[254] 'ABXCDE'
+@gives INSERT(s, 'X', 0) ==> STRING[254] 'XABCDE'
+@gives INSERT(s, 'X', 99) ==> STRING[254] 'ABCDEX'
+@gives DELETE(s, 2, 3) ==> STRING[254] 'ABE'
+@gives DELETE(s, 2, 0) ==> STRING[254] 'CDE'
+@gives DELETE(s, 2, 6) ==> STRING[254] 'ABCDE'
+@gives REPLACE(s, 'X', 2, 3) ==> STRING[254] 'ABXE'
+@gives REPLACE(s, 'X', 2, 6) ==> STRING[254] 'ABCDEX'
+@gives REPLACE(s, 'XYZ', 0, 1) ==> STRING[254] 'XYZABCDE'
+@gives FIND(s, 'CD') ==> INT 3
+@gives FIND(s, '') ==> INT 0
+@gives FIND('CD', s) ==> INT 0
+@gives MID(s, -1, 2) ==> STRING[254] ''
+@gives LEFT(s, 99) ==> STRING[254] 'ABCDE'
+@gives LEN(CONCAT(s, s, s)) ==> INT 15
+@gives CONCAT(INT_TO_STRING(i), 'a') ==> STRING[254] '5a'
+@gives CONCAT(i, 'a') ==> E0401
+@gives LEN(i) ==> E0401
+@gives LEFT(s, 2.0) ==> E0401
+@gives LEFT(s, l) ==> E0401
+@gives NORM_X(0, 200, 100) ==> LREAL 2.0
+@gives NORM_X(0, i, 10) ==> REAL 0.5
+@gives NORM_X(5, i, 5) ==> REAL 0.0
+@gives SCALE_X(0, 0.5, 100) ==> LREAL 50.0
+@gives SCALE_X(MAX := 100, MIN := 0, VALUE := 0.5) ==> LREAL 50.0
+@gives SCALE_X(MIN := 0.0, VALUE := NORM_X(MIN := 0, VALUE := INT#13824, MAX := 27648), MAX := 80.0) ==> REAL 40.0
+@gives TIME() ==> TIME 0ns
+@gives LEFT(s, 2) = 'AB' ==> BOOL TRUE
+@gives CONCAT('a', 'b') < CONCAT('a', 'c') ==> BOOL TRUE
+@gives LEFT(L := 2, 'abc') ==> E0508
+@gives FOO(1) ==> E0501
+@gives TON(1) ==> E0501

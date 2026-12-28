@@ -1,0 +1,45 @@
+name = "A flow switch that sticks hides no other fault, whichever came first"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 16383 }
+
+[[step]]
+set = { "%IX0.1" = true, "%IX0.2" = true }
+run_ms = 100
+expect = { "%QX0.0" = true }
+
+# Raw 23592 is 130 C.
+[[step]]
+set = { "%IX0.2" = false, "%IW64" = 23592 }
+run_ms = 1100
+expect = { "%QX0.0" = true, "Main.HeatAlarm.Active" = true, "Main.FlowAlarm.Active" = false }
+
+# Somebody stops the pump, and the switch stays on. It is still too hot.
+[[step]]
+set = { "%IX0.3" = false }
+run_ms = 5100
+expect = { "%QX0.0" = false, "Main.FlowAlarm.Active" = true, "Main.HeatAlarm.Active" = true }
+
+# It cools down, and somebody resets. Only the switch is still wrong.
+[[step]]
+set = { "%IX0.3" = true, "%IW64" = 16383 }
+
+[[step]]
+set = { "%IX0.4" = true }
+expect = { "Main.HeatAlarm.Active" = false, "Main.FlowAlarm.Active" = true, "%QX0.1" = true }
+
+# The other way round: the switch sticks already when it gets too hot, and when the wire breaks.
+[[step]]
+set = { "%IX0.4" = false, "%IW64" = 23592 }
+run_ms = 1100
+expect = { "Main.HeatAlarm.Active" = true, "Main.HeatAlarm.Waiting" = true, "Main.FlowAlarm.Active" = true }
+
+[[step]]
+set = { "%IW64" = 0 }
+run_ms = 1100
+expect = { "Main.SignalAlarm.Active" = true, "Main.SignalAlarm.Waiting" = true, "Main.HeatAlarm.Active" = true, "Main.FlowAlarm.Active" = true }
+
+[[step]]
+set = { "%IX0.2" = true }
+run_ms = 100
+expect = { "%QX0.0" = false, "%QW64" = 0 }

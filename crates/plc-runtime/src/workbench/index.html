@@ -1,266 +1,391 @@
 <!DOCTYPE html>
 <html lang="en" data-theme="tia-light">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OpenPLC Portal — Packaging_Cell_1</title>
-  <link rel="stylesheet" href="/workbench.css" />
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PLC Workbench IDE</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/workbench.css">
 </head>
 <body>
-  <!-- COMPACT NATIVE MENU BAR -->
-  <nav class="menubar">
-    <div class="menu-item" onclick="toggleMenu('mFile', event)">Project
-      <div id="mFile" class="menu-drop">
-        <div class="m-act" onclick="openTab('file-machine')"><span>Open project/machine.toml</span></div>
-        <div class="m-act" onclick="openTab('file-tags')"><span>Open project/tags.toml</span></div>
-        <div class="m-act" onclick="saveActiveFile()"><span>Save Active File</span><kbd>Ctrl+S</kbd></div>
-        <div class="m-sep"></div>
-        <div class="m-act" onclick="window.location='/api/trace.csv'"><span>Export 1 kHz Trace CSV...</span></div>
-      </div>
-    </div>
-    <div class="menu-item" onclick="toggleMenu('mPlc', event)">PLC
-      <div id="mPlc" class="menu-drop">
-        <div class="m-act" onclick="verifyTwin()"><span>Compile &amp; Verify Twin</span><kbd>Ctrl+B</kbd></div>
-        <div class="m-act" onclick="downloadToPlc()"><span>Download to Device</span><kbd>Ctrl+D</kbd></div>
-        <div class="m-sep"></div>
-        <div class="m-act" onclick="sendCmd('start')"><span>Start CPU (RUN)</span><kbd>F5</kbd></div>
-        <div class="m-act" onclick="sendCmd('stop')"><span>Stop CPU</span><kbd>Shift+F5</kbd></div>
-        <div class="m-act" onclick="sendCmd('reset')"><span>Reset Fault</span></div>
-      </div>
-    </div>
-    <div class="menu-item" onclick="toggleMenu('mOnline', event)">Online
-      <div id="mOnline" class="menu-drop">
-        <div class="m-act" onclick="toggleOnline()"><span>Go Online / Offline</span><kbd>F7</kbd></div>
-        <div class="m-act" onclick="toggleMonitor()"><span>Monitoring On / Off</span><kbd>F8</kbd></div>
-        <div class="m-sep"></div>
-        <div class="m-act" onclick="openPlcModal()"><span>Target PLCs...</span></div>
-        <div class="m-act" onclick="clearForces()"><span>Unforce All</span></div>
-      </div>
-    </div>
-    <div class="menu-item" onclick="toggleMenu('mView', event)">View
-      <div id="mView" class="menu-drop">
-        <div class="m-act" onclick="setTheme('tia-light')"><span>TIA Light (Default)</span></div>
-        <div class="m-act" onclick="setTheme('slate-dark')"><span>Dark Theme</span></div>
-        <div class="m-sep"></div>
-        <div class="m-act" onclick="toggleBottomDrawer()"><span>Toggle Diagnostics Panel</span></div>
-        <div class="m-act" onclick="togglePlcSim()"><span>Toggle PLCSIM Control Box</span></div>
-      </div>
-    </div>
-    <div class="menubar-right">
-      <span class="mono muted" id="topClockInfo">Packaging_Cell_1 &middot; 127.0.0.1:8080</span>
-    </div>
-  </nav>
+  <a class="skip" href="#content" id="skipLink">Skip to content</a>
 
-  <!-- CLEAN SINGLE-ROW TIA TOOLBAR -->
-  <header class="toolbar">
+  <!-- CLEAN TIA-STYLE TOP BAR: CONNECTION, DOWNLOAD, AND ONE UNMISTAKABLE CPU STATE -->
+  <header class="topbar">
     <div class="tb-left">
-      <button class="tb-btn" onclick="verifyTwin()" title="Compile &amp; Verify Digital Twin (Ctrl+B)">
-        <svg class="ic" viewBox="0 0 16 16"><path d="M2 13h12v1.5H2V13zm5-2.5L3 6.5l1.1-1.1L7 8.3l4.9-5.8L13 3.6l-6 6.9z"/></svg>
-        <span>Compile</span>
-      </button>
-      <button class="tb-btn" onclick="downloadToPlc()" title="Download &amp; Hot-Reload to PLC (Ctrl+D)">
-        <svg class="ic" viewBox="0 0 16 16"><path d="M7.2 2h1.6v7.1l2.4-2.4 1.1 1.1L8 12.1 3.7 7.8l1.1-1.1 2.4 2.4V2zM2.5 13h11v1.5h-11V13z"/></svg>
-        <span>Download</span>
-      </button>
-      <button class="tb-btn" onclick="uploadFromPlc()" title="Upload active project from PLC">
-        <svg class="ic" viewBox="0 0 16 16"><path d="M7.2 12V4.9L4.8 7.3 3.7 6.2 8 1.9l4.3 4.3-1.1 1.1-2.4-2.4V12H7.2zM2.5 13h11v1.5h-11V13z"/></svg>
-        <span>Upload</span>
-      </button>
-      <div class="tb-sep"></div>
+      <button type="button" id="btnTreeMobile" class="tb-btn tb-icon-only" title="Toggle Project Tree" aria-label="Toggle Project Tree">&#9776;</button>
+      <h1 id="projectName" class="brand" title="Connected project">PLC_1</h1>
+      <div class="tb-sep" aria-hidden="true"></div>
 
-      <button id="btnOnline" class="tb-btn is-online" onclick="toggleOnline()" title="Go Online / Offline (F7)">
-        <svg class="ic" viewBox="0 0 16 16"><circle cx="8" cy="8" r="4"/></svg>
-        <span>Go Online</span>
+      <button type="button" id="btnOnline" class="tb-btn is-online" title="Connect or disconnect live online polling (F7)">
+        <span id="onlineIcon" aria-hidden="true">&#9679;</span>
+        <span id="onlineLabel">Go offline</span>
       </button>
-      <button id="btnMonitor" class="tb-btn is-monitor" onclick="toggleMonitor()" title="Monitoring On/Off (F8)">
-        <svg class="ic" viewBox="0 0 16 16"><path d="M1 8.5c0-1.7 1.3-3 3-3s3 1.3 3 3-1.3 3-3 3-3-1.3-3-3zm8 0c0-1.7 1.3-3 3-3s3 1.3 3 3-1.3 3-3 3-3-1.3-3-3zM6.8 8h2.4v1.2H6.8V8z"/></svg>
-        <span>Monitor</span>
+      <button type="button" id="btnDownload" class="tb-btn" title="Compare changes and download compiled program to PLC (Ctrl+D)">
+        <span aria-hidden="true">&#8595;</span>
+        <span>Download to PLC</span>
       </button>
-      <div class="tb-sep"></div>
-
-      <button class="tb-btn" onclick="sendCmd('start')" title="Start CPU (F5)">
-        <svg class="ic ic-green" viewBox="0 0 16 16"><path d="M4 2.5l9 5.5-9 5.5V2.5z"/></svg>
-        <span>RUN</span>
-      </button>
-      <button class="tb-btn" onclick="sendCmd('stop')" title="Stop CPU (Shift+F5)">
-        <svg class="ic ic-amber" viewBox="0 0 16 16"><rect x="3.5" y="3.5" width="9" height="9" rx="1"/></svg>
-        <span>STOP</span>
-      </button>
-      <button class="tb-btn" onclick="sendCmd('reset')" title="Reset Fault">
-        <span>Reset</span>
+      <button type="button" id="btnSync" class="sync-link" title="The PLC runs compiled bytecode without source. Click to plan or deploy a .plcb file.">
+        <span id="syncDot" aria-hidden="true">&#9675;</span>
+        <span id="syncLabel">Source unknown</span>
       </button>
     </div>
 
     <div class="tb-right">
-      <div class="cpu-leds">
-        <span class="led-item"><i id="ledRun" class="led"></i>RUN</span>
-        <span class="led-item"><i id="ledStop" class="led"></i>STOP</span>
-        <span class="led-item"><i id="ledErr" class="led"></i>ERR</span>
-        <span class="led-item"><i id="ledForce" class="led"></i>FORCE</span>
-      </div>
-      <div class="tb-sep"></div>
-      <button id="btnSim" class="tb-btn" onclick="togglePlcSim()" title="Open S7-PLCSIM Simulator Controls">PLCSIM</button>
-      <select id="themeSelect" class="tb-select" onchange="setTheme(this.value)" title="Theme">
-        <option value="tia-light">Light</option>
-        <option value="slate-dark">Dark</option>
-      </select>
+      <span id="outputsBadge" class="pill-safe" hidden title="All fieldbus devices confirmed physical outputs are OFF">Outputs safe (OFF)</span>
+      <button type="button" id="stateBadge" class="state state-offline" title="Open CPU Operator Panel (RUN / STOP / RESET)">
+        PLC: Connecting
+      </button>
+      <button type="button" id="btnRightPane" class="tb-btn" title="Toggle Online Tools &amp; CPU Operator Panel">
+        <span>Online tools</span>
+      </button>
     </div>
   </header>
 
-  <!-- MAIN CLEAN WORKSPACE (PROJECT TREE + EDITOR + COLLAPSIBLE BOTTOM DRAWER) -->
-  <div id="shell" class="shell">
-    <!-- LEFT: CALM TIA PROJECT TREE -->
-    <aside id="paneTree" class="pane-tree">
-      <div id="treeHeader" class="pane-head online-head">
-        <span>Project tree</span>
+  <!-- CRITICAL SAFETY & DIAGNOSTIC BANNERS (HIDDEN WHEN NORMAL) -->
+  <div class="banners">
+    <div id="offlineBanner" class="banner banner-err" role="alert" hidden></div>
+    <div id="outputsWarnBanner" class="banner banner-err" role="alert" hidden>
+      <span aria-hidden="true">&#9888;</span>
+      <strong id="outputsWarnText">Outputs off is not confirmed by all devices.</strong>
+    </div>
+    <div id="forceBanner" class="banner banner-warn" role="alert" hidden>
+      <span aria-hidden="true">&#9888;</span>
+      <strong id="forceText"></strong>
+      <a href="#io" id="forceShowLink">Open Force Table</a>
+      <button type="button" id="forceClear" class="sbtn">Unforce all</button>
+    </div>
+    <div id="errorBanner" class="banner banner-err" role="alert" hidden>
+      <span id="errorText"></span>
+      <button type="button" id="errorClose" class="sbtn">Dismiss</button>
+    </div>
+  </div>
+
+  <!-- MAIN 3-COLUMN TIA PORTAL SHELL: PROJECT TREE | WORKSPACE | TASK CARDS -->
+  <div class="shell">
+    <!-- LEFT: TIA PROJECT TREE -->
+    <aside id="paneTree" class="tree" aria-label="Project tree">
+      <div class="tree-head">
+        <span class="tree-title">Project tree</span>
+        <button type="button" id="btnCollapseTree" class="icon-btn" title="Collapse Project Tree" aria-label="Collapse Project Tree">&#171;</button>
       </div>
-      <div class="tree-scroll">
-        <div class="tree-device">&#9662; <strong>PLC_1</strong> <span class="muted">[Linux RT]</span></div>
-        <div class="tree-list">
-          <div class="t-row" data-tab="device-config" onclick="openTab('device-config')">
-            <span class="t-ic">&#9635;</span> Device configuration
-          </div>
-          <div class="t-row" data-tab="online-diag" onclick="openTab('online-diag')">
-            <span class="t-ic">&#9881;</span> Online &amp; diagnostics
+      <div class="tree-body">
+        <div class="tia-root">
+          <!-- PLC DEVICE -->
+          <button type="button" id="btnDeviceToggle" class="tia-node tia-device" aria-expanded="true">
+            <span class="tia-caret" aria-hidden="true">&#9662;</span>
+            <span class="t-tag">CPU</span>
+            <span id="treeDeviceName" class="tia-label">PLC_1</span>
+            <span id="treeSyncDot" class="tree-sync ok" title="Online/Offline status">&#9679;</span>
+          </button>
+          <div id="tiaDeviceChildren" class="tia-children">
+            <ul class="tia-leaf-list">
+              <li><a href="#hardware" data-page="hardware"><span class="t-tag">HW</span><span>Device configuration</span></a></li>
+              <li><a href="#overview" data-page="overview"><span class="t-tag">ON</span><span>Online &amp; diagnostics</span></a></li>
+            </ul>
+
+            <div class="tia-sec">
+              <button type="button" id="btnSecProg" class="tia-sec-toggle" aria-expanded="true">
+                <span class="tia-caret" aria-hidden="true">&#9662;</span>
+                <span>Program blocks</span>
+              </button>
+              <div id="secProgBody" class="tia-sec-body">
+                <button type="button" id="btnAddBlockModal" class="tia-add-row">
+                  <span class="tia-plus" aria-hidden="true">+</span>
+                  <span>Add new block...</span>
+                </button>
+                <div id="progTreeHost" class="prog-tree"></div>
+                <ul class="tia-leaf-list">
+                  <li><a href="#variables" data-page="variables"><span class="t-tag t-db">DB</span><span>All live PLC variables</span></a></li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="tia-sec">
+              <button type="button" id="btnSecTags" class="tia-sec-toggle" aria-expanded="true">
+                <span class="tia-caret" aria-hidden="true">&#9662;</span>
+                <span>PLC tags</span>
+              </button>
+              <div id="secTagsBody" class="tia-sec-body">
+                <ul class="tia-leaf-list">
+                  <li><a href="#tags" data-page="tags"><span class="t-tag">TG</span><span>Default tag table</span></a></li>
+                  <li><a href="#io" data-page="io"><span class="t-tag t-io">IO</span><span>I/O &amp; force table</span></a></li>
+                </ul>
+              </div>
+            </div>
+
+            <ul class="tia-leaf-list">
+              <li><a href="#alarms" data-page="alarms"><span class="t-tag t-al">AL</span><span>PLC supervisions &amp; alarms</span><span id="treeAlarmCount" class="pf-count" hidden>0</span></a></li>
+            </ul>
+
+            <div class="tia-sec">
+              <button type="button" id="btnSecComm" class="tia-sec-toggle" aria-expanded="true">
+                <span class="tia-caret" aria-hidden="true">&#9662;</span>
+                <span>Commissioning</span>
+              </button>
+              <div id="secCommBody" class="tia-sec-body">
+                <div id="watchTreeHost" class="prog-tree"></div>
+                <ul class="tia-leaf-list">
+                  <li><a href="#trace" data-page="trace"><span class="t-tag t-tr">TR</span><span>Traces (1 kHz)</span></a></li>
+                  <li><a href="#events" data-page="events"><span class="t-tag">EV</span><span>Diagnostics buffer</span></a></li>
+                </ul>
+              </div>
+            </div>
           </div>
 
-          <div class="t-group">&#9662; Program blocks</div>
-          <div class="t-sub">
-            <div class="t-row" data-tab="ob1" onclick="openTab('ob1')">
-              <span class="t-tag ob">OB1</span> Main [OB1]
+          <!-- HMI DEVICE -->
+          <button type="button" id="btnHmiToggle" class="tia-node tia-device" aria-expanded="true">
+            <span class="tia-caret" aria-hidden="true">&#9662;</span>
+            <span class="t-tag t-hmi">HMI</span>
+            <span class="tia-label">HMI_1 [Web Panel]</span>
+          </button>
+          <div id="tiaHmiChildren" class="tia-children">
+            <div class="tia-sec">
+              <button type="button" id="btnSecHmiScr" class="tia-sec-toggle" aria-expanded="true">
+                <span class="tia-caret" aria-hidden="true">&#9662;</span>
+                <span>Screens</span>
+              </button>
+              <div id="secHmiScrBody" class="tia-sec-body">
+                <button type="button" id="btnAddHmiScreen" class="tia-add-row">
+                  <span class="tia-plus" aria-hidden="true">+</span>
+                  <span>Add new screen</span>
+                </button>
+                <div id="hmiTreeHost" class="prog-tree"></div>
+              </div>
             </div>
-            <div class="t-row active" data-tab="fb1" onclick="openTab('fb1')">
-              <span class="t-tag fb">FB1</span> Packaging_Cell [FB1]
-            </div>
-            <div class="t-row" data-tab="fb2" onclick="openTab('fb2')">
-              <span class="t-tag fb">FB2</span> Heater_PID [FB2]
-            </div>
-            <div class="t-row" data-tab="db1" onclick="openTab('db1')">
-              <span class="t-tag db">DB1</span> Retain_Data [DB1]
-            </div>
-          </div>
-
-          <div class="t-group">&#9662; PLC tags</div>
-          <div class="t-sub">
-            <div class="t-row" data-tab="plc-tags" onclick="openTab('plc-tags')">
-              <span class="t-ic">&#9776;</span> Default tag table
-            </div>
-          </div>
-
-          <div class="t-group">&#9662; Watch and force tables</div>
-          <div class="t-sub">
-            <div class="t-row" data-tab="watch-table" onclick="openTab('watch-table')">
-              <span class="t-ic">&#128083;</span> Watch table_1
-            </div>
-          </div>
-
-          <div class="t-group">&#9662; Technology objects</div>
-          <div class="t-sub">
-            <div class="t-row" data-tab="axis0" onclick="openTab('axis0')">
-              <span class="t-tag to">TO</span> Axis0_Conveyor
-            </div>
-            <div class="t-row" data-tab="axis1" onclick="openTab('axis1')">
-              <span class="t-tag to">TO</span> Axis1_SealingPress
-            </div>
-          </div>
-
-          <div class="t-group">&#9662; Traces</div>
-          <div class="t-sub">
-            <div class="t-row" data-tab="trace-1khz" onclick="openTab('trace-1khz')">
-              <span class="t-ic">&#8767;</span> Trace_1kHz
-            </div>
-          </div>
-
-          <div class="t-group">&#9662; Project files (Git)</div>
-          <div class="t-sub">
-            <div class="t-row" data-tab="file-program" onclick="openTab('file-program')">
-              <span class="t-ic">&#9998;</span> program.toml
-            </div>
-            <div class="t-row" data-tab="file-machine" onclick="openTab('file-machine')">
-              <span class="t-ic">&#9998;</span> machine.toml
-            </div>
-            <div class="t-row" data-tab="file-tags" onclick="openTab('file-tags')">
-              <span class="t-ic">&#9998;</span> tags.toml
-            </div>
+            <ul class="tia-leaf-list">
+              <li><button type="button" id="btnOpenKiosk" class="pf-block"><span class="t-tag t-ok">OP</span><span class="pf-block-name">Launch Operator Kiosk</span></button></li>
+            </ul>
           </div>
         </div>
       </div>
     </aside>
 
-    <div id="splitLeft" class="split-v"></div>
+    <div id="splitLeft" class="split-v" role="separator" aria-orientation="vertical" aria-label="Resize project tree"></div>
 
-    <!-- RIGHT MAIN COLUMN: EDITOR + COLLAPSIBLE INSPECTOR/DIAGNOSTICS -->
+    <!-- CENTER: MULTI-TAB ENGINEERING WORKSPACE -->
     <div class="main-col">
-      <div class="editor-area">
-        <div id="tabBar" class="tab-bar"></div>
-        <!-- CLASSIC TIA ONLINE ORANGE HEADER BAR INSIDE EDITOR -->
-        <div id="editorOnlineBar" class="editor-online-bar">
-          <span id="edTitle">Packaging_Cell [FB1]</span>
-          <span id="edLiveMeta" class="mono">Mode: -- | Parts: 0 | E-Stop: OK</span>
+      <main id="content" class="editor-area" tabindex="-1">
+        <div id="tabBar" class="tab-bar" role="tablist" aria-label="Open editors"></div>
+        <div id="docHeader" class="doc-header">
+          <div class="doc-titles">
+            <h2 id="pageTitle">Online &amp; diagnostics</h2>
+            <span id="pageDesc" class="doc-desc">Controller health, real-time scan performance, and active program</span>
+          </div>
+          <span id="connStatus" class="doc-conn">Connecting...</span>
         </div>
-        <div id="workspace" class="workspace"></div>
-      </div>
+        <div id="pollError" class="poll-error" role="status" hidden></div>
+        <div id="page" class="page"></div>
+      </main>
 
-      <div id="splitBottom" class="split-h"></div>
+      <div id="splitBottom" class="split-h" role="separator" aria-orientation="horizontal" aria-label="Resize diagnostics panel"></div>
 
-      <!-- COLLAPSIBLE BOTTOM DIAGNOSTICS DRAWER (COLLAPSED BY DEFAULT FOR CLEANLINESS) -->
-      <section id="bottomDrawer" class="bottom-drawer collapsed">
+      <!-- BOTTOM INSPECTOR / DIAGNOSTICS DRAWER (COLLAPSED BY DEFAULT) -->
+      <section id="bottomDrawer" class="bottom-drawer collapsed" aria-label="Diagnostics, cross-reference, and activity log">
         <div class="drawer-bar">
-          <button class="dtab active" data-dtab="events" onclick="openDrawerTab('events')">Diagnostics buffer</button>
-          <button class="dtab" data-dtab="console" onclick="openDrawerTab('console')">Compile &amp; Twin log</button>
-          <button class="dtab" data-dtab="safety" onclick="openDrawerTab('safety')">Safety rules</button>
+          <button type="button" id="dTabEvents" class="dtab active">Diagnostics buffer</button>
+          <button type="button" id="dTabXref" class="dtab">Cross-reference</button>
+          <button type="button" id="dTabConsole" class="dtab">Activity log</button>
           <span id="drawerHint" class="drawer-hint">Ready</span>
-          <button id="btnDrawerToggle" class="drawer-toggle" onclick="toggleBottomDrawer()" title="Expand / Collapse">&#9650;</button>
+          <button type="button" id="btnDrawerToggle" class="icon-btn" title="Expand or collapse diagnostics" aria-label="Expand or collapse diagnostics">&#9650;</button>
         </div>
         <div id="drawerBody" class="drawer-body"></div>
       </section>
     </div>
+
+    <!-- RIGHT: TIA TASK CARDS SIDEPANE (ONLINE TOOLS / CONTEXTUAL CATALOG / SETTINGS) -->
+    <aside id="rightPane" class="task-pane" aria-label="Task cards">
+      <div id="taskPaneBody" class="task-pane-body">
+        <div class="tree-head">
+          <span id="taskPaneTitle" class="tree-title">Online tools</span>
+          <button type="button" id="btnCollapseRight" class="icon-btn" title="Collapse sidepane" aria-label="Collapse sidepane">&#187;</button>
+        </div>
+
+        <!-- TAB 1: ONLINE TOOLS (CPU OPERATOR PANEL + CYCLE TIME + PLCSIM) -->
+        <div id="tpOnline" class="tp-panel">
+          <section class="tp-card">
+            <div class="tp-card-head">CPU operator panel</div>
+            <div class="tp-card-body">
+              <div class="cpu-faceplate">
+                <div class="cpu-led-col" aria-label="CPU status LEDs">
+                  <div class="led-row"><i id="ledRun" class="led"></i><span>RUN / STOP</span></div>
+                  <div class="led-row"><i id="ledFault" class="led"></i><span>ERROR</span></div>
+                  <div class="led-row"><i id="ledForce" class="led"></i><span>FORCE</span></div>
+                </div>
+                <div class="cpu-state-col">
+                  <div id="tpStateTitle" class="cpu-state-big">OFFLINE</div>
+                  <div id="tpStateHint" class="cpu-state-hint">Connect online to monitor or change CPU operating mode.</div>
+                </div>
+              </div>
+              <div class="cpu-btn-row" role="group" aria-label="CPU operating mode">
+                <button type="button" id="cmdStart" class="sbtn cpu-mode-btn" aria-disabled="true" title="Switch CPU to RUN mode (F5)">
+                  <span class="ic-ok" aria-hidden="true">&#9654;</span><span>RUN</span>
+                </button>
+                <button type="button" id="cmdStop" class="sbtn cpu-mode-btn" aria-disabled="true" title="Switch CPU to STOP mode — turns off outputs (Shift+F5)">
+                  <span class="ic-warn" aria-hidden="true">&#9632;</span><span>STOP</span>
+                </button>
+                <button type="button" id="cmdReset" class="sbtn cpu-mode-btn" aria-disabled="true" title="Acknowledge and reset active CPU fault">
+                  <span aria-hidden="true">&#8634;</span><span>MRES</span>
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section class="tp-card">
+            <div class="tp-card-head">Cycle time &amp; scan load</div>
+            <div class="tp-card-body">
+              <div class="load-row">
+                <span class="muted">Scan budget used</span>
+                <span id="tpLoadLabel" class="mono name">&#8212;</span>
+              </div>
+              <div class="hmi-gauge-track"><div id="tpLoadFill" class="hmi-gauge-fill"></div></div>
+              <dl class="tp-dl">
+                <dt>Scan period</dt><dd id="tpPeriod" class="mono">&#8212;</dd>
+                <dt>Exec (avg / max)</dt><dd id="tpExec" class="mono">&#8212;</dd>
+                <dt>Jitter (p99 / max)</dt><dd id="tpJitter" class="mono">&#8212;</dd>
+                <dt>Overruns</dt><dd id="tpOverruns" class="mono">&#8212;</dd>
+                <dt>Scan cycles</dt><dd id="tpCycle" class="mono">&#8212;</dd>
+                <dt>Uptime</dt><dd id="tpUptime" class="mono">&#8212;</dd>
+              </dl>
+            </div>
+          </section>
+
+          <section id="tpSimCard" class="tp-card" hidden>
+            <div class="tp-card-head">PLCSIM &mdash; Input simulator</div>
+            <div class="tp-card-body">
+              <p class="tp-help">Toggle simulated digital and analog inputs directly on the running virtual fieldbus.</p>
+              <div id="simBody" class="floating-body"></div>
+            </div>
+          </section>
+        </div>
+
+        <!-- TAB 2: CONTEXTUAL HARDWARE CATALOG OR HMI TOOLBOX -->
+        <div id="tpContext" class="tp-panel" hidden></div>
+
+        <!-- TAB 3: WORKSPACE PREFERENCES & SEARCH -->
+        <div id="tpSettings" class="tp-panel" hidden>
+          <section class="tp-card">
+            <div class="tp-card-head">Search &amp; appearance</div>
+            <div class="tp-card-body">
+              <button type="button" id="btnPalette" class="sbtn tp-full-btn">Quick Jump to block, tag, or command (Ctrl+K)</button>
+              <label class="tp-field">
+                <span>Color theme</span>
+                <select id="themeSelect" class="in-sm">
+                  <option value="tia-light">TIA Light (Engineering default)</option>
+                  <option value="slate-dark">Slate Dark</option>
+                  <option value="high-contrast">High Contrast (Shop floor)</option>
+                </select>
+              </label>
+            </div>
+          </section>
+
+          <section class="tp-card">
+            <div class="tp-card-head">Keyboard shortcuts</div>
+            <div class="tp-card-body">
+              <dl class="tp-dl">
+                <dt>Start CPU (RUN)</dt><dd class="mono">F5</dd>
+                <dt>Stop CPU (STOP)</dt><dd class="mono">Shift+F5</dd>
+                <dt>Go online / offline</dt><dd class="mono">F7</dd>
+                <dt>Monitor live values</dt><dd class="mono">F8</dd>
+                <dt>Download / Compare</dt><dd class="mono">Ctrl+D</dd>
+                <dt>Quick Jump</dt><dd class="mono">Ctrl+K</dd>
+              </dl>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <!-- FAR-RIGHT VERTICAL TIA TASK CARD RAIL -->
+      <div class="task-rail" role="tablist" aria-label="Sidepane tabs">
+        <button type="button" id="railOnline" class="rail-tab active" role="tab" aria-selected="true" title="Online tools &amp; CPU operator panel">Online</button>
+        <button type="button" id="railContext" class="rail-tab" role="tab" aria-selected="false" hidden title="Contextual catalog or toolbox">Catalog</button>
+        <button type="button" id="railSettings" class="rail-tab" role="tab" aria-selected="false" title="Theme, search &amp; shortcuts">Options</button>
+      </div>
+    </aside>
   </div>
 
-  <!-- CALM STATUS FOOTER -->
+  <!-- CALM STATIC STATUS FOOTER (ZERO FLICKERING NUMBERS) -->
   <footer class="statusbar">
-    <span id="sbOnline">Online: 127.0.0.1:8080</span>
-    <span id="sbCycle" class="mono">Cycle: 0</span>
-    <span id="sbScan" class="mono">Scan: 1.00 ms</span>
-    <span id="sbFault" class="mono">Status: Healthy</span>
-    <span class="sb-right">F5 Run &middot; F7 Online &middot; F8 Monitor &middot; Ctrl+B Compile</span>
+    <span id="sbLink">Connecting...</span>
+    <span id="sbFieldbus"></span>
+    <span id="sbCrc" class="mono"></span>
+    <span id="sbRight" class="sb-right">Use Online tools on the right for CPU RUN / STOP &amp; scan diagnostics</span>
   </footer>
 
-  <!-- FLOATING S7-PLCSIM MINI PANEL (HIDDEN UNTIL USER CLICKS 'PLCSIM') -->
-  <div id="plcsimPanel" class="plcsim-panel hidden">
-    <div class="plcsim-head">
-      <strong>PLCSIM — Packaging_Cell_1</strong>
-      <button class="close-x" onclick="togglePlcSim()">&times;</button>
-    </div>
-    <div class="plcsim-body">
-      <div class="sim-row">
-        <button class="sbtn sbtn-green" onclick="sendCmd('start')">RUN (Start)</button>
-        <button class="sbtn sbtn-amber" onclick="sendCmd('stop')">STOP</button>
-        <button class="sbtn" onclick="sendCmd('reset')">Reset</button>
+  <!-- TIA "ADD NEW BLOCK" MODAL -->
+  <div id="addBlockModal" class="modal-bg" hidden role="dialog" aria-modal="true" aria-label="Add new block">
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <strong>Add new block</strong>
+        <button type="button" id="btnAddBlockClose" class="icon-btn" aria-label="Close">&times;</button>
       </div>
-      <div class="sim-row">
-        <button class="sbtn sbtn-red" onclick="sendCmd('sim_trip_estop')">Trip E-Stop</button>
-        <button class="sbtn" onclick="sendCmd('sim_clear_estop')">Clear E-Stop</button>
+      <div class="modal-body">
+        <div id="blkTypeGrid" class="blk-type-grid" role="radiogroup" aria-label="Block type">
+          <button type="button" data-bkind="OB" class="blk-card">
+            <span class="t-tag t-ob">OB</span>
+            <strong>Organization block</strong>
+            <span class="muted">Top-level cyclic entry point called every PLC scan.</span>
+          </button>
+          <button type="button" data-bkind="FB" class="blk-card">
+            <span class="t-tag t-fb">FB</span>
+            <strong>Function block</strong>
+            <span class="muted">Stateful machine subsystem or actuator control logic.</span>
+          </button>
+          <button type="button" data-bkind="FC" class="blk-card active">
+            <span class="t-tag t-fc">FC</span>
+            <strong>Function</strong>
+            <span class="muted">Reusable logic routine, interlock check, or calculation.</span>
+          </button>
+          <button type="button" data-bkind="DB" class="blk-card">
+            <span class="t-tag t-db">DB</span>
+            <strong>Data block</strong>
+            <span class="muted">Structured variables, setpoints, and state memory.</span>
+          </button>
+          <button type="button" data-bkind="DIR" class="blk-card">
+            <span class="t-tag">DIR</span>
+            <strong>Program folder</strong>
+            <span class="muted">Group related program and data blocks together.</span>
+          </button>
+        </div>
+        <div class="hw-form">
+          <label for="newBlkName">Name</label>
+          <input id="newBlkName" class="in-sm" type="text" autocomplete="off" spellcheck="false">
+          <label id="newBlkFolderLbl" for="newBlkFolder">Target folder</label>
+          <select id="newBlkFolder" class="in-sm"></select>
+        </div>
+        <div class="modal-foot">
+          <button type="button" id="btnAddBlockCancel" class="sbtn">Cancel</button>
+          <button type="button" id="btnAddBlockCreate" class="sbtn sbtn-primary">Create</button>
+        </div>
       </div>
-      <div class="sim-row">
-        <button class="sbtn sbtn-red" onclick="sendCmd('sim_inject_drive_fault', 8976)">Inject 0x2310 Fault</button>
-        <button class="sbtn" onclick="clearForces()">Unforce All</button>
-      </div>
-      <div class="sim-status" id="simDiagText">Healthy</div>
     </div>
   </div>
 
-  <!-- MODAL FOR MULTI-PLC -->
-  <div id="modalBg" class="modal-bg hidden" onclick="closeModal()">
-    <div class="modal" onclick="event.stopPropagation()">
-      <div class="modal-h">
-        <strong id="modalTitle">Target PLCs</strong>
-        <button class="close-x" onclick="closeModal()">&times;</button>
+  <!-- CTRL+K QUICK JUMP COMMAND PALETTE -->
+  <div id="paletteBg" class="modal-bg" hidden role="dialog" aria-modal="true" aria-label="Quick Jump">
+    <div class="modal">
+      <div class="modal-head">
+        <input id="paletteInput" type="search" class="palette-in" placeholder="Jump to view, block, variable, tag, or command..." autocomplete="off" spellcheck="false">
+        <button type="button" id="btnPaletteClose" class="icon-btn" aria-label="Close Quick Jump">&times;</button>
       </div>
-      <div id="modalBody" class="modal-b"></div>
+      <div id="paletteList" class="palette-list"></div>
     </div>
   </div>
 
+  <!-- FULL-SCREEN OPERATOR HMI KIOSK OVERLAY -->
+  <div id="hmiKiosk" class="hmi-kiosk" hidden role="dialog" aria-modal="true" aria-label="Operator HMI Kiosk">
+    <header class="kiosk-bar">
+      <div class="tb-left">
+        <strong id="kioskPlcName">PLC</strong>
+        <span id="kioskState" class="state state-offline">Offline</span>
+        <div id="kioskNav" class="kiosk-nav"></div>
+      </div>
+      <button type="button" id="btnKioskExit" class="sbtn">Exit Kiosk (Esc)</button>
+    </header>
+    <div id="kioskBody" class="kiosk-body"></div>
+  </div>
+
+  <noscript>This page needs JavaScript.</noscript>
   <script src="/workbench.js"></script>
 </body>
 </html>

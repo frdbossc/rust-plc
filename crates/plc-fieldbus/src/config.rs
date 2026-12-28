@@ -115,15 +115,8 @@ impl EtherCatConfig {
         self.drives.iter().any(|d| d.use_dc_sync0)
     }
 
-    /// Validates digital IO and axis indices against `ProcessImage` bounds.
-    pub fn validate<const DI: usize, const DO: usize, const AXES: usize>(
-        &self,
-    ) -> Result<(), PlcError> {
-        self.validate_full::<DI, DO, 64, 64, AXES>()
-    }
-
     /// Validates digital IO, analog IO, and axis indices against `ProcessImage` bounds.
-    pub fn validate_full<
+    pub fn validate<
         const DI: usize,
         const DO: usize,
         const AI: usize,
@@ -217,9 +210,19 @@ mod tests {
                 product_code: None,
             }],
         };
-        assert!(cfg.validate::<8, 8, 2>().is_ok());
+        assert!(cfg.validate::<8, 8, 8, 8, 2>().is_ok());
         assert!(cfg.uses_dc_sync0());
-        assert_eq!(cfg.validate::<1, 8, 2>(), Err(PlcError::InvalidConfig));
-        assert_eq!(cfg.validate::<8, 8, 0>(), Err(PlcError::InvalidConfig));
+        assert_eq!(
+            cfg.validate::<1, 8, 8, 8, 2>(),
+            Err(PlcError::InvalidConfig)
+        );
+        assert_eq!(
+            cfg.validate::<8, 8, 8, 8, 0>(),
+            Err(PlcError::InvalidConfig)
+        );
+        assert_eq!(
+            cfg.validate::<8, 8, 3, 8, 2>(),
+            Err(PlcError::InvalidConfig)
+        );
     }
 }

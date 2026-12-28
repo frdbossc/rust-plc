@@ -18,12 +18,24 @@ ethercat = ["plc-fieldbus/ethercat"]
 opcua = ["dep:opcua-kit"]
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+opcua-kit = { version = "0.2.0", optional = true, default-features = false, features = ["server"] }
 plc-core = { path = "../plc-core" }
+plc-fieldbus = { path = "../plc-fieldbus" }
+plc-project = { path = "../plc-project" }
 plc-rt = { path = "../plc-rt" }
 plc-sim = { path = "../plc-sim" }
-plc-fieldbus = { path = "../plc-fieldbus" }
-plc-testing = { path = "../plc-testing" }
-opcua-kit = { version = "0.2.0", optional = true, default-features = false, features = ["server"] }
+plc-vm = { path = "../plc-vm" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
 
 [dev-dependencies]
+allocation-counter = "0.8.1"
 opcua-kit = { version = "0.2.0", default-features = false, features = ["discovery", "server"] }
+plc-lang = { path = "../plc-lang" }

@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 plc-core = { path = "../plc-core" }
+plc-rt = { path = "../plc-rt" }

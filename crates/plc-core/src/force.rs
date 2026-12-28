@@ -1,9 +1,11 @@
-//! Zero-allocation IO Force Table (`%IX`, `%QX`, `%IW`, `%QW`) for commissioning.
+//! Zero-allocation IO Force Table (`%IX`, `%QX`, `%IW`, `%QW`, `%ENC`) for commissioning.
 //!
 //! Allows commissioning engineers to override individual input or output points
 //! safely while surfacing an explicit `FORCE ACTIVE` diagnostic status.
 
 use crate::types::{DigitalIo, ProcessImage};
+
+const ENCODERS: usize = 4;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ForceTable<const DI: usize, const DO: usize, const AI: usize, const AO: usize> {
@@ -15,6 +17,8 @@ pub struct ForceTable<const DI: usize, const DO: usize, const AI: usize, const A
     pub ai_values: [i32; AI],
     pub aq_mask: [bool; AO],
     pub aq_values: [i32; AO],
+    pub enc_mask: [bool; ENCODERS],
+    pub enc_values: [i32; ENCODERS],
 }
 
 impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize> Default
@@ -38,6 +42,8 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize>
             ai_values: [0; AI],
             aq_mask: [false; AO],
             aq_values: [0; AO],
+            enc_mask: [false; ENCODERS],
+            enc_values: [0; ENCODERS],
         }
     }
 
@@ -93,6 +99,22 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize>
         }
     }
 
+    /// Forces the position of an encoder.
+    #[inline]
+    pub fn force_encoder(&mut self, channel: usize, position: i32) {
+        if channel < ENCODERS {
+            self.enc_mask[channel] = true;
+            self.enc_values[channel] = position;
+        }
+    }
+
+    #[inline]
+    pub fn unforce_encoder(&mut self, channel: usize) {
+        if channel < ENCODERS {
+            self.enc_mask[channel] = false;
+        }
+    }
+
     pub fn clear_all(&mut self) {
         *self = Self::new();
     }
@@ -112,6 +134,11 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize>
             }
         }
         for &m in &self.aq_mask {
+            if m {
+                count += 1;
+            }
+        }
+        for &m in &self.enc_mask {
             if m {
                 count += 1;
             }
@@ -139,6 +166,11 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize>
         for ch in 0..AI {
             if self.ai_mask[ch] {
                 image.ai[ch] = self.ai_values[ch];
+            }
+        }
+        for ch in 0..ENCODERS {
+            if self.enc_mask[ch] {
+                image.encoders_in[ch].position = self.enc_values[ch];
             }
         }
     }
@@ -180,14 +212,18 @@ mod tests {
         ft.force_di(0, 0, false);
         ft.force_dq(0, 2, true);
         ft.force_ai(0, 27_648);
-        assert_eq!(ft.active_count(), 3);
+        ft.force_encoder(3, -7);
+        assert_eq!(ft.active_count(), 4);
 
         ft.apply_inputs(&mut img);
         ft.apply_outputs(&mut img);
         assert!(!img.di.get(0, 0));
         assert!(img.dq.get(0, 2));
         assert_eq!(img.ai[0], 27_648);
+        assert_eq!(img.encoders_in[3].position, -7);
 
+        ft.unforce_encoder(3);
+        assert_eq!(ft.active_count(), 3);
         ft.clear_all();
         assert_eq!(ft.active_count(), 0);
     }

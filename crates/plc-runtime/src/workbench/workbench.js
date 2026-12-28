@@ -1,1081 +1,4737 @@
-/* OpenPLC Portal — Zero-Jump In-Place DOM Patching Controller */
+"use strict";
 
-const TAB_META = {
-  "device-config": { title: "Device configuration" },
-  "online-diag": { title: "Online & diagnostics" },
-  "ob1": { title: "Main [OB1]" },
-  "fb1": { title: "Packaging_Cell [FB1]" },
-  "fb2": { title: "Heater_PID [FB2]" },
-  "db1": { title: "Retain_Data [DB1]" },
-  "plc-tags": { title: "Default tag table" },
-  "watch-table": { title: "Watch table_1" },
-  "axis0": { title: "Axis0_Conveyor" },
-  "axis1": { title: "Axis1_SealingPress" },
-  "trace-1khz": { title: "Trace_1kHz" },
-  "file-program": { title: "project/program.toml", file: "program.toml" },
-  "file-machine": { title: "project/machine.toml", file: "machine.toml" },
-  "file-tags": { title: "project/tags.toml", file: "tags.toml" },
+// OpenPLC Workbench IDE. Plain script: the browser runs main(), Node only loads
+// the pure functions at the top (see module.exports at the end).
+
+// ---------------------------------------------------------------- pure functions
+
+const THEMES = ["tia-light", "slate-dark", "high-contrast"];
+const SEVERITIES = ["INFO", "WARN", "FAULT"];
+
+function themeName(stored) {
+  return THEMES.includes(stored) ? stored : THEMES[0];
+}
+
+function formatValue(type, value) {
+  if (value === null || value === undefined) return "\u2014";
+  if (type === "BOOL") return value ? "TRUE" : "FALSE";
+  if ((type === "REAL" || type === "LREAL") && typeof value === "number") return String(Number(value.toPrecision(12)));
+  return String(value);
+}
+
+const INT_RANGES = {
+  SINT: [-128, 127],
+  USINT: [0, 255],
+  BYTE: [0, 255],
+  INT: [-32768, 32767],
+  UINT: [0, 65535],
+  WORD: [0, 65535],
+  DINT: [-2147483648, 2147483647],
+  UDINT: [0, 4294967295],
+  DWORD: [0, 4294967295],
 };
 
-const state = {
-  online: true,
-  monitor: true,
-  fb1View: "scl", // Default to clean TIA SCL Code + Right Monitor Column ("scl" | "lad")
-  openTabs: ["fb1", "device-config", "watch-table", "trace-1khz"],
-  activeTab: "fb1",
-  builtTabKey: "", // Tracks which static DOM template is currently mounted (NEVER rebuilt on poll!)
-  drawerTab: "events",
-  drawerOpen: false,
-  selectedSlot: 0,
-  tagFilter: "",
-  catFilter: "",
-  hw: null,
-  hwDirty: false,
-  hwPropsCollapsed: false,
-  hwCatCollapsed: false,
-  plcs: [{ name: "PLC_1 (Local)", baseUrl: "" }],
-  activePlcIdx: 0,
-  logs: ["Ready. Connected to PLC_1 (127.0.0.1:8080)."],
-  project: null,
-  files: {},
-  tags: [],
-  tel: null,
-  logic: null,
-  diag: null,
-  forces: null,
-  trace: null,
-  events: [],
+const BIG_INT_RANGES = {
+  LINT: [BigInt("-9223372036854775808"), BigInt("9223372036854775807")],
+  ULINT: [BigInt(0), BigInt("18446744073709551615")],
+  LWORD: [BigInt(0), BigInt("18446744073709551615")],
 };
 
-const api = (p) => ((state.plcs[state.activePlcIdx] || state.plcs[0]).baseUrl || "") + p;
-const setText = (id, v) => { const el = document.getElementById(id); if (el && el.textContent !== String(v)) el.textContent = String(v); };
-const setClass = (id, c) => { const el = document.getElementById(id); if (el && el.className !== c) el.className = c; };
-
-/* ---------------- MENUS, SHORTCUTS & SPLITTERS ---------------- */
-
-function toggleMenu(id, e) {
-  e.stopPropagation();
-  document.querySelectorAll(".menu-drop").forEach((m) => { if (m.id !== id) m.classList.remove("open"); });
-  document.getElementById(id).classList.toggle("open");
+/** Turns typed text into a value of the given IEC 61131-3 type. */
+function parseValue(type, text) {
+  const upper = String(type || "").toUpperCase();
+  if (upper === "STRING" || upper.startsWith("STRING[")) {
+    return { ok: true, value: String(text) };
+  }
+  const t = String(text).trim();
+  if (upper === "BOOL") {
+    if (/^(true|1|on)$/i.test(t)) return { ok: true, value: true };
+    if (/^(false|0|off)$/i.test(t)) return { ok: true, value: false };
+    return { ok: false, error: "Type TRUE or FALSE." };
+  }
+  if (Object.prototype.hasOwnProperty.call(INT_RANGES, upper)) {
+    const [lo, hi] = INT_RANGES[upper];
+    const n = Number(t);
+    if (!/^[+-]?\d+$/.test(t) || !Number.isSafeInteger(n) || n < lo || n > hi) {
+      return { ok: false, error: `Type a whole number from ${lo} to ${hi}.` };
+    }
+    return { ok: true, value: n };
+  }
+  if (Object.prototype.hasOwnProperty.call(BIG_INT_RANGES, upper)) {
+    const [lo, hi] = BIG_INT_RANGES[upper];
+    if (!/^[+-]?\d+$/.test(t)) return { ok: false, error: `Type a whole number from ${lo} to ${hi}.` };
+    const b = BigInt(t);
+    if (b < lo || b > hi) return { ok: false, error: `Type a whole number from ${lo} to ${hi}.` };
+    return { ok: true, value: b.toString() };
+  }
+  if (upper === "REAL" || upper === "LREAL") {
+    const n = Number(t);
+    if (!/^[+-]?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?$/i.test(t) || !Number.isFinite(n)) {
+      return { ok: false, error: "Type a number, such as 12.5." };
+    }
+    return { ok: true, value: n };
+  }
+  if (upper === "TIME") {
+    if (!/^(T|TIME)#/i.test(t)) return { ok: false, error: "Type a duration such as T#150ms or T#1m30s." };
+    return { ok: true, value: t };
+  }
+  // Enumeration or custom named type: validated server-side (400 lists valid members)
+  if (!t) return { ok: false, error: `Type a valid ${type} value.` };
+  return { ok: true, value: t };
 }
-document.addEventListener("click", () => document.querySelectorAll(".menu-drop").forEach((m) => m.classList.remove("open")));
 
-document.addEventListener("keydown", (e) => {
-  if (e.ctrlKey && e.key.toLowerCase() === "b") { e.preventDefault(); verifyTwin(); }
-  else if (e.ctrlKey && e.key.toLowerCase() === "d") { e.preventDefault(); downloadToPlc(); }
-  else if (e.ctrlKey && e.key.toLowerCase() === "s") { e.preventDefault(); saveActiveFile(); }
-  else if (e.key === "F7") { e.preventDefault(); toggleOnline(); }
-  else if (e.key === "F8") { e.preventDefault(); toggleMonitor(); }
-  else if (e.key === "F5" && !e.shiftKey) { e.preventDefault(); sendCmd("start"); }
-  else if (e.key === "F5" && e.shiftKey) { e.preventDefault(); sendCmd("stop"); }
-});
+/** Normalizes /api/variables responses: { total, variables } or legacy array. */
+function extractVariables(resp) {
+  if (Array.isArray(resp)) return { total: resp.length, variables: resp };
+  if (resp && Array.isArray(resp.variables)) {
+    return { total: typeof resp.total === "number" ? resp.total : resp.variables.length, variables: resp.variables };
+  }
+  return { total: 0, variables: [] };
+}
 
-function initSplitters() {
-  const tree = document.getElementById("paneTree");
-  const drawer = document.getElementById("bottomDrawer");
-  const drag = (el, fn) => {
-    el.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      const mv = (ev) => fn(ev);
-      const up = () => { window.removeEventListener("mousemove", mv); window.removeEventListener("mouseup", up); };
-      window.addEventListener("mousemove", mv);
-      window.addEventListener("mouseup", up);
-    });
+function formatDuration(seconds) {
+  const s = Math.max(0, Math.floor(Number(seconds) || 0));
+  const d = Math.floor(s / 86400);
+  const two = (n) => String(n).padStart(2, "0");
+  const clock = `${two(Math.floor(s / 3600) % 24)}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}`;
+  return d ? `${d} d ${clock}` : clock;
+}
+
+function formatCrc(crc) {
+  if (typeof crc === "number") return "0x" + (crc >>> 0).toString(16).toUpperCase().padStart(8, "0");
+  return crc === null || crc === undefined ? "\u2014" : String(crc);
+}
+
+/** Which header commands the state allows. */
+function commandsFor(state, online, recovery) {
+  return {
+    start: Boolean(online && state === "STOP"),
+    stop: Boolean(online && (state === "RUN" || state === "STARTING" || (state === "FAULT" && recovery))),
+    reset: Boolean(online && state === "FAULT"),
   };
-  drag(document.getElementById("splitLeft"), (ev) => {
-    tree.style.width = Math.min(Math.max(ev.clientX, 170), 380) + "px";
-  });
-  drag(document.getElementById("splitBottom"), (ev) => {
-    if (state.drawerOpen) drawer.style.height = Math.min(Math.max(window.innerHeight - ev.clientY - 22, 90), 360) + "px";
-  });
 }
 
-function setTheme(t) {
-  document.documentElement.setAttribute("data-theme", t);
-  localStorage.setItem("plc_theme", t);
-  document.getElementById("themeSelect").value = t;
+function matchesFilter(text, filter) {
+  return String(text).toLowerCase().includes(String(filter).trim().toLowerCase());
 }
 
-function togglePlcSim() {
-  const p = document.getElementById("plcsimPanel");
-  p.classList.toggle("hidden");
-  document.getElementById("btnSim").classList.toggle("is-active", !p.classList.contains("hidden"));
+/** "%ix0.3" and "IX0.3" are the same point. */
+function normAddress(address) {
+  return String(address).replace(/^%/, "").toUpperCase();
 }
 
-function toggleBottomDrawer(forceOpen) {
-  state.drawerOpen = forceOpen !== undefined ? forceOpen : !state.drawerOpen;
-  const d = document.getElementById("bottomDrawer");
-  d.classList.toggle("collapsed", !state.drawerOpen);
-  document.getElementById("btnDrawerToggle").innerHTML = state.drawerOpen ? "&#9660;" : "&#9650;";
-  if (state.drawerOpen) renderDrawer();
+const KINDS = {
+  di: { prefix: "IX", bits: true, count: 64, input: true, title: "Digital inputs" },
+  dq: { prefix: "QX", bits: true, count: 64, input: false, title: "Digital outputs" },
+  ai: { prefix: "IW", bits: false, count: 8, input: true, base: 64, stride: 2, title: "Analog inputs" },
+  aq: { prefix: "QW", bits: false, count: 8, input: false, base: 64, stride: 2, title: "Analog outputs" },
+  encoders: { prefix: "ID", bits: false, count: 4, input: true, base: 80, stride: 4, title: "Encoders" },
+};
+
+/** Byte-based address without "%", such as IX1.2, IW64, QW66, or ID80. */
+function pointAddress(kind, index) {
+  const k = KINDS[kind];
+  if (k.bits) return `${k.prefix}${index >> 3}.${index & 7}`;
+  return `${k.prefix}${k.base + index * k.stride}`;
 }
 
-function openDrawerTab(tab) {
-  state.drawerTab = tab;
-  document.querySelectorAll(".dtab").forEach((b) => b.classList.toggle("active", b.getAttribute("data-dtab") === tab));
-  toggleBottomDrawer(true);
+function bitOf(bytes, index) {
+  return ((Number(bytes && bytes[index >> 3]) || 0) >> (index & 7)) & 1;
 }
 
-function toggleOnline() {
-  state.online = !state.online;
-  document.getElementById("btnOnline").classList.toggle("is-online", state.online);
-  document.getElementById("editorOnlineBar").classList.toggle("offline", !state.online);
-  document.getElementById("treeHeader").classList.toggle("online-head", state.online);
-  if (state.online) poll();
-  else setText("edLiveMeta", "OFFLINE");
+function ioValue(io, kind, index) {
+  if (!io || !io[kind]) return null;
+  if (KINDS[kind].bits) return bitOf(io[kind], index);
+  const v = io[kind][index];
+  return v === undefined ? null : v;
 }
 
-function toggleMonitor() {
-  state.monitor = !state.monitor;
-  document.getElementById("btnMonitor").classList.toggle("is-monitor", state.monitor);
-  patchActiveTab();
+function eventRank(severity) {
+  const s = String(severity).toUpperCase();
+  if (s.startsWith("WARN")) return 1;
+  return s === "FAULT" || s === "ERROR" ? 2 : 0;
 }
 
-function logMsg(msg) {
-  const ts = new Date().toTimeString().slice(0, 8);
-  state.logs.unshift(`[${ts}] ${msg}`);
-  if (state.logs.length > 60) state.logs.pop();
-  setText("drawerHint", msg);
-  if (state.drawerOpen && state.drawerTab === "console") renderDrawer();
+/** The server sends newest last; the table shows newest first. */
+function filterEvents(events, minRank) {
+  return events.filter((e) => eventRank(e.severity) >= minRank).reverse();
 }
 
-/* ---------------- TABS ---------------- */
-
-function openTab(id) {
-  if (!state.openTabs.includes(id)) state.openTabs.push(id);
-  state.activeTab = id;
-  renderTabs();
-  document.querySelectorAll(".t-row").forEach((r) => r.classList.toggle("active", r.getAttribute("data-tab") === id));
-  mountActiveTab(true);
-}
-
-function closeTab(id, e) {
-  if (e) e.stopPropagation();
-  if (state.openTabs.length <= 1) return;
-  state.openTabs = state.openTabs.filter((t) => t !== id);
-  if (state.activeTab === id) state.activeTab = state.openTabs[state.openTabs.length - 1];
-  renderTabs();
-  mountActiveTab(true);
-}
-
-function renderTabs() {
-  document.getElementById("tabBar").innerHTML = state.openTabs
-    .map((id) => `<div class="tab ${id === state.activeTab ? "active" : ""}" onclick="openTab('${id}')">
-      <span>${(TAB_META[id] || { title: id }).title}</span>
-      <span class="tab-x" onclick="closeTab('${id}', event)">&times;</span>
-    </div>`)
-    .join("");
-}
-
-function setFb1View(mode) {
-  state.fb1View = mode;
-  mountActiveTab(true);
-}
-
-/* ---------------- COMMANDS ---------------- */
-
-async function sendCmd(cmd, value) {
-  const body = value !== undefined ? { cmd, value } : { cmd };
-  const res = await fetch(api("/api/command"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  const d = await res.json();
-  logMsg(d.ok ? d.message : `Blocked: ${d.error}`);
-  poll();
-}
-
-async function setForce(target, index, bit, forced, value) {
-  const res = await fetch(api("/api/forces"), {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ target, index, bit, forced, value }),
-  });
-  const d = await res.json();
-  logMsg(d.ok ? d.message : d.error);
-  poll();
-}
-
-async function clearForces() {
-  const res = await fetch(api("/api/forces"), { method: "POST", headers: { "Content-Type": "application/json" }, body: '{"clear_all":true}' });
-  const d = await res.json();
-  logMsg(d.message);
-  poll();
-}
-
-async function verifyTwin() {
-  openDrawerTab("console");
-  logMsg("Compiling & running Digital Twin safety verification...");
-  const res = await fetch(api("/api/verify"), { method: "POST", body: '{"scenario":"all"}' });
-  const d = await res.json();
-  if (d.passed) logMsg(`PASS: 0 errors — ${d.virtual_cycles_executed} virtual cycles verified in ${d.wall_time_ms} ms`);
-  else logMsg(`FAIL: ${d.error}`);
-}
-
-async function downloadToPlc() {
-  openDrawerTab("console");
-  if (state.hwDirty && state.hw) {
-    const ok = await downloadHardwareConfig(true);
-    if (!ok) return;
+/** Signal ids: "di:0".."di:63", "dq:..", "ai:0".."ai:7", "aq:..", "jitter", "exec", "fault". */
+function signalInfo(id) {
+  const [kind, n] = String(id).split(":");
+  const index = Number(n);
+  if (KINDS[kind] && kind !== "encoders" && /^\d+$/.test(n || "") && index < KINDS[kind].count) {
+    return { id, kind, index, digital: KINDS[kind].bits, label: "%" + pointAddress(kind, index) };
   }
-  const res = await fetch(api("/api/project/download"), { method: "POST", body: "{}" });
-  const d = await res.json();
-  logMsg(d.ok ? d.message : `Download blocked: ${d.error}`);
-  poll();
+  const other = { jitter: "Wakeup jitter (\u00b5s)", exec: "Execution time (\u00b5s)", fault: "Fault code" };
+  if (Object.prototype.hasOwnProperty.call(other, id)) return { id, kind: id, digital: false, label: other[id] };
+  return null;
 }
 
-async function uploadFromPlc() {
-  openDrawerTab("console");
-  logMsg("Uploading active project bundle from PLC...");
-  const res = await fetch(api("/api/plc/upload"));
-  const d = await res.json();
-  if (!d.ok) { logMsg(`Upload failed: ${d.error || "unknown"}`); return; }
-  if (d.files) {
-    Object.keys(d.files).forEach((name) => { state.files[name] = d.files[name]; });
+function allSignalIds() {
+  const ids = [];
+  for (const kind of ["di", "dq", "ai", "aq"]) {
+    for (let i = 0; i < KINDS[kind].count; i++) ids.push(`${kind}:${i}`);
   }
-  await reloadHardwareConfig();
-  logMsg(`Uploaded '${d.plc_name}' rev #${d.program_rev} (CRC ${d.program_crc}, parts=${d.retain ? d.retain.total_parts : 0})`);
-  if (TAB_META[state.activeTab] && TAB_META[state.activeTab].file) mountActiveTab(true);
-  poll();
+  return ids.concat("jitter", "exec", "fault");
 }
 
-async function downloadHardwareConfig(quiet = false) {
-  if (!state.hw) return false;
-  const res = await fetch(api("/api/hardware"), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ plc: state.hw.plc, slots: state.hw.slots }),
-  });
-  const d = await res.json();
-  if (d.ok) {
-    state.hw = d.hardware;
-    state.hwDirty = false;
-    logMsg(d.message);
-    try {
-      const fR = await fetch(api("/api/project/files"));
-      ((await fR.json()).files || []).forEach((f) => { state.files[f.name] = f.content; });
-    } catch (_) {}
-    if (!quiet) mountActiveTab(true);
-    poll();
-    return true;
+function signalValue(sample, id) {
+  const s = signalInfo(id);
+  if (!s) return null;
+  if (s.kind === "di" || s.kind === "dq") return bitOf(sample[s.kind], s.index);
+  if (s.kind === "ai" || s.kind === "aq") return sample[s.kind][s.index];
+  return sample[{ jitter: "wakeup_jitter_us", exec: "exec_us", fault: "fault_code" }[s.kind]];
+}
+
+/** Signals that change in the samples, or a few basic ones when nothing does. */
+function defaultSignals(samples) {
+  const changing = allSignalIds()
+    .filter((id) => !["jitter", "exec", "fault"].includes(id))
+    .filter((id) => samples.some((s) => signalValue(s, id) !== signalValue(samples[0], id)));
+  return changing.length ? changing.slice(0, 6) : ["di:0", "dq:0", "exec"];
+}
+
+/** Vertical range of one lane; never of zero height. */
+function laneRange(values, digital) {
+  if (digital) return [0, 1];
+  let min = Infinity;
+  let max = -Infinity;
+  for (const v of values) {
+    if (typeof v !== "number") continue;
+    if (v < min) min = v;
+    if (v > max) max = v;
   }
-  logMsg(`Hardware error: ${d.error}`);
-  return false;
+  if (min > max) return [0, 1];
+  return min === max ? [min - 1, max + 1] : [min, max];
 }
 
-async function reloadHardwareConfig() {
-  try {
-    const r = await fetch(api("/api/hardware"));
-    state.hw = await r.json();
-    state.hwDirty = false;
-    if (state.selectedSlot >= state.hw.slots.length) state.selectedSlot = 0;
-    logMsg("Reloaded hardware configuration from project/machine.toml");
-    mountActiveTab(true);
-  } catch (_) {}
+/** Position 0..1 of a cycle in the sampled span, or null when outside it. */
+function cyclePosition(samples, cycle) {
+  if (cycle === null || cycle === undefined || !samples.length) return null;
+  const first = samples[0].cycle;
+  const last = samples[samples.length - 1].cycle;
+  if (cycle < first || cycle > last) return null;
+  return last === first ? 0 : (cycle - first) / (last - first);
 }
 
-function updatePlcField(field, val) {
-  if (!state.hw) return;
-  state.hw.plc[field] = val;
-  state.hwDirty = true;
-  setHwDirtyUi();
-}
+/** Links structured folders/blocks of ST code into one valid ST program. */
+function linkProgramBlocks(folders) {
+  const vars = new Map();
+  const varLines = [];
+  const bodies = [];
 
-function updateSlotField(field, val) {
-  if (!state.hw || !state.hw.slots[state.selectedSlot]) return;
-  state.hw.slots[state.selectedSlot][field] = val;
-  state.hwDirty = true;
-  setHwDirtyUi();
-  if (field === "module" || field === "part_number" || field === "address_range") {
-    const idx = state.selectedSlot;
-    setText(`slot-mod-${idx}`, state.hw.slots[idx].module || "(unnamed)");
-    setText(`slot-part-${idx}`, state.hw.slots[idx].part_number);
-    setText(`slot-addr-${idx}`, state.hw.slots[idx].address_range);
-  }
-}
-
-function setHwDirtyUi() {
-  const b = document.getElementById("hwDirtyBadge");
-  if (b) b.style.display = state.hwDirty ? "inline-block" : "none";
-}
-
-function addCatalogModule(catIdx) {
-  if (!state.hw || !state.hw.catalog || !state.hw.catalog[catIdx]) return;
-  const item = state.hw.catalog[catIdx];
-  const nextSlot = state.hw.slots.length;
-  let addr = item.default_addr || "";
-  if (item.module.startsWith("CiA402")) {
-    const axisCount = state.hw.slots.filter((s) => s.role.toLowerCase().includes("axis")).length;
-    addr = `EtherCAT.Slave${nextSlot}`;
-    state.hw.slots.push({
-      slot: nextSlot,
-      module: `CiA402-Axis${axisCount}`,
-      part_number: item.part_number,
-      role: `Motion Axis ${axisCount}`,
-      address_range: addr,
-      description: item.description,
-    });
-  } else {
-    state.hw.slots.push({
-      slot: nextSlot,
-      module: item.module,
-      part_number: item.part_number,
-      role: item.role,
-      address_range: addr,
-      description: item.description,
-    });
-  }
-  state.selectedSlot = nextSlot;
-  state.hwDirty = true;
-  logMsg(`Added ${state.hw.slots[nextSlot].module} to Slot ${nextSlot} (click Download to save to machine.toml)`);
-  mountActiveTab(true);
-}
-
-function moveSelectedSlot(delta) {
-  if (!state.hw) return;
-  const i = state.selectedSlot;
-  const j = i + delta;
-  if (i <= 0 || j <= 0 || j >= state.hw.slots.length) return;
-  const arr = state.hw.slots;
-  [arr[i], arr[j]] = [arr[j], arr[i]];
-  arr.forEach((s, idx) => { s.slot = idx; });
-  state.selectedSlot = j;
-  state.hwDirty = true;
-  mountActiveTab(true);
-}
-
-function removeSelectedSlot() {
-  if (!state.hw || state.selectedSlot <= 0) return;
-  const removed = state.hw.slots.splice(state.selectedSlot, 1)[0];
-  state.hw.slots.forEach((s, idx) => { s.slot = idx; });
-  state.selectedSlot = Math.min(state.selectedSlot, state.hw.slots.length - 1);
-  state.hwDirty = true;
-  logMsg(`Removed ${removed.module} from rack (click Download to save to machine.toml)`);
-  mountActiveTab(true);
-}
-
-async function saveActiveFile() {
-  const m = TAB_META[state.activeTab];
-  if (!m || !m.file) return;
-  const ta = document.getElementById("fileEditorTa");
-  if (!ta) return;
-  const res = await fetch(api("/api/project/files"), {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: m.file, content: ta.value }),
-  });
-  const d = await res.json();
-  if (d.ok) {
-    state.files[m.file] = ta.value;
-    logMsg(d.message);
-    if (m.file === "machine.toml") await reloadHardwareConfig();
-  } else logMsg(d.error);
-}
-
-async function addTag() {
-  const name = document.getElementById("ntName").value.trim();
-  const address = document.getElementById("ntAddr").value.trim();
-  const type = document.getElementById("ntType").value;
-  const comment = document.getElementById("ntCmt").value.trim();
-  if (!name || !address) return;
-  const res = await fetch(api("/api/project/tags"), {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name, address, type, safety: false, comment }),
-  });
-  const d = await res.json();
-  if (d.ok) {
-    state.tags.push({ name, address, type, direction: address.startsWith("%I") ? "input" : "output", safety_critical: false, description: comment });
-    logMsg(d.message);
-    mountActiveTab(true);
-  }
-}
-
-/* ==========================================================================
-   STATIC TAB MOUNTING (RUNS ONCE PER TAB SWITCH — NEVER ON 250ms POLL!)
-   ========================================================================== */
-
-function mountActiveTab(force = false) {
-  const key = state.activeTab + ":" + state.fb1View + ":" + state.selectedSlot;
-  if (!force && state.builtTabKey === key) return;
-  state.builtTabKey = key;
-
-  const host = document.getElementById("workspace");
-  host.classList.toggle("workspace-flush", state.activeTab === "device-config");
-  setText("edTitle", (TAB_META[state.activeTab] || { title: state.activeTab }).title);
-
-  const meta = TAB_META[state.activeTab];
-  if (meta && meta.file) {
-    host.innerHTML = `
-      <div class="ws-head">
-        <h2>project/${meta.file}</h2>
-        <button class="sbtn" onclick="saveActiveFile()">Save (Ctrl+S)</button>
-      </div>
-      <textarea id="fileEditorTa" class="code-ta" spellcheck="false"></textarea>`;
-    document.getElementById("fileEditorTa").value = state.files[meta.file] || "";
-    return;
-  }
-
-  switch (state.activeTab) {
-    case "fb1": mountFb1(host); break;
-    case "ob1": mountOb1(host); break;
-    case "fb2": mountFb2(host); break;
-    case "db1": mountDb1(host); break;
-    case "device-config": mountDeviceConfig(host); break;
-    case "plc-tags": mountPlcTags(host); break;
-    case "watch-table": mountWatchTable(host); break;
-    case "axis0": mountAxis(host, 0); break;
-    case "axis1": mountAxis(host, 1); break;
-    case "trace-1khz": mountTrace(host); break;
-    case "online-diag": mountOnlineDiag(host); break;
-  }
-  patchActiveTab();
-}
-
-function mountFb1(host) {
-  const header = `
-    <div class="ws-head">
-      <h2>Packaging_Cell [FB1] &mdash; <span id="fb1StepTitle" class="muted">--</span></h2>
-      <div class="seg">
-        <button class="${state.fb1View === "scl" ? "active" : ""}" onclick="setFb1View('scl')">SCL (Structured Text)</button>
-        <button class="${state.fb1View === "lad" ? "active" : ""}" onclick="setFb1View('lad')">LAD (Ladder Diagram)</button>
-      </div>
-    </div>`;
-
-  if (state.fb1View === "scl") {
-    const lines = [
-      { r: true, c: `<span class="cmt">// REGION 1: Safety Interlock (SR-01 — checked every 1 ms)</span>`, m: "" },
-      { c: `<span class="kw">IF NOT</span> "Safety.EStopHealthy" <span class="kw">THEN</span>`, mid: "m-estop" },
-      { c: `    #State := FAULT;  #FaultCode := 16#E500;`, mid: "m-fault" },
-      { c: `    "Heater.PowerCV" := 0.0;`, mid: "m-hcv" },
-      { c: `<span class="kw">END_IF</span>;`, m: "" },
-      { r: true, c: `<span class="cmt">// REGION 2: Main Machine Sequence</span>`, m: "" },
-      { c: `<span class="kw">CASE</span> #State <span class="kw">OF</span>`, mid: "m-state" },
-      { step: 0, c: `    <span class="kw">0:</span> <span class="cmt">// IDLE — waiting for START command</span>`, mid: "m-s0" },
-      { step: 0, c: `        <span class="kw">IF</span> "Operator.StartBtn" <span class="kw">AND</span> "Safety.EStopHealthy" <span class="kw">THEN</span>`, m: "" },
-      { step: 0, c: `            #State := HOMING;`, m: "" },
-      { step: 0, c: `        <span class="kw">END_IF</span>;`, m: "" },
-      { step: 1, c: `    <span class="kw">1:</span> <span class="cmt">// HOMING — power on both servo axes and home to 0</span>`, mid: "m-s1" },
-      { step: 1, c: `        MC_Power(Axis0, Axis1);  MC_Home(Position := 0);`, m: "" },
-      { step: 2, c: `    <span class="kw">2:</span> <span class="cmt">// INDEX_CONVEYOR — advance conveyor by 40,000 counts</span>`, mid: "m-s2" },
-      { step: 2, c: `        MC_MoveAbsolute(Axis := Axis0, Position := +40000);`, mid: "m-ax0" },
-      { step: 2, c: `        <span class="kw">IF</span> Axis0.InPosition <span class="kw">AND</span> Axis0.Standstill <span class="kw">THEN</span>`, mid: "m-ax0v" },
-      { step: 2, c: `            #Step := PRESS_DOWN;`, m: "" },
-      { step: 2, c: `        <span class="kw">END_IF</span>;`, m: "" },
-      { step: 3, c: `    <span class="kw">3:</span> <span class="cmt">// PRESS_DOWN — clamp product and lower sealing bar</span>`, mid: "m-s3" },
-      { step: 3, c: `        "Press.ClampSolenoid" := TRUE;`, mid: "m-clamp" },
-      { step: 3, c: `        MC_MoveAbsolute(Axis := Axis1, Position := 20000);`, mid: "m-ax1" },
-      { step: 4, c: `    <span class="kw">4:</span> <span class="cmt">// PRESS_DWELL — hold sealing bar for 200 ms</span>`, mid: "m-s4" },
-      { step: 4, c: `        TON_SealDwell(IN := TRUE, PT := T#200ms);`, mid: "m-dwell" },
-      { step: 5, c: `    <span class="kw">5:</span> <span class="cmt">// PRESS_UP — retract sealing bar and count +1 part</span>`, mid: "m-s5" },
-      { step: 5, c: `        MC_MoveAbsolute(Axis := Axis1, Position := 0);`, mid: "m-parts" },
-      { c: `<span class="kw">END_CASE</span>;`, m: "" },
-    ];
-
-    host.innerHTML = `${header}
-      <div class="scl-wrap">
-        <div class="scl-header"><div>#</div><div>SCL Program Code (FB1)</div><div>Online Value (Live)</div></div>
-        ${lines.map((l, idx) => `
-          <div class="scl-row ${l.r ? "region-row" : ""}" ${l.step !== undefined ? `data-step="${l.step}"` : ""}>
-            <div class="scl-ln">${String(idx + 1).padStart(2, "0")}</div>
-            <div class="scl-code">${l.c}</div>
-            <div class="scl-mon" ${l.mid ? `id="${l.mid}"` : ""}>${l.m || ""}</div>
-          </div>`).join("")}
-      </div>`;
-  } else {
-    const svgNO = `<svg class="l-svg" id="ID" viewBox="0 0 54 26"><line x1="0" y1="13" x2="20" y2="13"/><line x1="20" y1="3" x2="20" y2="23"/><line x1="34" y1="3" x2="34" y2="23"/><line x1="34" y1="13" x2="54" y2="13"/></svg>`;
-    const svgCoil = `<svg class="l-svg" id="ID" viewBox="0 0 54 26"><line x1="0" y1="13" x2="14" y2="13"/><path d="M20 3 C13 8, 13 18, 20 23"/><path d="M34 3 C41 8, 41 18, 34 23"/><line x1="40" y1="13" x2="54" y2="13"/></svg>`;
-
-    host.innerHTML = `${header}
-      <div class="lad-net">
-        <div class="lad-title"><span>Network 1: Safety Interlock &amp; Machine Run Output</span><span class="muted">SR-01</span></div>
-        <div id="ladNet1" class="lad-body">
-          <div id="w1a" class="l-wire"></div>
-          <div class="l-elem"><div class="l-name">Safety.EStopHealthy</div>${svgNO.replace("ID", "c-estop")}<div class="l-addr">%IX0.0</div></div>
-          <div id="w1b" class="l-wire"></div>
-          <div class="l-elem"><div class="l-name">AutoCycle.Running</div>${svgNO.replace("ID", "c-run")}<div class="l-addr">FB1.Run</div></div>
-          <div id="w1c" class="l-wire grow"></div>
-          <div class="l-elem"><div class="l-name">StackLight.RunGreen</div>${svgCoil.replace("ID", "q-run")}<div class="l-addr">%QX0.0</div></div>
-        </div>
-      </div>
-
-      <div class="lad-net">
-        <div class="lad-title"><span>Network 2: Conveyor Indexing (Axis 0 — S-Curve CSP)</span><span class="muted">STEP 2</span></div>
-        <div id="ladNet2" class="lad-body">
-          <div id="w2a" class="l-wire"></div>
-          <div class="l-elem"><div class="l-name">Step.INDEX</div>${svgNO.replace("ID", "c-idx")}<div class="l-addr">STEP 2</div></div>
-          <div id="w2b" class="l-wire"></div>
-          <div id="fb-ax0" class="l-fb">
-            <div class="l-fb-h">MC_MoveAbsolute [Axis0]</div>
-            <div class="l-fb-b">
-              <div class="l-fb-line"><span>Position</span><span id="l-ax0p">0 cts</span></div>
-              <div class="l-fb-line"><span>Velocity</span><span id="l-ax0v">0 cts/s</span></div>
-              <div class="l-fb-line"><span>FollowErr</span><span id="l-ax0e">0 cts</span></div>
-            </div>
-          </div>
-          <div id="w2c" class="l-wire grow"></div>
-          <div class="l-elem"><div class="l-name">Axis0.Powered</div>${svgCoil.replace("ID", "q-ax0")}<div class="l-addr">0x6041.OP</div></div>
-        </div>
-      </div>
-
-      <div class="lad-net">
-        <div class="lad-title"><span>Network 3: Sealing Press &amp; Mechanical Interlock</span><span class="muted">SR-02</span></div>
-        <div id="ladNet3" class="lad-body">
-          <div id="w3a" class="l-wire"></div>
-          <div class="l-elem"><div class="l-name">Axis0.Standstill</div>${svgNO.replace("ID", "c-still")}<div class="l-addr">|Vel| &lt; 1000</div></div>
-          <div id="w3b" class="l-wire"></div>
-          <div id="fb-ax1" class="l-fb">
-            <div class="l-fb-h">MC_MoveAbs [Axis1] + TON</div>
-            <div class="l-fb-b">
-              <div class="l-fb-line"><span>Stroke</span><span id="l-ax1p">0 / 20000</span></div>
-              <div class="l-fb-line"><span>Dwell ET</span><span id="l-dwell">0 / 200 ms</span></div>
-              <div class="l-fb-line"><span>Parts</span><span id="l-parts">0</span></div>
-            </div>
-          </div>
-          <div id="w3c" class="l-wire grow"></div>
-          <div class="l-elem"><div class="l-name">Press.ClampSolenoid</div>${svgCoil.replace("ID", "q-clamp")}<div class="l-addr">%QX0.2</div></div>
-        </div>
-      </div>`;
-  }
-}
-
-function mountOb1(host) {
-  host.innerHTML = `
-    <div class="ws-head"><h2>Main [OB1] &mdash; 1 ms Deterministic Cyclic Organization Block</h2></div>
-    <div class="scl-wrap">
-      <div class="scl-header"><div>#</div><div>OB1 Cyclic Execution Order</div><div>Status</div></div>
-      <div class="scl-row"><div class="scl-ln">01</div><div class="scl-code">Fieldbus.ReadInputs(ProcessImage);</div><div class="scl-mon v-true">OK</div></div>
-      <div class="scl-row"><div class="scl-ln">02</div><div class="scl-code">ForceTable.ApplyInputs(ProcessImage);</div><div class="scl-mon" id="ob1-frc">0 forces</div></div>
-      <div class="scl-row"><div class="scl-ln">03</div><div class="scl-code"><span class="kw">CALL</span> "Packaging_Cell" [FB1];</div><div class="scl-mon" id="ob1-st">--</div></div>
-      <div class="scl-row"><div class="scl-ln">04</div><div class="scl-code"><span class="kw">CALL</span> "Heater_PID" [FB2];</div><div class="scl-mon" id="ob1-pid">--</div></div>
-      <div class="scl-row"><div class="scl-ln">05</div><div class="scl-code">ForceTable.ApplyOutputs();  Fieldbus.WriteOutputs();</div><div class="scl-mon v-true">OK</div></div>
-      <div class="scl-row"><div class="scl-ln">06</div><div class="scl-code">Watchdog.Kick();  Trace_1kHz.Record();</div><div class="scl-mon" id="ob1-ex">-- us</div></div>
-    </div>`;
-}
-
-function mountFb2(host) {
-  host.innerHTML = `
-    <div class="ws-head">
-      <h2>Heater_PID [FB2]</h2>
-      <div>
-        <span class="muted">Setpoint (&deg;C):</span>
-        <input id="fb2SpIn" class="in-sm" style="width:76px;" type="number" min="0" max="180" value="85" />
-        <button class="sbtn" onclick="sendCmd('set_heater_setpoint', parseFloat(document.getElementById('fb2SpIn').value))">Apply</button>
-      </div>
-    </div>
-    <div class="kpi-row">
-      <div class="kpi"><div class="kl">Actual Temp (PV)</div><div class="kv" id="k-pv">--</div></div>
-      <div class="kpi"><div class="kl">Setpoint (SP)</div><div class="kv" id="k-sp">--</div></div>
-      <div class="kpi"><div class="kl">SSR Output (CV)</div><div class="kv" id="k-cv">--</div></div>
-      <div class="kpi"><div class="kl">Tuning</div><div class="kv" style="font-size:13px;">Kp 4.0 / Ki 0.45</div></div>
-    </div>`;
-}
-
-function mountDb1(host) {
-  host.innerHTML = `
-    <div class="ws-head"><h2>Retain_Data [DB1] &mdash; CRC32 Retentive Variables</h2></div>
-    <table class="t-grid">
-      <thead><tr><th>Name</th><th>Address</th><th>Type</th><th>Retain</th><th>Monitor Value</th><th>Modify</th></tr></thead>
-      <tbody>
-        <tr><td><strong>TotalPartsProduced</strong></td><td class="mono">%MR0</td><td class="mono">ULINT</td><td><span class="pill on">RETAIN</span></td><td class="mono" id="db-parts">--</td><td class="muted">read-only</td></tr>
-        <tr><td><strong>TotalRuntimeCycles</strong></td><td class="mono">%MR8</td><td class="mono">ULINT</td><td><span class="pill on">RETAIN</span></td><td class="mono" id="db-cyc">--</td><td class="muted">read-only</td></tr>
-        <tr><td><strong>HeaterSetpointC</strong></td><td class="mono">%MR16</td><td class="mono">LREAL</td><td><span class="pill on">RETAIN</span></td><td class="mono" id="db-sp">--</td>
-          <td><input id="dbSpIn" class="in-sm" style="width:72px;" type="number" min="0" max="180" value="85" /> <button class="sbtn" onclick="sendCmd('set_heater_setpoint', parseFloat(document.getElementById('dbSpIn').value))">Modify</button></td>
-        </tr>
-      </tbody>
-    </table>`;
-}
-
-function escAttr(s) {
-  return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
-}
-
-function renderCatalogRows() {
-  const el = document.getElementById("hwCatList");
-  if (!el || !state.hw) return;
-  const q = state.catFilter.toLowerCase();
-  const cat = (state.hw.catalog || []).map((c, idx) => ({ ...c, idx }))
-    .filter((c) => !q || c.module.toLowerCase().includes(q) || c.part_number.toLowerCase().includes(q) || c.category.toLowerCase().includes(q));
-  el.innerHTML = cat.map((c) => `<div class="cat-item">
-    <div>
-      <div><strong>${escAttr(c.module)}</strong> <span class="muted">&mdash; ${escAttr(c.part_number)}</span></div>
-      <div class="cat-meta">${escAttr(c.category)} &middot; <span class="mono">${escAttr(c.default_addr)}</span></div>
-    </div>
-    <button class="sbtn" onclick="addCatalogModule(${c.idx})">+ Add</button>
-  </div>`).join("");
-}
-
-function initHwSplitters() {
-  const props = document.getElementById("hwPropsPane");
-  const cat = document.getElementById("hwCatPane");
-  const splitH = document.getElementById("hwSplitH");
-  const splitV = document.getElementById("hwSplitV");
-  const drag = (el, fn) => {
-    if (!el) return;
-    el.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      const mv = (ev) => fn(ev);
-      const up = () => { window.removeEventListener("mousemove", mv); window.removeEventListener("mouseup", up); };
-      window.addEventListener("mousemove", mv);
-      window.addEventListener("mouseup", up);
-    });
-  };
-  drag(splitH, (ev) => {
-    if (!props || state.hwPropsCollapsed) return;
-    const rect = props.parentElement.getBoundingClientRect();
-    props.style.height = Math.min(Math.max(rect.bottom - ev.clientY, 120), Math.max(220, rect.height - 180)) + "px";
-  });
-  drag(splitV, (ev) => {
-    if (!cat || state.hwCatCollapsed) return;
-    const rect = cat.parentElement.getBoundingClientRect();
-    cat.style.width = Math.min(Math.max(rect.right - ev.clientX, 210), 440) + "px";
-  });
-}
-
-function toggleHwProps() {
-  state.hwPropsCollapsed = !state.hwPropsCollapsed;
-  const p = document.getElementById("hwPropsPane");
-  if (p) p.classList.toggle("collapsed", state.hwPropsCollapsed);
-  const b = document.getElementById("hwPropsBtn");
-  if (b) b.textContent = state.hwPropsCollapsed ? "\u25B2" : "\u25BC";
-}
-
-function toggleHwCat() {
-  state.hwCatCollapsed = !state.hwCatCollapsed;
-  const p = document.getElementById("hwCatPane");
-  if (p) p.classList.toggle("collapsed", state.hwCatCollapsed);
-  const b = document.getElementById("hwCatBtn");
-  if (b) b.textContent = state.hwCatCollapsed ? "\u00AB" : "\u00BB";
-}
-
-function mountDeviceConfig(host) {
-  if (!state.hw) {
-    host.innerHTML = `<div class="hw-center"><div class="hw-canvas"><div class="ws-head"><h2>Device configuration &mdash; DIN-Rail Rack</h2></div><p class="muted">Loading project/machine.toml...</p></div></div>`;
-    return;
-  }
-  const plc = state.hw.plc;
-  const rack = state.hw.slots || [];
-  if (state.selectedSlot >= rack.length) state.selectedSlot = 0;
-  const sel = rack[state.selectedSlot] || rack[0];
-  const q = state.catFilter.toLowerCase();
-  const cat = (state.hw.catalog || []).map((c, idx) => ({ ...c, idx }))
-    .filter((c) => !q || c.module.toLowerCase().includes(q) || c.part_number.toLowerCase().includes(q) || c.category.toLowerCase().includes(q));
-
-  host.innerHTML = `
-    <div class="hw-center">
-      <div class="hw-canvas">
-        <div class="ws-head">
-          <div style="display:flex; align-items:center; gap:10px;">
-            <h2>Device configuration &mdash; DIN-Rail Rack</h2>
-            <span id="hwDirtyBadge" class="pill warn" style="display:${state.hwDirty ? "inline-block" : "none"};">Unsaved changes</span>
-          </div>
-          <div style="display:flex; gap:6px;">
-            <button class="sbtn sbtn-primary" onclick="downloadHardwareConfig()">Download to PLC (Save)</button>
-            <button class="sbtn" onclick="reloadHardwareConfig()">Reload</button>
-            <button class="sbtn" onclick="openTab('file-machine')">View machine.toml</button>
-          </div>
-        </div>
-        <div class="din-wrap">
-          <div class="din-bar"></div>
-          <div class="din-slots">
-            ${rack.map((m, i) => `<div class="slot-card ${i === 0 ? "slot-cpu" : ""} ${i === state.selectedSlot ? "sel" : ""}" onclick="state.selectedSlot=${i}; mountActiveTab(true);">
-              <div style="display:flex; justify-content:space-between; font-size:10.5px;" class="muted"><span>Slot ${i}</span><i id="slot-led-${i}" class="led green"></i></div>
-              <div>
-                <div id="slot-mod-${i}" style="font-weight:700; margin-top:4px;">${escAttr(m.module)}</div>
-                <div id="slot-part-${i}" style="font-size:11px;" class="muted">${escAttr(m.part_number)}</div>
-              </div>
-              <div id="slot-addr-${i}" class="mono" style="font-size:10.5px; color:var(--tia-blue); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escAttr(m.address_range || m.role)}</div>
-            </div>`).join("")}
-          </div>
-        </div>
-      </div>
-
-      <div id="hwSplitH" class="split-h"></div>
-
-      <section id="hwPropsPane" class="hw-props-pane ${state.hwPropsCollapsed ? "collapsed" : ""}">
-        <div class="hw-pane-head">
-          <div style="display:flex; align-items:center; gap:12px;">
-            <span class="hw-pane-tab">Properties</span>
-            <span class="muted" style="font-weight:500;">Slot ${state.selectedSlot}: ${sel ? escAttr(sel.module) : ""} &mdash; ${state.selectedSlot === 0 ? "CPU & Fieldbus" : "I/O / Drive Module"}</span>
-          </div>
-          <button id="hwPropsBtn" class="drawer-toggle" title="Collapse/Expand Properties" onclick="toggleHwProps()">${state.hwPropsCollapsed ? "\u25B2" : "\u25BC"}</button>
-        </div>
-        <div class="hw-pane-body">
-          ${state.selectedSlot === 0 ? `
-            <div class="hw-form">
-              <label>PLC Name</label><input class="in-sm" value="${escAttr(plc.name)}" oninput="updatePlcField('name', this.value)" />
-              <label>Controller Model</label><input class="in-sm" value="${escAttr(plc.model)}" oninput="updatePlcField('model', this.value)" />
-              <label>Scan Cycle (us)</label><input class="in-sm mono" type="number" min="250" max="100000" step="250" value="${plc.scan_period_us}" oninput="updatePlcField('scan_period_us', parseInt(this.value,10)||1000)" />
-              <label>Fieldbus</label>
-              <select class="in-sm" onchange="updatePlcField('fieldbus', this.value)">
-                <option value="ethercat" ${plc.fieldbus === "ethercat" ? "selected" : ""}>EtherCAT (CoE / CiA 402)</option>
-                <option value="modbus_tcp" ${plc.fieldbus === "modbus_tcp" ? "selected" : ""}>Modbus TCP</option>
-                <option value="sim" ${plc.fieldbus === "sim" ? "selected" : ""}>Simulation (Digital Twin)</option>
-              </select>
-              <label>NIC Interface</label><input class="in-sm mono" value="${escAttr(plc.interface)}" oninput="updatePlcField('interface', this.value)" />
-              <label>DC SYNC0 Clock</label>
-              <label style="display:flex; align-items:center; gap:6px; color:var(--text); font-weight:400;">
-                <input type="checkbox" ${plc.dc_sync0 ? "checked" : ""} onchange="updatePlcField('dc_sync0', this.checked)" /> Enable Distributed Clocks sync
-              </label>
-              <label>Slot 0 Description</label><input class="in-sm" value="${escAttr(sel ? sel.description : "")}" oninput="updateSlotField('description', this.value)" />
-            </div>
-          ` : `
-            <div class="hw-form">
-              <label>Module Name</label><input class="in-sm" value="${escAttr(sel.module)}" oninput="updateSlotField('module', this.value)" />
-              <label>Part Number</label><input class="in-sm" value="${escAttr(sel.part_number)}" oninput="updateSlotField('part_number', this.value)" />
-              <label>Role</label><input class="in-sm" value="${escAttr(sel.role)}" oninput="updateSlotField('role', this.value)" />
-              <label>Address Range</label><input class="in-sm mono" value="${escAttr(sel.address_range)}" oninput="updateSlotField('address_range', this.value)" />
-              <label>Description</label><input class="in-sm" value="${escAttr(sel.description)}" oninput="updateSlotField('description', this.value)" />
-            </div>
-            <div class="hw-actions">
-              <button class="sbtn" ${state.selectedSlot <= 1 ? "disabled" : ""} onclick="moveSelectedSlot(-1)">&larr; Move Left</button>
-              <button class="sbtn" ${state.selectedSlot >= rack.length - 1 ? "disabled" : ""} onclick="moveSelectedSlot(1)">Move Right &rarr;</button>
-              <button class="sbtn sbtn-red" style="margin-left:auto;" onclick="removeSelectedSlot()">Remove Module</button>
-            </div>
-          `}
-        </div>
-      </section>
-    </div>
-
-    <div id="hwSplitV" class="split-v"></div>
-
-    <aside id="hwCatPane" class="hw-catalog-pane ${state.hwCatCollapsed ? "collapsed" : ""}">
-      <div class="hw-pane-head">
-        <span class="hw-pane-title">Hardware catalog</span>
-        <button id="hwCatBtn" class="drawer-toggle" title="Collapse/Expand Hardware Catalog" onclick="toggleHwCat()">${state.hwCatCollapsed ? "\u00AB" : "\u00BB"}</button>
-        <span class="hw-cat-vlabel" onclick="toggleHwCat()">Hardware catalog</span>
-      </div>
-      <div class="hw-cat-search">
-        <input class="in-sm" placeholder="Filter modules..." value="${escAttr(state.catFilter)}" oninput="state.catFilter=this.value; renderCatalogRows();" />
-      </div>
-      <div id="hwCatList" class="cat-list">
-        ${cat.map((c) => `<div class="cat-item">
-          <div>
-            <div><strong>${escAttr(c.module)}</strong> <span class="muted">&mdash; ${escAttr(c.part_number)}</span></div>
-            <div class="cat-meta">${escAttr(c.category)} &middot; <span class="mono">${escAttr(c.default_addr)}</span></div>
-          </div>
-          <button class="sbtn" onclick="addCatalogModule(${c.idx})">+ Add</button>
-        </div>`).join("")}
-      </div>
-    </aside>`;
-  initHwSplitters();
-}
-
-function mountPlcTags(host) {
-  const q = state.tagFilter.toLowerCase();
-  const rows = state.tags.filter((t) => !q || t.name.toLowerCase().includes(q) || t.address.toLowerCase().includes(q));
-  host.innerHTML = `
-    <div class="ws-head">
-      <h2>Default tag table (project/tags.toml)</h2>
-      <input class="in-sm" style="width:200px;" placeholder="Filter tags..." value="${state.tagFilter}" oninput="state.tagFilter=this.value; mountActiveTab(true);" />
-    </div>
-    <div style="display:flex; gap:6px; margin-bottom:10px; flex-wrap:wrap;">
-      <input id="ntName" class="in-sm" placeholder="New tag name" style="width:160px;" />
-      <input id="ntAddr" class="in-sm mono" placeholder="%IX1.0" style="width:80px;" />
-      <select id="ntType" class="in-sm"><option>BOOL</option><option>INT</option><option>REAL</option></select>
-      <input id="ntCmt" class="in-sm" placeholder="Comment" style="flex:1; min-width:140px;" />
-      <button class="sbtn" onclick="addTag()">+ Add Tag</button>
-    </div>
-    <table class="t-grid">
-      <thead><tr><th>Name</th><th>Address</th><th>Data type</th><th>Safety</th><th>Comment</th></tr></thead>
-      <tbody>
-        ${rows.map((t) => `<tr><td><strong>${t.name}</strong></td><td class="mono">${t.address}</td><td class="mono">${t.type}</td><td>${t.safety_critical ? '<span class="pill warn">SAFETY</span>' : 'std'}</td><td class="muted">${t.description}</td></tr>`).join("")}
-      </tbody>
-    </table>`;
-}
-
-function mountWatchTable(host) {
-  const rows = [
-    ["Safety.EStopHealthy", "%IX0.0", "di", 0], ["Operator.StartBtn", "%IX0.1", "di", 1],
-    ["Operator.StopBtn", "%IX0.2", "di", 2], ["Operator.ResetBtn", "%IX0.3", "di", 3],
-    ["Conveyor.HomeSensor", "%IX0.4", "di", 4], ["Press.UpperLimitSensor", "%IX0.5", "di", 5],
-    ["Conveyor.PartPresentEye", "%IX0.6", "di", 6], ["System.PowerGood24V", "%IX0.7", "di", 7],
-    ["StackLight.RunGreen", "%QX0.0", "dq", 0], ["StackLight.FaultRed", "%QX0.1", "dq", 1],
-    ["Press.ClampSolenoid", "%QX0.2", "dq", 2], ["Spare.DO3", "%QX0.3", "dq", 3],
-  ];
-  host.innerHTML = `
-    <div class="ws-head">
-      <h2>Watch table_1</h2>
-      <button class="sbtn sbtn-amber" onclick="clearForces()">Unforce All (<span id="wt-fc">0</span> active)</button>
-    </div>
-    <table class="t-grid">
-      <thead><tr><th>Name</th><th>Address</th><th>Monitor value</th><th>Force status</th><th>Action</th></tr></thead>
-      <tbody>
-        ${rows.map(([n, a, tgt, b]) => `<tr>
-          <td><strong>${n}</strong></td>
-          <td class="mono">${a}</td>
-          <td><span id="wt-v-${tgt}-${b}" class="pill">--</span></td>
-          <td><span id="wt-f-${tgt}-${b}" class="muted">Normal</span></td>
-          <td>
-            <button class="sbtn" onclick="setForce('${tgt}',0,${b},true,1)">Force 1</button>
-            <button class="sbtn" onclick="setForce('${tgt}',0,${b},true,0)">Force 0</button>
-            <button class="sbtn" onclick="setForce('${tgt}',0,${b},false,0)">Release</button>
-          </td>
-        </tr>`).join("")}
-      </tbody>
-    </table>`;
-}
-
-function mountAxis(host, idx) {
-  host.innerHTML = `
-    <div class="ws-head">
-      <h2>${idx === 0 ? "Axis0_Conveyor" : "Axis1_SealingPress"} &mdash; Technology Object (CiA 402 CSP)</h2>
-      <span id="ax-st" class="pill">--</span>
-    </div>
-    <div class="kpi-row">
-      <div class="kpi"><div class="kl">Actual Position</div><div class="kv" id="ax-pos">--</div></div>
-      <div class="kpi"><div class="kl">Target Position</div><div class="kv" id="ax-tgt">--</div></div>
-      <div class="kpi"><div class="kl">Actual Velocity</div><div class="kv" id="ax-vel">--</div></div>
-      <div class="kpi"><div class="kl">Following Error</div><div class="kv" id="ax-err">--</div></div>
-    </div>`;
-}
-
-function mountTrace(host) {
-  host.innerHTML = `
-    <div class="ws-head">
-      <h2>Trace_1kHz &mdash; Black-Box Oscilloscope</h2>
-      <div style="display:flex; gap:8px; align-items:center;">
-        <span id="tr-badge" class="pill on">LIVE 1 kHz</span>
-        <button class="sbtn" onclick="sendCmd('rearm_trace')">Re-Arm</button>
-        <a class="sbtn" href="${api("/api/trace.csv")}" style="text-decoration:none;">Export CSV</a>
-      </div>
-    </div>
-    <canvas id="traceCanvas" class="scope"></canvas>
-    <div style="margin-top:8px; font-size:12px;" class="muted">
-      <strong style="color:#006494;">&mdash;</strong> Axis 0 Velocity &nbsp;&nbsp; <strong style="color:#00994d;">&mdash;</strong> Axis 1 Press Stroke &nbsp;&nbsp; <strong style="color:#c62828;">|</strong> Fault Trigger
-    </div>`;
-}
-
-function mountOnlineDiag(host) {
-  host.innerHTML = `
-    <div class="ws-head"><h2>Online &amp; diagnostics</h2><span id="od-title" class="pill">--</span></div>
-    <div class="kpi-row">
-      <div class="kpi"><div class="kl">Total Cycles</div><div class="kv" id="od-cyc">--</div></div>
-      <div class="kpi"><div class="kl">Avg / Max Exec</div><div class="kv" id="od-ex">--</div></div>
-      <div class="kpi"><div class="kl">Avg / p99 Jitter</div><div class="kv" id="od-jit">--</div></div>
-      <div class="kpi"><div class="kl">Overruns</div><div class="kv" id="od-ovr">--</div></div>
-    </div>
-    <div id="od-summary" class="muted"></div>`;
-}
-
-/* ==========================================================================
-   IN-PLACE LIVE VALUE PATCHING (ZERO DOM REBUILD, ZERO LAYOUT SHIFT!)
-   ========================================================================== */
-
-function patchActiveTab() {
-  const t = state.tel;
-  const l = state.logic;
-  const f = state.forces;
-  const d = state.diag;
-  const mon = state.online && state.monitor && t && l;
-
-  if (state.activeTab === "fb1") {
-    setText("fb1StepTitle", mon ? `${l.active_step_name} (${(l.step_elapsed_ms / 1000).toFixed(2)} s)` : "Monitor OFF");
-    if (state.fb1View === "scl") {
-      document.querySelectorAll(".scl-row[data-step]").forEach((row) => {
-        row.classList.toggle("active-step", mon && Number(row.getAttribute("data-step")) === l.active_step_id);
-      });
-      if (mon) {
-        setText("m-estop", t.estop_ok ? "TRUE" : "FALSE");
-        setClass("m-estop", "scl-mon " + (t.estop_ok ? "v-true" : "v-fault"));
-        setText("m-fault", t.fault_hex);
-        setClass("m-fault", "scl-mon " + (t.fault_code ? "v-fault" : ""));
-        setText("m-hcv", `${t.heater.cv_pct.toFixed(1)} %`);
-        setText("m-state", t.machine_state);
-        setClass("m-state", "scl-mon " + (t.machine_state === "AUTO_RUNNING" ? "v-true" : t.machine_state === "FAULT" ? "v-fault" : ""));
-        setText("m-ax0", `Pos = ${t.axes[0].position} cts`);
-        setClass("m-ax0", "scl-mon v-num");
-        setText("m-ax0v", `Vel = ${t.axes[0].velocity} cts/s`);
-        setText("m-clamp", t.io.dq0_bits[2] ? "TRUE" : "FALSE");
-        setClass("m-clamp", "scl-mon " + (t.io.dq0_bits[2] ? "v-true" : ""));
-        setText("m-ax1", `Pos = ${t.axes[1].position} cts`);
-        setClass("m-ax1", "scl-mon v-num");
-        setText("m-dwell", `ET = ${l.timer_elapsed_ms} / 200 ms`);
-        setText("m-parts", `Parts = ${t.counters.total_parts}`);
-        setClass("m-parts", "scl-mon v-num");
+  for (const folder of folders || []) {
+    for (const block of folder.blocks || []) {
+      const lines = String(block.code || "").split(/\r?\n/);
+      let inVar = false;
+      const bodyLines = [];
+      for (const raw of lines) {
+        const trimmed = raw.trim();
+        const codeOnly = trimmed.split("//")[0].trim();
+        if (!inVar && /^VAR$/i.test(codeOnly)) { inVar = true; continue; }
+        if (inVar && /^END_VAR$/i.test(codeOnly)) { inVar = false; continue; }
+        if (inVar) {
+          if (!codeOnly) continue;
+          const m = codeOnly.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*;?$/);
+          if (m) {
+            const key = m[1].toLowerCase();
+            const ty = m[2].toUpperCase();
+            if (vars.has(key)) {
+              if (vars.get(key) !== ty) {
+                return { ok: false, error: `Conflicting type for variable '${m[1]}' (${vars.get(key)} vs ${ty}) in ${folder.name}/${block.name}` };
+              }
+            } else {
+              vars.set(key, ty);
+              varLines.push(`    ${m[1]} : ${ty};`);
+            }
+          } else {
+            varLines.push("    " + trimmed);
+          }
+        } else {
+          bodyLines.push(raw);
+        }
       }
-    } else if (mon) {
-      const estop = t.estop_ok;
-      const run = t.machine_state === "AUTO_RUNNING";
-      const idx = l.active_step_id === 2;
-      const press = l.active_step_id >= 3 && l.active_step_id <= 5;
-      const still = Math.abs(t.axes[0].velocity) < 1000;
-      const clamp = t.io.dq0_bits[2];
-
-      setClass("ladNet1", "lad-body" + (estop ? " energized" : ""));
-      setClass("w1a", "l-wire" + (estop ? " on" : ""));
-      setClass("c-estop", "l-svg" + (estop ? " on" : " fault"));
-      setClass("w1b", "l-wire" + (estop ? " on" : ""));
-      setClass("c-run", "l-svg" + (run ? " on" : ""));
-      setClass("w1c", "l-wire grow" + (run ? " on" : ""));
-      setClass("q-run", "l-svg" + (run ? " on" : ""));
-
-      setClass("ladNet2", "lad-body" + (idx ? " energized" : ""));
-      setClass("w2a", "l-wire" + (run ? " on" : ""));
-      setClass("c-idx", "l-svg" + (idx ? " on" : ""));
-      setClass("w2b", "l-wire" + (idx ? " on" : ""));
-      setClass("fb-ax0", "l-fb" + (idx ? " on" : ""));
-      setClass("w2c", "l-wire grow" + (idx ? " on" : ""));
-      setClass("q-ax0", "l-svg" + (t.axes[0].state === "OPERATION_ENABLED" ? " on" : ""));
-      setText("l-ax0p", `${t.axes[0].position} cts`);
-      setText("l-ax0v", `${t.axes[0].velocity} cts/s`);
-      setText("l-ax0e", `${t.axes[0].following_error} cts`);
-
-      setClass("ladNet3", "lad-body" + (press ? " energized" : ""));
-      setClass("w3a", "l-wire" + (press ? " on" : ""));
-      setClass("c-still", "l-svg" + (still ? " on" : ""));
-      setClass("w3b", "l-wire" + (press && still ? " on" : ""));
-      setClass("fb-ax1", "l-fb" + (press ? " on" : ""));
-      setClass("w3c", "l-wire grow" + (clamp ? " on" : ""));
-      setClass("q-clamp", "l-svg" + (clamp ? " on" : ""));
-      setText("l-ax1p", `${t.axes[1].position} / 20000`);
-      setText("l-dwell", `${l.timer_elapsed_ms} / 200 ms`);
-      setText("l-parts", `${t.counters.total_parts}`);
+      const joined = bodyLines.join("\n").trim();
+      if (joined) {
+        bodies.push(`// === ${folder.name} / ${block.name} ===\n${joined}`);
+      }
     }
-  } else if (state.activeTab === "ob1" && mon) {
-    setText("ob1-frc", `${t.active_forces} active`);
-    setText("ob1-st", l.active_step_name);
-    setText("ob1-pid", `${t.heater.pv_c.toFixed(1)} / ${t.heater.sp_c.toFixed(1)} C`);
-    setText("ob1-ex", `${t.jitter.avg_exec_us} us`);
-  } else if (state.activeTab === "fb2" && mon) {
-    setText("k-pv", `${t.heater.pv_c.toFixed(1)} °C`);
-    setText("k-sp", `${t.heater.sp_c.toFixed(1)} °C`);
-    setText("k-cv", `${t.heater.cv_pct.toFixed(1)} %`);
-  } else if (state.activeTab === "db1" && mon) {
-    setText("db-parts", t.counters.total_parts);
-    setText("db-cyc", t.counters.total_runtime_cycles);
-    setText("db-sp", `${t.heater.sp_c.toFixed(1)} °C`);
-  } else if (state.activeTab === "watch-table" && mon && f) {
-    setText("wt-fc", f.active_count);
+  }
+
+  const parts = ["// Linked ST program generated from Workbench folder tree"];
+  if (varLines.length) parts.push("VAR\n" + varLines.join("\n") + "\nEND_VAR");
+  if (bodies.length) parts.push(bodies.join("\n\n"));
+  return { ok: true, source: parts.join("\n\n") + "\n", blockCount: bodies.length };
+}
+
+/** Extracts boolean/assignment rungs and FB/timer calls from IEC 61131-3 ST code for the Ladder view. */
+function extractLadderNetworks(code) {
+  const nets = [];
+  const lines = String(code || "").split(/\r?\n/);
+  let curCond = null;
+  let inElse = false;
+  for (let i = 0; i < lines.length; i++) {
+    const clean = lines[i].split("//")[0].trim();
+    if (!clean) continue;
+    const ifM = clean.match(/^(?:IF|ELSIF)\s+(.+?)\s+THEN$/i);
+    if (ifM) { curCond = ifM[1].trim(); inElse = false; continue; }
+    if (/^ELSE$/i.test(clean)) { inElse = true; continue; }
+    if (/^END_IF;?$/i.test(clean)) { curCond = null; inElse = false; continue; }
+
+    const contacts = [];
+    if (curCond) {
+      for (const p of curCond.split(/\bAND\b/i)) {
+        const t = p.trim().replace(/^\(|\)$/g, "");
+        if (!t) continue;
+        const neg = /^NOT\s+/i.test(t);
+        const sym = neg ? t.replace(/^NOT\s+/i, "").trim() : t;
+        contacts.push({ sym, nc: inElse ? !neg : neg });
+      }
+    }
+
+    const fbCall = clean.match(/^([A-Za-z_][A-Za-z0-9_.]*)\s*\((.*)\)\s*;?$/);
+    if (fbCall && !/^(IF|ELSIF|CASE|WHILE|FOR|RETURN|EXIT)$/i.test(fbCall[1])) {
+      nets.push({ line: i + 1, kind: "fb", contacts, target: fbCall[1], args: fbCall[2].trim() });
+      continue;
+    }
+
+    const asg = clean.match(/^([%A-Za-z_][A-Za-z0-9_.\[\],]*)\s*:=\s*(.+?);?$/);
+    if (asg) {
+      nets.push({ line: i + 1, kind: "coil", contacts, target: asg[1], rhs: asg[2].trim() });
+    }
+  }
+  return nets;
+}
+
+/** Finds every Read, Write, Tag, Alarm, Watch, and HMI reference to a symbol or %I/%Q address. */
+function buildCrossReference(symbol, { folders, tags, alarms, watchTables, hmiScreens }) {
+  const query = String(symbol || "").trim();
+  if (!query) return [];
+  const normQ = query.startsWith("%") ? "%" + normAddress(query) : query.toLowerCase();
+  const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const wordRe = new RegExp(`(^|[^A-Za-z0-9_%.])${escaped}(?=$|[^A-Za-z0-9_.])`, "i");
+  const refs = [];
+
+  for (const folder of folders || []) {
+    for (const blk of folder.blocks || []) {
+      const lines = String(blk.code || "").split(/\r?\n/);
+      lines.forEach((raw, idx) => {
+        const code = raw.split("//")[0];
+        if (!wordRe.test(code)) return;
+        const asg = code.match(/^\s*([%A-Za-z_][A-Za-z0-9_.\[\],]*)\s*:=/);
+        const isWrite = Boolean(asg && asg[1].toLowerCase() === normQ.toLowerCase());
+        refs.push({
+          where: "Program",
+          location: `${folder.name} / ${blk.name} : L${idx + 1}`,
+          access: isWrite ? "Write" : "Read",
+          context: raw.trim(),
+          jump: { page: "program", blockId: blk.id },
+        });
+      });
+    }
+  }
+
+  for (const t of tags || []) {
+    const matchName = String(t.name || "").toLowerCase() === normQ.toLowerCase();
+    const matchAddr = t.address && ("%" + normAddress(t.address)).toLowerCase() === normQ.toLowerCase();
+    if (matchName || matchAddr) {
+      refs.push({
+        where: "PLC Tag",
+        location: `${t.name} (${t.address || "unmapped"})`,
+        access: t.safety ? "Safety Tag" : "Tag",
+        context: t.comment || `${t.type}`,
+        jump: { page: "tags", filter: t.name },
+      });
+    }
+  }
+
+  for (const a of alarms || []) {
+    const trig = String(a.trigger || a.name || "").trim();
+    const matchTrig = trig.toLowerCase() === normQ.toLowerCase() || (trig.startsWith("%") && ("%" + normAddress(trig)).toLowerCase() === normQ.toLowerCase());
+    if (matchTrig) {
+      refs.push({
+        where: "PLC Alarm",
+        location: a.name ? `${a.name} (${a.class || "Alarm"})` : `Alarm #${a.id} (${a.area || "General"})`,
+        access: a.name ? "Alarm" : "Trigger",
+        context: a.text || "",
+        jump: { page: "alarms" },
+      });
+    }
+  }
+
+  (watchTables || []).forEach((wt, idx) => {
+    for (const it of wt.items || []) {
+      const refStr = it.kind === "io" ? "%" + normAddress(it.ref) : String(it.ref || "");
+      if (refStr.toLowerCase() === normQ.toLowerCase()) {
+        refs.push({
+          where: "Watch Table",
+          location: wt.name,
+          access: "Monitor",
+          context: refStr,
+          jump: { page: "watch", watchIdx: idx },
+        });
+      }
+    }
+  });
+
+  (hmiScreens || []).forEach((scr, idx) => {
+    for (const w of scr.widgets || []) {
+      const bind = String(w.bind || "").trim();
+      const matchBind = bind.toLowerCase() === normQ.toLowerCase() || (bind.startsWith("%") && ("%" + normAddress(bind)).toLowerCase() === normQ.toLowerCase());
+      if (matchBind) {
+        const isWrite = w.type === "button" || w.type === "toggle" || w.type === "input";
+        refs.push({
+          where: "HMI_1",
+          location: `${scr.name} / ${w.label || w.type}`,
+          access: isWrite ? "Read / Write" : "Display",
+          context: `${w.type} bound to ${bind}`,
+          jump: { page: "hmi", hmiIdx: idx, widgetId: w.id },
+        });
+      }
+    }
+  });
+
+  return refs;
+}
+
+const RACK_COUPLERS = new Set(["EK1100", "EK1101", "EK1101-0080", "EK1110", "EK1122", "EK1521", "EK1541"]);
+const RACK_TERMINALS = {
+  EL1002: { di: 1 }, EL1004: { di: 1 }, EL1008: { di: 1 }, EL1012: { di: 1 }, EL1014: { di: 1 }, EL1018: { di: 1 },
+  EL1809: { di: 2 }, EL1819: { di: 2 },
+  EL2002: { dq: 1 }, EL2004: { dq: 1 }, EL2008: { dq: 1 }, EL2022: { dq: 1 }, EL2024: { dq: 1 },
+  EL2809: { dq: 2 },
+  EL3002: { ai: 2 }, EL3052: { ai: 2 }, EL3062: { ai: 2 }, EL3102: { ai: 2 }, EL3202: { ai: 2 },
+  EL3004: { ai: 4 }, EL3054: { ai: 4 }, EL3064: { ai: 4 }, EL3104: { ai: 4 }, EL3204: { ai: 4 },
+  EL3008: { ai: 8 }, EL3058: { ai: 8 }, EL3068: { ai: 8 },
+  EL4002: { aq: 2 }, EL4032: { aq: 2 }, EL4102: { aq: 2 },
+  EL4004: { aq: 4 }, EL4034: { aq: 4 }, EL4104: { aq: 4 },
+  EL4008: { aq: 8 }, EL4038: { aq: 8 },
+  EL5001: { enc: 1 }, EL5101: { enc: 1 },
+};
+
+/** Validates hardware rack slots against plc_project::rack and plc_runtime::rack rules. */
+function validateHardwareRack(plc, slots) {
+  const problems = [];
+  const used = { di: 0, dq: 0, ai: 0, aq: 0, enc: 0, drives: 0 };
+  if (!slots || !slots.length) {
+    return { ok: false, problems: [{ slot: 0, message: "Rack has no slots. Slot 0 must be the CPU." }], used };
+  }
+  let hasEthercat = false;
+  let modbusSlot = null;
+
+  slots.forEach((s, idx) => {
+    const slotNum = s.slot !== undefined ? Number(s.slot) : idx;
+    if (slotNum !== idx) {
+      problems.push({ slot: idx, message: `Slot ${slotNum}: slot numbers must be contiguous starting at 0 (expected ${idx}).` });
+    }
+    if (idx === 0) return; // Slot 0 is CPU
+    const name = String(s.module || "").trim();
+    const upper = name.toUpperCase();
+    if (!name) {
+      problems.push({ slot: idx, message: `Slot ${idx}: module name is empty.` });
+      return;
+    }
+    const words = upper.split(/[^A-Z0-9]+/);
+    if (words.some((w) => ["EK19", "EL19", "EL29", "EL69"].some((p) => w.startsWith(p)))) {
+      problems.push({ slot: idx, message: `Slot ${idx} (${name}): safety terminals (TwinSAFE/FSoE) are refused. Use an external certified safety relay.` });
+      return;
+    }
+    if (upper.includes("MODBUS")) {
+      if (modbusSlot !== null) {
+        problems.push({ slot: idx, message: `Slot ${idx} (${name}): only one Modbus TCP device is supported (already on slot ${modbusSlot}).` });
+      }
+      modbusSlot = idx;
+      const addr = String(s.address_range || "").trim();
+      if (!/^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$/.test(addr)) {
+        problems.push({ slot: idx, message: `Slot ${idx} (${name}): address_range "${addr}" must be IP:PORT (e.g. 192.168.1.50:502).` });
+      }
+      return;
+    }
+    hasEthercat = true;
+    if (RACK_COUPLERS.has(upper)) return;
+    if (upper.startsWith("CIA402")) {
+      used.drives++;
+      if (used.drives > 2) problems.push({ slot: idx, message: `Slot ${idx} (${name}): exceeds max 2 motion drives.` });
+      return;
+    }
+    const base = upper.includes("-") && /^\d+$/.test(upper.split("-")[1]) ? upper.split("-")[0] : upper;
+    const spec = RACK_TERMINALS[upper] || (RACK_TERMINALS[base] && !RACK_TERMINALS[base].ai && !RACK_TERMINALS[base].aq && !RACK_TERMINALS[base].enc ? RACK_TERMINALS[base] : null);
+    if (!spec) {
+      problems.push({ slot: idx, message: `Slot ${idx} (${name}): unknown module (ignoring it would shift downstream I/O addresses).` });
+      return;
+    }
+    if (spec.di) { used.di += spec.di; if (used.di > 8) problems.push({ slot: idx, message: `Slot ${idx} (${name}): exceeds 8 digital input bytes (${used.di} used).` }); }
+    if (spec.dq) { used.dq += spec.dq; if (used.dq > 8) problems.push({ slot: idx, message: `Slot ${idx} (${name}): exceeds 8 digital output bytes (${used.dq} used).` }); }
+    if (spec.ai) { used.ai += spec.ai; if (used.ai > 8) problems.push({ slot: idx, message: `Slot ${idx} (${name}): exceeds 8 analog input channels (${used.ai} used).` }); }
+    if (spec.aq) { used.aq += spec.aq; if (used.aq > 8) problems.push({ slot: idx, message: `Slot ${idx} (${name}): exceeds 8 analog output channels (${used.aq} used).` }); }
+    if (spec.enc) { used.enc += spec.enc; if (used.enc > 4) problems.push({ slot: idx, message: `Slot ${idx} (${name}): exceeds 4 encoder channels (${used.enc} used).` }); }
+  });
+
+  if (plc && plc.fieldbus === "ethercat") {
+    if (modbusSlot !== null) problems.push({ slot: modbusSlot, message: `Slot ${modbusSlot}: Modbus device cannot be used when fieldbus is ethercat.` });
+    if (!String(plc.interface || "").trim()) problems.push({ slot: 0, message: "Slot 0 (CPU): EtherCAT fieldbus requires a NIC interface name (e.g. enp2s0)." });
+  } else if (plc && plc.fieldbus === "modbus") {
+    if (hasEthercat) problems.push({ slot: 0, message: "Fieldbus is modbus, but rack contains EtherCAT modules." });
+    if (modbusSlot === null) problems.push({ slot: 0, message: "Fieldbus is modbus, but no Modbus TCP coupler is in the rack." });
+  }
+
+  return { ok: problems.length === 0, problems, used };
+}
+
+/** Line-by-line LCS diff for Online vs Offline ST comparison. */
+function diffLines(oldText, newText) {
+  const a = String(oldText || "").split(/\r?\n/);
+  const b = String(newText || "").split(/\r?\n/);
+  const n = a.length;
+  const m = b.length;
+  const dp = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const out = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      out.push({ type: "eq", oldLine: i + 1, newLine: j + 1, text: a[i] });
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      out.push({ type: "del", oldLine: i + 1, newLine: null, text: a[i] });
+      i++;
+    } else {
+      out.push({ type: "add", oldLine: null, newLine: j + 1, text: b[j] });
+      j++;
+    }
+  }
+  while (i < n) { out.push({ type: "del", oldLine: i + 1, newLine: null, text: a[i] }); i++; }
+  while (j < m) { out.push({ type: "add", oldLine: null, newLine: j + 1, text: b[j] }); j++; }
+  return out;
+}
+
+/** Summarizes Safety and physical I/O impact of an ST diff (for AI agent review). */
+function analyzeDiffImpact(ops, tags) {
+  const safetyAddrs = new Set(["IX0.0"]);
+  const safetyNames = new Set();
+  for (const t of tags || []) {
+    if (t.safety) {
+      safetyAddrs.add(normAddress(t.address));
+      safetyNames.add(String(t.name).toLowerCase());
+    }
+  }
+  const outputs = new Set();
+  const safety = new Set();
+  let added = 0;
+  let removed = 0;
+  for (const op of ops || []) {
+    if (op.type === "eq") continue;
+    if (op.type === "add") added++;
+    if (op.type === "del") removed++;
+    const code = String(op.text).split("//")[0];
+    for (const m of code.match(/%[A-Za-z0-9_.]+/g) || []) {
+      const addr = normAddress(m);
+      if (addr.startsWith("QX") || addr.startsWith("QW")) outputs.add("%" + addr);
+      if (safetyAddrs.has(addr)) safety.add("%" + addr);
+    }
+    for (const w of code.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) || []) {
+      if (safetyNames.has(w.toLowerCase()) || /safety|estop/i.test(w)) safety.add(w);
+    }
+  }
+  return { added, removed, outputsTouched: [...outputs], safetyTouched: [...safety] };
+}
+
+/** Infers TIA block kind (OB, FB, FC, DB) from explicit kind or block name. */
+function inferBlockKind(block) {
+  if (block && ["OB", "FB", "FC", "DB"].includes(String(block.kind || "").toUpperCase())) {
+    return String(block.kind).toUpperCase();
+  }
+  const m = String((block && block.name) || "").match(/\[(OB|FB|FC|DB)\d*\]/i);
+  return m ? m[1].toUpperCase() : "FC";
+}
+
+/** Parses VAR ... END_VAR variable declarations from a Data Block (DB). */
+function parseDbDeclarations(code) {
+  const decls = [];
+  const lines = String(code || "").split(/\r?\n/);
+  let inVar = false;
+  for (const raw of lines) {
+    const cmtIdx = raw.indexOf("//");
+    const codeOnly = (cmtIdx >= 0 ? raw.slice(0, cmtIdx) : raw).trim();
+    const comment = cmtIdx >= 0 ? raw.slice(cmtIdx + 2).trim() : "";
+    if (!inVar && /^VAR$/i.test(codeOnly)) { inVar = true; continue; }
+    if (inVar && /^END_VAR$/i.test(codeOnly)) { inVar = false; continue; }
+    if (!inVar || !codeOnly) continue;
+    const m = codeOnly.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::=\s*([^;]+))?;?$/);
+    if (m) {
+      decls.push({ name: m[1], type: m[2].toUpperCase(), initial: m[3] ? m[3].trim() : "", comment });
+    }
+  }
+  return decls;
+}
+
+// ---------------------------------------------------------------- IDE application
+
+function main() {
+  const $ = (id) => document.getElementById(id);
+
+  function loadProgramTree() {
+    try {
+      const parsed = JSON.parse(stored("plc_program_tree_v3"));
+      if (Array.isArray(parsed)) {
+        for (const f of parsed) {
+          for (const b of f.blocks || []) b.kind = inferBlockKind(b);
+        }
+        return parsed;
+      }
+    } catch { /* empty by default: never show a fake sample as the PLC's program */ }
+    return [];
+  }
+
+  function saveProgramTree() {
+    store("plc_program_tree_v3", JSON.stringify(state.programFolders));
+  }
+
+  function findBlock(blockId) {
+    for (const f of state.programFolders) {
+      for (const b of f.blocks) {
+        if (b.id === blockId) return { folder: f, block: b };
+      }
+    }
+    for (const f of state.programFolders) {
+      if (f.blocks && f.blocks.length) return { folder: f, block: f.blocks[0] };
+    }
+    return null;
+  }
+
+  const DEFAULT_HMI_SCREENS = [
+    {
+      id: "scr-main",
+      name: "Main_Overview",
+      widgets: [
+        { id: "w-hdr1", type: "label", label: "System Status & Controls", bind: "", action: "", x: 1, y: 1, w: 12, h: 1, min: 0, max: 100, unit: "", confirm: false },
+        { id: "w-l1", type: "light", label: "Safety OK", bind: "%IX0.0", action: "", x: 1, y: 2, w: 3, h: 2, min: 0, max: 100, unit: "", confirm: false },
+        { id: "w-l2", type: "light", label: "Process Output Q0.0", bind: "%QX0.0", action: "", x: 4, y: 2, w: 3, h: 2, min: 0, max: 100, unit: "", confirm: false },
+        { id: "w-d1", type: "display", label: "Analog Input 0", bind: "%IW64", action: "", x: 7, y: 2, w: 3, h: 2, min: 0, max: 32767, unit: "cnt", confirm: false },
+        { id: "w-d2", type: "display", label: "Encoder 0", bind: "%ID80", action: "", x: 10, y: 2, w: 3, h: 2, min: 0, max: 10000, unit: "pls", confirm: false },
+        { id: "w-b1", type: "button", label: "Start CPU", bind: "", action: "cmd:start", x: 1, y: 4, w: 3, h: 2, min: 0, max: 100, unit: "", confirm: false },
+        { id: "w-b2", type: "button", label: "Stop CPU", bind: "", action: "cmd:stop", x: 4, y: 4, w: 3, h: 2, min: 0, max: 100, unit: "", confirm: true },
+        { id: "w-g1", type: "gauge", label: "Analog Channel 0", bind: "%IW64", action: "", x: 7, y: 4, w: 6, h: 2, min: 0, max: 32767, unit: "", confirm: false },
+        { id: "w-a1", type: "alarms", label: "Active PLC Alarms", bind: "", action: "", x: 1, y: 6, w: 12, h: 3, min: 0, max: 100, unit: "", confirm: false },
+      ],
+    },
+    {
+      id: "scr-manual",
+      name: "Manual_Control",
+      widgets: [
+        { id: "w-mh1", type: "label", label: "Manual Jog & Setpoints", bind: "", action: "", x: 1, y: 1, w: 12, h: 1, min: 0, max: 100, unit: "", confirm: false },
+        { id: "w-mt1", type: "toggle", label: "Force Output %QX0.0", bind: "%QX0.0", action: "toggle", x: 1, y: 2, w: 4, h: 2, min: 0, max: 100, unit: "", confirm: false },
+        { id: "w-mi1", type: "input", label: "Setpoint Variable", bind: "Main.Setpoint", action: "", x: 5, y: 2, w: 4, h: 2, min: 0, max: 1000, unit: "", confirm: false },
+        { id: "w-mb1", type: "button", label: "Reset Fault", bind: "", action: "cmd:reset", x: 9, y: 2, w: 4, h: 2, min: 0, max: 100, unit: "", confirm: false },
+      ],
+    },
+  ];
+
+  const HMI_TOOLBOX = [
+    { type: "light", title: "Pilot Light", desc: "BOOL indicator lamp", w: 3, h: 2, bind: "%IX0.0", action: "" },
+    { type: "button", title: "Push Button", desc: "Write value or CPU cmd", w: 3, h: 2, bind: "", action: "cmd:start" },
+    { type: "toggle", title: "Toggle Switch", desc: "Toggle BOOL var or I/O", w: 4, h: 2, bind: "%QX0.0", action: "toggle" },
+    { type: "display", title: "Numeric Display", desc: "Live readout with unit", w: 3, h: 2, bind: "%IW64", action: "" },
+    { type: "input", title: "Setpoint Input", desc: "Write INT/REAL to PLC", w: 4, h: 2, bind: "Main.Setpoint", action: "" },
+    { type: "gauge", title: "Bar Gauge", desc: "Analog progress bar", w: 6, h: 2, bind: "%IW64", action: "" },
+    { type: "alarms", title: "Alarm List", desc: "Live PLC alarms feed", w: 12, h: 3, bind: "", action: "" },
+    { type: "label", title: "Section Header", desc: "Static title divider", w: 12, h: 1, bind: "", action: "" },
+  ];
+
+  function loadHmiScreens() {
+    try {
+      const parsed = JSON.parse(stored("plc_hmi_screens_v2"));
+      if (Array.isArray(parsed) && parsed.length) return parsed;
+    } catch { /* fallback */ }
+    return JSON.parse(JSON.stringify(DEFAULT_HMI_SCREENS));
+  }
+
+  function saveHmiScreens() {
+    store("plc_hmi_screens_v2", JSON.stringify(state.hmiScreens));
+  }
+
+  const state = {
+    online: null,
+    pollEnabled: true,
+    monitor: true,
+    status: null,
+    lastOk: null,
+    page: null,
+    view: null,
+    openTabs: ["overview", "program", "variables", "io", "hardware"],
+    revision: 0,
+    busy: false,
+    timer: 0,
+    filters: { variables: "", tags: "", io: "", ioKind: "di", events: 0 },
+    signals: loadSignals(),
+    selectedSlot: 0,
+    hwPropsCollapsed: false,
+    hwSideCollapsed: false,
+    hwDraft: null,
+    hwPlc: { name: "PLC_1", model: "Linux PREEMPT_RT Soft-PLC (x86_64)", scan_period_us: 1000, fieldbus: "ethercat", interface: "enp2s0", dc_sync0: false },
+    hwDirty: false,
+    hwCatFilter: "",
+    drawerOpen: false,
+    drawerTab: "events",
+    consoleLogs: [],
+    lastEvents: [],
+    lastVariables: [],
+    lastTags: [],
+    lastIo: null,
+    simOpen: false,
+    simBits: [0, 0, 0, 0, 0, 0, 0, 0],
+    simAi0: 0,
+    simEnc0: 0,
+    programFolders: loadProgramTree(),
+    onlineFoldersSnapshot: null,
+    onlineBaselineSource: "",
+    onlineBaselineCrc: null,
+    activeBlockId: "",
+    sourceVerifiedOnline: false, // true only when a project service confirms GET /api/project/online === "same"
+    stViewMode: "compare", // "compare" | "edit" | "ladder" | "db-data"
+    stLiveMonitor: false,
+    stErrorLine: null,
+    stStatus: { kind: "", text: "" },
+    watchTables: loadWatchTables(),
+    activeWatchIdx: 0,
+    tagsDraft: null,
+    tagsDirty: false,
+    hmiScreens: loadHmiScreens(),
+    activeHmiIdx: 0,
+    selectedWidgetId: null,
+    hmiMode: "design", // "design" | "live"
+    hmiPropsCollapsed: false,
+    hmiSideCollapsed: false,
+    kioskOpen: false,
+    kioskUpdater: null,
+    rightCollapsed: false,
+    rightTab: "online", // "online" | "context" | "settings"
+    hasContextCard: false,
+    contextTitle: "Catalog",
+    addModalKind: "FC",
+    alarmTab: "active", // "active" | "all" | "history"
+    activeAlarms: [],
+    allAlarms: [],
+    alarmHistory: [],
+    varsOffset: 0,
+    varsLimit: 200,
+    varsTotal: 0,
+    varsPrefix: "",
+    staleValues: false,
+    pendingPlan: null, // { fileName, bytes, report }
+    project: null, // populated when served via `plcctl serve` (GET /api/project)
+    projectOnline: { state: "unknown", crc: null, plc_crc: null, reason: null },
+    openProjectFile: null, // { path, text, hash, dirty }
+    projectPlan: null, // { crc, change } from POST /api/project/plan
+    projectOutput: null, // { kind, text } from check / test / deploy
+  };
+
+  function captureOnlineBaseline(crc) {
+    const linked = linkProgramBlocks(state.programFolders);
+    state.onlineFoldersSnapshot = JSON.parse(JSON.stringify(state.programFolders));
+    state.onlineBaselineSource = linked.ok ? linked.source : "";
+    if (crc !== undefined && crc !== null) state.onlineBaselineCrc = crc;
+  }
+  captureOnlineBaseline(null);
+
+  function updateSyncBadge() {
+    const btn = $("btnSync");
+    const treeDot = $("treeSyncDot");
+    if (!btn) return;
+    const onlineState = state.project ? (state.projectOnline && state.projectOnline.state) || "unknown" : "unknown";
+    state.sourceVerifiedOnline = onlineState === "same";
+    if (onlineState === "same") {
+      setClass(btn, "sync-link");
+      setText($("syncDot"), "\u25cf");
+      setText($("syncLabel"), "Source matches PLC");
+      setAttr(btn, "title", "Verified by plcctl serve: the PLC runs these exact project files.");
+      if (treeDot) { setClass(treeDot, "tree-sync ok"); setText(treeDot, "\u25cf"); }
+    } else if (onlineState === "different") {
+      setClass(btn, "sync-link is-diff");
+      setText($("syncDot"), "\u25d0");
+      setText($("syncLabel"), "Source differs \u2014 Plan");
+      setAttr(btn, "title", "Project files on disk differ from the running PLC. Click to plan or deploy.");
+      if (treeDot) { setClass(treeDot, "tree-sync diff"); setText(treeDot, "\u25d0"); }
+    } else if (onlineState === "other_machine") {
+      setClass(btn, "sync-link is-diff");
+      setText($("syncDot"), "\u25b2");
+      setText($("syncLabel"), "Other machine");
+      setAttr(btn, "title", (state.projectOnline && state.projectOnline.reason) || "Connected PLC has a different name or scan period than this project.");
+      if (treeDot) { setClass(treeDot, "tree-sync diff"); setText(treeDot, "\u25b2"); }
+    } else {
+      setClass(btn, "sync-link");
+      setText($("syncDot"), "\u25cb");
+      setText($("syncLabel"), "Source unknown");
+      setAttr(btn, "title", (state.projectOnline && state.projectOnline.reason) || "The PLC runs compiled bytecode without source. Click to plan or deploy a .plcb file.");
+      if (treeDot) { setClass(treeDot, "tree-sync"); setText(treeDot, "\u25cb"); }
+    }
+  }
+
+  async function refreshProjectOnline() {
+    if (!state.project) return;
+    try {
+      const res = await request("GET", "/api/project/online");
+      state.projectOnline = res || { state: "unknown", crc: null, plc_crc: null, reason: null };
+    } catch {
+      state.projectOnline = { state: "unknown", crc: null, plc_crc: null, reason: "Could not check project status" };
+    }
+    updateSyncBadge();
+  }
+
+  async function probeProjectService() {
+    try {
+      const proj = await request("GET", "/api/project");
+      if (proj && Array.isArray(proj.files)) {
+        state.project = proj;
+        await refreshProjectOnline();
+        renderProgramTree();
+        addLog(`Connected to project service (${proj.name || proj.root})`);
+      }
+    } catch {
+      state.project = null;
+      updateSyncBadge();
+    }
+  }
+
+  async function openProjectFile(filePath) {
+    try {
+      const doc = await request("GET", "/api/project/files/" + filePath.split("/").map(encodeURIComponent).join("/"));
+      state.openProjectFile = { path: doc.path, text: doc.text, hash: doc.hash, dirty: false };
+      state.stViewMode = "edit";
+      if (state.page === "program") {
+        const root = $("page");
+        root.replaceChildren();
+        state.view = programPage(root);
+        updateDocHeader();
+        renderTabs();
+        renderProgramTree();
+        poll();
+      } else {
+        openPage("program", false);
+      }
+    } catch (e) {
+      showError(`Could not open ${filePath}: ${e.message}`);
+    }
+  }
+
+  function loadWatchTables() {
+    try {
+      const parsed = JSON.parse(stored("plc_watch_tables_v2"));
+      if (Array.isArray(parsed) && parsed.length) return parsed;
+    } catch { /* fallback */ }
+    return [{ name: "Watch_table_1", items: [{ kind: "io", ref: "IX0.0" }, { kind: "io", ref: "QX0.0" }, { kind: "io", ref: "IW64" }, { kind: "io", ref: "ID80" }] }];
+  }
+
+  function saveWatchTables() {
+    store("plc_watch_tables_v2", JSON.stringify(state.watchTables));
+  }
+
+  // ---------- storage
+
+  function stored(key) {
+    try { return localStorage.getItem(key); } catch { return null; }
+  }
+  function store(key, value) {
+    try { localStorage.setItem(key, value); } catch { /* ignore private mode */ }
+  }
+  function loadSignals() {
+    try {
+      const list = JSON.parse(stored("plc_trace_signals"));
+      return Array.isArray(list) ? list.filter(signalInfo) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // ---------- safe DOM helpers (never builds HTML from strings)
+
+  function el(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    for (const [name, value] of Object.entries(attrs || {})) {
+      if (name.startsWith("on")) node.addEventListener(name.slice(2), value);
+      else if (value !== false && value !== null && value !== undefined) node.setAttribute(name, value);
+    }
+    for (const child of children) {
+      if (child !== null && child !== undefined) node.append(child instanceof Node ? child : String(child));
+    }
+    return node;
+  }
+  function setText(node, value) {
+    if (!node) return;
+    const text = String(value);
+    if (node.textContent !== text) node.textContent = text;
+  }
+  function setAttr(node, name, value) {
+    if (!node) return;
+    if (node.getAttribute(name) !== String(value)) node.setAttribute(name, value);
+  }
+  function setClass(node, value) {
+    if (!node) return;
+    if (node.className !== value) node.className = value;
+  }
+
+  function keyed(container) {
+    const rows = new Map();
+    return function (items, keyOf, create, update) {
+      const wanted = new Map(items.map((item) => [keyOf(item), item]));
+      for (const [key, row] of rows) {
+        if (!wanted.has(key)) {
+          row.node.remove();
+          rows.delete(key);
+        }
+      }
+      let index = 0;
+      for (const [key, item] of wanted) {
+        let row = rows.get(key);
+        if (!row) {
+          row = create(item);
+          rows.set(key, row);
+        }
+        update(row, item);
+        const at = container.children[index] || null;
+        if (at !== row.node) container.insertBefore(row.node, at);
+        index++;
+      }
+    };
+  }
+
+  function table(caption, headings) {
+    const body = el("tbody");
+    const node = el(
+      "table",
+      { "aria-label": caption },
+      el("thead", null, el("tr", null, ...headings.map((h) => el("th", { scope: "col" }, h)))),
+      body,
+    );
+    return { node, body };
+  }
+
+  function addLog(message) {
+    const stamp = new Date().toTimeString().slice(0, 8);
+    state.consoleLogs.unshift(`[${stamp}] ${message}`);
+    if (state.consoleLogs.length > 80) state.consoleLogs.length = 80;
+    setText($("drawerHint"), message);
+    if (state.drawerOpen && state.drawerTab === "console") renderDrawer();
+  }
+
+  // ---------- server
+
+  class Offline extends Error {}
+
+  async function request(method, path, body) {
+    const abort = new AbortController();
+    const timeout = setTimeout(() => abort.abort(), 3000);
+    let response;
+    let text;
+    try {
+      response = await fetch(path, {
+        method,
+        cache: "no-store",
+        signal: abort.signal,
+        headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      text = await response.text();
+    } catch {
+      throw new Offline("No connection to the PLC.");
+    } finally {
+      clearTimeout(timeout);
+    }
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = undefined; }
+    if (!response.ok) {
+      const plain = text.trim().slice(0, 240);
+      const err = new Error((data && data.error) || plain || `HTTP ${response.status} ${response.statusText}`);
+      err.status = response.status;
+      throw err;
+    }
+    if (method === "GET" && (data === undefined || data === null)) {
+      throw new Error(`The answer from ${path} is not JSON.`);
+    }
+    return data;
+  }
+
+  function showError(text) {
+    $("errorBanner").hidden = !text;
+    setText($("errorText"), text || "");
+    if (text) addLog("ERROR: " + text);
+  }
+
+  async function send(method, path, body, logNote) {
+    state.revision++;
+    let ok = false;
+    try {
+      await request(method, path, body);
+      showError("");
+      if (logNote) addLog(logNote);
+      ok = true;
+    } catch (e) {
+      showError(e.message);
+    }
+    state.revision++;
+    poll();
+    return ok;
+  }
+
+  // ---------- polling
+
+  function schedule(delay) {
+    clearTimeout(state.timer);
+    if (!state.pollEnabled) return;
+    state.timer = setTimeout(poll, delay === undefined ? (document.hidden ? 2000 : 250) : delay);
+  }
+
+  async function poll() {
+    if (!state.pollEnabled || state.busy) return;
+    state.busy = true;
+    clearTimeout(state.timer);
+    const revision = state.revision;
+    const view = state.view;
+    const current = () => revision === state.revision;
+    try {
+      const status = await request("GET", "/api/status");
+      setOnline(true);
+      if (current()) showStatus(status);
+      const data = {};
+      let sawStale = false;
+      const fetchSafe = async (key, path) => {
+        try {
+          data[key] = await request("GET", path);
+        } catch (err) {
+          if (err && err.status === 503 && (key === "variables" || key === "tags" || key === "io")) {
+            sawStale = true;
+            if (key === "variables") data[key] = { total: state.varsTotal, variables: state.lastVariables };
+            else if (key === "tags") data[key] = state.lastTags;
+            else data[key] = state.lastIo;
+          } else if (err && err.status === 404 && key === "variables" && path.includes("prefix=")) {
+            data[key] = { total: 0, variables: [] };
+          } else {
+            throw err;
+          }
+        }
+      };
+      if (view) {
+        for (const [name, path] of Object.entries(view.paths())) {
+          await fetchSafe(name, path);
+        }
+      }
+      if (state.drawerOpen && state.drawerTab === "events" && !data.events) {
+        await fetchSafe("events", "/api/events");
+      }
+      const needSimIo = status.fieldbus === "sim" && !state.rightCollapsed && state.rightTab === "online";
+      if (needSimIo && !data.io) {
+        await fetchSafe("io", "/api/io");
+      }
+      if (status.alarms && !data.alarms) {
+        await fetchSafe("alarms", "/api/alarms");
+      }
+      if (state.kioskOpen) {
+        if (!data.variables) await fetchSafe("variables", "/api/variables?limit=1000");
+        if (!data.io) await fetchSafe("io", "/api/io");
+        if (!data.events) await fetchSafe("events", "/api/events");
+      }
+      if (current()) {
+        state.staleValues = sawStale;
+        if (data.events) state.lastEvents = data.events;
+        if (data.variables) {
+          const ex = extractVariables(data.variables);
+          state.lastVariables = ex.variables;
+          state.varsTotal = ex.total;
+          data.variables = ex.variables;
+          data.variablesTotal = ex.total;
+        }
+        if (data.tags) state.lastTags = data.tags;
+        if (data.io) state.lastIo = data.io;
+        refreshPlcAlarms(data, status);
+        if (view && state.monitor) view.update(data);
+        if (state.kioskOpen && state.kioskUpdater) state.kioskUpdater.update(data);
+        if (state.drawerOpen && state.drawerTab === "events") renderDrawer();
+        if (status.fieldbus === "sim" && data.io) syncSimPanel(data.io);
+        showPollError(sawStale ? "Scan did not answer in time (503) \u2014 showing previous values as stale; retrying..." : "");
+      }
+    } catch (e) {
+      if (e instanceof Offline) setOnline(false);
+      else {
+        setOnline(true);
+        showPollError(e.message);
+      }
+    } finally {
+      state.busy = false;
+      schedule(current() ? undefined : 0);
+    }
+  }
+
+  function showPollError(text) {
+    $("pollError").hidden = !text;
+    setText($("pollError"), text ? "Could not read from the PLC: " + text : "");
+  }
+
+  function syncConnectionUi() {
+    const connected = Boolean(state.online && state.pollEnabled);
+    document.body.classList.toggle("is-connected", connected);
+    document.body.classList.toggle("offline", state.online === false);
+    document.body.classList.toggle("paused-online", !state.pollEnabled);
+    $("btnOnline").classList.toggle("is-online", state.pollEnabled);
+    setText($("onlineLabel"), state.pollEnabled ? "Go offline" : "Go online");
+    setText($("connStatus"), !state.pollEnabled ? "Offline \u2014 Local editing" : state.online ? "Online \u2014 Live PLC" : "Connecting...");
+    if (!state.pollEnabled) {
+      setText($("stateBadge"), "PLC: Offline");
+      setClass($("stateBadge"), "state state-offline");
+      setText($("tpStateTitle"), "OFFLINE");
+      setClass($("tpStateTitle"), "cpu-state-big");
+      setText($("tpStateHint"), "Workstation is offline. Click 'Go online' in the top bar to monitor or control the CPU.");
+      setClass($("ledRun"), "led");
+      setClass($("ledFault"), "led");
+      setClass($("ledForce"), "led");
+      $("outputsBadge").hidden = true;
+      $("outputsWarnBanner").hidden = true;
+      $("offlineBanner").hidden = true;
+      setText($("sbLink"), "Offline (local session)");
+    }
+  }
+
+  function setOnline(online) {
+    if (online) state.lastOk = new Date();
+    if (online === state.online) return;
+    state.online = online;
+    syncConnectionUi();
+    $("offlineBanner").hidden = Boolean(online || !state.pollEnabled);
+    setText(
+      $("offlineBanner"),
+      online || !state.pollEnabled
+        ? ""
+        : "Lost connection to PLC at " + location.host + ". " +
+            (state.lastOk ? `Last update at ${state.lastOk.toLocaleTimeString()}. ` : "") +
+            "Retrying automatically...",
+    );
+    setText($("sbLink"), online ? "Connected: " + location.host : "Disconnected: " + location.host);
+    if (!online && state.pollEnabled) {
+      setText($("stateBadge"), "PLC: No connection");
+      setClass($("stateBadge"), "state state-fault");
+      setText($("tpStateTitle"), "NO CONNECTION");
+      setClass($("tpStateTitle"), "cpu-state-big is-fault");
+      setText($("tpStateHint"), "Cannot reach PLC runtime over HTTP. Verify the runtime is running.");
+      $("outputsBadge").hidden = true;
+      $("outputsWarnBanner").hidden = true;
+      showCommands();
+    }
+  }
+
+  function showStatus(status) {
+    state.status = status;
+    syncConnectionUi();
+    setText($("projectName"), status.name);
+    setAttr($("projectName"), "title", status.name);
+    setText($("treeDeviceName"), status.name || "PLC_1");
+    setText($("kioskPlcName"), status.name || "PLC_1");
+    const title = `${status.name} \u2013 PLC Workbench`;
+    if (document.title !== title) document.title = title;
+
+    const symbols = { RUN: "\u25cf", STOP: "\u25a0", FAULT: "\u25b2", STARTING: "\u25cc" };
+    const badgeTxt = `CPU: ${symbols[status.state] || ""} ${status.state}`;
+    const badgeCls = "state state-" + String(status.state).toLowerCase();
+    if (state.pollEnabled) {
+      setText($("stateBadge"), badgeTxt);
+      setClass($("stateBadge"), badgeCls);
+    }
+    setText($("kioskState"), badgeTxt);
+    setClass($("kioskState"), badgeCls);
+
+    const isStoppedOrFault = status.state === "STOP" || status.state === "FAULT";
+    $("outputsBadge").hidden = !(state.pollEnabled && isStoppedOrFault && status.outputs_off);
+    $("outputsWarnBanner").hidden = !(state.pollEnabled && isStoppedOrFault && !status.outputs_off);
+    if (status.fault && !status.outputs_off) {
+      setText($("outputsWarnText"), `FAULT ${status.fault.code}: ${status.fault.message}`);
+    } else {
+      setText($("outputsWarnText"), "Outputs off is not confirmed by all devices.");
+    }
+
+    const forces = Number(status.active_forces) || 0;
+    $("forceBanner").hidden = forces === 0;
+    setText($("forceText"), forces === 1 ? "1 I/O point is forced on the PLC." : `${forces} I/O points are forced on the PLC.`);
+
+    // Right-pane S7-1500 CPU Operator Panel
+    if (state.pollEnabled) {
+      setClass($("ledRun"), "led" + (status.state === "RUN" ? " on-ok" : status.state === "STOP" ? " on-warn" : ""));
+      setClass($("ledFault"), "led" + (status.state === "FAULT" ? " on-err" : ""));
+      setClass($("ledForce"), "led" + (forces > 0 ? " on-warn" : ""));
+      setText($("tpStateTitle"), status.state);
+      const stCls = status.state === "RUN" ? " is-run" : status.state === "STOP" ? " is-stop" : status.state === "FAULT" ? " is-fault" : "";
+      setClass($("tpStateTitle"), "cpu-state-big" + stCls);
+      const hints = {
+        RUN: "Cyclic scan active \u2014 physical outputs enabled.",
+        STOP: status.outputs_off
+          ? "Program halted \u2014 all outputs confirmed safe (OFF)."
+          : "Program halted \u2014 awaiting output-off confirmation.",
+        FAULT: status.fault
+          ? `Fault ${status.fault.code}: ${status.fault.message}. Click MRES to reset.`
+          : "Fault active \u2014 resolve cause and click MRES to reset to STOP.",
+        STARTING: "Starting fieldbus and bringing devices online...",
+      };
+      setText($("tpStateHint"), hints[status.state] || "Connected to PLC.");
+    }
+
+    // Right-pane Cycle Time & Scan Load
+    const period = Number(status.period_us) || 1000;
+    const avgExec = Number(status.timing && status.timing.avg_exec_us) || 0;
+    const maxExec = Number(status.timing && status.timing.max_exec_us) || 0;
+    const p99Jit = Number(status.timing && status.timing.p99_jitter_us) || 0;
+    const maxJit = Number(status.timing && status.timing.max_jitter_us) || 0;
+    const pct = Math.min(100, Math.max(0, (avgExec / period) * 100));
+    setText($("tpLoadLabel"), `${pct.toFixed(1)}% (${avgExec.toFixed(1)} / ${period} \u00b5s)`);
+    if ($("tpLoadFill")) $("tpLoadFill").style.width = Math.max(pct, 1.5).toFixed(1) + "%";
+    setText($("tpPeriod"), `${period} \u00b5s`);
+    setText($("tpExec"), `${avgExec.toFixed(1)} / ${Math.round(maxExec)} \u00b5s`);
+    setText($("tpJitter"), `${Math.round(p99Jit)} / ${Math.round(maxJit)} \u00b5s`);
+    setText($("tpOverruns"), String(status.timing.overruns));
+    setText($("tpCycle"), String(status.cycle));
+    setText($("tpUptime"), formatDuration(status.uptime_s));
+
+    // Docked PLCSIM card inside Online tools when fieldbus === "sim"
+    const isSim = status.fieldbus === "sim";
+    $("tpSimCard").hidden = !isSim;
+    if (isSim && !simBitButtons.length) buildSimPanel();
+
+    // Calm, non-flickering footer
+    const crcText = formatCrc(status.program && status.program.crc);
+    setText($("sbFieldbus"), `Fieldbus: ${status.fieldbus}`);
+    setText($("sbCrc"), `Program CRC: ${crcText}`);
+    if (state.onlineBaselineCrc === null && status.program && status.program.crc !== undefined) {
+      state.onlineBaselineCrc = status.program.crc;
+    }
+    updateSyncBadge();
+    showCommands();
+  }
+
+  function showCommands() {
+    const current = state.status && state.status.state;
+    const recovery = state.status && state.status.recovery;
+    const allowed = commandsFor(current, Boolean(state.online && state.pollEnabled), recovery);
+    for (const [name, id] of [["start", "cmdStart"], ["stop", "cmdStop"], ["reset", "cmdReset"]]) {
+      setAttr($(id), "aria-disabled", !allowed[name]);
+    }
+  }
+
+  // ---------- right-hand TIA Task Cards sidepane
+
+  function syncRightPaneUi() {
+    const pane = $("rightPane");
+    if (!pane) return;
+    pane.classList.toggle("collapsed", state.rightCollapsed);
+    $("btnRightPane").classList.toggle("active-pane", !state.rightCollapsed && state.rightTab === "online");
+    const titles = { online: "Online tools", context: state.contextTitle, settings: "Options & search" };
+    setText($("taskPaneTitle"), titles[state.rightTab] || "Online tools");
+    $("tpOnline").hidden = state.rightTab !== "online";
+    $("tpContext").hidden = state.rightTab !== "context";
+    $("tpSettings").hidden = state.rightTab !== "settings";
+    $("railContext").hidden = !state.hasContextCard;
+    for (const [tab, id] of [["online", "railOnline"], ["context", "railContext"], ["settings", "railSettings"]]) {
+      const btn = $(id);
+      if (!btn) continue;
+      const act = !state.rightCollapsed && state.rightTab === tab;
+      btn.classList.toggle("active", act);
+      setAttr(btn, "aria-selected", act ? "true" : "false");
+    }
+  }
+
+  function openRightTab(tab) {
+    if (!state.rightCollapsed && state.rightTab === tab) {
+      state.rightCollapsed = true;
+    } else {
+      state.rightCollapsed = false;
+      state.rightTab = tab;
+    }
+    syncRightPaneUi();
+    if (!state.rightCollapsed && tab === "online") poll();
+  }
+
+  function clearContextTaskCard() {
+    state.hasContextCard = false;
+    $("tpContext").replaceChildren();
+    $("tpContext").classList.remove("tp-flush");
+    if (state.rightTab === "context") state.rightTab = "online";
+    syncRightPaneUi();
+  }
+
+  function setContextTaskCard(railLabel, paneTitle, contentNode, flush) {
+    state.hasContextCard = true;
+    state.contextTitle = paneTitle;
+    setText($("railContext"), railLabel);
+    $("tpContext").classList.toggle("tp-flush", Boolean(flush));
+    $("tpContext").replaceChildren(contentNode);
+    if (!state.rightCollapsed) state.rightTab = "context";
+    syncRightPaneUi();
+  }
+
+  // ---------- tabs & navigation
+
+  const pages = {
+    overview: {
+      title: "Online & diagnostics",
+      short: "Online & diag",
+      desc: "Controller health, real-time scan performance, and active program diagnostics.",
+      build: overviewPage,
+    },
+    program: {
+      title: "Program & Online Change",
+      short: "Program",
+      desc: "Plan and deploy compiled .plcb online changes, or draft local offline ST blocks.",
+      build: programPage,
+    },
+    variables: {
+      title: "All live PLC variables",
+      short: "Live variables",
+      desc: "Inspect and modify every variable currently loaded in the running PLC program.",
+      build: variablesPage,
+    },
+    watch: {
+      title: "Watch tables",
+      short: "Watch table",
+      desc: "Pin custom combinations of variables and physical I/O points for live commissioning.",
+      build: watchPage,
+    },
+    io: {
+      title: "I/O & force table",
+      short: "I/O & Force",
+      desc: "Monitor physical input/output banks and apply or release commissioning forces.",
+      build: ioPage,
+    },
+    tags: {
+      title: "Default tag table",
+      short: "PLC tags",
+      desc: "Map symbolic names and safety flags to physical %IX / %QX / %IW / %QW addresses (tags.toml).",
+      build: tagsPage,
+    },
+    alarms: {
+      title: "PLC alarms",
+      short: "PLC alarms",
+      desc: "Active and waiting ALARM blocks from the running PLC program, operator acknowledgment, and alarm history.",
+      build: alarmsPage,
+    },
+    hardware: {
+      title: "Device configuration",
+      short: "Device config",
+      desc: "Configure controller scan cycle, fieldbus interface, and DIN-rail I/O modules (machine.toml).",
+      build: hardwarePage,
+      flush: true,
+    },
+    hmi: {
+      title: "HMI_1 \u2014 Screen Designer",
+      short: "HMI screen",
+      desc: "Design declarative operator screens bound to PLC tags and test them live or in full-screen Kiosk.",
+      build: hmiPage,
+      flush: true,
+    },
+    trace: {
+      title: "Traces (1 kHz)",
+      short: "Trace 1 kHz",
+      desc: "High-speed scan-by-scan oscilloscope capture for signals, execution time, and fault triggers.",
+      build: tracePage,
+    },
+    events: {
+      title: "Diagnostics buffer",
+      short: "Diagnostics",
+      desc: "Chronological controller event log of mode transitions, warnings, and faults.",
+      build: eventsPage,
+    },
+  };
+
+  function tabLabelFor(id) {
+    if (id === "program") {
+      const found = findBlock(state.activeBlockId);
+      return found && found.block ? found.block.name : "Program";
+    }
+    if (id === "hmi") {
+      const scr = state.hmiScreens[state.activeHmiIdx];
+      return scr ? scr.name : "HMI screen";
+    }
+    if (id === "watch") {
+      const wt = state.watchTables[state.activeWatchIdx];
+      return wt ? wt.name : "Watch table";
+    }
+    return pages[id] ? pages[id].short : id;
+  }
+
+  function updateDocHeader() {
+    const meta = pages[state.page];
+    if (!meta) return;
+    if (state.page === "program") {
+      const found = findBlock(state.activeBlockId);
+      if (found && found.block) {
+        const kind = inferBlockKind(found.block);
+        const kindDesc = {
+          OB: "Organization block \u2014 top-level cyclic entry point executed every scan.",
+          FB: "Function block \u2014 stateful subsystem control logic.",
+          FC: "Function \u2014 reusable logic routine or safety interlock check.",
+          DB: "Data block \u2014 structured variables shared across program blocks.",
+        };
+        setText($("pageTitle"), `${found.folder.name} \u203a ${found.block.name}`);
+        setText($("pageDesc"), state.stViewMode === "compare" ? "Review line-by-line differences and safety impact before deploying to PLC." : (kindDesc[kind] || meta.desc));
+        return;
+      }
+    } else if (state.page === "hmi") {
+      const scr = state.hmiScreens[state.activeHmiIdx];
+      if (scr) {
+        setText($("pageTitle"), `HMI_1 \u203a Screens \u203a ${scr.name}`);
+        setText($("pageDesc"), meta.desc);
+        return;
+      }
+    } else if (state.page === "watch") {
+      const wt = state.watchTables[state.activeWatchIdx];
+      if (wt) {
+        setText($("pageTitle"), `Commissioning \u203a ${wt.name}`);
+        setText($("pageDesc"), meta.desc);
+        return;
+      }
+    }
+    setText($("pageTitle"), meta.title);
+    setText($("pageDesc"), meta.desc);
+  }
+
+  function renderTabs() {
+    const bar = $("tabBar");
+    bar.replaceChildren();
+    for (const id of state.openTabs) {
+      const meta = pages[id];
+      if (!meta) continue;
+      const lbl = tabLabelFor(id);
+      const tab = el(
+        "div",
+        {
+          class: "tab" + (id === state.page ? " active" : ""),
+          role: "tab",
+          "aria-selected": id === state.page ? "true" : "false",
+          tabindex: "0",
+          onclick: () => openPage(id, false),
+          onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") openPage(id, false); },
+        },
+        el("span", null, lbl),
+      );
+      if (state.openTabs.length > 1) {
+        tab.append(el("button", {
+          type: "button",
+          class: "tab-close",
+          "aria-label": "Close " + lbl,
+          onclick: (e) => {
+            e.stopPropagation();
+            state.openTabs = state.openTabs.filter((x) => x !== id);
+            if (state.page === id) openPage(state.openTabs[0] || "overview", false);
+            else renderTabs();
+          },
+        }, "\u00d7"));
+      }
+      bar.append(tab);
+    }
+  }
+
+  function renderProgramTree() {
+    const host = $("progTreeHost");
+    if (!host) return;
+    host.replaceChildren();
+    if (state.project && Array.isArray(state.project.files)) {
+      const stFiles = state.project.files.filter((f) => /\.st$/i.test(f.path));
+      for (const f of stFiles) {
+        const isAct = state.page === "program" && state.openProjectFile && state.openProjectFile.path === f.path;
+        host.append(el("button", {
+          type: "button",
+          class: "pf-block" + (isAct ? " active" : ""),
+          onclick: () => openProjectFile(f.path),
+        }, el("span", { class: "t-tag t-st" }, "ST"), el("span", { class: "pf-block-name" }, f.path.replace(/^src\//, ""))));
+      }
+      return;
+    }
+    for (const folder of state.programFolders) {
+      const fBtn = el("button", {
+        type: "button",
+        class: "pf-head",
+        onclick: () => {
+          folder.open = !folder.open;
+          saveProgramTree();
+          renderProgramTree();
+        },
+      },
+        el("span", { class: "tia-caret" }, folder.open ? "\u25be" : "\u25b8"),
+        el("span", null, folder.name),
+        el("span", { class: "pf-count" }, String(folder.blocks.length)),
+      );
+      host.append(fBtn);
+      if (folder.open) {
+        const list = el("div", { class: "pf-list" });
+        for (const blk of folder.blocks) {
+          const kind = inferBlockKind(blk);
+          const tagCls = "t-tag t-" + kind.toLowerCase();
+          const isAct = state.page === "program" && state.activeBlockId === blk.id;
+          list.append(el("button", {
+            type: "button",
+            class: "pf-block" + (isAct ? " active" : ""),
+            onclick: () => {
+              const prevKind = inferBlockKind(findBlock(state.activeBlockId) && findBlock(state.activeBlockId).block);
+              state.activeBlockId = blk.id;
+              if (kind === "DB") {
+                if (state.page !== "program" || prevKind !== "DB" || !["db-data", "edit", "compare", "linked"].includes(state.stViewMode)) {
+                  state.stViewMode = "db-data";
+                }
+              } else {
+                if (state.stViewMode === "db-data" || state.stViewMode === "linked") state.stViewMode = "edit";
+              }
+              if (state.page === "program") {
+                const root = $("page");
+                root.replaceChildren();
+                state.view = programPage(root);
+                updateDocHeader();
+                renderTabs();
+                renderProgramTree();
+                poll();
+              } else {
+                openPage("program", false);
+              }
+            },
+          }, el("span", { class: tagCls }, kind), el("span", { class: "pf-block-name" }, blk.name)));
+        }
+        host.append(list);
+      }
+    }
+  }
+
+  let watchFolderOpen = true;
+  function renderWatchTree() {
+    const host = $("watchTreeHost");
+    if (!host) return;
+    host.replaceChildren();
+    const fBtn = el("button", {
+      type: "button",
+      class: "pf-head",
+      onclick: () => {
+        watchFolderOpen = !watchFolderOpen;
+        renderWatchTree();
+      },
+    },
+      el("span", { class: "tia-caret" }, watchFolderOpen ? "\u25be" : "\u25b8"),
+      el("span", null, "Watch tables"),
+      el("span", { class: "pf-count" }, String(state.watchTables.length)),
+    );
+    host.append(fBtn);
+    if (watchFolderOpen) {
+      const list = el("div", { class: "pf-list" });
+      list.append(el("button", {
+        type: "button",
+        class: "tia-add-row",
+        onclick: addWatchTable,
+      }, el("span", { class: "tia-plus", "aria-hidden": "true" }, "+"), el("span", null, "Add new watch table")));
+      state.watchTables.forEach((wt, idx) => {
+        const isAct = state.page === "watch" && state.activeWatchIdx === idx;
+        list.append(el("button", {
+          type: "button",
+          class: "pf-block" + (isAct ? " active" : ""),
+          onclick: () => {
+            state.activeWatchIdx = idx;
+            if (state.page === "watch") {
+              const root = $("page");
+              root.replaceChildren();
+              state.view = watchPage(root);
+              updateDocHeader();
+              renderTabs();
+              renderWatchTree();
+              poll();
+            } else {
+              openPage("watch", false);
+            }
+          },
+        }, el("span", { class: "t-tag t-st" }, "WT"), el("span", { class: "pf-block-name" }, wt.name)));
+      });
+      host.append(list);
+    }
+  }
+
+  function addWatchTable() {
+    const name = prompt("New watch table name:", `Watch_table_${state.watchTables.length + 1}`);
+    if (!name || !name.trim()) return;
+    state.watchTables.push({ name: name.trim(), items: [] });
+    state.activeWatchIdx = state.watchTables.length - 1;
+    saveWatchTables();
+    watchFolderOpen = true;
+    renderWatchTree();
+    if (state.page === "watch") {
+      const p = $("page");
+      p.replaceChildren();
+      state.view = watchPage(p);
+      poll();
+    } else {
+      openPage("watch", false);
+    }
+    addLog(`Created watch table '${name.trim()}'`);
+  }
+
+  function renderHmiTree() {
+    const host = $("hmiTreeHost");
+    if (!host) return;
+    host.replaceChildren();
+    state.hmiScreens.forEach((scr, idx) => {
+      const isAct = state.page === "hmi" && state.activeHmiIdx === idx;
+      host.append(el("button", {
+        type: "button",
+        class: "pf-block" + (isAct ? " active" : ""),
+        onclick: () => {
+          state.activeHmiIdx = idx;
+          state.selectedWidgetId = null;
+          if (state.page === "hmi") {
+            const root = $("page");
+            root.replaceChildren();
+            state.view = hmiPage(root);
+            updateDocHeader();
+            renderTabs();
+            renderHmiTree();
+            poll();
+          } else {
+            openPage("hmi", false);
+          }
+        },
+      }, el("span", { class: "t-tag t-hmi" }, "SC"), el("span", { class: "pf-block-name" }, scr.name)));
+    });
+  }
+
+  function addHmiScreen() {
+    const name = prompt("New HMI screen name:", `Screen_${state.hmiScreens.length + 1}`);
+    if (!name || !name.trim()) return;
+    state.hmiScreens.push({
+      id: "scr-" + Date.now(),
+      name: name.trim(),
+      widgets: [
+        { id: "w-" + Date.now(), type: "label", label: name.trim(), bind: "", action: "", x: 1, y: 1, w: 12, h: 1, min: 0, max: 100, unit: "", confirm: false },
+      ],
+    });
+    state.activeHmiIdx = state.hmiScreens.length - 1;
+    state.selectedWidgetId = null;
+    saveHmiScreens();
+    renderHmiTree();
+    if (state.page === "hmi") {
+      const root = $("page");
+      root.replaceChildren();
+      state.view = hmiPage(root);
+      poll();
+    } else {
+      openPage("hmi", false);
+    }
+    addLog(`Created HMI screen '${name.trim()}'`);
+  }
+
+  // ---------- TIA "Add new block" modal
+
+  function suggestNewBlockName(kind) {
+    if (kind === "DIR") {
+      const num = String(state.programFolders.length + 1).padStart(2, "0");
+      return `${num}_Subsystem`;
+    }
+    const count = state.programFolders.reduce((n, f) => n + f.blocks.filter((b) => inferBlockKind(b) === kind).length, 0) + 1;
+    const prefix = { OB: "MainCycle", FB: "Control", FC: "Logic", DB: "Data" }[kind] || "Logic";
+    return `${prefix}_${count} [${kind}${count}]`;
+  }
+
+  function syncAddBlockModalUi() {
+    const kind = state.addModalKind;
+    for (const card of document.querySelectorAll("#blkTypeGrid .blk-card")) {
+      card.classList.toggle("active", card.dataset.bkind === kind);
+    }
+    const isDir = kind === "DIR";
+    $("newBlkFolderLbl").hidden = isDir;
+    $("newBlkFolder").hidden = isDir;
+    $("newBlkName").value = suggestNewBlockName(kind);
+  }
+
+  function openAddBlockModal(defaultKind) {
+    state.addModalKind = defaultKind || "FC";
+    const sel = $("newBlkFolder");
+    sel.replaceChildren();
+    for (const f of state.programFolders) sel.append(el("option", { value: f.id }, f.name));
+    const found = findBlock(state.activeBlockId);
+    if (found && found.folder) sel.value = found.folder.id;
+    syncAddBlockModalUi();
+    $("addBlockModal").hidden = false;
+    $("newBlkName").focus();
+    $("newBlkName").select();
+  }
+
+  function closeAddBlockModal() {
+    $("addBlockModal").hidden = true;
+  }
+
+  function confirmAddBlockModal() {
+    const name = $("newBlkName").value.trim();
+    if (!name) return;
+    const kind = state.addModalKind;
+    if (kind === "DIR") {
+      state.programFolders.push({ id: "f-" + Date.now(), name, open: true, blocks: [] });
+      saveProgramTree();
+      renderProgramTree();
+      closeAddBlockModal();
+      addLog(`Created folder '${name}'`);
+      return;
+    }
+    const folder = state.programFolders.find((f) => f.id === $("newBlkFolder").value)
+      || state.programFolders[0]
+      || (() => {
+        const def = { id: "f-local", name: "01_LocalDrafts", open: true, blocks: [] };
+        state.programFolders.push(def);
+        return def;
+      })();
+    const blk = {
+      id: "b-" + Date.now(),
+      kind,
+      name,
+      code: kind === "DB"
+        ? `// ${folder.name} / ${name}\nVAR\n    Ready : BOOL;\n    Setpoint : INT;\nEND_VAR\n`
+        : `// ${folder.name} / ${name}\n`,
+    };
+    folder.open = true;
+    folder.blocks.push(blk);
+    state.activeBlockId = blk.id;
+    state.stViewMode = kind === "DB" ? "db-data" : "edit";
+    state.stLiveMonitor = false;
+    saveProgramTree();
+    closeAddBlockModal();
+    renderProgramTree();
+    if (state.page === "program") {
+      const root = $("page");
+      root.replaceChildren();
+      state.view = programPage(root);
+      updateDocHeader();
+      renderTabs();
+      poll();
+    } else {
+      openPage("program", false);
+    }
+    addLog(`Created ${kind} '${blk.name}' in '${folder.name}'`);
+  }
+
+  function openPage(id, focus) {
+    const pageId = Object.prototype.hasOwnProperty.call(pages, id) ? id : "overview";
+    if (!state.openTabs.includes(pageId)) state.openTabs.push(pageId);
+    if (location.hash !== "#" + pageId) {
+      history.replaceState(null, "", "#" + pageId);
+    }
+    if (pageId === state.page) {
+      updateDocHeader();
+      renderTabs();
+      renderProgramTree();
+      renderWatchTree();
+      renderHmiTree();
+      return;
+    }
+    state.page = pageId;
+    state.revision++;
+    for (const link of document.querySelectorAll(".tree a")) {
+      if (link.dataset.page === pageId) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    }
+    clearContextTaskCard();
+    updateDocHeader();
+    showPollError("");
+    const root = $("page");
+    root.classList.toggle("page-flush", Boolean(pages[pageId].flush));
+    root.replaceChildren();
+    root.scrollTop = 0;
+    state.view = pages[pageId].build(root);
+    renderTabs();
+    renderProgramTree();
+    renderWatchTree();
+    renderHmiTree();
+    $("paneTree").classList.add("mobile-hidden");
+    if (focus) $("content").focus({ preventScroll: true });
+    poll();
+  }
+
+  function filterBox(pageKey, placeholder, apply) {
+    const input = el("input", {
+      type: "search",
+      value: state.filters[pageKey] || "",
+      placeholder,
+      autocomplete: "off",
+      spellcheck: "false",
+    });
+    input.addEventListener("input", () => {
+      state.filters[pageKey] = input.value;
+      apply();
+    });
+    return el("label", null, "Filter", input);
+  }
+
+  // ---------- page: Overview
+
+  function overviewPage(root) {
+    const cards = [
+      ["Controller", [
+        ["Project", (s) => s.name],
+        ["State", (s) => s.state],
+        ["Fault", (s) => (s.fault ? `${s.fault.code}: ${s.fault.message}` : "None")],
+        ["Recovery", (s) => (s.recovery ? `${s.recovery.then}${s.recovery.in_s != null ? ` in ${s.recovery.in_s} s` : ""}` : "None")],
+        ["Fieldbus", (s) => s.fieldbus],
+        ["Outputs confirmed off", (s) => (s.outputs_off ? "Yes" : "No")],
+        ["Lost frames", (s) => (s.lost_frames !== undefined ? s.lost_frames : 0)],
+        ["Forced points", (s) => s.active_forces],
+        ["Uptime", (s) => formatDuration(s.uptime_s)],
+        ["Cycle", (s) => s.cycle],
+      ]],
+      ["Real-time timing", [
+        ["Scan period", (s) => `${s.period_us} \u00b5s`],
+        ["Execution average", (s) => `${formatValue("REAL", s.timing.avg_exec_us)} \u00b5s`],
+        ["Execution maximum", (s) => `${s.timing.max_exec_us} \u00b5s`],
+        ["Jitter p99", (s) => `${s.timing.p99_jitter_us} \u00b5s`],
+        ["Jitter maximum", (s) => `${s.timing.max_jitter_us} \u00b5s`],
+        ["Overruns", (s) => s.timing.overruns],
+      ]],
+      ["Active program", [
+        ["Checksum (CRC32)", (s) => formatCrc(s.program.crc)],
+        ["Bytecode ops", (s) => s.program.ops],
+        ["Variables", (s) => s.program.layout_symbols],
+      ]],
+    ];
+    const fields = [];
+    root.append(
+      el("div", { class: "cards" }, ...cards.map(([title, rows]) => {
+        const list = el("dl");
+        for (const [label, read] of rows) {
+          const value = el("dd", null, "\u2014");
+          list.append(el("dt", null, label), value);
+          fields.push([value, read]);
+        }
+        return el("section", { class: "card" }, el("h3", null, title), list);
+      })),
+    );
+    return {
+      paths: () => ({}),
+      update() {
+        if (state.status) for (const [node, read] of fields) setText(node, read(state.status));
+      },
+    };
+  }
+
+  // ---------- page: Program (Edit / Line-by-Line Online Monitor / SVG Ladder / Linked)
+
+  const ST_KEYWORDS = new Set([
+    "PROGRAM", "END_PROGRAM", "FUNCTION_BLOCK", "END_FUNCTION_BLOCK", "FUNCTION", "END_FUNCTION",
+    "VAR", "VAR_INPUT", "VAR_OUTPUT", "VAR_IN_OUT", "VAR_GLOBAL", "RETAIN", "CONSTANT", "END_VAR",
+    "TYPE", "STRUCT", "END_STRUCT", "END_TYPE", "AT",
+    "IF", "THEN", "ELSIF", "ELSE", "END_IF", "CASE", "OF", "END_CASE",
+    "FOR", "TO", "BY", "DO", "END_FOR", "WHILE", "END_WHILE", "REPEAT", "UNTIL", "END_REPEAT",
+    "EXIT", "RETURN", "AND", "OR", "XOR", "NOT", "MOD", "TRUE", "FALSE",
+    "BOOL", "SINT", "USINT", "BYTE", "INT", "UINT", "WORD", "DINT", "UDINT", "DWORD",
+    "LINT", "ULINT", "LWORD", "REAL", "LREAL", "TIME", "STRING",
+    "TON", "TOF", "TP", "R_TRIG", "F_TRIG", "CTU", "CTD", "CTUD", "SR", "RS", "PID",
+    "ALARM", "AlarmClass",
+  ]);
+
+  function buildHighlightedLine(lineText) {
+    const frag = document.createDocumentFragment();
+    const cmtIdx = lineText.indexOf("//");
+    const codePart = cmtIdx >= 0 ? lineText.slice(0, cmtIdx) : lineText;
+    const cmtPart = cmtIdx >= 0 ? lineText.slice(cmtIdx) : "";
+    const parts = codePart.split(/('(?:[^']|'')*'|\b(?:T|TIME)#[A-Za-z0-9_.]+\b|%[A-Za-z0-9_.]+|\b[A-Za-z_][A-Za-z0-9_]*\b)/gi);
+    for (const part of parts) {
+      if (!part) continue;
+      if (part.startsWith("'")) frag.append(el("span", { class: "tok-str" }, part));
+      else if (/^(T|TIME)#/i.test(part)) frag.append(el("span", { class: "tok-time" }, part));
+      else if (part.startsWith("%")) frag.append(el("span", { class: "tok-addr" }, part));
+      else if (ST_KEYWORDS.has(part.toUpperCase())) frag.append(el("span", { class: "tok-kw" }, part));
+      else frag.append(document.createTextNode(part));
+    }
+    if (cmtPart) frag.append(el("span", { class: "tok-cmt" }, cmtPart));
+    return frag;
+  }
+
+  function resolveSymbolValue(sym, varMap, io) {
+    const clean = String(sym || "").trim();
+    if (!clean) return null;
+    if (clean.startsWith("%")) {
+      const addr = normAddress(clean);
+      for (const [k, meta] of Object.entries(KINDS)) {
+        for (let i = 0; i < meta.count; i++) {
+          if (pointAddress(k, i) === addr) {
+            const v = ioValue(io, k, i);
+            return { isBool: meta.bits, value: meta.bits ? Boolean(v) : v, text: meta.bits ? (v ? "TRUE" : "FALSE") : formatValue("INT", v) };
+          }
+        }
+      }
+      return null;
+    }
+    let v = varMap.get(clean.toLowerCase());
+    if (!v) {
+      const suffix = "." + clean.toLowerCase();
+      for (const [k, item] of varMap) {
+        if (k.endsWith(suffix)) { v = item; break; }
+      }
+    }
+    if (!v) return null;
+    return { isBool: v.type === "BOOL", value: v.value, text: formatValue(v.type, v.value) };
+  }
+
+  function makeSvgElem(kind, active) {
+    const ns = ["http", "www.w3.org/2000/svg"].join("://");
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 52 24");
+    svg.setAttribute("class", "l-svg" + (active ? " on" : ""));
+    const addPath = (d) => {
+      const p = document.createElementNS(ns, "path");
+      p.setAttribute("d", d);
+      svg.append(p);
+    };
+    if (kind === "no") addPath("M0 12 H18 M18 3 V21 M34 3 V21 M34 12 H52");
+    else if (kind === "nc") addPath("M0 12 H18 M18 3 V21 M34 3 V21 M20 20 L32 4 M34 12 H52");
+    else addPath("M0 12 H14 M20 3 A12 12 0 0 0 20 21 M32 3 A12 12 0 0 1 32 21 M38 12 H52");
+    return svg;
+  }
+
+  function programPage(root) {
+    // WHEN SERVED VIA `plcctl serve`, EDIT REAL PROJECT FILES WITH CHECK / TEST / PLAN / DEPLOY
+    if (state.project) {
+      const pf = state.openProjectFile;
+      const outBox = el("div", { class: "st-status", hidden: !(state.projectOutput && state.projectOutput.text) }, (state.projectOutput && state.projectOutput.text) || "");
+      if (state.projectOutput && state.projectOutput.kind) outBox.classList.add(state.projectOutput.kind);
+
+      function setProjOut(kind, text) {
+        state.projectOutput = { kind, text };
+        outBox.hidden = !text;
+        setClass(outBox, "st-status" + (kind ? " " + kind : ""));
+        setText(outBox, text);
+      }
+
+      function remountProj() {
+        const p = $("page");
+        p.replaceChildren();
+        state.view = programPage(p);
+        renderProgramTree();
+        poll();
+      }
+
+      async function saveProjectFile() {
+        if (!pf) return;
+        try {
+          const res = await request("PUT", "/api/project/files/" + pf.path.split("/").map(encodeURIComponent).join("/"), { text: pf.text, hash: pf.hash });
+          pf.hash = res.hash;
+          pf.dirty = false;
+          setProjOut("ok", `Saved ${pf.path} to disk.`);
+          addLog(`Saved ${pf.path}`);
+          await refreshProjectOnline();
+          remountProj();
+        } catch (e) {
+          setProjOut("err", `Save failed (${e.status || "error"}): ${e.message}`);
+        }
+      }
+
+      async function runProjectCmd(endpoint, body, label) {
+        setProjOut("", `Running ${label}...`);
+        try {
+          const res = await request("POST", endpoint, body);
+          if (endpoint === "/api/project/plan" && res.ok) {
+            state.projectPlan = { crc: res.crc || (res.change && res.change.crc), change: res.change || res };
+            const rep = state.projectPlan.change;
+            setProjOut("ok", `Plan ready (CRC ${formatCrc(state.projectPlan.crc)}): ${rep.kept ?? 0} kept, ${(rep.new || []).length} new, ${(rep.lost || []).length} lost, ${(rep.retyped || []).length} retyped.`);
+            remountProj();
+            return;
+          }
+          if (endpoint === "/api/project/deploy" && res.ok) {
+            state.projectPlan = null;
+            await refreshProjectOnline();
+            setProjOut("ok", `Deployed project (CRC ${formatCrc(res.crc)}).`);
+            addLog(`Deployed project via plcctl serve (CRC ${formatCrc(res.crc)})`);
+            poll();
+            return;
+          }
+          const probs = (res.problems || []).map((p) => `${p.file || ""}${p.line ? ":" + p.line : ""}: [${p.code || ""}] ${p.message}`).join("\n");
+          const scens = (res.scenarios || []).map((s) => `${s.passed ? "PASS" : "FAIL"} ${s.name} (${s.simulated_ms} ms)`).join("\n");
+          const summary = res.ok
+            ? (scens || `${label} passed (0 errors).`)
+            : (res.error || probs || scens || `${label} failed.`);
+          setProjOut(res.ok ? "ok" : "err", summary);
+          addLog(`${label}: ${res.ok ? "OK" : "FAILED"}`);
+        } catch (e) {
+          setProjOut("err", `${label} error: ${e.message}`);
+        }
+      }
+
+      const tb = el("div", { class: "toolbar" },
+        pf ? el("button", { type: "button", class: "sbtn sbtn-primary", onclick: saveProjectFile }, pf.dirty ? "Save *" : "Save") : null,
+        el("button", { type: "button", class: "sbtn", onclick: () => runProjectCmd("/api/project/check", undefined, "Check") }, "Check"),
+        el("button", { type: "button", class: "sbtn", onclick: () => runProjectCmd("/api/project/test", undefined, "Test") }, "Test"),
+        el("button", { type: "button", class: "sbtn", onclick: () => runProjectCmd("/api/project/plan", undefined, "Plan") }, "Plan"),
+        el("button", {
+          type: "button",
+          class: "sbtn sbtn-primary",
+          onclick: () => runProjectCmd("/api/project/deploy", state.projectPlan ? { crc: state.projectPlan.crc } : {}, "Deploy"),
+        }, state.projectPlan ? `Deploy (${formatCrc(state.projectPlan.crc)})` : "Deploy"),
+        state.sourceVerifiedOnline && pf
+          ? el("button", {
+              type: "button",
+              class: "sbtn" + (state.stLiveMonitor ? " sbtn-ok" : ""),
+              onclick: () => { state.stLiveMonitor = !state.stLiveMonitor; remountProj(); },
+            }, state.stLiveMonitor ? "\u25c9 Monitor ON" : "\u25cb Monitor")
+          : null,
+        el("span", { class: "tb-spacer" }),
+        pf ? el("button", { type: "button", class: "sbtn", onclick: () => openProjectFile(pf.path) }, "Reload") : null,
+      );
+      root.append(tb);
+
+      if (!pf) {
+        root.append(
+          el("div", { class: "impact-box" },
+            el("strong", null, `Project folder: ${state.project.name || state.project.root}`),
+            el("div", { class: "muted" }, "Select any .st file in the Project Tree to edit, or run Check, Test, Plan, or Deploy above."),
+          ),
+          outBox,
+        );
+        return { paths: () => ({}), update() {} };
+      }
+
+      if (state.sourceVerifiedOnline && state.stLiveMonitor) {
+        const lines = pf.text.split(/\r?\n/);
+        const wrap = el("div", { class: "scl-wrap" },
+          el("div", { class: "scl-head" }, el("div", null, "#"), el("div", null, pf.path), el("div", null, "Online value (verified)")),
+        );
+        const monRefs = [];
+        lines.forEach((line, idx) => {
+          const monCell = el("div", { class: "scl-mon" }, "");
+          wrap.append(el("div", { class: "scl-row" },
+            el("div", { class: "scl-ln" }, String(idx + 1).padStart(2, "0")),
+            el("div", { class: "scl-code" }, buildHighlightedLine(line)),
+            monCell,
+          ));
+          const tokens = (line.split("//")[0].match(/%[A-Za-z0-9_.]+|\b[A-Za-z_][A-Za-z0-9_.]*\b/g) || [])
+            .filter((t) => !ST_KEYWORDS.has(t.toUpperCase()) && !/^(T|TIME)#/i.test(t));
+          if (tokens.length) monRefs.push({ monCell, tokens });
+        });
+        root.append(wrap, outBox);
+        return {
+          paths: () => ({ variables: "/api/variables?limit=1000", io: "/api/io" }),
+          update({ variables, io }) {
+            const list = Array.isArray(variables) ? variables : extractVariables(variables).variables;
+            const varMap = new Map(list.map((v) => [v.name.toLowerCase(), v]));
+            for (const ref of monRefs) {
+              const parts = [];
+              let anyTrue = false;
+              for (const tok of ref.tokens) {
+                const r = resolveSymbolValue(tok, varMap, io);
+                if (r && !parts.some((p) => p.startsWith(tok + "="))) {
+                  parts.push(`${tok}=${r.text}`);
+                  if (r.isBool && r.value) anyTrue = true;
+                }
+              }
+              setText(ref.monCell, parts.slice(0, 2).join("  "));
+              setClass(ref.monCell, "scl-mon" + (anyTrue ? " v-on" : parts.length ? " v-num" : ""));
+            }
+          },
+        };
+      }
+
+      const gutter = el("div", { class: "st-gutter" });
+      const ta = el("textarea", { class: "st-ta", spellcheck: "false", "aria-label": pf.path });
+      ta.value = pf.text;
+      const drawGutter = () => {
+        const n = Math.max(1, ta.value.split("\n").length);
+        gutter.replaceChildren();
+        for (let i = 1; i <= n; i++) gutter.append(el("div", null, String(i).padStart(2, "0")));
+      };
+      drawGutter();
+      ta.addEventListener("input", () => { pf.text = ta.value; pf.dirty = true; drawGutter(); });
+      ta.addEventListener("scroll", () => { gutter.scrollTop = ta.scrollTop; });
+      ta.addEventListener("keydown", (e) => { if (e.ctrlKey && e.key.toLowerCase() === "s") { e.preventDefault(); saveProjectFile(); } });
+
+      root.append(
+        el("div", { class: "st-editor-only" },
+          el("div", { class: "st-col-head" }, el("span", null, pf.path), el("span", { class: "mono muted" }, `hash ${String(pf.hash || "").slice(0, 10)}`)),
+          el("div", { class: "st-ed-body" }, gutter, ta),
+        ),
+        outBox,
+      );
+      return { paths: () => ({}), update() {} };
+    }
+
+    const found = findBlock(state.activeBlockId);
+    const activeFolder = found ? found.folder : null;
+    const activeBlock = found ? found.block : null;
+    if (activeBlock) state.activeBlockId = activeBlock.id;
+
+    const fileInput = el("input", { type: "file", accept: ".st,.scl,.txt", hidden: true });
+    const plcbInput = el("input", { type: "file", accept: ".plcb", hidden: true });
+    const statusBanner = el("div", { class: "st-status", hidden: !state.stStatus.text }, state.stStatus.text);
+    if (state.stStatus.kind) statusBanner.classList.add(state.stStatus.kind);
+
+    function setStStatus(kind, text) {
+      state.stStatus = { kind, text };
+      statusBanner.hidden = !text;
+      setClass(statusBanner, "st-status" + (kind ? " " + kind : ""));
+      setText(statusBanner, text);
+    }
+
+    function remountProgram() {
+      const pageRoot = $("page");
+      pageRoot.replaceChildren();
+      state.view = programPage(pageRoot);
+      renderProgramTree();
+      poll();
+    }
+
+    function formatChangeReport(rep) {
+      if (!rep) return "";
+      const bits = [
+        `CRC ${formatCrc(rep.crc)}`,
+        `${rep.kept ?? 0} kept`,
+        `${(rep.new || []).length} new`,
+        `${(rep.lost || []).length} lost`,
+        `${(rep.retyped || []).length} retyped`,
+      ];
+      if (rep.left_out) bits.push(`${rep.left_out} omitted`);
+      return bits.join(" \u00b7 ");
+    }
+
+    async function planPlcbBytes(bytes, label) {
+      state.stErrorLine = null;
+      setStStatus("", `Planning online change for ${label} (${bytes.byteLength} bytes)...`);
+      try {
+        const res = await fetch("/api/program/plan", {
+          method: "POST",
+          cache: "no-store",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: bytes,
+        });
+        const text = await res.text();
+        let data = null;
+        try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+        if (!res.ok) {
+          throw new Error((data && data.error) || text.trim().slice(0, 200) || `HTTP ${res.status}`);
+        }
+        state.pendingPlan = { fileName: label, bytes, report: data };
+        setStStatus("ok", `Plan ready (${label}): ${formatChangeReport(data)}. Review below and click Apply Online Change.`);
+        addLog(`Planned .plcb (${label}): ${formatChangeReport(data)}`);
+        state.stViewMode = "compare";
+        remountProgram();
+      } catch (e) {
+        setStStatus("err", "Plan rejected: " + e.message);
+        addLog("Plan failed: " + e.message);
+      }
+    }
+
+    async function deployPlcbBytes(bytes, label) {
+      state.stErrorLine = null;
+      setStStatus("", `Deploying compiled ${label} (${bytes.byteLength} bytes) to PLC...`);
+      state.revision++;
+      try {
+        const res = await fetch("/api/program", {
+          method: "PUT",
+          cache: "no-store",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: bytes,
+        });
+        const text = await res.text();
+        let data = null;
+        try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+        if (!res.ok) {
+          throw new Error((data && data.error) || text.trim().slice(0, 200) || `HTTP ${res.status}`);
+        }
+        const newCrc = data && data.program ? data.program.crc : (data && data.crc);
+        state.pendingPlan = null;
+        captureOnlineBaseline(newCrc);
+        updateSyncBadge();
+        const detail = data && typeof data.kept === "number" ? formatChangeReport(data) : `CRC ${formatCrc(newCrc)}`;
+        const msg = `Online change active (${label}: ${detail}).`;
+        setStStatus("ok", msg);
+        addLog(msg);
+        showError("");
+        if (state.stViewMode === "compare") remountProgram();
+      } catch (e) {
+        setStStatus("err", "Deploy rejected: " + e.message);
+        addLog("Deploy failed: " + e.message);
+      }
+      state.revision++;
+      poll();
+    }
+
+    let plcbActionMode = "plan";
+    plcbInput.addEventListener("change", async () => {
+      const f = plcbInput.files && plcbInput.files[0];
+      if (!f) return;
+      const buf = await f.arrayBuffer();
+      plcbInput.value = "";
+      if (plcbActionMode === "plan") await planPlcbBytes(buf, f.name);
+      else await deployPlcbBytes(buf, f.name);
+    });
+
+    function saveLocal() {
+      const linked = linkProgramBlocks(state.programFolders);
+      const outText = state.stViewMode === "linked" && linked.ok ? linked.source : (activeBlock ? activeBlock.code : "");
+      const fname = state.stViewMode === "linked" ? "main.st" : ((activeBlock ? activeBlock.name.replace(/[^A-Za-z0-9_-]/g, "_") : "block") + ".st");
+      const href = "data:text/plain;charset=utf-8," + encodeURIComponent(outText);
+      const a = el("a", { href, download: fname });
+      a.click();
+      addLog(`Exported ${fname}`);
+    }
+
+    fileInput.addEventListener("change", async () => {
+      const f = fileInput.files && fileInput.files[0];
+      if (!f || !activeBlock) return;
+      activeBlock.code = await f.text();
+      saveProgramTree();
+      state.stViewMode = "edit";
+      fileInput.value = "";
+      remountProgram();
+      addLog(`Loaded ${f.name} into ${activeFolder.name}/${activeBlock.name}`);
+    });
+
+    const folderSel = el("select", { class: "in-sm", "aria-label": "Move block to folder" });
+    for (const f of state.programFolders) folderSel.append(el("option", { value: f.id }, f.name));
+    if (activeFolder) folderSel.value = activeFolder.id;
+    folderSel.addEventListener("change", () => {
+      if (!activeFolder || !activeBlock || folderSel.value === activeFolder.id) return;
+      const dest = state.programFolders.find((f) => f.id === folderSel.value);
+      if (!dest) return;
+      activeFolder.blocks = activeFolder.blocks.filter((b) => b.id !== activeBlock.id);
+      dest.open = true;
+      dest.blocks.push(activeBlock);
+      saveProgramTree();
+      remountProgram();
+      addLog(`Moved '${activeBlock.name}' -> '${dest.name}'`);
+    });
+
+    const activeKind = activeBlock ? inferBlockKind(activeBlock) : "FC";
+    const isDb = Boolean(activeBlock && activeKind === "DB");
+    if (!activeBlock) state.stViewMode = "compare";
+    if (isDb && !["db-data", "edit", "compare"].includes(state.stViewMode)) state.stViewMode = "db-data";
+    if (!isDb && state.stViewMode === "db-data") state.stViewMode = "edit";
+    if (!state.sourceVerifiedOnline) state.stLiveMonitor = false;
+
+    const modeOptions = !activeBlock
+      ? [["compare", "Download & Plan (.plcb)"]]
+      : isDb
+        ? [["db-data", "Data table (Offline)"], ["edit", "Declaration (ST)"], ["compare", "Download & Plan (.plcb)"]]
+        : [["edit", "Code (ST)"], ["ladder", "Ladder preview"], ["compare", "Download & Plan (.plcb)"]];
+
+    const modeSeg = el("div", { class: "seg" },
+      ...modeOptions.map(([m, lbl]) =>
+        el("button", {
+          type: "button",
+          class: state.stViewMode === m ? "active" : "",
+          onclick: () => { state.stViewMode = m; updateDocHeader(); remountProgram(); },
+        }, lbl),
+      ),
+    );
+
+    const showMonitorToggle = state.sourceVerifiedOnline && !isDb && (state.stViewMode === "edit" || state.stViewMode === "ladder");
+    const monBtn = showMonitorToggle
+      ? el("button", {
+          type: "button",
+          class: "sbtn" + (state.stLiveMonitor ? " sbtn-ok" : ""),
+          title: "Toggle live online value monitoring on code lines / ladder rungs (F8)",
+          onclick: () => {
+            state.stLiveMonitor = !state.stLiveMonitor;
+            remountProgram();
+          },
+        }, state.stLiveMonitor ? "\u25c9 Monitor ON" : "\u25cb Monitor")
+      : null;
+
+    const crcLabel = el("span", { class: "mono" }, state.status ? formatCrc(state.status.program.crc) : "\u2014");
+    const pathLabel = activeFolder && activeBlock
+      ? `${activeFolder.name} / ${activeBlock.name} (Local browser draft \u2014 not verified against PLC)`
+      : "No local blocks loaded";
+
+    setAttr(folderSel, "title", "Move block to another folder");
+    const tb = el("div", { class: "toolbar" }, modeSeg, monBtn, el("span", { class: "tb-spacer" }));
+    if (activeBlock) {
+      tb.append(
+        folderSel,
+        el("button", {
+          type: "button",
+          class: "sbtn",
+          onclick: () => {
+            const next = prompt("Rename block:", activeBlock.name);
+            if (!next || !next.trim()) return;
+            activeBlock.name = next.trim();
+            activeBlock.kind = inferBlockKind({ name: activeBlock.name });
+            saveProgramTree();
+            updateDocHeader();
+            renderTabs();
+            remountProgram();
+          },
+        }, "Rename"),
+        el("button", { type: "button", class: "sbtn", onclick: () => fileInput.click(), title: "Import .st source into this block" }, "Import"),
+        el("button", { type: "button", class: "sbtn", onclick: saveLocal, title: "Export this block as .st" }, "Export"),
+        el("button", {
+          type: "button",
+          class: "sbtn sbtn-err",
+          onclick: () => {
+            activeFolder.blocks = activeFolder.blocks.filter((b) => b.id !== activeBlock.id);
+            const nextFound = findBlock("");
+            state.activeBlockId = nextFound ? nextFound.block.id : "";
+            saveProgramTree();
+            updateDocHeader();
+            renderTabs();
+            remountProgram();
+            addLog(`Deleted block '${activeBlock.name}'`);
+          },
+        }, "Delete"),
+      );
+    } else {
+      tb.append(el("button", { type: "button", class: "sbtn", onclick: () => openAddBlockModal("FC") }, "+ New local draft"));
+    }
+    root.append(fileInput, plcbInput, tb);
+
+    // MODE 0: DATA BLOCK (DB) OFFLINE DECLARATION TABLE (NO FAKE ONLINE MATCHING)
+    if (isDb && state.stViewMode === "db-data") {
+      const decls = parseDbDeclarations(activeBlock ? activeBlock.code : "");
+      const view = table("Data block declarations", ["Name", "Data type", "Initial value", "Comment"]);
+      for (const d of decls) {
+        view.body.append(el("tr", null,
+          el("td", { class: "name mono" }, d.name),
+          el("td", { class: "mono nowrap" }, d.type),
+          el("td", { class: "mono muted" }, d.initial || "\u2014"),
+          el("td", { class: "muted" }, d.comment || ""),
+        ));
+      }
+      root.append(
+        el("div", { class: "st-col-head" }, el("span", null, pathLabel), el("span", { class: "mono" }, "PLC CRC: ", crcLabel)),
+        view.node,
+      );
+      if (!decls.length) {
+        root.append(el("p", { class: "note" }, "No VAR declarations in this Data Block yet. Switch to Declaration (ST) to add variables."));
+      }
+      root.append(
+        el("p", { class: "note" }, "Local browser draft only. Open 'All live PLC variables' in the Project Tree to inspect and write live PLC variables."),
+        statusBanner,
+      );
+      return {
+        paths: () => ({}),
+        update() { if (state.status) setText(crcLabel, formatCrc(state.status.program.crc)); },
+      };
+    }
+
+    // MODE 1: LINE-BY-LINE ONLINE MONITOR (ZERO JUMP — ACTIVATED WHEN Monitor values IS ON)
+    if (!isDb && state.stViewMode === "edit" && state.stLiveMonitor) {
+      const codeText = activeBlock ? activeBlock.code : "";
+      const lines = codeText.split(/\r?\n/);
+      const wrap = el("div", { class: "scl-wrap" },
+        el("div", { class: "scl-head" }, el("div", null, "#"), el("div", null, pathLabel), el("div", null, "Online value (live)")),
+      );
+      const monRefs = [];
+      lines.forEach((line, idx) => {
+        const ln = idx + 1;
+        const monCell = el("div", { class: "scl-mon" }, "");
+        const row = el("div", { class: "scl-row" + (state.stErrorLine === ln ? " is-err" : "") },
+          el("div", { class: "scl-ln" }, String(ln).padStart(2, "0")),
+          el("div", { class: "scl-code" }, buildHighlightedLine(line)),
+          monCell,
+        );
+        wrap.append(row);
+        const tokens = (line.split("//")[0].match(/%[A-Za-z0-9_.]+|\b[A-Za-z_][A-Za-z0-9_.]*\b/g) || [])
+          .filter((t) => !ST_KEYWORDS.has(t.toUpperCase()) && !/^(T|TIME)#/i.test(t));
+        if (tokens.length) monRefs.push({ row, monCell, tokens });
+      });
+      root.append(wrap, statusBanner);
+      return {
+        paths: () => ({ variables: "/api/variables", io: "/api/io" }),
+        update({ variables, io }) {
+          if (state.status) setText(crcLabel, formatCrc(state.status.program.crc));
+          const varMap = new Map((variables || []).map((v) => [v.name.toLowerCase(), v]));
+          for (const ref of monRefs) {
+            const parts = [];
+            let anyTrue = false;
+            for (const tok of ref.tokens) {
+              const r = resolveSymbolValue(tok, varMap, io);
+              if (r && !parts.some((p) => p.startsWith(tok + "="))) {
+                parts.push(`${tok}=${r.text}`);
+                if (r.isBool && r.value) anyTrue = true;
+              }
+            }
+            setText(ref.monCell, parts.slice(0, 2).join("  "));
+            setClass(ref.monCell, "scl-mon" + (anyTrue ? " v-on" : parts.length ? " v-num" : ""));
+          }
+        },
+      };
+    }
+
+    // MODE 2: AUTO-GENERATED SVG LADDER VIEW
+    if (state.stViewMode === "ladder") {
+      const codeText = activeBlock ? activeBlock.code : "";
+      const nets = extractLadderNetworks(codeText);
+      const host = el("div");
+      const netRefs = [];
+      if (!nets.length) {
+        host.append(el("p", { class: "note" }, "No IF / assignment rungs detected in this block. Switch to Edit to add logic."));
+      } else {
+        nets.forEach((n, idx) => {
+          const body = el("div", { class: "lad-body" });
+          const elems = [];
+          const wStart = el("div", { class: "l-wire" });
+          body.append(wStart);
+          for (const c of n.contacts) {
+            const svg = makeSvgElem(c.nc ? "nc" : "no", false);
+            const wire = el("div", { class: "l-wire" });
+            body.append(el("div", { class: "l-elem" }, el("span", { class: "l-lbl mono" }, (c.nc ? "/" : "") + c.sym), svg), wire);
+            elems.push({ type: "contact", sym: c.sym, nc: c.nc, svg, wire });
+          }
+          const wGrow = el("div", { class: "l-wire grow" });
+          const wEnd = el("div", { class: "l-wire" });
+          let coilSvg = null;
+          let fbBox = null;
+          if (n.kind === "fb") {
+            fbBox = el("div", { class: "l-fb" },
+              el("div", { class: "l-fb-head mono" }, n.target),
+              el("div", { class: "l-fb-arg mono" }, n.args || "()"),
+            );
+            body.append(wGrow, fbBox, wEnd);
+          } else {
+            coilSvg = makeSvgElem("coil", false);
+            body.append(wGrow, el("div", { class: "l-elem" }, el("span", { class: "l-lbl mono" }, `${n.target} := ${n.rhs}`), coilSvg), wEnd);
+          }
+          host.append(el("div", { class: "lad-net" },
+            el("div", { class: "lad-head" }, el("span", null, `Network ${idx + 1} (Line ${n.line})`), el("span", { class: "mono muted" }, n.target)),
+            body,
+          ));
+          netRefs.push({ body, wStart, wGrow, wEnd, coilSvg, fbBox, target: n.target, elems });
+        });
+      }
+      root.append(
+        host,
+        el("p", { class: "note" }, "Offline ladder preview of local draft code. Live power-flow highlighting is disabled until online source is verified."),
+        statusBanner,
+      );
+      return {
+        paths: () => ({}),
+        update() {},
+      };
+    }
+
+    // MODE 2B: PLC ONLINE CHANGE PLAN & DEPLOY (STRICTLY BASED ON POST /api/program/plan)
+    if (state.stViewMode === "compare") {
+      const runningCrc = state.status && state.status.program ? formatCrc(state.status.program.crc) : "\u2014";
+      const runningOps = state.status && state.status.program ? state.status.program.ops : "\u2014";
+      const runningSyms = state.status && state.status.program ? state.status.program.layout_symbols : "\u2014";
+
+      const infoBox = el("div", { class: "impact-box" },
+        el("div", { class: "impact-row" },
+          el("strong", null, "Running PLC program source is not loaded"),
+          el("button", { type: "button", class: "sbtn sbtn-primary", onclick: () => { plcbActionMode = "plan"; plcbInput.click(); }, title: "Dry-run POST /api/program/plan to inspect exact variable impact before applying" }, "Plan .plcb change"),
+          el("button", { type: "button", class: "sbtn", onclick: () => { plcbActionMode = "deploy"; plcbInput.click(); }, title: "Upload raw compiled .plcb directly via PUT /api/program" }, "Deploy .plcb"),
+        ),
+        el("div", { class: "muted" }, "The PLC only executes compiled .plcb bytecode and does not store ST source text. Compile your project with plcctl build, then use 'Plan .plcb change' to inspect kept, new, lost, and retyped variables directly from the PLC before applying."),
+        el("div", { class: "mono muted" }, `Currently running on PLC: CRC ${runningCrc} \u00b7 ${runningOps} bytecode ops \u00b7 ${runningSyms} variables`),
+      );
+
+      let planCard = null;
+      if (state.pendingPlan && state.pendingPlan.report) {
+        const rep = state.pendingPlan.report;
+        const lostList = rep.lost || [];
+        const newList = rep.new || [];
+        const retypedList = rep.retyped || [];
+        planCard = el("div", { class: "impact-box" + (lostList.length || retypedList.length ? " has-safety" : "") },
+          el("div", { class: "impact-row" },
+            el("strong", null, `PLC Online-Change Plan (${state.pendingPlan.fileName}): ${formatChangeReport(rep)}`),
+            el("button", {
+              type: "button",
+              class: "sbtn sbtn-primary",
+              onclick: () => deployPlcbBytes(state.pendingPlan.bytes, state.pendingPlan.fileName),
+            }, "Apply Online Change"),
+            el("button", {
+              type: "button",
+              class: "sbtn",
+              onclick: () => { state.pendingPlan = null; remountProgram(); },
+            }, "Discard plan"),
+          ),
+          newList.length ? el("div", { class: "mono" }, `New variables (${newList.length}): ${newList.join(", ")}`) : null,
+          lostList.length ? el("div", { class: "mono" }, `Lost variables (${lostList.length}): ${lostList.join(", ")}`) : null,
+          retypedList.length
+            ? el("div", { class: "mono" }, `Retyped variables (${retypedList.length}): ${retypedList.map((r) => `${r.name} (${r.old} \u2192 ${r.new})`).join(", ")}`)
+            : null,
+        );
+      }
+
+      root.append(infoBox);
+      if (planCard) root.append(planCard);
+      root.append(statusBanner);
+      return {
+        paths: () => ({}),
+        update() {},
+      };
+    }
+
+    // MODE 3 & 4: FULL-WIDTH CLEAN LINE-NUMBERED EDITOR (ZERO SIDEBAR CLUTTER)
+    const gutter = el("div", { class: "st-gutter" });
+    const textarea = el("textarea", {
+      class: "st-ta",
+      spellcheck: "false",
+      "aria-label": "Structured Text source",
+    });
+
+    function renderGutter() {
+      const count = Math.max(1, textarea.value.split("\n").length);
+      gutter.replaceChildren();
+      for (let i = 1; i <= count; i++) {
+        gutter.append(el("div", { class: state.stErrorLine === i ? "st-gutter-err" : "" }, String(i).padStart(2, "0")));
+      }
+    }
+
+    if (state.stViewMode === "linked") {
+      const linked = linkProgramBlocks(state.programFolders);
+      textarea.value = linked.ok ? linked.source : "// Link error: " + linked.error;
+      textarea.readOnly = true;
+    } else {
+      textarea.value = activeBlock ? activeBlock.code : "";
+      textarea.readOnly = false;
+    }
+    renderGutter();
+
+    textarea.addEventListener("input", () => {
+      if (state.stViewMode === "linked" || !activeBlock) return;
+      activeBlock.code = textarea.value;
+      saveProgramTree();
+      renderGutter();
+      updateSyncBadge();
+    });
+    textarea.addEventListener("scroll", () => { gutter.scrollTop = textarea.scrollTop; });
+
+    root.append(
+      el("div", { class: "st-editor-only" },
+        el("div", { class: "st-col-head" }, el("span", null, pathLabel), el("span", { class: "mono" }, "Active PLC CRC: ", crcLabel)),
+        el("div", { class: "st-ed-body" }, gutter, textarea),
+      ),
+      statusBanner,
+    );
+
+    return {
+      paths: () => ({}),
+      update() {
+        if (state.status) setText(crcLabel, formatCrc(state.status.program.crc));
+      },
+    };
+  }
+
+  // ---------- page: Custom Watch Tables
+
+  function watchPage(root) {
+    if (state.activeWatchIdx >= state.watchTables.length) state.activeWatchIdx = 0;
+    const wt = state.watchTables[state.activeWatchIdx];
+    const tableSel = el("select", { class: "in-sm", "aria-label": "Select watch table" });
+    state.watchTables.forEach((t, i) => tableSel.append(el("option", { value: String(i) }, t.name)));
+    tableSel.value = String(state.activeWatchIdx);
+    tableSel.addEventListener("change", () => {
+      state.activeWatchIdx = Number(tableSel.value) || 0;
+      const p = $("page");
+      p.replaceChildren();
+      state.view = watchPage(p);
+      poll();
+    });
+
+    const addIn = el("input", { class: "in-sm mono", placeholder: "Main.SortedParts or %IX0.0 / %QX0.0 / %IW64", style: "width:260px;", "aria-label": "Watch item" });
+    const view = table("Watch table", ["Item", "Source", "Live value", "Status", "Actions"]);
+    const sync = keyed(view.body);
+
+    function addWatchItem() {
+      const raw = addIn.value.trim();
+      if (!raw) return;
+      const isIo = raw.startsWith("%") || /^(IX|QX|IW|QW|ID|QD)\d/i.test(raw);
+      const item = isIo ? { kind: "io", ref: normAddress(raw) } : { kind: "var", ref: raw };
+      if (!wt.items.some((x) => x.kind === item.kind && x.ref.toLowerCase() === item.ref.toLowerCase())) {
+        wt.items.push(item);
+        saveWatchTables();
+      }
+      addIn.value = "";
+      poll();
+    }
+
+    addIn.addEventListener("keydown", (e) => { if (e.key === "Enter") addWatchItem(); });
+
+    root.append(
+      el("div", { class: "toolbar" },
+        el("label", null, "Table", tableSel),
+        el("button", {
+          type: "button",
+          class: "sbtn",
+          onclick: addWatchTable,
+        }, "+ Table"),
+        addIn,
+        el("button", { type: "button", class: "sbtn sbtn-primary", onclick: addWatchItem }, "+ Watch"),
+      ),
+      view.node,
+    );
+
+    return {
+      paths: () => ({ variables: "/api/variables?limit=1000", io: "/api/io", forces: "/api/forces" }),
+      update({ variables, io, forces }) {
+        const list = Array.isArray(variables) ? variables : extractVariables(variables).variables;
+        const varMap = new Map(list.map((v) => [v.name.toLowerCase(), v]));
+        const forceMap = new Map((forces || []).map((f) => [normAddress(f.address), f]));
+        sync(
+          wt.items,
+          (it) => it.kind + ":" + it.ref,
+          (it) => {
+            const valPill = el("span", { class: "pill mono" }, "\u2014");
+            const stPill = el("span", { class: "muted" }, "Normal");
+            const acts = el("div", { class: "inline-actions" });
+            let modInput = null;
+            let modToggle = null;
+            if (it.kind === "io" && !it.ref.startsWith("ID")) {
+              if (it.ref.startsWith("IX") || it.ref.startsWith("QX")) {
+                acts.append(
+                  el("button", { type: "button", class: "sbtn", onclick: () => send("PUT", "/api/forces/" + it.ref, { value: true }, `Forced %${it.ref} = TRUE`) }, "Force 1"),
+                  el("button", { type: "button", class: "sbtn", onclick: () => send("PUT", "/api/forces/" + it.ref, { value: false }, `Forced %${it.ref} = FALSE`) }, "Force 0"),
+                );
+              }
+              acts.append(el("button", { type: "button", class: "sbtn", onclick: () => send("DELETE", "/api/forces/" + it.ref, undefined, `Released %${it.ref}`) }, "Release"));
+            } else if (it.kind === "var") {
+              modToggle = el("button", { type: "button", class: "sbtn", hidden: true }, "Toggle");
+              modInput = el("input", { class: "value-input mono", style: "width:110px;", placeholder: "Modify...", hidden: true, autocomplete: "off", spellcheck: "false" });
+              const writeBtn = el("button", { type: "button", class: "sbtn", hidden: true }, "Write");
+              const writeVar = async () => {
+                const live = rowRef.liveVar;
+                if (!live) return;
+                const parsed = parseValue(live.type, modInput.value);
+                if (!parsed.ok) { modInput.setAttribute("aria-invalid", "true"); showError(`${live.name}: ${parsed.error}`); return; }
+                modInput.removeAttribute("aria-invalid");
+                await send("PUT", "/api/variables/" + encodeURIComponent(live.name), { value: parsed.value }, `Watch: Set ${live.name} = ${parsed.value}`);
+              };
+              modToggle.addEventListener("click", () => {
+                const live = rowRef.liveVar;
+                if (live) send("PUT", "/api/variables/" + encodeURIComponent(live.name), { value: !live.value }, `Watch: Set ${live.name} = ${!live.value}`);
+              });
+              modInput.addEventListener("keydown", (e) => { if (e.key === "Enter") writeVar(); });
+              writeBtn.addEventListener("click", writeVar);
+              acts.append(modToggle, modInput, writeBtn);
+              var rowWriteBtn = writeBtn;
+            }
+            acts.append(el("button", {
+              type: "button",
+              class: "sbtn sbtn-err",
+              onclick: () => {
+                wt.items = wt.items.filter((x) => !(x.kind === it.kind && x.ref === it.ref));
+                saveWatchTables();
+                poll();
+              },
+            }, "Remove"));
+            const node = el("tr", null,
+              el("td", { class: "mono name" }, it.kind === "io" ? "%" + it.ref : it.ref),
+              el("td", { class: "muted" }, it.kind === "io" ? "Process I/O" : "VM Variable"),
+              el("td", null, valPill),
+              el("td", null, stPill),
+              el("td", null, acts),
+            );
+            const rowRef = { node, valPill, stPill, modToggle, modInput, writeBtn: typeof rowWriteBtn !== "undefined" ? rowWriteBtn : null, liveVar: null };
+            return rowRef;
+          },
+          (row, it) => {
+            const r = resolveSymbolValue(it.kind === "io" ? "%" + it.ref : it.ref, varMap, io);
+            setText(row.valPill, r ? r.text : "\u2014");
+            setClass(row.valPill, "pill mono" + (r && r.isBool && r.value ? " pill-ok" : ""));
+            if (it.kind === "var") {
+              let live = varMap.get(it.ref.toLowerCase());
+              if (!live) {
+                const suf = "." + it.ref.toLowerCase();
+                for (const [k, v] of varMap) if (k.endsWith(suf)) { live = v; break; }
+              }
+              row.liveVar = live || null;
+              if (row.modToggle && row.modInput && row.writeBtn) {
+                if (!live) {
+                  row.modToggle.hidden = true;
+                  row.modInput.hidden = true;
+                  row.writeBtn.hidden = true;
+                } else if (live.type === "BOOL") {
+                  row.modToggle.hidden = false;
+                  row.modInput.hidden = true;
+                  row.writeBtn.hidden = true;
+                  setText(row.modToggle, live.value ? "Set FALSE" : "Set TRUE");
+                } else {
+                  row.modToggle.hidden = true;
+                  row.modInput.hidden = false;
+                  row.writeBtn.hidden = false;
+                }
+              }
+            }
+            const f = it.kind === "io" ? forceMap.get(it.ref) : null;
+            if (f) {
+              setText(row.stPill, "FORCED " + formatValue(r && r.isBool ? "BOOL" : "INT", f.value));
+              setClass(row.stPill, "pill pill-warn mono");
+            } else {
+              setText(row.stPill, r ? "Live" : "Not found");
+              setClass(row.stPill, "muted");
+            }
+          },
+        );
+      },
+    };
+  }
+
+  // ---------- page: Variables
+
+  function variablesPage(root) {
+    const view = table("Variables", ["Name", "Type", "Value", "Retain", "Refs"]);
+    const sync = keyed(view.body);
+    const count = el("span", { class: "note", role: "status" });
+    let shown = [];
+
+    function applyFilter() {
+      let visible = 0;
+      for (const row of shown) {
+        row.node.hidden = !matchesFilter(row.name, state.filters.variables);
+        if (!row.node.hidden) visible++;
+      }
+      setText(count, `${visible} of ${shown.length} variables`);
+    }
+
+    const path = (name) => "/api/variables/" + encodeURIComponent(name);
+
+    function createRow(variable) {
+      const { name, type } = variable;
+      const row = { name, node: el("tr"), value: null };
+      const valueCell = el("td");
+      if (type === "BOOL") {
+        const button = el("button", { type: "button", class: "toggle" });
+        button.addEventListener("click", () => send("PUT", path(name), { value: !row.value }, `Set ${name} = ${!row.value}`));
+        row.show = () => {
+          setText(button, formatValue(type, row.value));
+          setClass(button, "toggle" + (row.value ? " is-on" : ""));
+          const next = formatValue(type, !row.value);
+          setAttr(button, "title", "Set " + next);
+          setAttr(button, "aria-label", `${name} is ${formatValue(type, row.value)}. Set ${next}`);
+        };
+        valueCell.append(button);
+      } else {
+        const input = el("input", {
+          class: "value-input mono",
+          "aria-label": "Value of " + name,
+          title: "Enter writes, Escape cancels",
+          autocomplete: "off",
+          spellcheck: "false",
+        });
+        let dirty = false;
+        let held = false;
+        row.show = () => {
+          const text = formatValue(type, row.value);
+          if (dirty || held || input.value === text) return;
+          input.value = text;
+          if (document.activeElement === input) input.select();
+        };
+        const release = () => {
+          dirty = false;
+          held = false;
+          input.removeAttribute("aria-invalid");
+          row.show();
+        };
+        input.addEventListener("focus", () => { held = true; input.select(); });
+        input.addEventListener("blur", release);
+        input.addEventListener("input", () => { dirty = true; input.removeAttribute("aria-invalid"); });
+        input.addEventListener("keydown", async (event) => {
+          if (event.key === "Escape") {
+            release();
+            input.select();
+          } else if (event.key === "Enter") {
+            if (!dirty) { release(); input.select(); return; }
+            const parsed = parseValue(type, input.value);
+            if (!parsed.ok) {
+              input.setAttribute("aria-invalid", "true");
+              showError(`${name}: ${parsed.error}`);
+              return;
+            }
+            const sent = input.value;
+            const ok = await send("PUT", path(name), { value: parsed.value }, `Set ${name} = ${parsed.value}`);
+            if (input.value !== sent) return;
+            if (ok) {
+              row.value = parsed.value;
+              release();
+              if (document.activeElement === input) input.select();
+            } else {
+              input.setAttribute("aria-invalid", "true");
+            }
+          }
+        });
+        valueCell.append(input);
+      }
+      const retain = el("td", { class: "nowrap" });
+      const refBtn = el("button", { type: "button", class: "xref-btn", title: "Find all usages in project", onclick: () => openCrossReference(name) }, "Refs");
+      row.node.append(el("td", { class: "name mono" }, name), el("td", { class: "nowrap" }, type), valueCell, retain, el("td", null, refBtn));
+      row.retain = retain;
+      return row;
+    }
+
+    let lastPageCount = 0;
+    const offsetHistory = [];
+    const prefixIn = el("input", {
+      type: "search",
+      class: "in-sm mono",
+      value: state.varsPrefix,
+      placeholder: "Prefix (e.g. Main.Pusher)",
+      autocomplete: "off",
+      spellcheck: "false",
+      style: "width:190px;",
+    });
+    prefixIn.addEventListener("change", () => {
+      state.varsPrefix = prefixIn.value.trim();
+      state.varsOffset = 0;
+      offsetHistory.length = 0;
+      poll();
+    });
+    const prevBtn = el("button", {
+      type: "button",
+      class: "sbtn",
+      onclick: () => {
+        state.varsOffset = offsetHistory.length ? offsetHistory.pop() : Math.max(0, state.varsOffset - state.varsLimit);
+        poll();
+      },
+    }, "\u2190 Prev");
+    const nextBtn = el("button", {
+      type: "button",
+      class: "sbtn",
+      onclick: () => {
+        if (lastPageCount > 0 && state.varsOffset + lastPageCount < state.varsTotal) {
+          offsetHistory.push(state.varsOffset);
+          state.varsOffset += lastPageCount;
+          poll();
+        }
+      },
+    }, "Next \u2192");
+
+    root.append(
+      el("div", { class: "toolbar" },
+        el("label", null, "Prefix", prefixIn),
+        filterBox("variables", "Filter page...", applyFilter),
+        prevBtn,
+        nextBtn,
+        count,
+      ),
+      view.node,
+      el("p", { class: "note" }, "Supports all IEC types (BOOL, INT..ULINT, REAL/LREAL, TIME, STRING, enums). Press Enter to write, Escape to cancel."),
+    );
+    return {
+      paths: () => {
+        const q = new URLSearchParams({ offset: String(state.varsOffset), limit: String(state.varsLimit) });
+        if (state.varsPrefix) q.set("prefix", state.varsPrefix);
+        return { variables: "/api/variables?" + q.toString() };
+      },
+      update({ variables, variablesTotal }) {
+        const list = Array.isArray(variables) ? variables : extractVariables(variables).variables;
+        const total = typeof variablesTotal === "number" ? variablesTotal : list.length;
+        lastPageCount = list.length;
+        prevBtn.disabled = state.varsOffset <= 0;
+        nextBtn.disabled = list.length === 0 || state.varsOffset + list.length >= total;
+        shown = [];
+        sync(list, (v) => JSON.stringify([v.name, v.type]), createRow, (row, v) => {
+          row.value = v.value;
+          row.show();
+          setText(row.retain, v.retain ? "RETAIN" : "No");
+          shown.push(row);
+        });
+        applyFilter();
+        const from = total ? state.varsOffset + 1 : 0;
+        const to = state.varsOffset + list.length;
+        setText(count, `Showing ${from}\u2013${to} of ${total} variables` + (state.staleValues ? " (stale)" : ""));
+      },
+    };
+  }
+
+  // ---------- page: I/O & Force Table
+
+  function ioPage(root) {
+    const view = table("I/O points", ["Address", "Tag", "Value", "Force status", "Actions"]);
+    const sync = keyed(view.body);
+    const count = el("span", { class: "note", role: "status" });
+    let lastData = null;
+
+    const seg = el("div", { class: "seg", role: "group", "aria-label": "I/O bank" });
+    const kindBtns = {};
+    for (const [key, meta] of Object.entries(KINDS)) {
+      const btn = el("button", {
+        type: "button",
+        class: state.filters.ioKind === key ? "active" : "",
+        onclick: () => {
+          state.filters.ioKind = key;
+          for (const [k, b] of Object.entries(kindBtns)) setClass(b, k === key ? "active" : "");
+          if (lastData) renderIo(lastData);
+        },
+      }, meta.title);
+      kindBtns[key] = btn;
+      seg.append(btn);
+    }
+
+    function createRow(item) {
+      const addrCell = el("td", { class: "mono name nowrap" }, "%" + item.addr);
+      const tagCell = el("td", null, "\u2014");
+      const valPill = el("span", { class: "pill mono" }, "\u2014");
+      const frcPill = el("span", { class: "muted" }, "Normal");
+      const actWrap = el("div", { class: "inline-actions" });
+
+      if (item.kind !== "encoders") {
+        if (KINDS[item.kind].bits) {
+          actWrap.append(
+            el("button", { type: "button", class: "sbtn", onclick: () => send("PUT", "/api/forces/" + item.addr, { value: true }, `Forced %${item.addr} = TRUE`) }, "Force 1"),
+            el("button", { type: "button", class: "sbtn", onclick: () => send("PUT", "/api/forces/" + item.addr, { value: false }, `Forced %${item.addr} = FALSE`) }, "Force 0"),
+          );
+        } else {
+          const numIn = el("input", { class: "value-input mono", style: "width:84px;", placeholder: "INT", "aria-label": "Force value for " + item.addr });
+          actWrap.append(
+            numIn,
+            el("button", {
+              type: "button",
+              class: "sbtn",
+              onclick: () => {
+                const parsed = parseValue("INT", numIn.value);
+                if (!parsed.ok) { showError(parsed.error); return; }
+                send("PUT", "/api/forces/" + item.addr, { value: parsed.value }, `Forced %${item.addr} = ${parsed.value}`);
+              },
+            }, "Force"),
+          );
+        }
+        const relBtn = el("button", {
+          type: "button",
+          class: "sbtn",
+          onclick: () => send("DELETE", "/api/forces/" + item.addr, undefined, `Released force on %${item.addr}`),
+        }, "Release");
+        actWrap.append(relBtn, el("button", { type: "button", class: "xref-btn", title: "Find all usages in project", onclick: () => openCrossReference("%" + item.addr) }, "Refs"));
+        const node = el("tr", null, addrCell, tagCell, el("td", null, valPill), el("td", null, frcPill), el("td", null, actWrap));
+        return { node, tagCell, valPill, frcPill, relBtn };
+      }
+      const encRef = el("button", { type: "button", class: "xref-btn", title: "Find all usages in project", onclick: () => openCrossReference("%" + item.addr) }, "Refs");
+      const node = el("tr", null, addrCell, tagCell, el("td", null, valPill), el("td", null, frcPill), el("td", null, encRef));
+      return { node, tagCell, valPill, frcPill, relBtn: null };
+    }
+
+    function renderIo(data) {
+      const kind = state.filters.ioKind;
+      const meta = KINDS[kind];
+      const tagMap = new Map((data.tags || []).map((t) => [normAddress(t.address), t]));
+      const forceMap = new Map((data.forces || []).map((f) => [normAddress(f.address), f]));
+      const items = [];
+      for (let i = 0; i < meta.count; i++) {
+        const addr = pointAddress(kind, i);
+        const tag = tagMap.get(addr);
+        const label = tag ? tag.name : "";
+        if (state.filters.io && !matchesFilter(addr + " " + label, state.filters.io)) continue;
+        items.push({ kind, index: i, addr, tag, force: forceMap.get(addr) || null, value: ioValue(data.io, kind, i) });
+      }
+      sync(items, (it) => it.addr, createRow, (row, it) => {
+        setText(row.tagCell, it.tag ? it.tag.name : "\u2014");
+        const valText = meta.bits ? (it.value ? "TRUE" : "FALSE") : formatValue("INT", it.value);
+        setText(row.valPill, valText);
+        setClass(row.valPill, "pill mono" + (meta.bits && it.value ? " pill-ok" : ""));
+        if (it.force) {
+          setText(row.frcPill, "FORCED " + formatValue(meta.bits ? "BOOL" : "INT", it.force.value));
+          setClass(row.frcPill, "pill pill-warn mono");
+          if (row.relBtn) row.relBtn.hidden = false;
+        } else {
+          setText(row.frcPill, "Normal");
+          setClass(row.frcPill, "muted");
+          if (row.relBtn) row.relBtn.hidden = true;
+        }
+      });
+      setText(count, `${items.length} of ${meta.count} points`);
+    }
+
+    root.append(
+      el("div", { class: "toolbar" },
+        seg,
+        filterBox("io", "Filter address or tag...", () => { if (lastData) renderIo(lastData); }),
+        el("button", { type: "button", class: "sbtn", onclick: () => send("DELETE", "/api/forces", undefined, "Cleared all forces") }, "Unforce all"),
+        count,
+      ),
+      view.node,
+    );
+
+    return {
+      paths: () => ({ io: "/api/io", tags: "/api/tags", forces: "/api/forces" }),
+      update(data) {
+        lastData = data;
+        renderIo(data);
+      },
+    };
+  }
+
+  // ---------- page: Editable PLC Tags + Load / Export tags.toml
+
+  function serializeTagsToml(tags) {
+    const esc = (s) => String(s || "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const out = ["# Symbolic PLC I/O Tags (Plain Text / Git-Native)"];
+    for (const t of tags) {
+      out.push(
+        "",
+        "[[tags]]",
+        `name = "${esc(t.name)}"`,
+        `address = "${esc(t.address)}"`,
+        `type = "${esc(t.type)}"`,
+        `safety = ${t.safety ? "true" : "false"}`,
+        `comment = "${esc(t.comment)}"`,
+      );
+    }
+    return out.join("\n") + "\n";
+  }
+
+  function tagsPage(root) {
+    const view = table("PLC tags", ["Name", "Address", "Type", "Safety", "Live value", "Comment", "Actions"]);
+    const sync = keyed(view.body);
+    const count = el("span", { class: "note", role: "status" });
+    const dirtyBadge = el("span", { class: "pill pill-warn", hidden: !state.tagsDirty }, "Unsaved changes");
+    let rows = [];
+
+    const inName = el("input", { class: "in-sm", placeholder: "Tag name", style: "width:160px;" });
+    const inAddr = el("input", { class: "in-sm mono", placeholder: "%IX1.0", style: "width:84px;" });
+    const inType = el("select", { class: "in-sm" }, el("option", null, "BOOL"), el("option", null, "INT"), el("option", null, "REAL"));
+    const inSafe = el("input", { type: "checkbox" });
+    const inCmt = el("input", { class: "in-sm", placeholder: "Comment", style: "flex:1; min-width:140px;" });
+
+    function applyFilter() {
+      let visible = 0;
+      for (const r of rows) {
+        r.node.hidden = !matchesFilter(r.search, state.filters.tags);
+        if (!r.node.hidden) visible++;
+      }
+      setText(count, `${visible} of ${rows.length} tags`);
+    }
+
+    function addTagRow() {
+      const name = inName.value.trim();
+      const address = inAddr.value.trim();
+      if (!name || !address) { showError("Tag name and address are required."); return; }
+      if (!state.tagsDraft) state.tagsDraft = [];
+      state.tagsDraft.push({ name, address, type: inType.value, safety: inSafe.checked, comment: inCmt.value.trim(), value: null });
+      state.tagsDirty = true;
+      dirtyBadge.hidden = false;
+      inName.value = "";
+      inAddr.value = "";
+      inCmt.value = "";
+      inSafe.checked = false;
+      poll();
+      addLog(`Added tag '${name}' (${address})`);
+    }
+
+    function exportTagsToml() {
+      const list = state.tagsDraft || [];
+      const href = "data:text/plain;charset=utf-8," + encodeURIComponent(serializeTagsToml(list));
+      const a = el("a", { href, download: "tags.toml" });
+      a.click();
+      addLog(`Exported tags.toml (${list.length} tags)`);
+    }
+
+    root.append(
+      el("div", { class: "toolbar" },
+        filterBox("tags", "Filter tag name or address...", applyFilter),
+        dirtyBadge,
+        el("button", { type: "button", class: "sbtn sbtn-primary", onclick: exportTagsToml }, "Export tags.toml"),
+        el("button", {
+          type: "button",
+          class: "sbtn",
+          onclick: () => { state.tagsDraft = null; state.tagsDirty = false; dirtyBadge.hidden = true; poll(); addLog("Reset tags to live PLC table"); },
+        }, "Reset to PLC"),
+        count,
+      ),
+      el("div", { class: "tag-add-row" },
+        inName, inAddr, inType,
+        el("label", { class: "hw-check" }, inSafe, "Safety"),
+        inCmt,
+        el("button", { type: "button", class: "sbtn", onclick: addTagRow }, "+ Add tag"),
+      ),
+      view.node,
+    );
+    return {
+      paths: () => ({ tags: "/api/tags", io: "/api/io" }),
+      update({ tags, io }) {
+        if (!state.tagsDraft && tags) state.tagsDraft = tags.map((t) => ({ ...t }));
+        const list = state.tagsDraft || tags || [];
+        const liveMap = new Map((tags || []).map((t) => [normAddress(t.address), t.value]));
+        rows = [];
+        sync(
+          list,
+          (t) => t.name + ":" + t.address,
+          (t) => {
+            const valPill = el("span", { class: "pill mono" }, "\u2014");
+            const safeCell = el("td", null, t.safety ? el("span", { class: "pill pill-warn" }, "SAFETY") : el("span", { class: "muted" }, "Standard"));
+            const delBtn = el("button", {
+              type: "button",
+              class: "sbtn sbtn-err",
+              onclick: () => {
+                state.tagsDraft = (state.tagsDraft || []).filter((x) => !(x.name === t.name && x.address === t.address));
+                state.tagsDirty = true;
+                dirtyBadge.hidden = false;
+                poll();
+              },
+            }, "Delete");
+            const node = el("tr", null,
+              el("td", { class: "name" }, t.name),
+              el("td", { class: "mono nowrap" }, t.address),
+              el("td", { class: "mono nowrap" }, t.type),
+              safeCell,
+              el("td", null, valPill),
+              el("td", { class: "muted" }, t.comment || ""),
+              el("td", null, delBtn),
+            );
+            return { node, valPill, search: `${t.name} ${t.address} ${t.comment || ""}` };
+          },
+          (row, t) => {
+            const resolved = resolveSymbolValue(t.address, new Map(), io);
+            const liveVal = resolved ? resolved.value : liveMap.get(normAddress(t.address));
+            setText(row.valPill, formatValue(t.type, liveVal));
+            setClass(row.valPill, "pill mono" + (t.type === "BOOL" && liveVal ? " pill-ok" : ""));
+            rows.push(row);
+          },
+        );
+        applyFilter();
+      },
+    };
+  }
+
+  // ---------- page: PLC Alarms (ST ALARM blocks via /api/alarms, /api/alarms/history)
+
+  function alarmClassStyle(cls) {
+    const c = String(cls || "").toLowerCase();
+    if (c.includes("err") || c.includes("fault")) return "pill pill-err";
+    if (c.includes("warn")) return "pill pill-warn";
+    return "pill pill-ok";
+  }
+
+  function alarmStateLabel(al) {
+    if (al.active && al.waiting) return "Active (Waiting ack)";
+    if (al.active) return "Active";
+    if (al.waiting) return "Cleared (Waiting ack)";
+    return "Normal";
+  }
+
+  function refreshPlcAlarms(data, status) {
+    if (data && data.alarms) {
+      state.activeAlarms = Array.isArray(data.alarms.alarms) ? data.alarms.alarms : (Array.isArray(data.alarms) ? data.alarms : []);
+    }
+    const badge = $("treeAlarmCount");
+    if (badge) {
+      const fromStatus = status && status.alarms ? Math.max(Number(status.alarms.active) || 0, Number(status.alarms.waiting) || 0) : 0;
+      const count = status && status.alarms ? Math.max(fromStatus, state.activeAlarms.length) : 0;
+      badge.hidden = count === 0;
+      setClass(badge, "al-badge");
+      setText(badge, String(count));
+    }
+  }
+
+  async function acknowledgePlcAlarm(path) {
+    await send("POST", `/api/alarms/${encodeURIComponent(path)}/ack`, {}, `Acknowledged alarm ${path}`);
+  }
+
+  async function acknowledgeAllPlcAlarms() {
+    await send("POST", "/api/alarms/ack", {}, "Acknowledged all waiting PLC alarms");
+  }
+
+  function alarmsPage(root) {
+    const hasApi = Boolean(state.status && state.status.alarms);
+    if (!hasApi) {
+      root.append(
+        el("div", { class: "impact-box" },
+          el("strong", null, "PLC alarm API (/api/alarms) is not active on this runtime"),
+          el("div", { class: "muted" }, "Alarms are defined as ALARM blocks directly in your ST program (e.g. Timeout : ALARM). Once the runtime includes the /api/alarms endpoints (status.alarms), active alarms, operator acknowledgment, and history appear here automatically."),
+        ),
+      );
+      return { paths: () => ({}), update() {} };
+    }
+
+    function remountAlarms() {
+      const p = $("page");
+      p.replaceChildren();
+      state.view = alarmsPage(p);
+      poll();
+    }
+
+    const tabs = [
+      ["active", `Active & waiting (${state.activeAlarms.length})`],
+      ["all", "All program alarms"],
+      ["history", "History"],
+    ];
+    const seg = el("div", { class: "seg" },
+      ...tabs.map(([k, lbl]) => el("button", {
+        type: "button",
+        class: state.alarmTab === k ? "active" : "",
+        onclick: () => { state.alarmTab = k; remountAlarms(); },
+      }, lbl)),
+    );
+
+    const ackAllBtn = state.alarmTab !== "history"
+      ? el("button", { type: "button", class: "sbtn sbtn-primary", onclick: acknowledgeAllPlcAlarms }, "Acknowledge all")
+      : null;
+
+    root.append(el("div", { class: "toolbar" }, seg, ackAllBtn));
+
+    if (state.alarmTab === "history") {
+      const view = table("PLC alarm history", ["#", "Time", "Cycle", "Event", "Class", "Alarm", "Text"]);
+      const emptyNote = el("p", { class: "note" }, "No alarm transitions recorded yet.");
+      root.append(view.node, emptyNote);
+      return {
+        paths: () => ({ history: "/api/alarms/history?limit=100" }),
+        update({ history }) {
+          const list = Array.isArray(history) ? history : [];
+          state.alarmHistory = list;
+          view.body.replaceChildren();
+          emptyNote.hidden = list.length > 0;
+          for (const h of list) {
+            view.body.append(el("tr", null,
+              el("td", { class: "mono" }, String(h.seq)),
+              el("td", { class: "mono nowrap" }, new Date(h.unix_ms).toTimeString().slice(0, 8)),
+              el("td", { class: "mono" }, String(h.cycle)),
+              el("td", { class: "mono" }, h.change),
+              el("td", null, el("span", { class: alarmClassStyle(h.class) }, h.class)),
+              el("td", { class: "mono name" }, h.name),
+              el("td", null, h.text),
+            ));
+          }
+        },
+      };
+    }
+
+    const isAll = state.alarmTab === "all";
+    const activeTabBtn = seg.children[0];
+    const view = table("PLC alarms", ["Alarm", "State", "Class", "Came (Time / Cycle)", "Gone", "Text", "Action"]);
+    const emptyNote = el("p", { class: "note" }, isAll ? "No ALARM blocks declared in the running program." : "No active or unacknowledged PLC alarms.");
+    root.append(view.node, emptyNote);
+
+    return {
+      paths: () => ({ alarms: isAll ? "/api/alarms?all=true&offset=0&limit=1000" : "/api/alarms" }),
+      update({ alarms }) {
+        const list = alarms && Array.isArray(alarms.alarms) ? alarms.alarms : (Array.isArray(alarms) ? alarms : []);
+        if (!isAll) setText(activeTabBtn, `Active & waiting (${list.length})`);
+        view.body.replaceChildren();
+        emptyNote.hidden = list.length > 0;
+        for (const al of list) {
+          const stCls = al.waiting ? "pill pill-warn" : al.active ? "pill pill-err" : "pill";
+          const actCell = el("td");
+          if (al.waiting) {
+            actCell.append(el("button", {
+              type: "button",
+              class: "sbtn sbtn-primary",
+              onclick: () => acknowledgePlcAlarm(al.name),
+            }, "Acknowledge"));
+          } else {
+            actCell.append(el("button", { type: "button", class: "xref-btn", onclick: () => openCrossReference(al.name) }, "Refs"));
+          }
+          const cameTxt = al.came_ms ? `${new Date(al.came_ms).toTimeString().slice(0, 8)} (cyc ${al.came_cycle})` : "\u2014";
+          const goneTxt = al.gone_ms ? new Date(al.gone_ms).toTimeString().slice(0, 8) : "\u2014";
+          view.body.append(el("tr", null,
+            el("td", { class: "mono name" }, al.name),
+            el("td", null, el("span", { class: stCls }, alarmStateLabel(al))),
+            el("td", null, el("span", { class: alarmClassStyle(al.class) }, al.class)),
+            el("td", { class: "mono nowrap" }, cameTxt),
+            el("td", { class: "mono nowrap muted" }, goneTxt),
+            el("td", { class: "name" }, al.text),
+            actCell,
+          ));
+        }
+      },
+    };
+  }
+
+  // ---------- page: Device Configuration (3-Pane TIA Interactive Editor)
+
+  const HW_CATALOG = [
+    { module: "EK1100", part_number: "EtherCAT Coupler", role: "Bus Coupler", category: "Fieldbus", address_range: "E-Bus", description: "100BASE-TX EtherCAT coupler and E-bus power feed" },
+    { module: "EL1008", part_number: "8x DI 24VDC", role: "Digital Input", category: "Digital I/O", address_range: "%IX1.0 .. %IX1.7", description: "8-channel 24VDC digital input terminal" },
+    { module: "EL1809", part_number: "16x DI 24VDC", role: "Digital Input", category: "Digital I/O", address_range: "%IX1.0 .. %IX2.7", description: "16-channel 24VDC digital input terminal" },
+    { module: "EL2008", part_number: "8x DO 24VDC", role: "Digital Output", category: "Digital I/O", address_range: "%QX1.0 .. %QX1.7", description: "8-channel 24VDC 0.5A digital output terminal" },
+    { module: "EL2809", part_number: "16x DO 24VDC", role: "Digital Output", category: "Digital I/O", address_range: "%QX1.0 .. %QX2.7", description: "16-channel 24VDC 0.5A digital output terminal" },
+    { module: "EL3004", part_number: "4x AI +/-10V / RTD", role: "Analog Input", category: "Analog I/O", address_range: "%IW64 .. %IW70", description: "4-channel 16-bit analog input terminal" },
+    { module: "EL4004", part_number: "4x AO 0..10V", role: "Analog Output", category: "Analog I/O", address_range: "%QW64 .. %QW70", description: "4-channel 12-bit analog output terminal" },
+    { module: "EL5101", part_number: "Incremental Encoder / HSC", role: "Encoder / Counter", category: "Encoders & HSC", address_range: "Encoder0 (32-bit ABZ)", description: "32-bit incremental ABZ encoder and high-speed counter" },
+    { module: "EL5001", part_number: "SSI Absolute Encoder", role: "Encoder / Counter", category: "Encoders & HSC", address_range: "Encoder1 (SSI)", description: "1-channel SSI absolute encoder interface" },
+    { module: "CiA402-Axis", part_number: "Servo Drive CSP", role: "Motion Axis", category: "Drives & Motion", address_range: "EtherCAT.Slave", description: "EtherCAT CiA 402 Cyclic Synchronous Position servo drive" },
+    { module: "ModbusTCP-IO", part_number: "Modbus TCP Coupler", role: "Remote I/O", category: "Fieldbus", address_range: "192.168.1.50:502", description: "Remote Modbus TCP I/O coupler" },
+  ];
+
+  function serializeMachineToml(plc, slots) {
+    const esc = (s) => String(s || "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const lines = [
+      "# rust-plc Machine & Hardware Rack Specification (Plain Text / Git-Native)",
+      "",
+      "[plc]",
+      `name = "${esc(plc.name)}"`,
+      `model = "${esc(plc.model)}"`,
+      `scan_period_us = ${Number(plc.scan_period_us) || 1000}`,
+      `fieldbus = "${esc(plc.fieldbus)}"`,
+      `interface = "${esc(plc.interface)}"`,
+      `dc_sync0 = ${plc.dc_sync0 ? "true" : "false"}`,
+    ];
+    slots.forEach((m, i) => {
+      lines.push(
+        "",
+        "[[rack.slots]]",
+        `slot = ${i}`,
+        `module = "${esc(m.module)}"`,
+        `part_number = "${esc(m.part_number)}"`,
+        `role = "${esc(m.role)}"`,
+      );
+      if (m.address_range) lines.push(`address_range = "${esc(m.address_range)}"`);
+      lines.push(`description = "${esc(m.description)}"`);
+    });
+    return lines.join("\n") + "\n";
+  }
+
+  function parseMachineTomlClient(raw) {
+    const plc = { name: "PLC_1", model: "Linux PREEMPT_RT Soft-PLC (x86_64)", scan_period_us: 1000, fieldbus: "ethercat", interface: "enp2s0", dc_sync0: false };
+    const slots = [];
+    let sec = "";
+    const unq = (v) => {
+      const t = v.trim();
+      return t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\") : t;
+    };
+    for (const line of String(raw).split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t || t.startsWith("#")) continue;
+      if (t === "[plc]") { sec = "plc"; continue; }
+      if (t === "[[rack.slots]]") {
+        sec = "slot";
+        slots.push({ slot: slots.length, module: "", part_number: "", role: "", address_range: "", description: "" });
+        continue;
+      }
+      if (t.startsWith("[")) { sec = ""; continue; }
+      const eq = t.indexOf("=");
+      if (eq < 0) continue;
+      const k = t.slice(0, eq).trim();
+      const v = t.slice(eq + 1).trim();
+      if (sec === "plc") {
+        if (k === "name" || k === "model" || k === "fieldbus" || k === "interface") plc[k] = unq(v);
+        else if (k === "scan_period_us") plc.scan_period_us = parseInt(v, 10) || 1000;
+        else if (k === "dc_sync0") plc.dc_sync0 = v === "true";
+      } else if (sec === "slot" && slots.length) {
+        const s = slots[slots.length - 1];
+        if (k === "module" || k === "part_number" || k === "role" || k === "address_range" || k === "description") s[k] = unq(v);
+      }
+    }
+    slots.forEach((s, i) => { s.slot = i; });
+    return { plc, slots };
+  }
+
+  function hardwarePage(root) {
+    const fileInput = el("input", { type: "file", accept: ".toml,.txt", hidden: true });
+    const dirtyBadge = el("span", { class: "pill pill-warn", hidden: !state.hwDirty }, "Unsaved changes");
+    const rackBanner = el("div", { class: "rack-check ok" }, "Checking hardware rack...");
+    const dinSlots = el("div", { class: "din-slots" });
+    const propsTitle = el("span", { class: "muted" }, "");
+    const propsBody = el("div", { class: "hw-pane-body" });
+    const propsPane = el("section", { id: "hwPropsPane", class: "hw-props-pane" + (state.hwPropsCollapsed ? " collapsed" : "") });
+    const propsBtn = el("button", {
+      type: "button",
+      class: "icon-btn",
+      "aria-label": "Collapse or expand properties",
+      onclick: () => {
+        state.hwPropsCollapsed = !state.hwPropsCollapsed;
+        propsPane.classList.toggle("collapsed", state.hwPropsCollapsed);
+        setText(propsBtn, state.hwPropsCollapsed ? "\u25b2" : "\u25bc");
+      },
+    }, state.hwPropsCollapsed ? "\u25b2" : "\u25bc");
+    propsPane.append(
+      el("div", { class: "hw-pane-head" }, el("div", null, el("span", { class: "hw-pane-tab" }, "Properties"), " ", propsTitle), propsBtn),
+      propsBody,
+    );
+
+    const catSearch = el("input", {
+      type: "search",
+      class: "in-sm",
+      placeholder: "Filter modules (e.g. EL1008, Analog)...",
+      value: state.hwCatFilter,
+      "aria-label": "Filter hardware catalog",
+    });
+    const catList = el("div", { class: "cat-list" });
+    const catPane = el("div", { style: "display:flex; flex-direction:column; flex:1; min-height:0;" },
+      el("div", { class: "hw-cat-search" }, catSearch),
+      catList,
+    );
+    setContextTaskCard("Catalog", "Hardware catalog", catPane, true);
+
+    const splitH = el("div", { class: "split-h" });
+    bindDrag(splitH, (ev) => {
+      if (state.hwPropsCollapsed) return;
+      const rect = propsPane.parentElement.getBoundingClientRect();
+      propsPane.style.height = Math.min(Math.max(rect.bottom - ev.clientY, 120), Math.max(220, rect.height - 160)) + "px";
+    });
+
+    function markDirty() {
+      state.hwDirty = true;
+      dirtyBadge.hidden = false;
+    }
+
+    function exportMachineToml() {
+      if (!state.hwDraft) return;
+      const text = serializeMachineToml(state.hwPlc, state.hwDraft);
+      const href = "data:text/plain;charset=utf-8," + encodeURIComponent(text);
+      const a = el("a", { href, download: "machine.toml" });
+      a.click();
+      addLog(`Exported machine.toml (${state.hwDraft.length} slots)`);
+    }
+
+    fileInput.addEventListener("change", async () => {
+      const f = fileInput.files && fileInput.files[0];
+      if (!f) return;
+      const parsed = parseMachineTomlClient(await f.text());
+      if (parsed.slots.length) {
+        state.hwPlc = parsed.plc;
+        state.hwDraft = parsed.slots;
+        state.selectedSlot = 0;
+        markDirty();
+        renderRail();
+        renderProps();
+        addLog(`Loaded ${f.name} (${parsed.slots.length} slots)`);
+      } else {
+        showError("Could not find any [[rack.slots]] in " + f.name);
+      }
+      fileInput.value = "";
+    });
+
+    root.append(
+      fileInput,
+      el("div", { class: "hw-center" },
+        el("div", { class: "hw-canvas" },
+          el("div", { class: "toolbar" },
+            el("strong", null, "DIN-Rail Rack"),
+            dirtyBadge,
+            el("span", { class: "tb-spacer" }),
+            el("button", { type: "button", class: "sbtn", onclick: () => fileInput.click() }, "Import machine.toml"),
+            el("button", { type: "button", class: "sbtn sbtn-primary", onclick: exportMachineToml }, "Export machine.toml"),
+            el("button", {
+              type: "button",
+              class: "sbtn",
+              onclick: () => {
+                state.hwDraft = null;
+                state.hwDirty = false;
+                dirtyBadge.hidden = true;
+                poll();
+                addLog("Reset hardware rack to live PLC configuration");
+              },
+            }, "Reset to PLC"),
+          ),
+          el("div", { class: "din-wrap" }, el("div", { class: "din-bar" }), dinSlots),
+          rackBanner,
+        ),
+        splitH,
+        propsPane,
+      ),
+    );
+
+    function renderCatalog() {
+      catList.replaceChildren();
+      const q = state.hwCatFilter;
+      for (const item of HW_CATALOG) {
+        if (q && !matchesFilter(`${item.module} ${item.part_number} ${item.category}`, q)) continue;
+        catList.append(el("div", { class: "cat-item" },
+          el("div", null,
+            el("div", null, el("strong", null, item.module), el("span", { class: "muted" }, " \u2014 " + item.part_number)),
+            el("div", { class: "cat-meta" }, item.category + " \u00b7 ", el("span", { class: "mono" }, item.address_range)),
+          ),
+          el("button", {
+            type: "button",
+            class: "sbtn",
+            onclick: () => {
+              if (!state.hwDraft) state.hwDraft = [];
+              const idx = state.hwDraft.length;
+              state.hwDraft.push({
+                slot: idx,
+                module: item.module,
+                part_number: item.part_number,
+                role: item.role,
+                address_range: item.address_range,
+                description: item.description,
+              });
+              state.selectedSlot = idx;
+              markDirty();
+              renderRail();
+              renderProps();
+              addLog(`Added ${item.module} to Slot ${idx}`);
+            },
+          }, "+ Add"),
+        ));
+      }
+    }
+
+    catSearch.addEventListener("input", () => {
+      state.hwCatFilter = catSearch.value;
+      renderCatalog();
+    });
+    renderCatalog();
+
+    function renderRail() {
+      const slots = state.hwDraft || [];
+      const check = validateHardwareRack(state.hwPlc, slots);
+      const errSlots = new Set(check.problems.map((p) => p.slot));
+      rackBanner.replaceChildren();
+      if (check.ok) {
+        setClass(rackBanner, "rack-check ok");
+        const u = check.used;
+        rackBanner.append(el("div", null, `Rack valid \u2014 ${u.di}/8 DI bytes \u00b7 ${u.dq}/8 DQ bytes \u00b7 ${u.ai}/8 AI \u00b7 ${u.aq}/8 AQ \u00b7 ${u.enc}/4 encoders \u00b7 ${u.drives}/2 drives`));
+      } else {
+        setClass(rackBanner, "rack-check err");
+        rackBanner.append(el("strong", null, `Rack validation failed (${check.problems.length} issue${check.problems.length === 1 ? "" : "s"}):`));
+        for (const p of check.problems) rackBanner.append(el("div", null, "\u2022 " + p.message));
+      }
+
+      dinSlots.replaceChildren();
+      const okLed = state.status && state.status.state !== "FAULT";
+      slots.forEach((m, i) => {
+        const isErr = errSlots.has(i);
+        const card = el("button", {
+          type: "button",
+          class: "slot-card" + (i === 0 ? " slot-cpu" : "") + (i === state.selectedSlot ? " sel" : "") + (isErr ? " is-err" : ""),
+          onclick: () => {
+            state.selectedSlot = i;
+            renderRail();
+            renderProps();
+          },
+        },
+          el("div", { class: "slot-top" }, el("span", null, "Slot " + i), el("i", { class: "led" + (isErr ? " on-err" : okLed ? " on-ok" : " on-err") })),
+          el("div", null, el("div", { class: "slot-mod" }, m.module || "(unnamed)"), el("div", { class: "slot-part" }, m.part_number || "")),
+          el("div", { class: "slot-addr mono" }, m.address_range || m.role || ""),
+        );
+        dinSlots.append(card);
+      });
+    }
+
+    function fieldRow(form, labelText, inputEl) {
+      form.append(el("label", null, labelText), inputEl);
+    }
+
+    function renderProps() {
+      const slots = state.hwDraft || [];
+      if (state.selectedSlot >= slots.length) state.selectedSlot = 0;
+      const slot = slots[state.selectedSlot];
+      propsBody.replaceChildren();
+      if (!slot) {
+        setText(propsTitle, "");
+        propsBody.append(el("p", { class: "muted" }, "Loading hardware rack..."));
+        return;
+      }
+      setText(propsTitle, `Slot ${state.selectedSlot}: ${slot.module} \u2014 ${state.selectedSlot === 0 ? "CPU & Fieldbus" : "Module Properties"}`);
+      const form = el("div", { class: "hw-form" });
+
+      if (state.selectedSlot === 0) {
+        const inName = el("input", { class: "in-sm", value: state.hwPlc.name });
+        inName.addEventListener("input", () => { state.hwPlc.name = inName.value; markDirty(); });
+        const inModel = el("input", { class: "in-sm", value: state.hwPlc.model });
+        inModel.addEventListener("input", () => { state.hwPlc.model = inModel.value; markDirty(); });
+        const inPeriod = el("input", { class: "in-sm mono", type: "number", min: "250", max: "100000", step: "250", value: String(state.hwPlc.scan_period_us) });
+        inPeriod.addEventListener("input", () => { state.hwPlc.scan_period_us = parseInt(inPeriod.value, 10) || 1000; markDirty(); });
+        const selBus = el("select", { class: "in-sm" },
+          el("option", { value: "ethercat" }, "EtherCAT"),
+          el("option", { value: "modbus" }, "Modbus TCP"),
+          el("option", { value: "sim" }, "Simulation"),
+        );
+        selBus.value = state.hwPlc.fieldbus;
+        selBus.addEventListener("change", () => { state.hwPlc.fieldbus = selBus.value; markDirty(); });
+        const inNic = el("input", { class: "in-sm mono", value: state.hwPlc.interface });
+        inNic.addEventListener("input", () => { state.hwPlc.interface = inNic.value; markDirty(); });
+        const chkDc = el("input", { type: "checkbox" });
+        chkDc.checked = Boolean(state.hwPlc.dc_sync0);
+        chkDc.addEventListener("change", () => { state.hwPlc.dc_sync0 = chkDc.checked; markDirty(); });
+        const inDesc = el("input", { class: "in-sm", value: slot.description || "" });
+        inDesc.addEventListener("input", () => { slot.description = inDesc.value; markDirty(); });
+
+        fieldRow(form, "PLC name", inName);
+        fieldRow(form, "Controller model", inModel);
+        fieldRow(form, "Scan cycle (\u00b5s)", inPeriod);
+        fieldRow(form, "Fieldbus", selBus);
+        fieldRow(form, "NIC interface", inNic);
+        fieldRow(form, "DC SYNC0", el("label", { class: "hw-check" }, chkDc, "Enable Distributed Clocks sync"));
+        fieldRow(form, "Slot 0 description", inDesc);
+        propsBody.append(form);
+      } else {
+        const makeText = (key, mono) => {
+          const inp = el("input", { class: "in-sm" + (mono ? " mono" : ""), value: slot[key] || "" });
+          inp.addEventListener("input", () => {
+            slot[key] = inp.value;
+            markDirty();
+            renderRail();
+            setText(propsTitle, `Slot ${state.selectedSlot}: ${slot.module} \u2014 Module Properties`);
+          });
+          return inp;
+        };
+        fieldRow(form, "Module name", makeText("module", false));
+        fieldRow(form, "Part number", makeText("part_number", false));
+        fieldRow(form, "Role", makeText("role", false));
+        fieldRow(form, "Address range", makeText("address_range", true));
+        fieldRow(form, "Description", makeText("description", false));
+
+        const move = (delta) => {
+          const i = state.selectedSlot;
+          const j = i + delta;
+          if (i <= 0 || j <= 0 || j >= slots.length) return;
+          const tmp = slots[i];
+          slots[i] = slots[j];
+          slots[j] = tmp;
+          slots.forEach((s, idx) => { s.slot = idx; });
+          state.selectedSlot = j;
+          markDirty();
+          renderRail();
+          renderProps();
+        };
+        const btnLeft = el("button", { type: "button", class: "sbtn", onclick: () => move(-1) }, "\u2190 Move left");
+        if (state.selectedSlot <= 1) btnLeft.disabled = true;
+        const btnRight = el("button", { type: "button", class: "sbtn", onclick: () => move(1) }, "Move right \u2192");
+        if (state.selectedSlot >= slots.length - 1) btnRight.disabled = true;
+        const btnDel = el("button", {
+          type: "button",
+          class: "sbtn sbtn-err",
+          style: "margin-left:auto;",
+          onclick: () => {
+            const removed = slots.splice(state.selectedSlot, 1)[0];
+            slots.forEach((s, idx) => { s.slot = idx; });
+            state.selectedSlot = Math.min(state.selectedSlot, slots.length - 1);
+            markDirty();
+            renderRail();
+            renderProps();
+            addLog(`Removed ${removed.module} from rack`);
+          },
+        }, "Remove module");
+
+        propsBody.append(form, el("div", { class: "hw-actions" }, btnLeft, btnRight, btnDel));
+      }
+    }
+
+    if (state.hwDraft) {
+      renderRail();
+      renderProps();
+    }
+
+    return {
+      paths: () => ({ hardware: "/api/hardware" }),
+      update({ hardware }) {
+        if (!state.hwDraft && hardware && hardware.length) {
+          state.hwDraft = hardware.map((m, i) => ({
+            slot: i,
+            module: m.module || "",
+            part_number: m.part_number || "",
+            role: m.role || "",
+            address_range: m.address_range || "",
+            description: m.description || "",
+          }));
+          if (state.status) {
+            state.hwPlc.name = state.status.name || state.hwPlc.name;
+            state.hwPlc.scan_period_us = state.status.period_us || state.hwPlc.scan_period_us;
+            state.hwPlc.fieldbus = state.status.fieldbus || state.hwPlc.fieldbus;
+          }
+          renderRail();
+          renderProps();
+        }
+      },
+    };
+  }
+
+  // ---------- page: HMI_1 Screen Designer & Operator Kiosk
+
+  async function triggerHmiWidget(w, curVal) {
+    if (w.confirm && !window.confirm(`Confirm HMI action: ${w.label}?`)) return;
+    if (w.action && w.action.startsWith("cmd:")) {
+      const cmd = w.action.slice(4);
+      await send("POST", "/api/command", { command: cmd }, `HMI: Sent ${cmd.toUpperCase()}`);
+      return;
+    }
+    const target = String(w.bind || "").trim();
+    if (!target) return;
+    const nextBool = w.action === "write_true" ? true : w.action === "write_false" ? false : !Boolean(curVal);
+    if (target.startsWith("%")) {
+      const addr = normAddress(target);
+      await send("PUT", "/api/forces/" + addr, { value: nextBool }, `HMI: Forced %${addr} = ${nextBool}`);
+    } else {
+      await send("PUT", "/api/variables/" + encodeURIComponent(target), { value: nextBool }, `HMI: Set ${target} = ${nextBool}`);
+    }
+  }
+
+  function buildHmiGrid(screen, opts) {
+    const interactive = Boolean(opts && opts.interactive);
+    const grid = el("div", { class: "hmi-grid" + (interactive ? "" : " is-design") });
+    const refs = [];
+
+    for (const w of screen.widgets || []) {
+      const col = Math.max(1, Math.min(12, Number(w.x) || 1));
+      const spanW = Math.max(1, Math.min(13 - col, Number(w.w) || 3));
+      const row = Math.max(1, Math.min(24, Number(w.y) || 1));
+      const spanH = Math.max(1, Math.min(8, Number(w.h) || 2));
+      const isSel = !interactive && opts && opts.selectedId === w.id;
+      const box = el("div", {
+        class: "hmi-widget" + (isSel ? " sel" : ""),
+        style: `grid-column: ${col} / span ${spanW}; grid-row: ${row} / span ${spanH};`,
+      });
+      if (!interactive && opts && opts.onSelect) {
+        box.addEventListener("click", (e) => {
+          e.stopPropagation();
+          opts.onSelect(w.id);
+        });
+      }
+
+      const ref = { w, box, curVal: null };
+      if (w.type === "label") {
+        box.append(el("div", { class: "hmi-sec-lbl" }, w.label || "Section"));
+      } else if (w.type === "light") {
+        const lamp = el("span", { class: "hmi-lamp" });
+        const txt = el("span", { class: "hmi-lamp-txt mono" }, "\u2014");
+        box.append(
+          el("div", { class: "hmi-w-title" }, w.label || "Indicator"),
+          el("div", { class: "hmi-light-row" }, lamp, txt),
+        );
+        if (!interactive) box.append(el("div", { class: "hmi-w-bind mono" }, w.bind || "(unbound)"));
+        ref.lamp = lamp;
+        ref.txt = txt;
+      } else if (w.type === "display") {
+        const val = el("div", { class: "hmi-val-big mono" }, "\u2014");
+        box.append(el("div", { class: "hmi-w-title" }, w.label || "Display"), val);
+        if (!interactive) box.append(el("div", { class: "hmi-w-bind mono" }, w.bind || "(unbound)"));
+        ref.val = val;
+      } else if (w.type === "gauge") {
+        const val = el("span", { class: "mono name" }, "\u2014");
+        const fill = el("div", { class: "hmi-gauge-fill" });
+        box.append(
+          el("div", { class: "impact-row" }, el("span", { class: "hmi-w-title" }, w.label || "Gauge"), val),
+          el("div", { class: "hmi-gauge-track" }, fill),
+        );
+        if (!interactive) box.append(el("div", { class: "hmi-w-bind mono" }, `${w.bind || "(unbound)"} [${w.min}..${w.max}]`));
+        ref.val = val;
+        ref.fill = fill;
+      } else if (w.type === "button" || w.type === "toggle") {
+        const extraCls = w.action === "cmd:stop" ? " is-stop" : w.action === "cmd:reset" ? " is-err" : "";
+        const btn = el("button", {
+          type: "button",
+          class: "hmi-btn-act" + extraCls,
+          onclick: (e) => {
+            if (!interactive) return;
+            e.stopPropagation();
+            triggerHmiWidget(w, ref.curVal);
+          },
+        }, w.label || "Button");
+        box.append(btn);
+        if (!interactive) box.append(el("div", { class: "hmi-w-bind mono" }, w.action || w.bind || "(no action)"));
+        ref.btn = btn;
+      } else if (w.type === "input") {
+        const inp = el("input", { class: "in-sm mono", placeholder: "Value...", disabled: !interactive, "aria-label": w.label || "Setpoint" });
+        const setBtn = el("button", {
+          type: "button",
+          class: "sbtn sbtn-primary",
+          disabled: !interactive,
+          onclick: async (e) => {
+            if (!interactive) return;
+            e.stopPropagation();
+            const target = String(w.bind || "").trim();
+            if (!target) return;
+            const num = Number(inp.value);
+            if (!Number.isFinite(num)) { showError(`${w.label}: enter a valid number.`); return; }
+            if (w.confirm && !window.confirm(`Write ${num} to ${target}?`)) return;
+            await send("PUT", "/api/variables/" + encodeURIComponent(target), { value: num }, `HMI: Set ${target} = ${num}`);
+          },
+        }, "Set");
+        box.append(
+          el("div", { class: "hmi-w-title" }, w.label || "Setpoint"),
+          el("div", { class: "hmi-in-row" }, inp, setBtn),
+        );
+        if (!interactive) box.append(el("div", { class: "hmi-w-bind mono" }, w.bind || "(unbound)"));
+        ref.inp = inp;
+      } else if (w.type === "alarms") {
+        const list = el("div", { class: "hmi-alarms-list" });
+        box.append(el("div", { class: "hmi-w-title" }, w.label || "Alarms"), list);
+        ref.list = list;
+      }
+
+      grid.append(box);
+      refs.push(ref);
+    }
+
+    return {
+      grid,
+      update({ variables, io, events }) {
+        const varMap = new Map((variables || []).map((v) => [v.name.toLowerCase(), v]));
+        for (const r of refs) {
+          const w = r.w;
+          if (w.type === "alarms" && r.list) {
+            r.list.replaceChildren();
+            if (state.activeAlarms.length) {
+              for (const al of state.activeAlarms.slice(0, 8)) {
+                const row = el("div", { class: "hmi-alarm-row" },
+                  el("span", { class: alarmClassStyle(al.class) }, al.class || "Alarm"),
+                  el("span", { class: "mono muted" }, al.came_ms ? new Date(al.came_ms).toTimeString().slice(0, 8) : ""),
+                  el("span", { style: "flex:1;" }, `${al.name}: ${al.text}`),
+                );
+                if (interactive && al.waiting) {
+                  row.append(el("button", {
+                    type: "button",
+                    class: "sbtn",
+                    onclick: (e) => { e.stopPropagation(); acknowledgePlcAlarm(al.name); },
+                  }, "Ack"));
+                }
+                r.list.append(row);
+              }
+            } else {
+              r.list.append(el("div", { class: "muted" }, "No active PLC alarms."));
+            }
+            continue;
+          }
+          if (!w.bind) continue;
+          const res = resolveSymbolValue(w.bind, varMap, io);
+          r.curVal = res ? res.value : null;
+          if (w.type === "light" && r.lamp) {
+            const on = Boolean(res && res.value);
+            setClass(r.lamp, "hmi-lamp" + (on ? " on" : ""));
+            setText(r.txt, res ? res.text : "\u2014");
+          } else if (w.type === "display" && r.val) {
+            const unit = w.unit ? " " + w.unit : "";
+            setText(r.val, res ? res.text + unit : "\u2014");
+          } else if (w.type === "gauge" && r.fill) {
+            const num = res ? Number(res.value) : 0;
+            const lo = Number(w.min) || 0;
+            const hi = Number(w.max) || 100;
+            const pct = hi > lo ? Math.max(0, Math.min(100, ((num - lo) / (hi - lo)) * 100)) : 0;
+            r.fill.style.width = pct.toFixed(1) + "%";
+            setText(r.val, res ? res.text + (w.unit ? " " + w.unit : "") : "\u2014");
+          } else if (w.type === "toggle" && r.btn) {
+            const on = Boolean(res && res.value);
+            setText(r.btn, `${w.label}: ${on ? "ON" : "OFF"}`);
+            setClass(r.btn, "hmi-btn-act" + (on ? " is-on" : ""));
+          } else if (w.type === "input" && r.inp && document.activeElement !== r.inp) {
+            if (res) r.inp.value = res.text;
+          }
+        }
+      },
+    };
+  }
+
+  function openHmiKiosk() {
+    if (state.activeHmiIdx >= state.hmiScreens.length) state.activeHmiIdx = 0;
+    state.kioskOpen = true;
+    $("hmiKiosk").hidden = false;
+    const nav = $("kioskNav");
+    nav.replaceChildren();
+    state.hmiScreens.forEach((scr, idx) => {
+      nav.append(el("button", {
+        type: "button",
+        class: "sbtn" + (idx === state.activeHmiIdx ? " sbtn-primary" : ""),
+        onclick: () => { state.activeHmiIdx = idx; openHmiKiosk(); },
+      }, scr.name));
+    });
+    const scr = state.hmiScreens[state.activeHmiIdx];
+    const built = buildHmiGrid(scr, { interactive: true });
+    $("kioskBody").replaceChildren(built.grid);
+    state.kioskUpdater = built;
+    if (state.lastVariables.length || state.lastIo) {
+      built.update({ variables: state.lastVariables, io: state.lastIo, events: state.lastEvents });
+    }
+    poll();
+  }
+
+  function closeHmiKiosk() {
+    state.kioskOpen = false;
+    state.kioskUpdater = null;
+    $("hmiKiosk").hidden = true;
+  }
+
+  function hmiPage(root) {
+    if (state.activeHmiIdx >= state.hmiScreens.length) state.activeHmiIdx = 0;
+    const screen = state.hmiScreens[state.activeHmiIdx];
+    if (state.selectedWidgetId && !screen.widgets.some((w) => w.id === state.selectedWidgetId)) {
+      state.selectedWidgetId = null;
+    }
+
+    const importInput = el("input", { type: "file", accept: ".json", hidden: true });
+    function remountHmi() {
+      const p = $("page");
+      p.replaceChildren();
+      state.view = hmiPage(p);
+      renderHmiTree();
+      poll();
+    }
+
+    importInput.addEventListener("change", async () => {
+      const f = importInput.files && importInput.files[0];
+      if (!f) return;
+      try {
+        const parsed = JSON.parse(await f.text());
+        if (Array.isArray(parsed)) {
+          state.hmiScreens = parsed;
+          state.activeHmiIdx = 0;
+        } else if (parsed && Array.isArray(parsed.widgets)) {
+          screen.widgets = parsed.widgets;
+          if (parsed.name) screen.name = String(parsed.name);
+        } else {
+          throw new Error("Expected screen JSON with a 'widgets' array.");
+        }
+        saveHmiScreens();
+        state.selectedWidgetId = null;
+        remountHmi();
+        addLog(`Imported HMI layout from ${f.name}`);
+      } catch (e) {
+        showError("HMI import failed: " + e.message);
+      }
+      importInput.value = "";
+    });
+
+    function exportScreenJson() {
+      const href = "data:text/plain;charset=utf-8," + encodeURIComponent(JSON.stringify(state.hmiScreens, null, 2) + "\n");
+      el("a", { href, download: "hmi_screens.json" }).click();
+      addLog("Exported hmi_screens.json");
+    }
+
+    const modeSeg = el("div", { class: "seg" },
+      ...[["design", "Design"], ["live", "Live Test"]].map(([m, lbl]) =>
+        el("button", {
+          type: "button",
+          class: state.hmiMode === m ? "active" : "",
+          onclick: () => { state.hmiMode = m; remountHmi(); },
+        }, lbl),
+      ),
+    );
+
+    const built = buildHmiGrid(screen, {
+      interactive: state.hmiMode === "live",
+      selectedId: state.selectedWidgetId,
+      onSelect: (id) => {
+        state.selectedWidgetId = id;
+        remountHmi();
+      },
+    });
+
+    const propsBody = el("div", { class: "hw-pane-body" });
+    const selWidget = screen.widgets.find((w) => w.id === state.selectedWidgetId);
+    if (!selWidget) {
+      propsBody.append(el("p", { class: "note" }, "Click any widget on the canvas in Design mode to edit its label, PLC variable/I/O binding, grid position, and behavior — or add widgets from the HMI Toolbox on the right."));
+    } else {
+      const form = el("div", { class: "hw-form" });
+      const addField = (label, inputNode) => { form.append(el("label", null, label), inputNode); };
+
+      const inLabel = el("input", { class: "in-sm", value: selWidget.label || "" });
+      inLabel.addEventListener("change", () => { selWidget.label = inLabel.value; saveHmiScreens(); remountHmi(); });
+      addField("Label", inLabel);
+
+      const inBind = el("input", { class: "in-sm mono", value: selWidget.bind || "", placeholder: "e.g. %IX0.0, %QX0.0, %IW64, Main.Setpoint" });
+      inBind.addEventListener("change", () => { selWidget.bind = inBind.value.trim(); saveHmiScreens(); remountHmi(); });
+      addField("PLC Binding", inBind);
+
+      if (selWidget.type === "button" || selWidget.type === "toggle") {
+        const selAct = el("select", { class: "in-sm" },
+          el("option", { value: "toggle" }, "Toggle bound variable / I/O"),
+          el("option", { value: "write_true" }, "Write TRUE to binding"),
+          el("option", { value: "write_false" }, "Write FALSE to binding"),
+          el("option", { value: "cmd:start" }, "PLC Command: Start CPU"),
+          el("option", { value: "cmd:stop" }, "PLC Command: Stop CPU"),
+          el("option", { value: "cmd:reset" }, "PLC Command: Reset Fault"),
+        );
+        selAct.value = selWidget.action || "toggle";
+        selAct.addEventListener("change", () => { selWidget.action = selAct.value; saveHmiScreens(); remountHmi(); });
+        addField("Action", selAct);
+      }
+
+      const posRow = el("div", { class: "inline-actions" });
+      for (const [key, lbl, minV, maxV] of [["x", "Col", 1, 12], ["y", "Row", 1, 24], ["w", "W", 1, 12], ["h", "H", 1, 8]]) {
+        const inp = el("input", { class: "in-sm mono", type: "number", min: String(minV), max: String(maxV), value: String(selWidget[key] || minV), style: "width:54px;" });
+        inp.addEventListener("change", () => { selWidget[key] = Math.max(minV, Math.min(maxV, Number(inp.value) || minV)); saveHmiScreens(); remountHmi(); });
+        posRow.append(el("span", { class: "muted" }, lbl), inp);
+      }
+      addField("Grid (12-col)", posRow);
+
+      if (selWidget.type === "gauge" || selWidget.type === "display") {
+        const rngRow = el("div", { class: "inline-actions" });
+        const inMin = el("input", { class: "in-sm mono", type: "number", value: String(selWidget.min ?? 0), style: "width:70px;" });
+        const inMax = el("input", { class: "in-sm mono", type: "number", value: String(selWidget.max ?? 100), style: "width:70px;" });
+        const inUnit = el("input", { class: "in-sm", value: selWidget.unit || "", placeholder: "Unit", style: "width:70px;" });
+        inMin.addEventListener("change", () => { selWidget.min = Number(inMin.value) || 0; saveHmiScreens(); remountHmi(); });
+        inMax.addEventListener("change", () => { selWidget.max = Number(inMax.value) || 100; saveHmiScreens(); remountHmi(); });
+        inUnit.addEventListener("change", () => { selWidget.unit = inUnit.value; saveHmiScreens(); remountHmi(); });
+        rngRow.append(el("span", { class: "muted" }, "Min"), inMin, el("span", { class: "muted" }, "Max"), inMax, el("span", { class: "muted" }, "Unit"), inUnit);
+        addField("Range / Unit", rngRow);
+      }
+
+      const chkConfirm = el("input", { type: "checkbox" });
+      chkConfirm.checked = Boolean(selWidget.confirm);
+      chkConfirm.addEventListener("change", () => { selWidget.confirm = chkConfirm.checked; saveHmiScreens(); });
+      addField("Safety confirm", el("label", { class: "hw-check" }, chkConfirm, "Prompt operator before writing"));
+
+      propsBody.append(
+        form,
+        el("div", { class: "hw-actions" },
+          el("button", {
+            type: "button",
+            class: "sbtn sbtn-err",
+            onclick: () => {
+              screen.widgets = screen.widgets.filter((x) => x.id !== selWidget.id);
+              state.selectedWidgetId = null;
+              saveHmiScreens();
+              remountHmi();
+            },
+          }, "Delete widget"),
+        ),
+      );
+    }
+
+    const propsPane = el("section", { class: "hw-props-pane" + (state.hmiPropsCollapsed ? " collapsed" : "") },
+      el("div", { class: "hw-pane-head" },
+        el("span", { class: "hw-pane-tab" }, selWidget ? `Properties — ${selWidget.label || selWidget.type}` : "Properties"),
+        el("button", {
+          type: "button",
+          class: "icon-btn",
+          title: "Collapse/Expand Properties",
+          onclick: () => { state.hmiPropsCollapsed = !state.hmiPropsCollapsed; remountHmi(); },
+        }, state.hmiPropsCollapsed ? "\u25b2" : "\u25bc"),
+      ),
+      propsBody,
+    );
+
+    const catList = el("div", { class: "cat-list" });
+    for (const item of HMI_TOOLBOX) {
+      catList.append(el("div", { class: "cat-item" },
+        el("div", null, el("div", { class: "name" }, item.title), el("div", { class: "cat-meta" }, item.desc)),
+        el("button", {
+          type: "button",
+          class: "sbtn",
+          onclick: () => {
+            const maxRow = screen.widgets.reduce((m, w) => Math.max(m, (Number(w.y) || 1) + (Number(w.h) || 1)), 1);
+            const nw = {
+              id: "w-" + Date.now(),
+              type: item.type,
+              label: item.title,
+              bind: item.bind,
+              action: item.action,
+              x: 1,
+              y: Math.min(20, maxRow),
+              w: item.w,
+              h: item.h,
+              min: 0,
+              max: 100,
+              unit: "",
+              confirm: false,
+            };
+            screen.widgets.push(nw);
+            state.selectedWidgetId = nw.id;
+            state.hmiMode = "design";
+            saveHmiScreens();
+            remountHmi();
+            addLog(`Added ${item.title} to ${screen.name}`);
+          },
+        }, "+ Add"),
+      ));
+    }
+
+    setContextTaskCard("Toolbox", "HMI toolbox", catList, true);
+
+    const center = el("div", { class: "hw-center" },
+      el("div", { class: "hw-canvas" },
+        importInput,
+        el("div", { class: "toolbar" },
+          modeSeg,
+          el("button", { type: "button", class: "sbtn sbtn-primary", onclick: openHmiKiosk }, "Launch Operator Kiosk"),
+          el("span", { class: "tb-spacer" }),
+          el("button", {
+            type: "button",
+            class: "sbtn",
+            onclick: () => {
+              const next = prompt("Rename HMI screen:", screen.name);
+              if (!next || !next.trim()) return;
+              screen.name = next.trim();
+              saveHmiScreens();
+              updateDocHeader();
+              renderTabs();
+              remountHmi();
+            },
+          }, "Rename"),
+          el("button", { type: "button", class: "sbtn", onclick: () => importInput.click() }, "Import JSON"),
+          el("button", { type: "button", class: "sbtn", onclick: exportScreenJson }, "Export JSON"),
+          el("button", {
+            type: "button",
+            class: "sbtn sbtn-err",
+            onclick: () => {
+              if (state.hmiScreens.length <= 1) { showError("At least one HMI screen is required."); return; }
+              state.hmiScreens.splice(state.activeHmiIdx, 1);
+              state.activeHmiIdx = 0;
+              state.selectedWidgetId = null;
+              saveHmiScreens();
+              updateDocHeader();
+              renderTabs();
+              remountHmi();
+            },
+          }, "Delete"),
+        ),
+        built.grid,
+      ),
+      propsPane,
+    );
+
+    root.append(center);
+    return {
+      paths: () => ({ variables: "/api/variables", io: "/api/io", events: "/api/events" }),
+      update(data) { built.update(data); },
+    };
+  }
+
+  // ---------- page: Trace (1 kHz Oscilloscope with Hover Crosshair)
+
+  function tracePage(root) {
+    const picker = el("select", { "aria-label": "Signal to add" });
+    for (const id of allSignalIds()) {
+      const s = signalInfo(id);
+      picker.append(el("option", { value: id }, s.label));
+    }
+    const chips = el("div", { class: "chips" });
+    const info = el("span", { class: "note mono" }, "");
+    const canvas = el("canvas", { class: "trace-canvas" });
+    const values = table("Signal values", ["Signal", "Cursor / Latest", "Min", "Max"]);
+    const syncValues = keyed(values.body);
+    let trace = null;
+    let hoverIdx = null;
+    let viewStart = 0;
+    let viewEnd = 1;
+
+    function clampView(s, e) {
+      const span = Math.max(0.05, Math.min(1, e - s));
+      const start = Math.max(0, Math.min(1 - span, s));
+      viewStart = start;
+      viewEnd = start + span;
+    }
+
+    function zoomTrace(factor, centerFrac) {
+      const c = centerFrac === undefined ? (viewStart + viewEnd) / 2 : centerFrac;
+      const newSpan = Math.max(0.05, Math.min(1, (viewEnd - viewStart) * factor));
+      clampView(c - newSpan / 2, c + newSpan / 2);
+      draw();
+    }
+
+    function panTrace(deltaFrac) {
+      const shift = (viewEnd - viewStart) * deltaFrac;
+      clampView(viewStart + shift, viewEnd + shift);
+      draw();
+    }
+
+    function setSignals(list) {
+      state.signals = list;
+      store("plc_trace_signals", JSON.stringify(list));
+      renderChips();
+      draw();
+    }
+
+    function renderChips() {
+      chips.replaceChildren();
+      for (const id of state.signals || []) {
+        const s = signalInfo(id);
+        if (!s) continue;
+        chips.append(el("span", { class: "chip mono" },
+          s.label,
+          el("button", { type: "button", "aria-label": "Remove " + s.label, onclick: () => setSignals(state.signals.filter((x) => x !== id)) }, "\u00d7"),
+        ));
+      }
+    }
+
+    canvas.addEventListener("mousemove", (ev) => {
+      if (!trace || !trace.samples || trace.samples.length < 2) { hoverIdx = null; return; }
+      const rect = canvas.getBoundingClientRect();
+      const frac = Math.min(Math.max((ev.clientX - rect.left) / rect.width, 0), 1);
+      const all = trace.samples;
+      const i0 = Math.floor(viewStart * (all.length - 1));
+      const i1 = Math.max(i0 + 1, Math.ceil(viewEnd * (all.length - 1)));
+      hoverIdx = Math.round(frac * (i1 - i0));
+      draw();
+    });
+    canvas.addEventListener("mouseleave", () => { hoverIdx = null; draw(); });
+    canvas.addEventListener("wheel", (ev) => {
+      ev.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const frac = Math.min(Math.max((ev.clientX - rect.left) / rect.width, 0), 1);
+      const center = viewStart + frac * (viewEnd - viewStart);
+      zoomTrace(ev.deltaY > 0 ? 1.35 : 0.72, center);
+    }, { passive: false });
+
+    function draw() {
+      if (!trace) return;
+      const allSamples = trace.samples || [];
+      if (!state.signals && allSamples.length) {
+        state.signals = defaultSignals(allSamples);
+        renderChips();
+      }
+      const i0 = allSamples.length > 1 ? Math.floor(viewStart * (allSamples.length - 1)) : 0;
+      const i1 = allSamples.length > 1 ? Math.max(i0 + 1, Math.ceil(viewEnd * (allSamples.length - 1))) : allSamples.length - 1;
+      const samples = allSamples.length > 1 ? allSamples.slice(i0, i1 + 1) : allSamples;
+      const list = state.signals || defaultSignals(samples);
+      const zoomPct = Math.round(100 / Math.max(0.05, viewEnd - viewStart));
+      const statusText = trace.frozen ? `FROZEN @ cycle ${trace.trigger_cycle}` : `LIVE (${samples.length}/${allSamples.length} samples · ${zoomPct}%)`;
+      const cursorSample = hoverIdx !== null && samples[hoverIdx] ? samples[hoverIdx] : samples[samples.length - 1];
+      setText(info, cursorSample ? `${statusText} | Cycle ${cursorSample.cycle}` : statusText);
+
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      const w = Math.max(200, Math.round(rect.width));
+      const h = 280;
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      const cs = getComputedStyle(document.documentElement);
+      const colGrid = cs.getPropertyValue("--border").trim();
+      const colAccent = cs.getPropertyValue("--accent").trim();
+      const colOk = cs.getPropertyValue("--ok").trim();
+      const colErr = cs.getPropertyValue("--err").trim();
+      const colText = cs.getPropertyValue("--text").trim();
+      const palette = [colAccent, colOk, colErr, colText];
+
+      const rows = [];
+      if (samples.length >= 2 && list.length) {
+        const laneH = h / list.length;
+        list.forEach((id, li) => {
+          const s = signalInfo(id);
+          const vals = samples.map((pt) => signalValue(pt, id));
+          const [lo, hi] = laneRange(vals, s.digital);
+          const top = li * laneH + 6;
+          const inner = laneH - 12;
+
+          ctx.strokeStyle = colGrid;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(0, (li + 1) * laneH);
+          ctx.lineTo(w, (li + 1) * laneH);
+          ctx.stroke();
+
+          ctx.strokeStyle = palette[li % palette.length];
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          vals.forEach((v, i) => {
+            const x = (i / (samples.length - 1)) * w;
+            const norm = (Number(v) - lo) / (hi - lo);
+            const y = top + inner - norm * inner;
+            if (i === 0) ctx.moveTo(x, y);
+            else if (s.digital) {
+              const prevNorm = (Number(vals[i - 1]) - lo) / (hi - lo);
+              ctx.lineTo(x, top + inner - prevNorm * inner);
+              ctx.lineTo(x, y);
+            } else ctx.lineTo(x, y);
+          });
+          ctx.stroke();
+
+          const curVal = cursorSample ? signalValue(cursorSample, id) : null;
+          rows.push({ id, label: s.label, cur: curVal, lo, hi, digital: s.digital });
+        });
+
+        const trigPos = cyclePosition(samples, trace.trigger_cycle);
+        if (trigPos !== null) {
+          const tx = trigPos * w;
+          ctx.strokeStyle = colErr;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(tx, 0);
+          ctx.lineTo(tx, h);
+          ctx.stroke();
+        }
+        if (hoverIdx !== null && samples.length > 1) {
+          const cx = (hoverIdx / (samples.length - 1)) * w;
+          ctx.strokeStyle = colText;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(cx, 0);
+          ctx.lineTo(cx, h);
+          ctx.stroke();
+        }
+      }
+
+      syncValues(
+        rows,
+        (r) => r.id,
+        (r) => {
+          const cVal = el("td", { class: "mono name" });
+          const cMin = el("td", { class: "mono muted" });
+          const cMax = el("td", { class: "mono muted" });
+          const node = el("tr", null, el("td", { class: "mono" }, r.label), cVal, cMin, cMax);
+          return { node, cVal, cMin, cMax };
+        },
+        (row, r) => {
+          setText(row.cVal, r.digital ? (r.cur ? "TRUE" : "FALSE") : formatValue("REAL", r.cur));
+          setText(row.cMin, r.digital ? "FALSE" : formatValue("REAL", r.lo));
+          setText(row.cMax, r.digital ? "TRUE" : formatValue("REAL", r.hi));
+        },
+      );
+    }
+
+    renderChips();
+    root.append(
+      el("div", { class: "toolbar" },
+        el("label", null, "Signal", picker),
+        el("button", {
+          type: "button",
+          class: "sbtn",
+          onclick: () => {
+            const list = state.signals || [];
+            if (!list.includes(picker.value)) setSignals(list.concat(picker.value));
+          },
+        }, "Add"),
+        el("button", { type: "button", class: "sbtn", onclick: () => zoomTrace(0.6), title: "Zoom in" }, "Zoom +"),
+        el("button", { type: "button", class: "sbtn", onclick: () => zoomTrace(1.6), title: "Zoom out" }, "Zoom \u2212"),
+        el("button", { type: "button", class: "sbtn", onclick: () => panTrace(-0.25), title: "Pan left" }, "\u2190"),
+        el("button", { type: "button", class: "sbtn", onclick: () => panTrace(0.25), title: "Pan right" }, "\u2192"),
+        el("button", { type: "button", class: "sbtn", onclick: () => { viewStart = 0; viewEnd = 1; draw(); }, title: "Reset zoom" }, "Reset"),
+        el("button", { type: "button", class: "sbtn", onclick: () => send("POST", "/api/trace/rearm", undefined, "Rearmed 1 kHz trace trigger") }, "Rearm trigger"),
+        el("a", { class: "sbtn", href: "/api/trace.csv", download: "trace.csv" }, "Export CSV"),
+        info,
+      ),
+      chips,
+      canvas,
+      values.node,
+    );
+    return {
+      paths: () => ({ trace: "/api/trace" }),
+      update(data) {
+        trace = data.trace;
+        draw();
+      },
+      redraw: draw,
+    };
+  }
+
+  // ---------- page: Diagnostics Buffer (Events)
+
+  function eventsPage(root) {
+    const view = table("Diagnostics buffer", ["#", "Time", "Cycle", "Severity", "Source", "Message"]);
+    const sync = keyed(view.body);
+    const sevSel = el("select", { "aria-label": "Minimum severity" },
+      el("option", { value: "0" }, "All (INFO+)"),
+      el("option", { value: "1" }, "WARN & FAULT"),
+      el("option", { value: "2" }, "FAULT only"),
+    );
+    sevSel.value = String(state.filters.events);
+    let last = [];
+
+    function render() {
+      const list = filterEvents(last, state.filters.events);
+      sync(
+        list,
+        (e) => String(e.seq),
+        (e) => {
+          const sev = el("span", { class: "pill" }, e.severity);
+          const node = el("tr", null,
+            el("td", { class: "mono" }, e.seq),
+            el("td", { class: "mono nowrap" }, new Date(e.unix_ms).toTimeString().slice(0, 8)),
+            el("td", { class: "mono" }, e.cycle),
+            el("td", null, sev),
+            el("td", { class: "mono" }, e.source),
+            el("td", null, e.message),
+          );
+          return { node, sev };
+        },
+        (row, e) => {
+          const r = eventRank(e.severity);
+          setClass(row.sev, "pill " + (r === 2 ? "pill-err" : r === 1 ? "pill-warn" : "pill-ok"));
+        },
+      );
+    }
+
+    sevSel.addEventListener("change", () => {
+      state.filters.events = Number(sevSel.value) || 0;
+      render();
+    });
+
+    root.append(el("div", { class: "toolbar" }, el("label", null, "Severity", sevSel)), view.node);
+    return {
+      paths: () => ({ events: "/api/events" }),
+      update({ events }) {
+        last = events || [];
+        render();
+      },
+    };
+  }
+
+  // ---------- bottom inspector drawer (Diagnostics / Cross-Reference / Activity Log)
+
+  let xrefQuery = "%IX0.0";
+
+  function openCrossReference(symbol) {
+    xrefQuery = String(symbol || "").trim();
+    state.drawerTab = "xref";
+    $("dTabEvents").classList.remove("active");
+    $("dTabXref").classList.add("active");
+    $("dTabConsole").classList.remove("active");
+    setDrawerOpen(true);
+  }
+
+  function jumpToRef(j) {
+    if (!j) return;
+    if (j.page === "program" && j.blockId) {
+      state.activeBlockId = j.blockId;
+      state.stViewMode = "edit";
+      openPage("program", true);
+    } else if (j.page === "hmi") {
+      state.activeHmiIdx = j.hmiIdx || 0;
+      state.selectedWidgetId = j.widgetId || null;
+      openPage("hmi", true);
+    } else if (j.page === "watch") {
+      state.activeWatchIdx = j.watchIdx || 0;
+      openPage("watch", true);
+    } else if (j.page === "tags") {
+      if (j.filter) state.filters.tags = j.filter;
+      openPage("tags", true);
+    } else {
+      openPage(j.page, true);
+    }
+  }
+
+  function renderDrawer() {
+    const body = $("drawerBody");
+    body.replaceChildren();
+    if (state.drawerTab === "events") {
+      const view = table("Recent events", ["#", "Time", "Cycle", "Severity", "Source", "Message"]);
+      const list = filterEvents(state.lastEvents, 0).slice(0, 25);
+      for (const e of list) {
+        const r = eventRank(e.severity);
+        view.body.append(el("tr", null,
+          el("td", { class: "mono" }, e.seq),
+          el("td", { class: "mono nowrap" }, new Date(e.unix_ms).toTimeString().slice(0, 8)),
+          el("td", { class: "mono" }, e.cycle),
+          el("td", null, el("span", { class: "pill " + (r === 2 ? "pill-err" : r === 1 ? "pill-warn" : "pill-ok") }, e.severity)),
+          el("td", { class: "mono" }, e.source),
+          el("td", null, e.message),
+        ));
+      }
+      body.append(view.node);
+    } else if (state.drawerTab === "xref") {
+      const searchIn = el("input", {
+        type: "search",
+        class: "in-sm mono",
+        value: xrefQuery,
+        placeholder: "Symbol or address (e.g. %IX0.0, %QX0.0, Running, %IW64)...",
+        style: "width:300px;",
+      });
+      const refs = buildCrossReference(xrefQuery, {
+        folders: state.programFolders,
+        tags: state.tagsDraft || state.lastTags,
+        alarms: state.activeAlarms,
+        watchTables: state.watchTables,
+        hmiScreens: state.hmiScreens,
+      });
+      searchIn.addEventListener("change", () => { xrefQuery = searchIn.value.trim(); renderDrawer(); });
+      searchIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { xrefQuery = searchIn.value.trim(); renderDrawer(); } });
+
+      const view = table("Cross-reference", ["Where", "Location", "Access", "Context"]);
+      for (const r of refs) {
+        const accCls = r.access === "Write" || r.access === "Read / Write" ? "pill pill-warn" : r.access === "Safety Tag" || r.access === "Trigger" ? "pill pill-err" : "pill";
+        view.body.append(el("tr", null,
+          el("td", { class: "nowrap name" }, r.where),
+          el("td", null, el("button", { type: "button", class: "xref-btn mono", onclick: () => jumpToRef(r.jump) }, r.location)),
+          el("td", null, el("span", { class: accCls }, r.access)),
+          el("td", { class: "mono muted" }, r.context),
+        ));
+      }
+      body.append(
+        el("div", { class: "toolbar" },
+          el("label", null, "Cross-reference for", searchIn),
+          el("button", { type: "button", class: "sbtn", onclick: () => { xrefQuery = searchIn.value.trim(); renderDrawer(); } }, "Find usages"),
+          el("span", { class: "note" }, `${refs.length} reference${refs.length === 1 ? "" : "s"} found`),
+        ),
+        view.node,
+      );
+    } else {
+      const list = el("div", { class: "mono" });
+      for (const line of state.consoleLogs) list.append(el("div", null, line));
+      body.append(list);
+    }
+  }
+
+  function setDrawerOpen(open) {
+    state.drawerOpen = open;
+    $("bottomDrawer").classList.toggle("collapsed", !open);
+    setText($("btnDrawerToggle"), open ? "\u25bc" : "\u25b2");
+    if (open) { renderDrawer(); poll(); }
+  }
+
+  // ---------- floating PLCSIM panel
+
+  const simBitButtons = [];
+  let simAiInput = null;
+  let simEncInput = null;
+
+  function buildSimPanel() {
+    const body = $("simBody");
+    body.replaceChildren();
+    const grid = el("div", { class: "sim-bit-grid" });
+    simBitButtons.length = 0;
     for (let b = 0; b < 8; b++) {
-      setText(`wt-v-di-${b}`, t.io.di0_bits[b] ? "TRUE" : "FALSE");
-      setClass(`wt-v-di-${b}`, "pill " + (t.io.di0_bits[b] ? "on" : ""));
-      setText(`wt-f-di-${b}`, f.di0_forced[b] ? `FORCED ${f.di0_values[b] ? 1 : 0}` : "Normal");
-      setClass(`wt-f-di-${b}`, f.di0_forced[b] ? "pill warn" : "muted");
+      const valSpan = el("span", { class: "mono" }, "0");
+      const btn = el("button", {
+        type: "button",
+        class: "sim-bit",
+        onclick: () => {
+          const next = state.simBits[b] ? 0 : 1;
+          state.simBits[b] = next;
+          pushSimInputs();
+        },
+      }, el("span", { class: "mono" }, `%IX0.${b}`), valSpan);
+      simBitButtons.push({ btn, valSpan });
+      grid.append(btn);
     }
-    for (let b = 0; b < 4; b++) {
-      setText(`wt-v-dq-${b}`, t.io.dq0_bits[b] ? "TRUE" : "FALSE");
-      setClass(`wt-v-dq-${b}`, "pill " + (t.io.dq0_bits[b] ? "on" : ""));
-      setText(`wt-f-dq-${b}`, f.dq0_forced[b] ? `FORCED ${f.dq0_values[b] ? 1 : 0}` : "Normal");
-      setClass(`wt-f-dq-${b}`, f.dq0_forced[b] ? "pill warn" : "muted");
+    simAiInput = el("input", { class: "in-sm mono", type: "number", value: "0", "aria-label": "Simulated IW64" });
+    simEncInput = el("input", { class: "in-sm mono", type: "number", value: "0", "aria-label": "Simulated ID80" });
+    body.append(
+      grid,
+      el("div", { class: "sim-row" },
+        el("label", { class: "mono" }, "%IW64"),
+        simAiInput,
+        el("button", { type: "button", class: "sbtn", onclick: () => { state.simAi0 = Number(simAiInput.value) || 0; pushSimInputs(); } }, "Set"),
+      ),
+      el("div", { class: "sim-row" },
+        el("label", { class: "mono" }, "%ID80"),
+        simEncInput,
+        el("button", { type: "button", class: "sbtn", onclick: () => { state.simEnc0 = Number(simEncInput.value) || 0; pushSimInputs(); } }, "Set"),
+      ),
+    );
+  }
+
+  function syncSimPanel(io) {
+    for (let b = 0; b < 8; b++) {
+      const bit = bitOf(io.di, b);
+      state.simBits[b] = bit;
+      if (simBitButtons[b]) {
+        setText(simBitButtons[b].valSpan, bit ? "1" : "0");
+        setClass(simBitButtons[b].btn, "sim-bit" + (bit ? " on" : ""));
+      }
     }
-  } else if ((state.activeTab === "axis0" || state.activeTab === "axis1") && mon) {
-    const ax = t.axes[state.activeTab === "axis0" ? 0 : 1];
-    setText("ax-st", ax.state);
-    setClass("ax-st", "pill " + (ax.state === "OPERATION_ENABLED" ? "on" : ax.state === "FAULT" ? "err" : ""));
-    setText("ax-pos", `${ax.position} cts`);
-    setText("ax-tgt", `${ax.target} cts`);
-    setText("ax-vel", `${ax.velocity} cts/s`);
-    setText("ax-err", `${ax.following_error} cts`);
-  } else if (state.activeTab === "trace-1khz" && state.trace) {
-    setText("tr-badge", state.trace.frozen ? `FROZEN @ ${state.trace.trigger_cycle}` : "LIVE 1 kHz");
-    setClass("tr-badge", "pill " + (state.trace.frozen ? "err" : "on"));
-    drawTrace();
-  } else if (state.activeTab === "online-diag" && mon && d) {
-    setText("od-title", d.title);
-    setClass("od-title", "pill " + (d.severity === "fault" ? "err" : "on"));
-    setText("od-cyc", t.jitter.cycles);
-    setText("od-ex", `${t.jitter.avg_exec_us} / ${t.jitter.max_exec_us} us`);
-    setText("od-jit", `${t.jitter.avg_abs_us} / <=${t.jitter.p99_us} us`);
-    setText("od-ovr", t.jitter.overruns);
-    setText("od-summary", d.summary);
+    if (simAiInput && document.activeElement !== simAiInput && io.ai && io.ai[0] !== undefined) {
+      simAiInput.value = String(io.ai[0]);
+      state.simAi0 = io.ai[0];
+    }
+    if (simEncInput && document.activeElement !== simEncInput && io.encoders && io.encoders[0] !== undefined) {
+      simEncInput.value = String(io.encoders[0]);
+      state.simEnc0 = io.encoders[0];
+    }
   }
-}
 
-function drawTrace() {
-  const c = document.getElementById("traceCanvas");
-  const tr = state.trace;
-  if (!c || !tr || !tr.samples || tr.samples.length < 2) return;
-  const r = c.getBoundingClientRect();
-  if (r.width > 0 && c.width !== Math.round(r.width)) c.width = Math.round(r.width);
-  c.height = 240;
-  const ctx = c.getContext("2d");
-  ctx.clearRect(0, 0, c.width, c.height);
-  ctx.strokeStyle = "rgba(130,145,165,0.22)";
-  for (let i = 1; i < 4; i++) { const y = (i / 4) * c.height; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(c.width, y); ctx.stroke(); }
-  const pts = tr.samples;
-  ctx.beginPath(); ctx.strokeStyle = "#006494"; ctx.lineWidth = 2;
-  pts.forEach((s, i) => { const x = (i / (pts.length - 1)) * c.width; const y = c.height - Math.min(Math.max((s.a0v + 210000) / 420000, 0.05), 0.95) * c.height; if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
-  ctx.stroke();
-  ctx.beginPath(); ctx.strokeStyle = "#00994d"; ctx.lineWidth = 2;
-  pts.forEach((s, i) => { const x = (i / (pts.length - 1)) * c.width; const y = c.height - Math.min(Math.max(s.a1p / 22000, 0.05), 0.95) * c.height; if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
-  ctx.stroke();
-  if (tr.trigger_cycle !== null) {
-    const idx = pts.findIndex((s) => s.c >= tr.trigger_cycle);
-    if (idx >= 0) { const tx = (idx / (pts.length - 1)) * c.width; ctx.beginPath(); ctx.strokeStyle = "#c62828"; ctx.lineWidth = 2; ctx.moveTo(tx, 0); ctx.lineTo(tx, c.height); ctx.stroke(); }
+  function pushSimInputs() {
+    const payload = { "%IW64": state.simAi0, "%ID80": state.simEnc0 };
+    for (let b = 0; b < 8; b++) payload[`%IX0.${b}`] = Boolean(state.simBits[b]);
+    send("PUT", "/api/sim/inputs", payload, "Updated PLCSIM inputs");
   }
-}
 
-function renderDrawer() {
-  const b = document.getElementById("drawerBody");
-  if (state.drawerTab === "events") {
-    b.innerHTML = `<table class="t-grid"><thead><tr><th>#</th><th>Time</th><th>Cycle</th><th>Level</th><th>Source</th><th>Message</th></tr></thead><tbody>` +
-      state.events.slice(0, 20).map((e) => `<tr><td class="mono">${e.seq}</td><td class="mono">${new Date(e.unix_ms).toTimeString().slice(0, 8)}</td><td class="mono">${e.cycle}</td><td><span class="pill ${e.severity === "FAULT" ? "err" : e.severity === "WARN" ? "warn" : "on"}">${e.severity}</span></td><td class="mono">${e.source}</td><td>${e.message}</td></tr>`).join("") +
-      `</tbody></table>`;
-  } else if (state.drawerTab === "console") {
-    b.innerHTML = `<div class="mono" style="line-height:1.6;">${state.logs.map((x) => `<div>${x}</div>`).join("")}</div>`;
-  } else {
-    const rules = (state.logic && state.logic.safety_rules) || [];
-    b.innerHTML = `<table class="t-grid"><tbody>${rules.map((r) => `<tr><td><span class="pill warn">${r.id}</span></td><td><strong>${r.rule}</strong></td><td>${r.reaction}</td></tr>`).join("")}</tbody></table>`;
+  // ---------- Ctrl+K Quick Jump Command Palette
+
+  function openPalette() {
+    $("paletteBg").hidden = false;
+    $("paletteInput").value = "";
+    renderPalette();
+    $("paletteInput").focus();
   }
+
+  function closePalette() {
+    $("paletteBg").hidden = true;
+  }
+
+  function renderPalette() {
+    const q = $("paletteInput").value;
+    const list = $("paletteList");
+    list.replaceChildren();
+    const items = [
+      ...Object.entries(pages).map(([id, p]) => ({ label: p.title, kind: "View", run: () => openPage(id, true) })),
+      { label: "Start CPU (RUN)", kind: "Command", run: () => send("POST", "/api/command", { command: "start" }, "Sent START") },
+      { label: "Stop CPU", kind: "Command", run: () => send("POST", "/api/command", { command: "stop" }, "Sent STOP") },
+      { label: "Reset Fault", kind: "Command", run: () => send("POST", "/api/command", { command: "reset" }, "Sent RESET") },
+      { label: "Unforce All I/O", kind: "Command", run: () => send("DELETE", "/api/forces", undefined, "Cleared all forces") },
+      { label: "Rearm 1 kHz Trace", kind: "Command", run: () => send("POST", "/api/trace/rearm", undefined, "Rearmed trace") },
+      ...state.lastVariables.map((v) => ({ label: v.name, kind: "Variable", run: () => { state.filters.variables = v.name; openPage("variables", true); } })),
+      ...state.lastTags.map((t) => ({ label: `${t.name} (${t.address})`, kind: "Tag", run: () => { state.filters.tags = t.name; openPage("tags", true); } })),
+    ].filter((it) => !q || matchesFilter(it.label + " " + it.kind, q)).slice(0, 18);
+
+    for (const it of items) {
+      list.append(el("button", {
+        type: "button",
+        class: "palette-item",
+        onclick: () => { closePalette(); it.run(); },
+      }, el("span", null, it.label), el("span", { class: "muted mono" }, it.kind)));
+    }
+  }
+
+  // ---------- splitters & global bindings
+
+  function bindDrag(elNode, fn) {
+    if (!elNode) return;
+    elNode.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      const mv = (ev) => fn(ev);
+      const up = () => { window.removeEventListener("mousemove", mv); window.removeEventListener("mouseup", up); };
+      window.addEventListener("mousemove", mv);
+      window.addEventListener("mouseup", up);
+    });
+  }
+
+  bindDrag($("splitLeft"), (ev) => {
+    const tree = $("paneTree");
+    if (!tree.classList.contains("collapsed")) {
+      tree.style.width = Math.min(Math.max(ev.clientX, 170), 340) + "px";
+    }
+  });
+  bindDrag($("splitBottom"), (ev) => {
+    if (state.drawerOpen) {
+      $("bottomDrawer").style.height = Math.min(Math.max(window.innerHeight - ev.clientY - 24, 90), 360) + "px";
+    }
+  });
+
+  function setTheme(name) {
+    const theme = themeName(name);
+    document.documentElement.setAttribute("data-theme", theme);
+    $("themeSelect").value = theme;
+    store("plc_theme", theme);
+    if (state.view && state.view.redraw) state.view.redraw();
+  }
+
+  $("themeSelect").addEventListener("change", (e) => setTheme(e.target.value));
+  for (const [id, command] of [["cmdStart", "start"], ["cmdStop", "stop"], ["cmdReset", "reset"]]) {
+    $(id).addEventListener("click", () => {
+      if ($(id).getAttribute("aria-disabled") !== "true") send("POST", "/api/command", { command }, `Sent ${command.toUpperCase()}`);
+    });
+  }
+  $("btnOnline").addEventListener("click", () => {
+    state.pollEnabled = !state.pollEnabled;
+    syncConnectionUi();
+    showCommands();
+    if (state.pollEnabled) poll();
+    else clearTimeout(state.timer);
+  });
+
+  function openCompareAndDeploy() {
+    state.stViewMode = "compare";
+    if (state.page === "program") {
+      updateDocHeader();
+      const p = $("page");
+      p.replaceChildren();
+      state.view = programPage(p);
+      poll();
+    } else {
+      openPage("program", true);
+    }
+  }
+  $("btnSync").addEventListener("click", openCompareAndDeploy);
+  $("btnDownload").addEventListener("click", openCompareAndDeploy);
+
+  $("stateBadge").addEventListener("click", () => {
+    state.rightCollapsed = false;
+    state.rightTab = "online";
+    syncRightPaneUi();
+    poll();
+  });
+  $("btnRightPane").addEventListener("click", () => openRightTab("online"));
+  $("btnCollapseRight").addEventListener("click", () => {
+    state.rightCollapsed = true;
+    syncRightPaneUi();
+  });
+  $("railOnline").addEventListener("click", () => openRightTab("online"));
+  $("railContext").addEventListener("click", () => openRightTab("context"));
+  $("railSettings").addEventListener("click", () => openRightTab("settings"));
+
+  $("btnPalette").addEventListener("click", openPalette);
+  $("btnPaletteClose").addEventListener("click", closePalette);
+  $("paletteInput").addEventListener("input", renderPalette);
+  $("paletteBg").addEventListener("click", (e) => { if (e.target === $("paletteBg")) closePalette(); });
+
+  // TIA Add New Block modal bindings
+  $("btnAddBlockModal").addEventListener("click", () => openAddBlockModal("FC"));
+  $("btnAddBlockClose").addEventListener("click", closeAddBlockModal);
+  $("btnAddBlockCancel").addEventListener("click", closeAddBlockModal);
+  $("btnAddBlockCreate").addEventListener("click", confirmAddBlockModal);
+  $("addBlockModal").addEventListener("click", (e) => { if (e.target === $("addBlockModal")) closeAddBlockModal(); });
+  $("newBlkName").addEventListener("keydown", (e) => { if (e.key === "Enter") confirmAddBlockModal(); });
+  for (const card of document.querySelectorAll("#blkTypeGrid .blk-card")) {
+    card.addEventListener("click", () => {
+      state.addModalKind = card.dataset.bkind || "FC";
+      syncAddBlockModalUi();
+      $("newBlkName").focus();
+      $("newBlkName").select();
+    });
+  }
+
+  function bindTreeToggle(btnId, bodyId) {
+    const btn = $(btnId);
+    const body = $(bodyId);
+    if (!btn || !body) return;
+    btn.addEventListener("click", () => {
+      const open = body.hidden;
+      body.hidden = !open;
+      setAttr(btn, "aria-expanded", open ? "true" : "false");
+      const caret = btn.querySelector(".tia-caret");
+      if (caret) setText(caret, open ? "\u25be" : "\u25b8");
+    });
+  }
+  bindTreeToggle("btnDeviceToggle", "tiaDeviceChildren");
+  bindTreeToggle("btnSecProg", "secProgBody");
+  bindTreeToggle("btnSecTags", "secTagsBody");
+  bindTreeToggle("btnSecComm", "secCommBody");
+  bindTreeToggle("btnHmiToggle", "tiaHmiChildren");
+  bindTreeToggle("btnSecHmiScr", "secHmiScrBody");
+
+  $("btnCollapseTree").addEventListener("click", () => {
+    const collapsed = $("paneTree").classList.toggle("collapsed");
+    setText($("btnCollapseTree"), collapsed ? "\u00bb" : "\u00ab");
+  });
+  $("btnTreeMobile").addEventListener("click", () => $("paneTree").classList.toggle("mobile-hidden"));
+  $("btnAddHmiScreen").addEventListener("click", addHmiScreen);
+  $("btnOpenKiosk").addEventListener("click", openHmiKiosk);
+  $("btnKioskExit").addEventListener("click", closeHmiKiosk);
+
+  $("dTabEvents").addEventListener("click", () => {
+    state.drawerTab = "events";
+    $("dTabEvents").classList.add("active");
+    $("dTabXref").classList.remove("active");
+    $("dTabConsole").classList.remove("active");
+    setDrawerOpen(true);
+  });
+  $("dTabXref").addEventListener("click", () => {
+    state.drawerTab = "xref";
+    $("dTabXref").classList.add("active");
+    $("dTabEvents").classList.remove("active");
+    $("dTabConsole").classList.remove("active");
+    setDrawerOpen(true);
+  });
+  $("dTabConsole").addEventListener("click", () => {
+    state.drawerTab = "console";
+    $("dTabConsole").classList.add("active");
+    $("dTabEvents").classList.remove("active");
+    $("dTabXref").classList.remove("active");
+    setDrawerOpen(true);
+  });
+  $("btnDrawerToggle").addEventListener("click", () => setDrawerOpen(!state.drawerOpen));
+
+  $("forceClear").addEventListener("click", () => { $("content").focus(); send("DELETE", "/api/forces", undefined, "Cleared all forces"); });
+  $("errorClose").addEventListener("click", () => { showError(""); $("content").focus(); });
+  $("skipLink").addEventListener("click", (e) => { e.preventDefault(); $("content").focus(); });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.ctrlKey && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); }
+    else if (e.ctrlKey && e.key.toLowerCase() === "d") { e.preventDefault(); openCompareAndDeploy(); }
+    else if (e.key === "Escape" && state.kioskOpen) { closeHmiKiosk(); }
+    else if (e.key === "Escape" && !$("addBlockModal").hidden) { closeAddBlockModal(); }
+    else if (e.key === "Escape" && !$("paletteBg").hidden) { closePalette(); }
+    else if (e.key === "F7") { e.preventDefault(); $("btnOnline").click(); }
+    else if (e.key === "F8") {
+      e.preventDefault();
+      if (state.page === "program") {
+        state.stLiveMonitor = !state.stLiveMonitor;
+        const p = $("page");
+        p.replaceChildren();
+        state.view = programPage(p);
+        poll();
+      }
+    }
+    else if (e.key === "F5" && !e.shiftKey) { e.preventDefault(); $("cmdStart").click(); }
+    else if (e.key === "F5" && e.shiftKey) { e.preventDefault(); $("cmdStop").click(); }
+  });
+
+  window.addEventListener("hashchange", () => {
+    const id = location.hash.slice(1);
+    if (id && id !== "content") openPage(id, false);
+  });
+  window.addEventListener("resize", () => { if (state.view && state.view.redraw) state.view.redraw(); });
+  document.addEventListener("visibilitychange", () => (document.hidden ? schedule() : poll()));
+
+  addLog("Workbench IDE ready.");
+  setTheme(stored("plc_theme"));
+  syncConnectionUi();
+  syncRightPaneUi();
+  renderProgramTree();
+  renderWatchTree();
+  renderHmiTree();
+  probeProjectService();
+  openPage(location.hash.slice(1) || "overview", false);
 }
 
-function openPlcModal() {
-  document.getElementById("modalTitle").textContent = "Target PLCs";
-  document.getElementById("modalBody").innerHTML = `
-    <div style="display:flex; gap:6px; margin-bottom:10px;">
-      <input id="pName" class="in-sm" placeholder="PLC_2" style="flex:1;" />
-      <input id="pUrl" class="in-sm" placeholder="http://192.168.1.50:8080" style="flex:1;" />
-      <button class="sbtn" onclick="const n=document.getElementById('pName').value,u=document.getElementById('pUrl').value; if(n&&u){state.plcs.push({name:n,baseUrl:u}); closeModal();}">Add</button>
-    </div>
-    <table class="t-grid"><tbody>${state.plcs.map((p, i) => `<tr><td><strong>${p.name}</strong></td><td class="mono">${p.baseUrl || "127.0.0.1:8080"}</td><td><button class="sbtn" onclick="state.activePlcIdx=${i}; closeModal(); poll();">Select</button></td></tr>`).join("")}</tbody></table>`;
-  document.getElementById("modalBg").classList.remove("hidden");
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    THEMES, SEVERITIES, KINDS, themeName, formatValue, parseValue, formatDuration, formatCrc,
+    commandsFor, matchesFilter, normAddress, pointAddress, bitOf, ioValue, eventRank,
+    filterEvents, signalInfo, allSignalIds, signalValue, defaultSignals, laneRange, cyclePosition,
+    linkProgramBlocks, extractLadderNetworks, diffLines, analyzeDiffImpact,
+    inferBlockKind, parseDbDeclarations, extractVariables, buildCrossReference, validateHardwareRack,
+  };
 }
-function closeModal() { document.getElementById("modalBg").classList.add("hidden"); }
-
-async function loadStatic() {
-  try {
-    const [pR, tR, fR, hR] = await Promise.all([
-      fetch(api("/api/project")),
-      fetch(api("/api/tags")),
-      fetch(api("/api/project/files")),
-      fetch(api("/api/hardware")),
-    ]);
-    state.project = await pR.json();
-    state.tags = (await tR.json()).tags || [];
-    ((await fR.json()).files || []).forEach((f) => { state.files[f.name] = f.content; });
-    state.hw = await hR.json();
-    mountActiveTab(true);
-  } catch (_) {}
-}
-
-async function poll() {
-  if (!state.online) return;
-  try {
-    const [tR, lR, dR, fR, trR, eR] = await Promise.all([
-      fetch(api("/api/telemetry")), fetch(api("/api/logic")), fetch(api("/api/diagnostics")),
-      fetch(api("/api/forces")), fetch(api("/api/trace")), fetch(api("/api/events")),
-    ]);
-    const [t, l, d, f, tr, e] = await Promise.all([tR.json(), lR.json(), dR.json(), fR.json(), trR.json(), eR.json()]);
-    state.tel = t; state.logic = l; state.diag = d; state.forces = f; state.trace = tr; state.events = e.events || [];
-
-    const run = t.machine_state === "AUTO_RUNNING" || t.machine_state === "HOMING";
-    const err = t.machine_state === "FAULT" || !t.estop_ok;
-    setClass("ledRun", "led" + (run ? " green" : ""));
-    setClass("ledStop", "led" + (!run && !err ? " amber" : ""));
-    setClass("ledErr", "led" + (err ? " red" : ""));
-    setClass("ledForce", "led" + (t.active_forces > 0 ? " amber" : ""));
-
-    const revStr = t.program ? `  |  Rev #${t.program.rev} (${t.program.crc32})` : "";
-    setText("edLiveMeta", `Mode: ${t.machine_state}  |  Parts: ${t.counters.total_parts}  |  E-Stop: ${t.estop_ok ? "OK" : "TRIPPED"}  |  Forces: ${t.active_forces}${revStr}`);
-    setText("sbCycle", `Cycle: ${t.cycle}`);
-    setText("sbScan", `Scan: ${(t.period_us / 1000).toFixed(2)} ms (Exec ${t.jitter.avg_exec_us} us)`);
-    setText("sbFault", `Status: ${d.title}`);
-    setText("simDiagText", `${d.title} — ${d.summary}`);
-
-    patchActiveTab();
-    if (state.drawerOpen && state.drawerTab === "events") renderDrawer();
-  } catch (_) {}
-}
-
-setTheme(localStorage.getItem("plc_theme") || "tia-light");
-initSplitters();
-renderTabs();
-mountActiveTab(true);
-loadStatic();
-poll();
-setInterval(poll, 250);
+if (typeof document !== "undefined") main();

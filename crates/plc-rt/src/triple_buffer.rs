@@ -34,12 +34,14 @@ pub struct Reader<T> {
 
 /// Creates a wait-free triple buffer initialized with `initial`.
 pub fn triple_buffer<T: Copy>(initial: T) -> (Writer<T>, Reader<T>) {
+    triple_buffer_of([initial; 3])
+}
+
+/// Creates a wait-free triple buffer from its three slots, for a `T` that isn't `Copy`. The
+/// reader sees the last one first.
+pub fn triple_buffer_of<T>(slots: [T; 3]) -> (Writer<T>, Reader<T>) {
     let shared = Arc::new(Shared {
-        slots: [
-            UnsafeCell::new(initial),
-            UnsafeCell::new(initial),
-            UnsafeCell::new(initial),
-        ],
+        slots: slots.map(UnsafeCell::new),
         state: AtomicU8::new(1), // spare = slot 1, dirty = false
     });
 
@@ -55,13 +57,23 @@ pub fn triple_buffer<T: Copy>(initial: T) -> (Writer<T>, Reader<T>) {
     )
 }
 
-impl<T> Writer<T> {
-    /// Publishes a new snapshot without blocking or allocating.
+impl<T: Copy> Writer<T> {
+    /// Publishes a new snapshot without blocking or allocating. A `T` that owns memory needs
+    /// [`Writer::write_with`], because this would free the old value.
     #[inline]
     pub fn publish(&mut self, value: T) {
-        unsafe {
-            *self.shared.slots[self.write_idx as usize].get() = value;
-        }
+        self.write_with(|slot| *slot = value);
+    }
+}
+
+impl<T> Writer<T> {
+    /// Lets `write` change a slot in place and publishes it. The slot holds something that was
+    /// published before, or one of the first three, so `write` must set all of it.
+    #[inline]
+    pub fn write_with(&mut self, write: impl FnOnce(&mut T)) {
+        // SAFETY: only this writer uses the slot `write_idx`, see the top of the file, and
+        // `&mut self` makes this the only call. When `write` panics nothing is published.
+        write(unsafe { &mut *self.shared.slots[self.write_idx as usize].get() });
         let prev = self
             .shared
             .state
@@ -98,5 +110,41 @@ mod tests {
         assert_eq!(*r.read(), 3);
         w.publish(42);
         assert_eq!(*r.read(), 42);
+    }
+
+    #[test]
+    fn slots_with_their_own_memory_are_filled_in_place() {
+        let (mut w, mut r) = triple_buffer_of([1, 2, 3].map(|v| vec![v; 4].into_boxed_slice()));
+        assert_eq!(**r.read(), [3; 4]);
+        let mut places = std::collections::HashSet::new();
+        for v in 10..20 {
+            w.write_with(|slot| {
+                places.insert(slot.as_ptr());
+                slot.fill(v);
+            });
+            assert_eq!(**r.read(), [v; 4]);
+        }
+        assert!(places.len() <= 3, "no slot was replaced");
+    }
+
+    #[test]
+    fn a_reader_never_sees_a_slot_that_is_half_written() {
+        const LAST: u64 = 200_000;
+        let slot = || vec![0u64; 64].into_boxed_slice();
+        let (mut w, mut r) = triple_buffer_of([slot(), slot(), slot()]);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for v in 1..=LAST {
+                    w.write_with(|slot| slot.fill(v));
+                }
+            });
+            let mut last = 0;
+            while last < LAST {
+                let slot = r.read();
+                assert!(slot.iter().all(|v| *v == slot[0]), "{slot:?}");
+                assert!(slot[0] >= last, "never back to an older one");
+                last = slot[0];
+            }
+        });
     }
 }

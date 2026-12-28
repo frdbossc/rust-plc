@@ -6,9 +6,20 @@ pub enum PlcError {
     FieldbusNotInitialized,
     FieldbusFault,
     CommunicationLost,
-    DriveFault { axis: usize, code: u16 },
-    WatchdogTimeout,
-    ScanOverrunLimit { consecutive: u32 },
+    DriveFault {
+        axis: usize,
+        code: u16,
+    },
+    /// So long after the end of the last scan did this one start.
+    ScanLate {
+        us: u32,
+    },
+    ScanTooLong {
+        us: u32,
+    },
+    ScanOverrunLimit {
+        consecutive: u32,
+    },
     InvalidState,
     InvalidConfig,
 }
@@ -199,6 +210,29 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
     }
 }
 
+/// Configured safe values applied to digital and analog outputs in `FAULT`.
+/// All outputs default to off (`false` / `0`), and all axes stop (`AxisCommand::default()`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SafeOutputs<const DO: usize, const AO: usize> {
+    pub dq: DigitalIo<DO>,
+    pub aq: [i32; AO],
+}
+
+impl<const DO: usize, const AO: usize> Default for SafeOutputs<DO, AO> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const DO: usize, const AO: usize> SafeOutputs<DO, AO> {
+    pub const fn new() -> Self {
+        Self {
+            dq: DigitalIo::new(),
+            aq: [0; AO],
+        }
+    }
+}
+
 impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const AXES: usize>
     ProcessImage<DI, DO, AI, AO, AXES>
 {
@@ -215,10 +249,27 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
         }
     }
 
+    /// Takes over all outputs of `other`; the inputs stay.
+    pub fn copy_outputs_from(&mut self, other: &Self) {
+        self.dq = other.dq;
+        self.aq = other.aq;
+        self.axes_out = other.axes_out;
+        self.encoders_out = other.encoders_out;
+    }
+
     /// Clears all digital, analog, and drive outputs to a safe zero state.
     pub fn clear_outputs(&mut self) {
         self.dq.clear();
         self.aq = [0; AO];
+        self.axes_out = [AxisCommand::default(); AXES];
+        self.encoders_out = [EncoderCommand::default(); 4];
+    }
+
+    /// Applies configured safe values to digital and analog outputs and stops all axes and
+    /// encoder commands.
+    pub fn apply_safe_outputs(&mut self, safe: &SafeOutputs<DO, AO>) {
+        self.dq = safe.dq;
+        self.aq = safe.aq;
         self.axes_out = [AxisCommand::default(); AXES];
         self.encoders_out = [EncoderCommand::default(); 4];
     }
