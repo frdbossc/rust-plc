@@ -30,6 +30,14 @@ plcctl deploy examples/conveyor-sorter    # test, then change the running progra
 
 `deploy` sends nothing to a PLC with another name or scan time than the project, unless you add `--other-machine`.
 
+## Work on a project in the browser
+
+```bash
+plcctl serve examples/conveyor-sorter --url http://127.0.0.1:8080
+```
+
+This opens the project on <http://127.0.0.1:8090>, next to your editor and git: the web page of the PLC, and an API to read, change, check, test and deploy the files. The page doesn't use the files yet; agents and scripts can. It also works while the PLC is off. It listens on this computer only, because nobody has to log in. [docs/design/serve.md](docs/design/serve.md) has all requests.
+
 ## A project
 
 ```text

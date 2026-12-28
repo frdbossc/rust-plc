@@ -23,9 +23,9 @@ The compiler never runs inside `plc-runtime`. The runtime loads only a `.plcb` f
 | `plc-rt`, `plc-fieldbus`, `plc-sim` | `plc-core` (fieldbus and sim also `plc-rt`) | yes |
 | `plc-testing` | `plc-vm`, `plc-project`, `plc-core` (`plc-lang` for its tests) | yes |
 | `plc-runtime` | all except `plc-lang` and `plc-testing` | yes |
-| `plc-cli` | `plc-lang`, `plc-project`, `plc-testing`, `plc-vm` | yes |
+| `plc-cli` | `plc-http`, `plc-lang`, `plc-project`, `plc-testing`, `plc-vm` | yes |
 
-`plc-runtime` uses `plc-lang` only as a dev-dependency, for its tests.
+`plc-runtime` uses `plc-lang` only as a dev-dependency, for its tests, and `plc-cli` uses `plc-runtime` in the same way.
 
 ## plc-vm
 
@@ -373,14 +373,16 @@ A step restarts the PLC when it says so, sets inputs, runs, then checks. Keys ar
 | `plcctl build DIR` | check, then writes `build/program.plcb` | same |
 | `plcctl test DIR` | runs the scenario files | 0 all passed, 1 failure or no tests |
 | `plcctl deploy DIR` | test, send the program to the PLC, write `build/program.plcb`, and look whether it runs. See [Deploy](#deploy) | 1 when the PLC is another machine, refuses the program or goes to FAULT with it |
+| `plcctl serve DIR` | opens the project for the Workbench and for agents, on `127.0.0.1` only. See [Serve](#serve) | 1 when it can't start; otherwise it runs until it is stopped |
 | `plcctl status`, `vars [PREFIX]`, `set NAME VALUE`, `io`, `start`, `stop`, `reset`, `force`, `unforce`, `events`, `trace` | the HTTP API | 1 on an error from the PLC |
 
-All take `--json`. Commands that talk to a PLC, and `deploy`, take `--url` (default `http://127.0.0.1:8080`; `http://` may be left out; there is no TLS and no proxy). Exit code 2 is wrong usage.
+All take `--json`. Commands that talk to a PLC, `deploy` and `serve` take `--url` (default `http://127.0.0.1:8080`; `http://` may be left out; there is no TLS and no proxy). Exit code 2 is wrong usage.
 
 ```text
 plcctl deploy DIR [--skip-tests] [--other-machine]
                                      --skip-tests prints a warning
 plcctl deploy DIR --plan             only shows the report. Runs no tests, writes and sends nothing
+plcctl serve DIR [--port 8090]       port 0 takes a free one
 plcctl vars [PREFIX]                 such as `vars Main.Pump`; at most 10000
 plcctl set NAME VALUE                asks the PLC for the type, refuses a wrong value without sending it
 plcctl force ADDRESS VALUE           such as `force IX0.0 1`; the `%` is optional
@@ -415,6 +417,12 @@ A program can pass its tests and still stop in the PLC, because the PLC keeps th
 
 After a refusal `build/program.plcb` is still the old program, but the files in `src/` are the new ones. When that folder is also the one of `plc-runtime`, its next start stops with exit code 2 until somebody runs `plcctl build` or puts the old files back.
 
+### Serve
+
+`plcctl serve DIR` gives the web page of the PLC together with the files of the project, over HTTP: reading and writing them, and `check`, `build`, `test`, `plan`, `deploy` and `online`. These run the same functions as the commands here and give the same JSON. Every other request under `/api` goes on to the PLC. The rules, the requests and the limits are in [serve.md](serve.md).
+
+It keeps nothing, so git and an editor can work in the folder at the same time. Each change and each result of a command is a line on stderr. `plc-http` holds what it shares with `plc-runtime`: the check of `Origin` and `Host`, the limits of bodies and connections, the form of an error, and the page.
+
 ### Problems
 
 `check` prints each problem on stderr as `file:line:column: [CODE] text`, with the file relative to the project folder, and below it `help: text` when there is advice. Line and column are left out when they aren't known; only the program has columns. `build`, `test` and `deploy` check first and report the same way.
@@ -442,6 +450,7 @@ A problem is `{"severity": "error"/"warning", "file", "line": number or null, "c
 | `test` | `problems` (project warnings and scenario files that didn't load), `scenarios` |
 | `deploy` | those of `test` (only `problems` with `--skip-tests`), `skipped_tests`, `crc`, `url`, `change`: the report of the PLC (left out when it gave none), `state` and `fault`: as in the status, after the change |
 | `deploy --plan` | `problems`, `url`, `change` |
+| `serve` | `url` of the page, and `plc`: the URL of the PLC. One line when it is ready |
 | `status`, `vars`, `io`, `events`, `trace` | `data`: the body of the API answer |
 | `trace --csv` | `data`: `{"csv": text}` |
 | `set` | `data`: `{"name", "type", "value", "sent"}`. `value` is what the PLC has afterwards |
