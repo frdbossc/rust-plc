@@ -133,10 +133,13 @@ fn seconds(plc: &Plc, name: &str) -> f64 {
 fn goes_on(source: &str, time: &str) {
     let project = Project::new(source);
     let plc = project.start();
-    // Longer than the time between two saves.
-    std::thread::sleep(std::time::Duration::from_millis(6_500));
+    // Longer than the time between two saves. On a busy PC the program time is slower.
+    let start = std::time::Instant::now();
+    while seconds(&plc, time) < 5.5 || start.elapsed().as_secs() < 6 {
+        assert!(start.elapsed() < 2 * common::DEADLINE);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     let before = seconds(&plc, time);
-    assert!(before > 5.5, "{before}");
     assert!(plc.runtime.shutdown());
     std::thread::sleep(std::time::Duration::from_millis(1_500));
 

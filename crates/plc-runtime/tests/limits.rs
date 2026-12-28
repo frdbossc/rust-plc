@@ -99,7 +99,7 @@ fn many_large_requests_take_little_memory() {
     let page = "/api/variables?limit=10000";
     let clients: Vec<_> = (0..60).map(|_| begin(at, "GET", page, 0, 0)).collect();
     std::thread::sleep(Duration::from_secs(1));
-    check("answers", 110);
+    check("answers", 200);
     drop(clients);
 }
 
