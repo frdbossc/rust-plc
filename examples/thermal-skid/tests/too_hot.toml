@@ -19,7 +19,7 @@ expect = { "Main.Heater.IsRunning" = false, "%QW64" = 0, "%QX0.0" = true, "%QX0.
 [[step]]
 set = { "%IW64" = 32767 }
 run_ms = 1000
-expect = { "%QW64" = 0, "%QX0.0" = true, "%QX0.1" = true, "Main.Alarm" = "TooHot", "Main.HeatAlarm.Active" = true, "Main.HeatAlarm.Waiting" = true }
+expect = { "%QW64" = 0, "%QX0.0" = true, "%QX0.1" = true, "Main.HeatAlarm.Active" = true, "Main.HeatAlarm.Waiting" = true }
 
 # Raw 18874 is 94 C, and 18743 is 93 C: the warning goes a little later than it came.
 [[step]]

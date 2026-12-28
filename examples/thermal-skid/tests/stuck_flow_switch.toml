@@ -7,7 +7,7 @@ expect = { "%QX0.1" = false }
 
 [[step]]
 run_ms = 1
-expect = { "%QX0.1" = true, "Main.Alarm" = "FlowWrong" }
+expect = { "%QX0.1" = true, "Main.FlowAlarm.Active" = true }
 
 # No reset helps while it is stuck.
 [[step]]

@@ -22,7 +22,7 @@ expect = { "%QX0.0" = true, "%QW64" = 0, "%QX0.1" = false }
 
 [[step]]
 run_ms = 5000
-expect = { "%QX0.0" = false, "%QW64" = 0, "%QX0.1" = true, "Main.Alarm" = "FlowWrong", "Main.FlowAlarm.Active" = true, "Main.FlowAlarm.Waiting" = true }
+expect = { "%QX0.0" = false, "%QW64" = 0, "%QX0.1" = true, "Main.FlowAlarm.Active" = true, "Main.FlowAlarm.Waiting" = true }
 
 # The start button doesn't help before the reset.
 [[step]]

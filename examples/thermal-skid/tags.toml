@@ -63,11 +63,6 @@ comment = "Heater power, 0..10 V = 0..100 %"
 
 # Without an address a tag shows the variable with its name.
 [[tags]]
-name = "Main.Alarm"
-type = "STRING"
-comment = "Why the alarm lamp is on: FlowWrong, NoSignal or TooHot"
-
-[[tags]]
 name = "Main.Temperature"
 type = "REAL"
 comment = "Degrees Celsius"
