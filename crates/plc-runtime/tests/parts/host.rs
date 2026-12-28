@@ -210,3 +210,25 @@ fn without_a_bus_each_turn_can_make_a_copy() {
     bench.lock().clock_step_ns = 1_000_000;
     assert_eq!(copies(&desk, &bench, 100), 100);
 }
+
+#[test]
+fn overrun_elapsed_time_advances_timers_only_while_running() {
+    let (desk, bench) = Bench::new(&counting(1, 0), State::Run);
+    // `Bench::new` ran 1 scan (t = 0); reading via `desk.variable` runs 1 more 1 ms scan.
+    assert_eq!(desk.variable(&bench, "Main.t.ET").unwrap().value, "T#1ms");
+
+    // Next scan in RUN took 25 ms (an overrun relative to the 1 ms period).
+    bench.lock().elapsed_ns = 25_000_000;
+    bench.turn();
+    bench.lock().elapsed_ns = 0;
+    assert_eq!(desk.variable(&bench, "Main.t.ET").unwrap().value, "T#27ms");
+
+    // Stop the PLC, then let a long elapsed_ns happen while stopped before starting again.
+    // Per R-9.1.3 program time stands still in STOP, so resuming only adds period_ns (1 ms).
+    assert_eq!(bench.command(Command::Stop), Outcome::Accepted);
+    bench.lock().elapsed_ns = 500_000_000;
+    bench.turn();
+    assert_eq!(bench.command(Command::Start), Outcome::Accepted);
+    bench.lock().elapsed_ns = 0;
+    assert_eq!(desk.variable(&bench, "Main.t.ET").unwrap().value, "T#29ms");
+}

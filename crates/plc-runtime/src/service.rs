@@ -572,8 +572,7 @@ impl LateLog {
         if late > 0 {
             let us = period.as_micros();
             texts.push(format!(
-                "Scans that took longer than {us} us since the last such message: {late}. The time \
-                 in the program and its timers runs behind by that"
+                "Scans that took longer than {us} us since the last such message: {late}"
             ));
         }
         if lost > 0 {

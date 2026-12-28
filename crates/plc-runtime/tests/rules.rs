@@ -68,9 +68,11 @@ fn the_scan_time_is_the_one_of_the_project() {
         );
         let machine = common::MACHINE.replace("5000", &period_us.to_string());
         project.write("machine.toml", machine.as_bytes());
+        let started = std::time::Instant::now();
         let plc = project.start();
         plc.wait_for("/api/status", |s| s["cycle"].as_u64() > Some(20));
         let page = plc.get("/api/variables");
+        let wall = started.elapsed();
         let value = |name: &str| {
             let list = page["variables"].as_array().unwrap();
             let found = list.iter().find(|v| v["name"] == name).unwrap();
@@ -78,11 +80,16 @@ fn the_scan_time_is_the_one_of_the_project() {
         };
         let scans: u64 = value("Main.Scans").parse().unwrap();
         assert!(scans > 20);
-        // The first scan is at time 0.
-        let time = Duration::from_micros((scans - 1) * period_us);
-        for name in ["Main.t.ET", "Main.Now"] {
-            assert_eq!(seconds(&value(name)), time, "{name}");
-        }
+        // The first scan is at time 0; later scans advance by real elapsed time.
+        let nominal = Duration::from_micros((scans - 1) * period_us);
+        let et = seconds(&value("Main.t.ET"));
+        let now = seconds(&value("Main.Now"));
+        assert_eq!(et, now);
+        assert!(
+            now >= nominal.saturating_sub(Duration::from_micros(period_us)),
+            "now={now:?} nominal={nominal:?}"
+        );
+        assert!(now <= wall, "now={now:?} wall={wall:?}");
     }
 }
 
@@ -98,6 +105,7 @@ fn seconds(text: &str) -> Duration {
                 "s" => Duration::from_secs(1),
                 "ms" => Duration::from_millis(1),
                 "us" => Duration::from_micros(1),
+                "ns" => Duration::from_nanos(1),
                 other => panic!("{other}"),
             };
             time += one * number.parse::<u32>().unwrap();

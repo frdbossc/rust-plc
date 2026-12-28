@@ -143,6 +143,8 @@ pub struct Turning {
     pub clock_ns: u64,
     /// From one turn to the next. So long that no copy has to wait for its turn.
     pub clock_step_ns: u64,
+    /// Real elapsed scan time passed in `ScanContext::elapsed_ns` (`0` = nominal `PERIOD_NS`).
+    pub elapsed_ns: u64,
     /// The scan before the next one ended too late.
     pub is_late: bool,
 }
@@ -187,6 +189,7 @@ impl Bench {
             turns_before_write: false,
             clock_ns: 0,
             clock_step_ns: 1_000_000_000,
+            elapsed_ns: 0,
             is_late: false,
         }))
     }
@@ -244,6 +247,7 @@ impl Turning {
         let ctx = ScanContext {
             cycle: self.cycle,
             period_ns: PERIOD_NS,
+            elapsed_ns: self.elapsed_ns,
             monotonic_ns: self.clock_ns,
             overrun: self.is_late,
             ..ScanContext::default()

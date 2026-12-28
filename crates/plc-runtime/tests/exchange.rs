@@ -15,14 +15,14 @@ use device::Device;
 use plc_vm::Artifact;
 use serde_json::{json, Value as Json};
 
-/// Writes `number` to the register of the device. `Late` turns on for ever when the counter and
-/// the timer don't agree. The other variables of each program stand in front of these.
+/// Writes `number` to the register of the device. `Late` turns on for ever when the timer and
+/// the program time don't agree. The other variables of each program stand in front of these.
 fn source(number: u16) -> String {
     let extra: String = (0..number % 5).map(|n| format!("x{n} : LINT; ")).collect();
     format!(
         "VAR {extra} END_VAR VAR RETAIN Scans : LINT; END_VAR VAR t : TON; Late : BOOL; END_VAR
          Scans := Scans + 1; t(IN := TRUE, PT := T#1h);
-         IF t.ET <> (Scans - 1) * T#5ms THEN Late := TRUE; END_IF;
+         IF t.ET <> TIME() THEN Late := TRUE; END_IF;
          %QX0.0 := TRUE; %QW64 := {number};"
     )
 }

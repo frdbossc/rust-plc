@@ -129,3 +129,77 @@ fn a_run_of_the_whole_engine_allocates_and_frees_nothing() {
     assert_eq!(service.frame().cycle, 300);
     assert_eq!(service.io().unwrap().dq[0], 0, "off at the end");
 }
+
+/// Sleeps during one scan so the engine overruns, without tripping the watchdog.
+struct OverrunBus {
+    scans: u64,
+    pause_on_scan: u64,
+    pause: Duration,
+}
+
+impl Fieldbus<8, 8, 8, 8, 2> for OverrunBus {
+    fn init(&mut self) -> Result<(), PlcError> {
+        Ok(())
+    }
+    fn read_inputs(&mut self, _image: &mut Image) -> Result<(), PlcError> {
+        if self.scans == self.pause_on_scan {
+            std::thread::sleep(self.pause);
+        }
+        self.scans += 1;
+        Ok(())
+    }
+    fn write_outputs(&mut self, _image: &Image) -> Result<(), PlcError> {
+        Ok(())
+    }
+    fn safe_stop(&mut self) {}
+    fn is_operational(&self) -> bool {
+        true
+    }
+    fn name(&self) -> &str {
+        "overrun"
+    }
+}
+
+#[test]
+fn timers_use_real_elapsed_time_after_an_overrun() {
+    let period = Duration::from_millis(1);
+    let mut setup = setup(compile(
+        "VAR Delay : TON; Done : BOOL; END_VAR
+         Delay(IN := TRUE, PT := T#20ms);
+         Done := Delay.Q;",
+    ));
+    setup.period = period;
+    let (service, side) = Service::new(setup);
+    let ScanSide {
+        mut host,
+        mut channels,
+    } = side;
+    let mut bus = OverrunBus {
+        scans: 0,
+        pause_on_scan: 1,
+        pause: Duration::from_millis(35),
+    };
+    let config = EngineConfig {
+        period,
+        watchdog_timeout: Duration::from_secs(10),
+        max_cycles: Some(5),
+        max_consecutive_overruns: None,
+        ..EngineConfig::default()
+    };
+    let mut engine: Engine = CyclicEngine::new(config, Arc::new(Pulse::new(Duration::MAX)));
+    let stop = AtomicBool::new(false);
+    host.bus_started();
+    let report = engine.run(
+        &mut bus,
+        &mut host,
+        &stop,
+        HardwareWatchdog::disabled,
+        &mut channels,
+        make_frame,
+    );
+    assert_eq!(report.exit_error, None);
+    service.scan_is_over();
+    // 5 scans at 1 ms nominal is only 4 ms, but the 35 ms overrun means >20 ms actually elapsed.
+    assert_eq!(service.variable("Main.Done").unwrap().value, true);
+    assert_eq!(service.variable("Main.Delay.ET").unwrap().value, "T#20ms");
+}

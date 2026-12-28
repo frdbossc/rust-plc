@@ -175,7 +175,8 @@ impl ProgramHost {
 impl PlcProgram<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> for ProgramHost {
     fn step(&mut self, ctx: &ScanContext, image: &mut Image) {
         self.cycle = ctx.cycle;
-        let mut ran = self.machine.state() == State::Run;
+        let was_running = self.machine.state() == State::Run;
+        let mut ran = was_running;
         for _ in 0..REQUESTS_PER_TURN {
             let Some(request) = self.requests.changes.try_pop() else {
                 break;
@@ -197,7 +198,14 @@ impl PlcProgram<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> for ProgramH
 
         if self.machine.state() == State::Run {
             ran = true;
-            if let Err(error) = self.program.run(ctx.period_ns, image) {
+            // In STOP/FAULT program time stands still (R-9.1.3), so only consecutive RUN scans
+            // advance by real elapsed time.
+            let dt_ns = if was_running {
+                ctx.elapsed_or_period_ns()
+            } else {
+                ctx.period_ns
+            };
+            if let Err(error) = self.program.run(dt_ns, image) {
                 let cause = Cause::Program {
                     fault: error,
                     generation: self.program.frame().generation,

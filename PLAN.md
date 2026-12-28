@@ -219,7 +219,7 @@ flowchart LR
 - [x] 2.6 Never wait 100 ms for a lost EtherCAT frame inside a 1 ms scan. Tie the timeout to the scan time and count lost frames. *Proof: `a_lost_or_late_frame_is_one_error_and_no_more`.*
 - [ ] 2.7 Report failed real-time settings at start, not at shutdown. Add `--require-rt`, which refuses RUN without them.
 - [x] 2.8 One scan time, from `plc.toml`, used by the engine and by EtherCAT distributed clocks.
-- [ ] 2.9 Timers use real elapsed time, so they stay correct after an overrun.
+- [x] 2.9 Timers use real elapsed time, so they stay correct after an overrun. *Proof: `crates/plc-runtime/src/scan/tests.rs` (`timers_use_real_elapsed_time_after_an_overrun`), `crates/plc-runtime/tests/parts/host.rs` (`overrun_elapsed_time_advances_timers_only_while_running`).*
 - [x] 2.10 Replace the hand-written JSON and HTTP code. Limit size and nesting depth, so a request can't crash the PLC. Refuse requests from foreign web pages (`Origin` and `Host` check, no `Access-Control-Allow-Origin: *`). Listening on `127.0.0.1` alone doesn't stop a web page open on that PC.
 - [ ] 2.11 Correct the systemd service: project path, fieldbus, hardware watchdog, restart policy, `sd_notify`.
 - [ ] 2.12 Run several tasks with their own scan time and priority, as set in `plc.toml`.

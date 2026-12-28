@@ -9,12 +9,27 @@ pub struct ScanContext {
     pub cycle: u64,
     /// Configured nominal cycle period in nanoseconds.
     pub period_ns: u64,
+    /// Real elapsed nanoseconds since the previous scan started, or `period_ns` on the first
+    /// scan. `0` when the caller does not measure real elapsed time (see
+    /// [`elapsed_or_period_ns`](Self::elapsed_or_period_ns)).
+    pub elapsed_ns: u64,
     /// Monotonic clock timestamp at start of scan in nanoseconds.
     pub monotonic_ns: u64,
-    /// Nominal timestep in seconds (`period_ns / 1e9`).
+    /// Timestep in seconds (`elapsed_ns / 1e9`, or nominal `period_ns / 1e9`).
     pub dt_secs: f64,
     /// `true` if the previous cycle exceeded its deadline.
     pub overrun: bool,
+}
+
+impl ScanContext {
+    /// Real elapsed scan time when measured, otherwise the nominal `period_ns`.
+    pub const fn elapsed_or_period_ns(&self) -> u64 {
+        if self.elapsed_ns > 0 {
+            self.elapsed_ns
+        } else {
+            self.period_ns
+        }
+    }
 }
 
 /// Deterministic cyclic control program interface.
