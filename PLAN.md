@@ -257,7 +257,7 @@ flowchart LR
 - [x] 3.15 Benchmark in CI, and fail on a clear slowdown. *Proof: `xtask/src/main.rs` (`bench`), `crates/plc-vm/benches/scan.rs`, `crates/plc-lang/benches/compile.rs`, `.github/workflows/ci.yml`.*
 
 *Tools*
-- [ ] 3.16 `plcctl fmt`: one fixed layout, so git shows only real changes.
+- [x] 3.16 `plcctl fmt`: one fixed layout, so git shows only real changes. *Proof: `crates/plc-lang/src/format.rs` (`formats_all_test_programs_and_examples_idempotently`, `preserves_leading_trailing_and_multiline_comments`), `crates/plc-cli/src/fmt.rs`, `crates/plc-cli/tests/local.rs` (`fmt_checks_formats_and_refuses_syntax_errors`).*
 - [ ] 3.17 Language server and a VS Code extension: errors while typing, completion, go to definition, rename.
 - [x] 3.18 Rewrite both examples in standard ST, then remove the old dialect. That includes `%ENC0`, and `%IW2` meaning channel 2 instead of byte 2.
 

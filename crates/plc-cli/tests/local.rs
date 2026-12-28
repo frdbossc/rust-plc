@@ -555,3 +555,56 @@ fn explain_describes_every_code_and_refuses_unknown_ones() {
     assert_eq!(json["ok"], false);
     assert!(json["error"].as_str().unwrap().contains("E9999"));
 }
+
+#[test]
+fn fmt_checks_formats_and_refuses_syntax_errors() {
+    let project = Folder::tested();
+    let messy = "program Main\nvar\nCount:int;\nend_var\n// keep comment\nif %ix0.0 then Count:=Count+1;%qx0.0:=true;else %qx0.0:=false;end_if;\nend_program\n";
+    project.write("src/main.st", messy);
+
+    // --check reports the unformatted file without modifying it.
+    let run = plcctl(&["fmt", project.arg(), "--check", "--json"]);
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["check"], true);
+    assert_eq!(json["checked"], 1);
+    assert_eq!(json["changed"], serde_json::json!(["src/main.st"]));
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("src/main.st")).unwrap(),
+        messy
+    );
+
+    // Format in place, then --check passes and scenarios still pass.
+    let run = plcctl(&["fmt", project.arg(), "--json"]);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""));
+    let json = run.json();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["check"], false);
+    assert_eq!(json["changed"], serde_json::json!(["src/main.st"]));
+
+    let formatted = std::fs::read_to_string(project.path().join("src/main.st")).unwrap();
+    assert!(formatted.contains("PROGRAM Main"), "{formatted}");
+    assert!(formatted.contains("// keep comment"), "{formatted}");
+
+    // Second run is a no-op and --check passes.
+    let run = plcctl(&["fmt", project.arg(), "--check", "--json"]);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""));
+    assert_eq!(run.json()["changed"], serde_json::json!([]));
+
+    let run = plcctl(&["test", project.arg()]);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{}", run.stdout);
+
+    // Syntax errors are refused without overwriting the file.
+    let broken = "PROGRAM Main\nVAR\n    x : ;\nEND_VAR\nEND_PROGRAM\n";
+    project.write("src/main.st", broken);
+    let run = plcctl(&["fmt", project.arg(), "--json"]);
+    assert_eq!(run.code, 1);
+    let json = run.json();
+    assert_eq!(json["ok"], false);
+    assert!(!json["problems"].as_array().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("src/main.st")).unwrap(),
+        broken
+    );
+}
