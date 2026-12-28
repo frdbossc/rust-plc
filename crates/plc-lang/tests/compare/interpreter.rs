@@ -85,6 +85,8 @@ pub struct Interpreter<'a> {
     pub now: i128,
     /// Steps that are left in this scan.
     left: u32,
+    /// Calls of FUNCTIONs until now.
+    calls: u64,
     /// How often each kind of thing was done.
     pub seen: BTreeMap<String, u64>,
 }
@@ -103,6 +105,7 @@ impl<'a> Interpreter<'a> {
             outputs: [0; 80],
             now: 0,
             left: 0,
+            calls: 0,
             seen: BTreeMap::new(),
         };
         new.globals = new.all_starts(&checked.globals);
@@ -389,7 +392,14 @@ impl<'a> Interpreter<'a> {
     }
 
     fn write(&mut self, place: &'a Place, value: V) -> Result<()> {
+        let before = self.calls;
         let to = self.place(place)?;
+        if self.calls > before {
+            self.saw(&format!(
+                "a call in an index of a target {}",
+                self.type_name(place.ty)
+            ));
+        }
         self.saw_place("write", place);
         let value = match (place.bit, value) {
             (Some(bit), V::Bool(on)) => {
@@ -661,6 +671,7 @@ impl<'a> Interpreter<'a> {
         let after = match (&call.target, instance) {
             (Target::Function(pou), _) => {
                 self.saw("call of a FUNCTION");
+                self.calls += 1;
                 self.run(pou.0 as usize, None, in_outs, inputs)?
             }
             (Target::Block(..) | Target::Standard(..), Some((this, ty))) => {
@@ -687,6 +698,7 @@ impl<'a> Interpreter<'a> {
         };
         for output in &call.outputs {
             self.saw(&format!("output {}", self.type_name(output.ty)));
+            let before = self.calls;
             let value = after[output.variable as usize].clone();
             let to = if output.to.bit.is_some() {
                 TypeId::BOOL
@@ -695,6 +707,9 @@ impl<'a> Interpreter<'a> {
             };
             let value = self.convert(value, output.ty, to);
             self.write(&output.to, value)?;
+            if self.calls > before && call.outputs.len() > 1 {
+                self.saw("a call in an index behind =>");
+            }
         }
         Ok(after.into_iter().next())
     }
@@ -814,7 +829,7 @@ impl<'a> Interpreter<'a> {
 
     fn link(&mut self, left: V, left_ty: TypeId, link: &'a Link) -> Result<V> {
         let name = |i: &Self| format!("{:?} of {}", link.op, i.type_name(left_ty));
-        // R-6.7.1.
+        // The right side only when it counts (R-6.7.1).
         if let (V::Bool(left), Operation::And | Operation::Or) = (&left, link.op) {
             if *left == (link.op == Operation::Or) {
                 self.saw("the right side is left out");

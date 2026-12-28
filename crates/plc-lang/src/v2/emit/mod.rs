@@ -19,8 +19,8 @@ mod values;
 
 use std::collections::HashMap;
 
-use plc_vm::v2::memory::{DATA_START, MAX_TABLE, OUTPUT_BYTES};
-use plc_vm::v2::{Artifact, Function, Lines, Op, Program};
+use plc_vm::v2::memory::{DATA_START, MAX_MEMORY, MAX_STEPS_PER_SCAN, MAX_TABLE, OUTPUT_BYTES};
+use plc_vm::v2::{Artifact, Elementary, Function, Lines, Op, Program};
 
 use code::{Code, Label, Line};
 use places::Spot;
@@ -29,7 +29,7 @@ use super::ast::PouKind;
 use super::layout::{Bump, Home, Homes, Layouts, Starts, WORK};
 use super::literal::Value;
 use super::source::Span;
-use super::tree::{Checked, Class, Expression, Pou, Statement, StatementKind, Variable};
+use super::tree::{Checked, Class, Expression, Pou, PouId, Statement, StatementKind, Variable};
 use super::types::{Start, Type, TypeId};
 use super::{codes, Limits, Problem, Sources};
 
@@ -45,6 +45,17 @@ struct Constants {
 struct Loop {
     next: Label,
     end: Label,
+}
+
+/// Where the start value of a variable comes from.
+#[derive(Copy, Clone)]
+enum StartSource {
+    /// The instructions have it.
+    Single,
+    /// Every byte is 0.
+    Zero,
+    /// The address of a constant.
+    Constant(u32),
 }
 
 /// What is in use at the start of a statement or value.
@@ -64,6 +75,8 @@ struct Emitter<'a> {
     constants: Constants,
     /// Address of the first constant.
     constants_start: u32,
+    /// Where the start value of an input of a FUNCTION is that calls leave out.
+    inputs: HashMap<(usize, usize), StartSource>,
     /// The constant structures and arrays that have an address.
     placed: HashMap<(Option<usize>, u32), u32>,
     /// The hidden temporary variables that are in use, from the start of the work area.
@@ -74,7 +87,8 @@ struct Emitter<'a> {
     refs: Vec<u32>,
     /// The hidden references of this POU: in use, and free.
     used_refs: Vec<u16>,
-    free_refs: Vec<u16>,
+    /// By length.
+    free_refs: HashMap<u32, Vec<u16>>,
     /// Position in `checked.pous`.
     pou: usize,
     /// Number of the instructions of each POU, in the same order.
@@ -92,13 +106,16 @@ pub fn emit(
     sources: &Sources<'_>,
     limits: &Limits,
     source_hash: [u8; 32],
-) -> Result<Artifact, Problem> {
+) -> Result<Artifact, Vec<Problem>> {
     let layouts = Layouts::new(&mut checked);
     let checked = &checked;
-    let homes = Homes::new(checked, &layouts);
     let Some(main) = checked.order.last().map(|id| &checked.pous[id.0 as usize]) else {
-        return Err(internal(None, "there is no PROGRAM"));
+        return Err(vec![internal(None, "there is no PROGRAM")]);
     };
+    let is_used = used(checked);
+    let homes = Homes::new(checked, &layouts, &is_used);
+    let order = checked.order.iter().map(|id| id.0 as usize);
+    let order: Vec<usize> = order.filter(|pou| is_used[*pou]).collect();
     let at_main = |code, message, help| Problem {
         code,
         file: main.file,
@@ -117,7 +134,7 @@ pub fn emit(
         )
     };
     let needs = |bytes: u64| {
-        let limit = limits.memory;
+        let limit = limits.memory.min(MAX_MEMORY);
         let message = format!(
             "the program needs {} KiB of memory and the limit is {} KiB",
             bytes.div_ceil(1024),
@@ -133,10 +150,10 @@ pub fn emit(
         (bytes > u64::from(limit)).then(|| at_main(codes::TOO_MUCH_MEMORY, message, help))
     };
     if let Some(problem) = needs(homes.data.saturating_add(homes.work.end)) {
-        return Err(problem);
+        return Err(vec![problem]);
     }
-    if checked.pous.len() > MAX_TABLE || homes.refs.len() > MAX_TABLE {
-        return Err(too_large());
+    if order.len() > MAX_TABLE || homes.refs.len() > MAX_TABLE {
+        return Err(vec![too_large()]);
     }
 
     let starts = Starts {
@@ -145,8 +162,8 @@ pub fn emit(
     };
     let data_end = DATA_START + homes.data as u32;
     let mut numbers = vec![0; checked.pous.len()];
-    for (number, pou) in checked.order.iter().enumerate() {
-        numbers[pou.0 as usize] = number as u16;
+    for (number, pou) in order.iter().enumerate() {
+        numbers[*pou] = number as u16;
     }
     let mut emitter = Emitter {
         checked,
@@ -157,12 +174,13 @@ pub fn emit(
         code: Code::default(),
         constants: Constants::default(),
         constants_start: data_end.next_multiple_of(8),
+        inputs: HashMap::new(),
         placed: HashMap::new(),
         temps: homes.work,
         work_end: homes.work.end,
         refs: homes.refs.clone(),
         used_refs: Vec::new(),
-        free_refs: Vec::new(),
+        free_refs: HashMap::new(),
         pou: 0,
         numbers,
         loops: Vec::new(),
@@ -170,11 +188,11 @@ pub fn emit(
         problems: Vec::new(),
         is_broken: false,
     };
-    let mut functions = Vec::with_capacity(checked.pous.len());
-    for id in &checked.order {
+    let mut functions = Vec::with_capacity(order.len());
+    for position in order {
         let start = emitter.code.ops.len() as u32;
-        emitter.pou(id.0 as usize);
-        let pou = &checked.pous[id.0 as usize];
+        emitter.pou(position);
+        let pou = &checked.pous[position];
         functions.push(Function {
             name: pou.name.clone(),
             start,
@@ -182,18 +200,21 @@ pub fn emit(
             this_size: pou.block.map_or(0, |block| layouts.size(block)),
         });
         if emitter.code.is_too_large || emitter.refs.len() > MAX_TABLE {
-            return Err(too_large());
+            return Err(vec![too_large()]);
         }
         let constants = emitter.constants.bytes.len() as u64;
         if let Some(problem) = needs(homes.data + constants + emitter.work_end) {
-            return Err(problem);
+            return Err(vec![problem]);
         }
     }
     if emitter.is_broken {
-        return Err(internal(Some(main), "the checked program isn't complete"));
+        return Err(vec![internal(
+            Some(main),
+            "the checked program isn't complete",
+        )]);
     }
-    if let Some(problem) = emitter.problems.into_iter().next() {
-        return Err(problem);
+    if !emitter.problems.is_empty() {
+        return Err(emitter.problems);
     }
 
     let mut image = vec![0; homes.data as usize];
@@ -222,13 +243,13 @@ pub fn emit(
     }
     let memory_len = u64::from(work) + emitter.work_end;
     if let Some(problem) = needs(memory_len - u64::from(DATA_START)) {
-        return Err(problem);
+        return Err(vec![problem]);
     }
     let code = emitter.code;
     Ok(Artifact {
         program: Program {
             id: 0,
-            steps_per_scan: limits.steps_per_scan,
+            steps_per_scan: limits.steps_per_scan.clamp(1, MAX_STEPS_PER_SCAN),
             memory_len: memory_len as u32,
             data_end,
             code: code.ops.into(),
@@ -249,6 +270,19 @@ pub fn emit(
         .into(),
         source_hash,
     })
+}
+
+/// The POUs that the PROGRAM calls, directly or through others. The other ones aren't in the
+/// program at all: a block without an instance can be larger than the memory.
+fn used(checked: &Checked) -> Vec<bool> {
+    let mut is_used = vec![false; checked.pous.len()];
+    let mut open: Vec<PouId> = checked.order.last().copied().into_iter().collect();
+    while let Some(pou) = open.pop() {
+        if !std::mem::replace(&mut is_used[pou.0 as usize], true) {
+            open.extend(&checked.pous[pou.0 as usize].calls);
+        }
+    }
+    is_used
 }
 
 /// A mistake in the compiler itself.
@@ -299,7 +333,10 @@ impl<'a> Emitter<'a> {
     /// Gives back what was taken since `mark`.
     fn release(&mut self, mark: Mark) {
         self.temps.end = mark.temps;
-        self.free_refs.extend(self.used_refs.drain(mark.refs..));
+        for slot in self.used_refs.drain(mark.refs..) {
+            let len = self.refs[usize::from(slot)];
+            self.free_refs.entry(len).or_default().push(slot);
+        }
     }
 
     /// A hidden temporary variable with this many bytes.
@@ -316,15 +353,11 @@ impl<'a> Emitter<'a> {
 
     /// A hidden reference to something with `len` bytes.
     fn hidden_ref(&mut self, len: u32) -> u16 {
-        let free = self.free_refs.iter();
-        let mut free = free.map(|slot| self.refs[usize::from(*slot)]);
-        let slot = match free.position(|other| other == len) {
-            Some(position) => self.free_refs.swap_remove(position),
-            None => {
-                self.refs.push(len);
-                self.code.number(self.refs.len() - 1)
-            }
-        };
+        let free = self.free_refs.get_mut(&len).and_then(Vec::pop);
+        let slot = free.unwrap_or_else(|| {
+            self.refs.push(len);
+            self.code.number(self.refs.len() - 1)
+        });
         self.used_refs.push(slot);
         slot
     }
@@ -394,32 +427,45 @@ impl<'a> Emitter<'a> {
             self.code.op(Op::Zero { len: end - start });
         }
         for (at, variable, bytes) in others {
-            self.start_value(Spot::at(at), variable, bytes);
+            let source = self.start_source(variable, bytes);
+            self.start_value(Spot::at(at), variable, source);
         }
     }
 
-    /// Gives a variable its start value, which has these bytes.
-    fn start_value(&mut self, to: Spot, variable: &Variable, bytes: Vec<u8>) {
-        let ty = variable.ty;
-        if self.is_single(ty) {
-            let value = match (&variable.start, self.checked.types.get(ty)) {
-                (Start::Value(value), _) => value.clone(),
-                (_, Type::Enumeration(enumeration)) => Value::Int(enumeration.start.into()),
-                (_, Type::Elementary(plc_vm::v2::Elementary::Bool)) => Value::Bool(false),
-                (_, Type::Elementary(plc_vm::v2::Elementary::Real)) => Value::Real(0.0),
-                (_, Type::Elementary(plc_vm::v2::Elementary::Lreal)) => Value::Lreal(0.0),
-                _ => Value::Int(0),
-            };
-            self.push_value(&value);
-            self.store(to, ty);
+    /// `bytes` are those of the start value.
+    fn start_source(&mut self, variable: &Variable, bytes: Vec<u8>) -> StartSource {
+        if self.is_single(variable.ty) {
+            StartSource::Single
+        } else if bytes.iter().all(|byte| *byte == 0) {
+            StartSource::Zero
         } else {
-            let len = bytes.len() as u32;
-            if bytes.iter().all(|byte| *byte == 0) {
+            let align = self.layouts.of(variable.ty).align as usize;
+            StartSource::Constant(self.constant(bytes, align))
+        }
+    }
+
+    /// Gives a variable its start value.
+    fn start_value(&mut self, to: Spot, variable: &Variable, source: StartSource) {
+        let ty = variable.ty;
+        let len = self.layouts.size(ty);
+        match source {
+            StartSource::Single => {
+                let value = match (&variable.start, self.checked.types.get(ty)) {
+                    (Start::Value(value), _) => value.clone(),
+                    (_, Type::Enumeration(enumeration)) => Value::Int(enumeration.start.into()),
+                    (_, Type::Elementary(Elementary::Bool)) => Value::Bool(false),
+                    (_, Type::Elementary(Elementary::Real)) => Value::Real(0.0),
+                    (_, Type::Elementary(Elementary::Lreal)) => Value::Lreal(0.0),
+                    _ => Value::Int(0),
+                };
+                self.push_value(&value);
+                self.store(to, ty);
+            }
+            StartSource::Zero => {
                 self.push(to);
                 self.code.op(Op::Zero { len });
-            } else {
-                let align = self.layouts.of(ty).align as usize;
-                let at = self.constant(bytes, align);
+            }
+            StartSource::Constant(at) => {
                 self.code.op(Op::Addr { at });
                 self.push(to);
                 self.code.op(Op::Copy { len });
@@ -431,8 +477,9 @@ impl<'a> Emitter<'a> {
 
     fn statements(&mut self, statements: &'a [Statement]) {
         for statement in statements {
-            // What can't be reached is left out as a whole, or its tables would stay.
-            if !self.code.reachable {
+            // What can't be reached is left out as a whole, or its tables would stay. After too
+            // many instructions the rest doesn't matter.
+            if !self.code.reachable || self.code.is_too_large {
                 return;
             }
             let mark = self.mark();

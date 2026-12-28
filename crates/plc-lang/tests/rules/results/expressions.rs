@@ -393,6 +393,18 @@ fn the_right_side_goes_first() {
     let mut plc = Plc::with(POUS, "a : ARRAY[1..3] OF INT;", "a[i] := Set2();");
     plc.scan();
     assert_eq!(plc.show_all(&["Main.a[1]", "Main.a[2]"]), "0 7");
+    let parts = "VAR_GLOBAL s : STRING := 'old'; END_VAR
+        FUNCTION One : INT s := 'new'; One := 1; END_FUNCTION";
+    let mut plc = Plc::with(
+        parts,
+        "a, b : ARRAY[0..1] OF STRING;",
+        "a[One()] := CONCAT(s, '!'); b[One()] := s;",
+    );
+    plc.scan();
+    assert_eq!(
+        plc.show_all(&["Main.a[1]", "Main.b[1]", "s"]),
+        "'old!' 'new' 'new'"
+    );
 }
 
 // R-6.9.4
