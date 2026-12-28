@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use plc_core::SafeOutputs;
 use plc_fieldbus::{outputs_are_off, BusStatus};
-use plc_project::{Address, AfterBusFault, MachineConfig, RackSlot, Tag};
+use plc_project::{Address, AfterBusFault, MachineConfig, RackSlot, SafeOutput, SafeValue, Tag};
 use plc_rt::{
     spsc_channel, triple_buffer, JitterSnapshot, ScanChannels, SpscProducer, TripleBufferReader,
     TripleBufferWriter,
@@ -30,7 +31,7 @@ use crate::host::{Answer, Command, Frame, ProgramHost, Request, Requests, REQUES
 use crate::program::Outcome;
 use crate::retain::{Occasion, RetainFile};
 use crate::state::{Machine, State};
-use crate::{lock, Forces, Image, Trace, ENCODERS};
+use crate::{lock, Forces, Image, Trace, AQ_CHANNELS, DQ_BYTES, ENCODERS};
 
 pub use program::Upload;
 pub use views::{ChangeView, ForceView, IoView, SampleView, StatusView, TagView, TraceView};
@@ -189,8 +190,9 @@ impl Service {
         let (change_writer, changes) = spsc_channel();
         let (stop_writer, stops) = spsc_channel();
         let requests = Requests { changes, stops };
+        let safe_outputs = build_safe_outputs(&setup.config.safe_outputs);
         let (desk, scan_program) = Desk::new(setup.artifact, vm);
-        let host = ProgramHost::new(scan_program, requests, machine);
+        let host = ProgramHost::with_safe_outputs(scan_program, requests, machine, safe_outputs);
         let first = host.frame(0, &Image::new(), &JitterSnapshot::default());
         let (frame_writer, frame_reader) = triple_buffer(first);
         let (force_writer, force_reader) = triple_buffer(Forces::new());
@@ -629,6 +631,24 @@ impl EncoderLog {
         self.next = now + ENCODER_EVENT_INTERVAL;
         events
     }
+}
+
+fn build_safe_outputs(entries: &[SafeOutput]) -> SafeOutputs<DQ_BYTES, AQ_CHANNELS> {
+    let mut safe = SafeOutputs::new();
+    for entry in entries {
+        match (entry.address, entry.value) {
+            (Address::Dq { byte, bit }, SafeValue::Bool(value)) => {
+                safe.dq.set(usize::from(byte), bit, value);
+            }
+            (Address::Aq(channel), SafeValue::Int(value)) => {
+                if let Some(slot) = safe.aq.get_mut(usize::from(channel)) {
+                    *slot = i32::from(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    safe
 }
 
 fn no_answer() -> ServiceError {

@@ -47,9 +47,16 @@ pub trait PlcProgram<
     /// Executed strictly once per scan cycle after `read_inputs` and before `write_outputs`.
     fn step(&mut self, ctx: &ScanContext, io: &mut ProcessImage<DI, DO, AI, AO, AXES>);
 
-    /// Asked after each `step`. When false, all outputs are off in this scan, also forced ones.
+    /// Asked after each `step`. When false, [`apply_safe_outputs`](Self::apply_safe_outputs)
+    /// overrides the outputs (including forced ones) in this scan.
     fn outputs_enabled(&self) -> bool {
         true
+    }
+
+    /// Applies the safe output state when `outputs_enabled()` is false. Defaults to clearing all
+    /// outputs and stopping all axes.
+    fn apply_safe_outputs(&self, io: &mut ProcessImage<DI, DO, AI, AO, AXES>) {
+        io.clear_outputs();
     }
 
     /// Asked after each `step`. 0 means no fault. The trace triggers when it leaves 0.

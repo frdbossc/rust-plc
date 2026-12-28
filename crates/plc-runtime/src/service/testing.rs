@@ -48,6 +48,7 @@ pub fn setup(artifact: Artifact) -> Setup {
             },
             limits: Limits::default(),
             slots: Vec::new(),
+            safe_outputs: Vec::new(),
         },
         tags: Vec::new(),
         artifact,

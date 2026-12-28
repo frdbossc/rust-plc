@@ -42,6 +42,24 @@ pub struct MachineConfig {
     #[serde(default)]
     pub limits: Limits,
     pub slots: Vec<RackSlot>,
+    #[serde(default)]
+    pub safe_outputs: Vec<SafeOutput>,
+}
+
+/// Safe value applied to an output when the PLC enters `FAULT`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SafeValue {
+    Bool(bool),
+    Int(i16),
+}
+
+/// One entry of `[safe_outputs]` in `machine.toml`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SafeOutput {
+    pub address: Address,
+    pub value: SafeValue,
 }
 
 /// What the program may use (section 12.2 of `docs/language.md`).

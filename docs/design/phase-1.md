@@ -84,6 +84,8 @@ Built on `serde` and `toml`. Unknown keys are errors that name the file and line
 
 `[limits]` in `machine.toml`, both optional: `memory_kib` (default 1024) and `steps_per_scan` (default 1000000). A value outside the range of the language is an error.
 
+`[safe_outputs]` in `machine.toml`, optional: maps output addresses (`%QXb.n` to a boolean, `%QW64`..`%QW78` to an `i16`) to the safe value applied when the PLC latches `FAULT`. Unlisted outputs default to off (`false` / `0`), and all axes always stop.
+
 ### Rack
 
 `Project::load` checks the rack of `machine.toml`, so `check`, `build`, `test`, `deploy` and the runtime give the same answer, with file and line. `plc_project::rack::check` holds the table of known modules and every check; `plc-runtime` only turns the result into the configuration of a fieldbus.

@@ -343,8 +343,8 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
                 self.image.copy_outputs_from(&forced);
                 forces.apply_outputs(&mut forced);
             } else {
-                self.image.clear_outputs();
-                forced.clear_outputs();
+                program.apply_safe_outputs(&mut self.image);
+                program.apply_safe_outputs(&mut forced);
             }
 
             bus_errors.check(fieldbus.write_outputs(&forced))?;
