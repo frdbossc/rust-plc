@@ -44,6 +44,29 @@ fn a_program_that_is_missing_old_or_damaged_does_not_start() {
     project.write("src/main.st", format!("{SOURCE} ").as_bytes());
     assert!(error().contains(whole));
     project.write("src/main.st", SOURCE.as_bytes());
+    // So does a build for other limits.
+    let machine = fs::read_to_string(project.path().join("machine.toml")).unwrap();
+    for (limit, expected) in [
+        (
+            "steps_per_scan = 5000",
+            "is made for 1000000 steps in a scan, and machine.toml has 5000",
+        ),
+        (
+            "memory_kib = 64",
+            "needs 98 KiB of memory, and memory_kib of machine.toml is 64",
+        ),
+    ] {
+        if limit.starts_with("memory") {
+            project.build("VAR a : ARRAY[1..100000] OF BYTE; END_VAR a[1] := 1;");
+        }
+        project.write(
+            "machine.toml",
+            format!("{machine}\n[limits]\n{limit}\n").as_bytes(),
+        );
+        assert!(error().contains(expected), "{}", error());
+    }
+    project.write("machine.toml", machine.as_bytes());
+    project.build(SOURCE);
     // Another file is another program too.
     project.write("src/more.st", b"");
     assert!(error().contains(whole));
@@ -210,4 +233,76 @@ fn a_program_error_is_a_fault_with_outputs_off() {
     assert_eq!(trace["frozen"], false);
     assert_eq!(trace["trigger_cycle"], json!(null));
     assert!(plc.runtime.shutdown(), "a program error is no failed end");
+}
+
+#[test]
+fn the_same_error_is_a_fault_event_each_time() {
+    let project = Project::new("VAR z, n : INT; END_VAR n := 1 / z;");
+    let plc = project.start();
+    let faults = || {
+        let events = plc.get("/api/events");
+        let events = events.as_array().unwrap().iter();
+        let is_it = |text: &str| text.contains("FAULT 1: Program error: F0002");
+        events
+            .filter(|e| is_it(e["message"].as_str().unwrap()))
+            .count()
+    };
+    for count in 1..5 {
+        plc.wait_for("/api/status", |s| s["state"] == "FAULT");
+        assert_eq!(faults(), count);
+        plc.command("reset").ok();
+        plc.command("start").ok();
+    }
+}
+
+/// The scan stands still for longer than a client waits.
+#[test]
+fn a_change_that_happens_after_the_answer_is_an_event_too() {
+    let project = Project::new("VAR a : INT; END_VAR");
+    let pause = project.path().join("pause");
+    let file = pause.clone();
+    let runtime = plc_runtime::Runtime::start_with(project.options(), |bus| {
+        Box::new(common::PausingBus::new(
+            bus,
+            file,
+            std::time::Duration::from_millis(2_500),
+        ))
+    })
+    .unwrap();
+    let address = runtime.http_address().unwrap();
+    let plc = Plc { runtime, address };
+    plc.wait_for("/api/status", |s| s["state"] == "RUN");
+    let new = compile("VAR b : INT; END_VAR");
+    project.write("pause", b"");
+    let start = std::time::Instant::now();
+    while pause.exists() {
+        assert!(start.elapsed() < common::DEADLINE);
+    }
+    put_program(&plc, &new).refused(503);
+    let text = format!(
+        "Online change to program 0x{:08X}: 0 values kept, 1 new (Main.b), 1 lost",
+        new.program.id
+    );
+    assert!(!plc.has_event("INFO", &text));
+    plc.wait_for("/api/events", |e| common::has_event(e, "INFO", &text));
+    let events = plc.get("/api/events");
+    let events = events.as_array().unwrap().iter();
+    let count = events.filter(|e| e["message"].as_str().unwrap().contains("Online change"));
+    assert_eq!(count.count(), 1);
+}
+
+#[test]
+fn a_tag_without_its_variable_is_a_warning_also_after_a_change() {
+    let project = Project::new(SOURCE);
+    let plc = project.start();
+    let text = "no variable with the name and type of these tags: ";
+    assert!(plc.has_event("WARN", &format!("{text}Unused (REAL)")));
+    let new = compile(&SOURCE.replace("Count : INT;", "Count : DINT;"));
+    put_program(&plc, &new).ok();
+    let expected = format!("{text}main.count (INT), Unused (REAL)");
+    assert!(
+        plc.has_event("WARN", &expected),
+        "{}",
+        plc.get("/api/events")
+    );
 }

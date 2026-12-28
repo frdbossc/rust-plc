@@ -28,10 +28,11 @@ use crate::events::{Event, EventLog, Severity};
 use crate::fault::{Cause, Fault};
 use crate::host::{Answer, Command, Frame, ProgramHost, Request, Requests, REQUEST_QUEUE};
 use crate::program::Outcome;
-use crate::retain::RetainFile;
+use crate::retain::{Occasion, RetainFile};
 use crate::state::{Machine, State};
 use crate::{lock, Forces, Image, Trace, ENCODERS};
 
+pub use program::Upload;
 pub use views::{ChangeView, ForceView, IoView, SampleView, StatusView, TagView, TraceView};
 
 /// Added to the time of a few scans, for a PC that is busy.
@@ -39,6 +40,8 @@ const PATIENCE: Duration = Duration::from_secs(1);
 /// A loose cable can change the error flag of an encoder in each scan. The log gets one event in
 /// this time.
 const ENCODER_EVENT_INTERVAL: Duration = Duration::from_secs(1);
+/// Late scans and lost frames can come one after the other. The log gets one event in this time.
+const LATE_EVENT_INTERVAL: Duration = Duration::from_secs(60);
 /// Variables in one answer when the client doesn't say how many, and at most.
 pub const DEFAULT_PAGE: usize = 1_000;
 pub const LARGEST_PAGE: usize = 10_000;
@@ -58,6 +61,8 @@ pub enum ServiceError {
     BadProgram(String),
     /// The scan did not answer in time.
     NoAnswer(String),
+    /// Too much at the same time. It is worth trying again.
+    Busy(String),
 }
 
 impl ServiceError {
@@ -67,7 +72,8 @@ impl ServiceError {
             | ServiceError::NotFound(text)
             | ServiceError::Conflict(text)
             | ServiceError::BadProgram(text)
-            | ServiceError::NoAnswer(text) => text,
+            | ServiceError::NoAnswer(text)
+            | ServiceError::Busy(text) => text,
         }
     }
 }
@@ -101,12 +107,24 @@ struct Frames {
     logged: Option<Fault>,
     logged_bus_starts: u32,
     encoders: EncoderLog,
+    late: LateLog,
+    /// The turn of the newest frame, and when it was seen for the first time.
+    turn: (u64, Instant),
 }
 
 /// What the log says about the encoders.
 struct EncoderLog {
     changes: [u32; ENCODERS],
     next: Instant,
+}
+
+/// What the log says about scans that ended too late, and about exchanges with the bus that got no
+/// answer. One of them stops nothing, but it is no good sign.
+#[derive(Default)]
+struct LateLog {
+    overruns: u64,
+    lost_frames: u64,
+    next: Option<Instant>,
 }
 
 /// A line of requests to the scan.
@@ -131,6 +149,10 @@ pub struct Service {
     stops: Mutex<Line>,
     /// The program and its variables.
     desk: Desk,
+    /// Bytes that the memory of a program may have, from `[limits]` of the project.
+    memory_limit: u32,
+    /// Somebody sends a program, or the PLC works on it.
+    is_uploading: Arc<AtomicBool>,
     forces: Mutex<(Forces, TripleBufferWriter<Forces>)>,
     trace: Mutex<TripleBufferReader<Trace>>,
     trace_rearm: Arc<AtomicBool>,
@@ -154,25 +176,10 @@ impl Service {
     /// Makes the service and the scan's side of it, and restores the retained variables.
     pub fn new(setup: Setup) -> (Service, ScanSide) {
         let events = EventLog::default();
-        let retain = RetainFile::new(setup.retain_path);
+        let mut retain = RetainFile::new(setup.retain_path, setup.config.plc.name.clone());
         let mut vm = Vm::new(Arc::clone(&setup.artifact.program));
-        match retain.restore(&setup.artifact, &mut vm) {
-            Ok(None) => {}
-            Ok(Some(report)) => {
-                let is_complete = report.lost.is_empty() && report.retyped.is_empty();
-                let severity = match is_complete {
-                    true => Severity::Info,
-                    false => Severity::Warn,
-                };
-                let text = format!("Retained variables: {}", program::summary(&report));
-                events.push(0, severity, "Retain", text);
-            }
-            Err(e) => events.push(
-                0,
-                Severity::Warn,
-                "Retain",
-                format!("{e}. Retained variables have their start value"),
-            ),
+        for (severity, text) in retain.restore(&setup.artifact, &mut vm).1.events {
+            events.push(0, severity, "Retain", text);
         }
 
         let retries = setup.config.plc.after_bus_fault == AfterBusFault::Restart;
@@ -213,6 +220,8 @@ impl Service {
                     changes: [0; ENCODERS],
                     next: Instant::now(),
                 },
+                late: LateLog::default(),
+                turn: (0, Instant::now()),
             }),
             changes: Mutex::new(Line {
                 writer: change_writer,
@@ -225,6 +234,8 @@ impl Service {
                 answer: |frame| frame.stop_answer,
             }),
             desk,
+            memory_limit: setup.config.limits.memory_kib.saturating_mul(1024),
+            is_uploading: Arc::default(),
             forces: Mutex::new((Forces::new(), force_writer)),
             trace: Mutex::new(trace_reader),
             trace_rearm,
@@ -258,6 +269,9 @@ impl Service {
         let mut guard = lock(&self.frames);
         let frames = &mut *guard;
         let mut frame = *frames.reader.read();
+        if frame.program.turn != frames.turn.0 {
+            frames.turn = (frame.program.turn, Instant::now());
+        }
         if let Some(cause) = self.died.get() {
             // The last frame is from a scan that still ran.
             frame.state = State::Fault;
@@ -274,6 +288,9 @@ impl Service {
         let has_started = frame.bus_starts != frames.logged_bus_starts;
         frames.logged_bus_starts = frame.bus_starts;
         let encoder_events = frames.encoders.events(&frame);
+        let late = frames
+            .late
+            .text(frame.jitter.overruns, self.lost_frames(), self.period);
         drop(guard); // the log must not hold up others
 
         if has_started {
@@ -291,17 +308,37 @@ impl Service {
         if let Some(fault) = new_fault {
             let text = format!("FAULT {}: {}", fault.cause.code(), self.describe(fault));
             let mut logged = lock(&self.logged_fault);
-            let is_new = *logged != (frame.bus_starts, text.clone());
+            let is_new = !fault.cause.is_bus_fault() || *logged != (frame.bus_starts, text.clone());
             *logged = (frame.bus_starts, text.clone());
             drop(logged);
             if is_new {
                 self.events.push(fault.cycle, Severity::Fault, "PLC", text);
             }
         }
+        if let Some(text) = late {
+            self.events.push(frame.cycle, Severity::Warn, "Scan", text);
+        }
         for (severity, text) in encoder_events {
             self.events.push(frame.cycle, severity, "Encoder", text);
         }
         frame
+    }
+
+    /// An error when the newest frame is old and there should be a newer one. What it shows must
+    /// not look like the present.
+    fn check_frame(&self) -> Result<()> {
+        let age = lock(&self.frames).turn.1.elapsed();
+        let is_over = self.died.get().is_some() || self.scan_is_over.load(Ordering::Acquire);
+        if is_over || age <= self.patience() {
+            return Ok(());
+        }
+        let text = format!("the scan has not answered for {:.1} s", age.as_secs_f32());
+        Err(ServiceError::NoAnswer(text))
+    }
+
+    /// How long the scan may take to answer.
+    fn patience(&self) -> Duration {
+        3 * self.period + PATIENCE
     }
 
     /// The cause of a fault, with what the bus knows about it.
@@ -344,6 +381,8 @@ impl Service {
 
     /// Looks at what nobody may have asked for, so it gets into the events.
     pub fn watch(&self) {
+        self.desk.collect();
+        self.log_changes();
         let off = self.outputs_off(); // reads a frame too
         if off && self.owes_confirmation.swap(false, Ordering::AcqRel) {
             let text = "The device has confirmed that its outputs are off";
@@ -378,7 +417,7 @@ impl Service {
         }
         self.log(Severity::Info, "PLC", format!("{name}: accepted"));
         if command == Command::Stop {
-            self.save_retained();
+            self.save_retained(Occasion::Last);
         }
         Ok(())
     }
@@ -495,7 +534,7 @@ impl Service {
         done: impl Fn(&Frame) -> bool,
         is_vain: impl Fn() -> bool,
     ) -> Result<Frame> {
-        let deadline = Instant::now() + 3 * self.period + PATIENCE;
+        let deadline = Instant::now() + self.patience();
         let pause = (self.period / 4).clamp(Duration::from_micros(100), Duration::from_millis(5));
         loop {
             // Before the frame, so the last one is seen.
@@ -513,6 +552,36 @@ impl Service {
             }
             thread::sleep(pause);
         }
+    }
+}
+
+impl LateLog {
+    fn text(&mut self, overruns: u64, lost_frames: u64, period: Duration) -> Option<String> {
+        let now = Instant::now();
+        let late = overruns.saturating_sub(self.overruns);
+        let lost = lost_frames.saturating_sub(self.lost_frames);
+        if late + lost == 0 || self.next.is_some_and(|next| now < next) {
+            return None;
+        }
+        *self = Self {
+            overruns,
+            lost_frames,
+            next: Some(now + LATE_EVENT_INTERVAL),
+        };
+        let mut texts = Vec::new();
+        if late > 0 {
+            let us = period.as_micros();
+            texts.push(format!(
+                "Scans that took longer than {us} us since the last such message: {late}. The time \
+                 in the program and its timers runs behind by that"
+            ));
+        }
+        if lost > 0 {
+            texts.push(format!(
+                "Exchanges with the fieldbus without an answer in time: {lost}"
+            ));
+        }
+        Some(texts.join(". "))
     }
 }
 

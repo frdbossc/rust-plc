@@ -117,7 +117,8 @@ pub fn list() -> Json {
             json!({
                 "plcb_base64": {
                     "type": "string",
-                    "description": "Content of build/program.plcb in base64",
+                    "description": "Content of build/program.plcb in base64, of a file up to 750 KB. \
+Use `plcctl deploy` or PUT /api/program for a larger one",
                 },
                 "only_plan": {
                     "type": "boolean",
@@ -216,9 +217,9 @@ pub fn call(service: &Service, name: &str, arguments: &Json) -> Option<Result<Js
         "plc_write_variable" => change(arguments, |a: WriteVariable| {
             service.write_variable(&a.name, &a.value)
         }),
-        "plc_io" => read(arguments, || service.io()),
+        "plc_io" => read_or_fail(arguments, || service.io()),
         "plc_set_inputs" => change(arguments, |a: SetInputs| service.set_inputs(&a.inputs)),
-        "plc_tags" => tags(service, arguments),
+        "plc_tags" => read_or_fail(arguments, || service.tags()),
         "plc_hardware" => read(arguments, || service.hardware()),
         "plc_forces" => read(arguments, || service.forces()),
         "plc_force" => change(arguments, |a: Force| service.force(&a.address, &a.value)),
@@ -247,6 +248,14 @@ fn read<T: Serialize>(arguments: &Json, get: impl FnOnce() -> T) -> Result<Json,
     to_json(get())
 }
 
+fn read_or_fail<T: Serialize>(
+    arguments: &Json,
+    get: impl FnOnce() -> ServiceResult<T>,
+) -> Result<Json, String> {
+    let Nothing {} = parse(arguments)?;
+    allowed(get())
+}
+
 fn change<A: DeserializeOwned>(
     arguments: &Json,
     act: impl FnOnce(A) -> ServiceResult<()>,
@@ -263,10 +272,10 @@ fn change_program(service: &Service, arguments: &Json) -> Result<Json, String> {
     let plcb = BASE64_STANDARD
         .decode(plcb_base64)
         .map_err(|e| format!("plcb_base64 is not base64: {e}"))?;
-    allowed(match only_plan {
-        true => service.plan_change(&plcb),
-        false => service.change_program(&plcb),
-    })
+    allowed(service.begin_upload().and_then(|upload| match only_plan {
+        true => service.plan_change(&upload, &plcb),
+        false => service.change_program(&upload, &plcb),
+    }))
 }
 
 fn allowed(result: ServiceResult<impl Serialize>) -> Result<Json, String> {
@@ -277,11 +286,6 @@ fn variables(service: &Service, arguments: &Json) -> Result<Json, String> {
     let part: Part = parse(arguments)?;
     let limit = part.limit.unwrap_or(DEFAULT_PAGE);
     allowed(service.variables(&part.prefix, part.offset, limit))
-}
-
-fn tags(service: &Service, arguments: &Json) -> Result<Json, String> {
-    let Nothing {} = parse(arguments)?;
-    allowed(service.tags())
 }
 
 fn trace(service: &Service, arguments: &Json) -> Result<Json, String> {

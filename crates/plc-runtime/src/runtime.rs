@@ -19,6 +19,7 @@ use crate::log;
 #[cfg(feature = "opcua")]
 use crate::opcua::OpcUaServer;
 use crate::program_file;
+use crate::retain::Occasion;
 use crate::scan::{self, ScanConfig};
 use crate::service::{Service, Setup};
 use crate::state::State;
@@ -129,6 +130,7 @@ impl Runtime {
         });
         let service = Arc::new(service);
         service.log(Severity::Info, "PLC", started);
+        service.check_tags();
 
         let stop = Arc::new(AtomicBool::new(false));
         let hang_timeout = hang::timeout(scan_settings.watchdog_timeout);
@@ -207,8 +209,9 @@ impl Runtime {
 
     /// Stops everything: outputs off, retained variables saved. Every step has a time limit.
     ///
-    /// Returns false when no scan ran because of a fault, when the scan did not end now, or when
-    /// the device did not confirm that its outputs are off.
+    /// Returns false when no scan ran because of a fault, when the scan did not end now, when the
+    /// device did not confirm that its outputs are off, or when the retained variables are not
+    /// saved.
     pub fn shutdown(self) -> bool {
         // The outputs come first. Nothing that a client does may hold them up.
         self.service.begin_stop();
@@ -228,7 +231,7 @@ impl Runtime {
         let _ = self.hang_watch.join();
         self.keeper.thread().unpark();
         let _ = self.keeper.join();
-        self.service.save_retained();
+        let is_saved = self.service.save_retained(Occasion::Last);
 
         let outputs_are_off = wait_until(OUTPUTS_OFF_LIMIT, || self.service.outputs_off());
         if outputs_are_off {
@@ -240,7 +243,7 @@ impl Runtime {
         drop(self.http);
         #[cfg(feature = "opcua")]
         drop(self.opcua);
-        was_scanning && outputs_are_off
+        was_scanning && outputs_are_off && is_saved
     }
 }
 
@@ -271,7 +274,7 @@ fn spawn_keeper(service: Arc<Service>, stop: Arc<AtomicBool>) -> JoinHandle<()> 
             thread::park_timeout(WATCH_INTERVAL);
             service.watch();
             if saved.elapsed() >= SAVE_INTERVAL {
-                service.save_retained();
+                service.save_retained(Occasion::Often);
                 saved = Instant::now();
             }
         }

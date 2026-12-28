@@ -93,6 +93,7 @@ fn make_safe(service: &Arc<Service>, silent: Duration) {
         } else {
             service.not_confirmed("The process ends")
         };
+        let text = format!("{text}, and retained variables stay as they were at the last save");
         service.log(Severity::Fault, "PLC", text);
     });
     let start = Instant::now();

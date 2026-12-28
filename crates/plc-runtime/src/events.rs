@@ -9,6 +9,8 @@ use serde::Serialize;
 use crate::{lock, log};
 
 const MAX_EVENTS: usize = 200;
+/// Bytes of one message. Names of variables can be thousands of characters long.
+const MAX_MESSAGE: usize = 2000;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -34,7 +36,11 @@ pub struct EventLog(Mutex<(u64, VecDeque<Event>)>);
 
 impl EventLog {
     /// Never waits for stderr.
-    pub fn push(&self, cycle: u64, severity: Severity, source: &'static str, message: String) {
+    pub fn push(&self, cycle: u64, severity: Severity, source: &'static str, mut message: String) {
+        if message.len() > MAX_MESSAGE {
+            message.truncate(message.floor_char_boundary(MAX_MESSAGE));
+            message.push_str("...");
+        }
         let label = match severity {
             Severity::Info => "INFO",
             Severity::Warn => "WARN",
@@ -69,6 +75,14 @@ impl EventLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_message_is_cut_between_two_characters() {
+        let log = EventLog::default();
+        log.push(0, Severity::Info, "Test", "é".repeat(MAX_MESSAGE));
+        let message = &log.list()[0].message;
+        assert_eq!(*message, format!("{}...", "é".repeat(MAX_MESSAGE / 2)));
+    }
 
     #[test]
     fn keeps_the_newest_events_in_order() {

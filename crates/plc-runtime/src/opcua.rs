@@ -8,24 +8,30 @@
 //! | `Tag.NAME` | a tag of the project that has a value |
 //! | `IO.DI0`, `IO.DQ0`, `IO.AI0`, `IO.AQ0`, `IO.ENC0`, ... | the process image |
 //!
-//! The library can't take a name away again. So when an online change adds or removes a variable,
-//! the server starts again on the same port, and clients have to connect again.
+//! The library can't take a name away again or change its type. So when an online change does that
+//! to a variable or a tag, the server starts again on the same port, and clients have to connect
+//! again.
 
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use opcua_kit::server::{Server, ServerError, Variable};
-use plc_vm::{Elementary, Leaf, TypeDef, Value};
+use plc_vm::{Elementary, TypeDef, Value};
 
-use crate::desk::Values;
 use crate::events::Severity;
 use crate::service::{Service, LARGEST_PAGE};
 
 pub const NAMESPACE: &str = "urn:rust-plc:runtime";
 const UPDATE_INTERVAL: Duration = Duration::from_millis(50);
+/// After a port that can't open.
+const RETRY_INTERVAL: Duration = Duration::from_secs(10);
+/// A port that is taken shows sooner than this.
+const OPENS_WITHIN: Duration = Duration::from_secs(1);
+/// The library refuses longer ones.
+const LONGEST_NAME: usize = 4096;
 
 /// Serves until it is dropped.
 pub struct OpcUaServer {
@@ -34,25 +40,38 @@ pub struct OpcUaServer {
 }
 
 impl OpcUaServer {
-    /// A port that can't open is reported in the events: the library opens it only later.
+    /// A port that can't open is reported in the events, and tried again now and then.
     pub fn start(port: u16, service: Arc<Service>) -> Result<Self, String> {
         let port = NonZeroU16::new(port).ok_or("the OPC UA port must not be 0")?;
         let url = format!("opc.tcp://127.0.0.1:{port}");
-        let failed = |e: String| format!("cannot serve OPC UA on {url}: {e}");
-        let text = failed(String::new());
+        let error = format!("cannot serve OPC UA on {url}");
+        let text = error.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name("plc-opcua-values".to_string())
             .spawn(move || {
+                let mut is_failing = false;
                 while !stopped.load(Ordering::Acquire) {
-                    if let Err(e) = serve(port, &service, &stopped) {
-                        service.log(Severity::Warn, "OPC UA", format!("{text}{e}"));
-                        return;
+                    let works = || {
+                        let text = format!("OPC UA is there again on {url}");
+                        service.log(Severity::Info, "OPC UA", text);
+                    };
+                    let result = serve(port, &service, &stopped, &mut is_failing, works);
+                    if let Err(e) = result {
+                        if !std::mem::replace(&mut is_failing, true) {
+                            let every = RETRY_INTERVAL.as_secs();
+                            let text = format!("{text}: {e}. It is tried again every {every} s");
+                            service.log(Severity::Warn, "OPC UA", text);
+                        }
+                        let start = Instant::now();
+                        while start.elapsed() < RETRY_INTERVAL && !stopped.load(Ordering::Acquire) {
+                            thread::park_timeout(UPDATE_INTERVAL);
+                        }
                     }
                 }
             })
-            .map_err(|e| failed(e.to_string()))?;
+            .map_err(|e| format!("{error}: {e}"))?;
         Ok(Self {
             stop,
             thread: Some(thread),
@@ -70,10 +89,16 @@ impl Drop for OpcUaServer {
     }
 }
 
-/// Runs a server with the variables of the present program. Ends without an error when `stop` is
-/// set, or when a program with other variables runs.
-fn serve(port: NonZeroU16, service: &Service, stop: &AtomicBool) -> Result<(), ServerError> {
-    let (mut shown, first) = loop {
+/// Runs a server with the names of the present program. Ends without an error when `stop` is set,
+/// or when there are other names or types. `works` is called once after a failure.
+fn serve(
+    port: NonZeroU16,
+    service: &Service,
+    stop: &AtomicBool,
+    is_failing: &mut bool,
+    works: impl Fn(),
+) -> Result<(), ServerError> {
+    let first = loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -83,10 +108,19 @@ fn serve(port: NonZeroU16, service: &Service, stop: &AtomicBool) -> Result<(), S
         thread::park_timeout(UPDATE_INTERVAL);
     };
     let (server, runner) = Server::loopback(port, NAMESPACE)?;
-    let nodes = first
-        .into_iter()
-        .map(|(name, value)| Node::add(&server, &name, value))
-        .collect::<Result<Vec<_>, _>>()?;
+    if first.left_out > 0 && !*is_failing {
+        let text = format!(
+            "{} variables have no name in OPC UA: there are too many, or the name is too long",
+            first.left_out
+        );
+        service.log(Severity::Warn, "OPC UA", text);
+    }
+    let node = |(name, value): (String, Scalar)| {
+        let node = Node::add(&server, &name, value)?;
+        Ok::<_, ServerError>((name, node))
+    };
+    let nodes = first.values.into_iter().map(node);
+    let nodes = nodes.collect::<Result<Vec<_>, _>>()?;
 
     let is_over = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -95,16 +129,15 @@ fn serve(port: NonZeroU16, service: &Service, stop: &AtomicBool) -> Result<(), S
             .spawn_scoped(scope, || {
                 runner.run_until(|| is_over.load(Ordering::Acquire))
             })?;
+        let start = Instant::now();
         while !stop.load(Ordering::Acquire) && !runner.is_finished() {
             // Without an answer from the scan the old values stay, with their old time.
-            if let Ok(values) = service.values() {
-                if !shown.fits(&values) {
-                    break;
-                }
-                let values = shown.scalars(service, &values);
-                for (node, (_, value)) in nodes.iter().zip(values.unwrap_or_default()) {
-                    node.set(value);
-                }
+            if read(service).is_some_and(|now| !update(&nodes, now.values)) {
+                break;
+            }
+            if *is_failing && start.elapsed() > OPENS_WITHIN {
+                *is_failing = false;
+                works();
             }
             thread::park_timeout(UPDATE_INTERVAL);
         }
@@ -114,77 +147,52 @@ fn serve(port: NonZeroU16, service: &Service, stop: &AtomicBool) -> Result<(), S
     })
 }
 
-/// The names that the server has, and everything it shows at the moment. `None` when the scan
-/// doesn't answer.
-fn read(service: &Service) -> Option<(Shown, Vec<(String, Scalar)>)> {
+/// Gives each node its value. False when these aren't the nodes for the values: another name, or
+/// another type.
+fn update(nodes: &[(String, Node)], values: Vec<(String, Scalar)>) -> bool {
+    let mut pairs = nodes.iter().zip(&values);
+    if nodes.len() != values.len() || !pairs.all(|((a, _), (b, _))| a == b) {
+        return false;
+    }
+    let mut pairs = nodes.iter().zip(values);
+    pairs.all(|((_, node), (_, value))| node.set(value))
+}
+
+/// Everything the server shows, with its name.
+struct Now {
+    values: Vec<(String, Scalar)>,
+    /// Variables without a name in the server.
+    left_out: usize,
+}
+
+/// `None` when the scan doesn't answer.
+fn read(service: &Service) -> Option<Now> {
     let values = service.values().ok()?;
-    let shown = Shown::of(&values);
-    let scalars = shown.scalars(service, &values)?;
-    Some((shown, scalars))
-}
-
-/// The variables that the server has names for.
-struct Shown {
-    generation: u32,
-    variables: Vec<Shape>,
-}
-
-struct Shape {
-    path: String,
-    /// In a program that has the same variables this can be another place.
-    leaf: Leaf,
-    ty: String,
-}
-
-impl Shown {
-    fn of(values: &Values) -> Self {
-        let symbols = &values.artifact.symbols;
-        let leaves = symbols.leaves("").take(LARGEST_PAGE);
-        let shape = |(path, leaf): (String, Leaf)| Shape {
-            ty: symbols.type_name(leaf.ty),
-            path,
-            leaf,
-        };
-        Self {
-            generation: values.generation,
-            variables: leaves.map(shape).collect(),
+    let symbols = &values.artifact.symbols;
+    let mut all = status(service)?;
+    let before = all.len();
+    for (path, leaf) in symbols.leaves("").take(LARGEST_PAGE) {
+        let value = symbols.read(&leaf, &values.data)?;
+        let name = format!("Var.{path}");
+        if name.len() <= LONGEST_NAME {
+            all.push((name, scalar(symbols.get(leaf.ty)?, value)));
         }
     }
-
-    /// Whether the program of `values` has the same variables. Then their places are up to date
-    /// afterwards.
-    fn fits(&mut self, values: &Values) -> bool {
-        if values.generation == self.generation {
-            return true;
+    let left_out = symbols.count("") - (all.len() - before);
+    // The tags of a project never change, and `tag_values` gives them in the same order.
+    let forces = service.current_forces();
+    let forces = values.runs.then_some(&forces);
+    let tags = service.tag_values(&values.artifact, &values.data, forces);
+    let tags = service.tag_list().iter().zip(tags);
+    for (tag, value) in tags {
+        if let Some((ty, value)) = value {
+            all.push((format!("Tag.{}", tag.name), scalar(&ty, value)));
         }
-        let new = Self::of(values);
-        let names = |shown: &Shown| -> Vec<(String, String)> {
-            let variables = shown.variables.iter();
-            variables.map(|v| (v.path.clone(), v.ty.clone())).collect()
-        };
-        let fits = names(self) == names(&new);
-        if fits {
-            *self = new;
-        }
-        fits
     }
-
-    /// Everything the server shows, always in the same order.
-    fn scalars(&self, service: &Service, values: &Values) -> Option<Vec<(String, Scalar)>> {
-        let symbols = &values.artifact.symbols;
-        let mut all = status(service);
-        for Shape { path, leaf, .. } in &self.variables {
-            let value = symbols.read(leaf, &values.data)?;
-            all.push((format!("Var.{path}"), scalar(symbols.get(leaf.ty)?, value)));
-        }
-        let tags = service.tag_values(Some(values)).ok()?;
-        for (tag, value) in service.tag_list().iter().zip(tags) {
-            if let Some((ty, value)) = value {
-                all.push((format!("Tag.{}", tag.name), scalar(&ty, value)));
-            }
-        }
-        Some(all)
-    }
+    Some(Now {
+        values: all,
+        left_out,
+    })
 }
 
 /// `ty` is the type of the variable.
@@ -232,12 +240,13 @@ macro_rules! scalars {
                 })
             }
 
-            fn set(&self, value: Scalar) {
-                // Setting fails only for a text that is too long, and ours are short.
-                let _ = match (self, value) {
-                    $((Node::$name(node), Scalar::$name(v)) => node.set(v),)*
-                    _ => Ok(()),
-                };
+            /// False when the value has another type.
+            fn set(&self, value: Scalar) -> bool {
+                match (self, value) {
+                    // This fails only for a text that is too long, and ours are short.
+                    $((Node::$name(node), Scalar::$name(v)) => node.set(v).is_ok(),)*
+                    _ => false,
+                }
             }
         }
     };
@@ -250,10 +259,10 @@ scalars! {
     Text(String),
 }
 
-/// Everything that doesn't come from the program.
-fn status(service: &Service) -> Vec<(String, Scalar)> {
+/// Everything that doesn't come from the program. `None` when the scan doesn't answer.
+fn status(service: &Service) -> Option<Vec<(String, Scalar)>> {
     let status = service.status();
-    let io = service.io();
+    let io = service.io().ok()?;
     let (code, message) = status
         .fault
         .map_or((0, String::new()), |fault| (fault.code, fault.message));
@@ -289,7 +298,7 @@ fn status(service: &Service) -> Vec<(String, Scalar)> {
     add_io("AI", &io.ai);
     add_io("AQ", &io.aq);
     add_io("ENC", &io.encoders);
-    values
+    Some(values)
 }
 
 #[cfg(test)]

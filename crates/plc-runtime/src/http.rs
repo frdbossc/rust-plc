@@ -1,6 +1,7 @@
 //! The HTTP API and the web page. Runs on its own thread, and only translates between HTTP and
 //! [`Service`].
 
+mod body;
 mod connections;
 mod guard;
 
@@ -11,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body, Bytes};
-use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -20,20 +21,28 @@ use axum::Router;
 use serde::Deserialize;
 use serde_json::{json, Map, Value as Json};
 use tokio::sync::oneshot;
-use tokio::time::timeout;
 
+use self::body::Limit;
 use self::connections::Lane;
 use crate::mcp;
-use crate::service::{Result, Service, ServiceError, DEFAULT_PAGE};
+use crate::service::{Result, Service, ServiceError, Upload, DEFAULT_PAGE};
 
-const BODY_LIMIT: usize = 1024 * 1024;
-/// A program with 1,000,000 instructions and 16 MiB of start values fits in this.
-const PROGRAM_LIMIT: usize = 64 * 1024 * 1024;
-/// For the body of a request to arrive.
-const BODY_TIMEOUT: Duration = Duration::from_secs(5);
+const BODY: Limit = Limit {
+    bytes: body::SHORT,
+    time: Duration::from_secs(5),
+    hint: "",
+};
+const MCP_BODY: Limit = Limit {
+    bytes: mcp::MAX_MESSAGE,
+    hint: ". Send a program of more than about 750 KB with PUT /api/program or plcctl deploy",
+    ..BODY
+};
 const PROGRAM_TIMEOUT: Duration = Duration::from_secs(30);
-/// Everything about a new program is at or below this path.
 const PROGRAM_PATH: &str = "/api/program";
+const PLAN_PATH: &str = "/api/program/plan";
+const MCP_PATH: &str = "/mcp";
+/// An answer longer than this is a large one, and only some of these may be on their way.
+const SHORT_ANSWER: usize = 64 * 1024;
 /// A command is much shorter than this. Longer bodies are not read to find out what they are.
 const SHORT_BODY: usize = 1024;
 
@@ -123,7 +132,10 @@ fn router(service: Arc<Service>, host: &str) -> Router {
         )
         .route("/api/variables", get(get_variables))
         .route("/api/variables/{path}", get(get_variable).put(put_variable))
-        .route("/api/io", get(|State(s): Shared| read(s, Service::io)))
+        .route(
+            "/api/io",
+            get(|State(s): Shared| read_or_fail(s, Service::io)),
+        )
         .route("/api/sim/inputs", put(put_inputs))
         .route(
             "/api/tags",
@@ -144,7 +156,7 @@ fn router(service: Arc<Service>, host: &str) -> Router {
         )
         .route("/api/command", post(post_command))
         .route(PROGRAM_PATH, put(put_program))
-        .route("/api/program/plan", post(post_plan))
+        .route(PLAN_PATH, post(post_plan))
         .route(
             "/api/trace",
             get(|State(s): Shared| read(s, Service::trace)),
@@ -165,7 +177,7 @@ fn router(service: Arc<Service>, host: &str) -> Router {
             "/metrics",
             get(|State(s): Shared| text(s, "text/plain; version=0.0.4", |s| s.status().metrics())),
         )
-        .route("/mcp", post(post_mcp))
+        .route(MCP_PATH, post(post_mcp))
         .with_state(service);
     protect(router, host)
 }
@@ -179,25 +191,21 @@ fn protect(router: Router, host: &str) -> Router {
         .layer(middleware::from_fn(finish))
 }
 
-/// Takes the whole body before anything else happens, and not for ever.
-async fn receive(mut request: Request, next: Next) -> Response {
+/// Takes the whole body before anything else happens, and not for ever. Bodies that may be long
+/// are for their handler, which first makes sure that there are not too many of them.
+async fn receive(request: Request, next: Next) -> Response {
     connections::request_begins();
-    let (limit, time) = match request.uri().path().starts_with(PROGRAM_PATH) {
-        true => (PROGRAM_LIMIT, PROGRAM_TIMEOUT),
-        false => (BODY_LIMIT, BODY_TIMEOUT),
-    };
-    DefaultBodyLimit::max(limit).apply(&mut request);
+    let is_long = matches!(
+        (request.method(), request.uri().path()),
+        (&Method::PUT, PROGRAM_PATH) | (&Method::POST, PLAN_PATH | MCP_PATH)
+    );
+    if is_long {
+        return next.run(request).await;
+    }
     let (parts, body) = request.into_parts();
-    let whole = Bytes::from_request(Request::from_parts(parts.clone(), body), &());
-    match timeout(time, whole).await {
-        Ok(Ok(body)) => next.run(Request::from_parts(parts, body.into())).await,
-        Ok(Err(e)) => e.into_response(),
-        Err(_) => {
-            let mut response = error(StatusCode::REQUEST_TIMEOUT, "the body did not arrive");
-            let close = HeaderValue::from_static("close");
-            response.headers_mut().insert(header::CONNECTION, close);
-            response
-        }
+    match body::take(body, BODY, || Some(())).await {
+        Ok((body, _)) => next.run(Request::from_parts(parts, body.into())).await,
+        Err(refused) => refused,
     }
 }
 
@@ -238,8 +246,22 @@ fn error(status: StatusCode, text: &str) -> Response {
 }
 
 fn json_response(status: StatusCode, body: &Json) -> Response {
-    let headers = [(header::CONTENT_TYPE, "application/json")];
-    (status, headers, body.to_string()).into_response()
+    answer(status, "application/json", body.to_string())
+}
+
+/// A slow client can keep its answer in memory for a while, so there is a limit on large ones.
+fn answer(status: StatusCode, content_type: &'static str, body: String) -> Response {
+    let headers = [(header::CONTENT_TYPE, content_type)];
+    if body.len() <= SHORT_ANSWER {
+        return (status, headers, body).into_response();
+    }
+    match connections::large_answer(body) {
+        Some(body) => (status, headers, body).into_response(),
+        None => {
+            let text = "the PLC sends too many large answers at the moment";
+            error(StatusCode::SERVICE_UNAVAILABLE, text)
+        }
+    }
 }
 
 async fn page(content_type: &'static str, content: &'static str) -> Response {
@@ -273,7 +295,7 @@ async fn read<T: serde::Serialize>(
 ) -> Response {
     // Serialized on the other thread too, so this one stays free for other requests.
     match run(service, Lane::Request, |s| serde_json::to_string(&work(s))).await {
-        Ok(Ok(body)) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+        Ok(Ok(body)) => answer(StatusCode::OK, "application/json", body),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(response) => response,
     }
@@ -286,7 +308,7 @@ async fn read_or_fail<T: serde::Serialize>(
 ) -> Response {
     let work = |s: &Service| work(s).map(|value| serde_json::to_string(&value));
     match run(service, Lane::Request, work).await {
-        Ok(Ok(Ok(body))) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+        Ok(Ok(Ok(body))) => answer(StatusCode::OK, "application/json", body),
         Ok(Ok(Err(e))) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Ok(Err(e)) => error(status_of(&e), e.text()),
         Err(response) => response,
@@ -299,7 +321,7 @@ async fn text(
     work: impl FnOnce(&Service) -> String + Send + 'static,
 ) -> Response {
     match run(service, Lane::Request, work).await {
-        Ok(body) => ([(header::CONTENT_TYPE, content_type)], body).into_response(),
+        Ok(body) => answer(StatusCode::OK, content_type, body),
         Err(response) => response,
     }
 }
@@ -329,7 +351,7 @@ fn status_of(error: &ServiceError) -> StatusCode {
         ServiceError::NotFound(_) => StatusCode::NOT_FOUND,
         ServiceError::Conflict(_) => StatusCode::CONFLICT,
         ServiceError::BadProgram(_) => StatusCode::UNPROCESSABLE_ENTITY,
-        ServiceError::NoAnswer(_) => StatusCode::SERVICE_UNAVAILABLE,
+        ServiceError::NoAnswer(_) | ServiceError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
@@ -341,9 +363,17 @@ fn parse<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T> {
 
 /// A body like `{"value": true}`.
 fn parse_value(body: &[u8]) -> Result<Json> {
-    parse::<Map<String, Json>>(body)?
+    let mut fields = parse::<Map<String, Json>>(body)?;
+    let value = fields
         .remove("value")
-        .ok_or_else(|| ServiceError::Invalid("the body has no \"value\"".to_string()))
+        .ok_or_else(|| ServiceError::Invalid("the body has no \"value\"".to_string()))?;
+    match fields.keys().next() {
+        None => Ok(value),
+        Some(other) => {
+            let text = format!("the body has {other:?}, and only \"value\" belongs in it");
+            Err(ServiceError::Invalid(text))
+        }
+    }
 }
 
 /// Which part of the list of variables.
@@ -391,6 +421,7 @@ async fn delete_force(State(s): Shared, Path(address): Path<String>) -> Response
 
 async fn post_command(State(s): Shared, body: Bytes) -> Response {
     #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Command {
         command: String,
     }
@@ -403,12 +434,36 @@ async fn post_command(State(s): Shared, body: Bytes) -> Response {
     .await
 }
 
-async fn put_program(State(s): Shared, body: Bytes) -> Response {
-    read_or_fail(s, move |s| s.change_program(&body)).await
+async fn put_program(State(s): Shared, request: Request) -> Response {
+    let work = |s: &Service, upload: &Upload, plcb: &[u8]| s.change_program(upload, plcb);
+    with_program(s, request, work).await
 }
 
-async fn post_plan(State(s): Shared, body: Bytes) -> Response {
-    read_or_fail(s, move |s| s.plan_change(&body)).await
+async fn post_plan(State(s): Shared, request: Request) -> Response {
+    let work = |s: &Service, upload: &Upload, plcb: &[u8]| s.plan_change(upload, plcb);
+    with_program(s, request, work).await
+}
+
+/// A program and what is made of it take a lot of memory, so there is one at a time.
+async fn with_program<T: serde::Serialize>(
+    service: Arc<Service>,
+    request: Request,
+    work: impl FnOnce(&Service, &Upload, &[u8]) -> Result<T> + Send + 'static,
+) -> Response {
+    let upload = match service.begin_upload() {
+        Ok(upload) => upload,
+        Err(e) => return body::refuse(request.into_body(), error(status_of(&e), e.text())).await,
+    };
+    let limit = Limit {
+        bytes: service.program_limit(),
+        time: PROGRAM_TIMEOUT,
+        hint: ": the memory_kib of machine.toml, and 24 MiB for the instructions and names",
+    };
+    match body::take(request.into_body(), limit, || Some(())).await {
+        // The upload ends with the work, also when the client has gone.
+        Ok((plcb, _)) => read_or_fail(service, move |s| work(s, &upload, &plcb)).await,
+        Err(refused) => refused,
+    }
 }
 
 /// Sets the flag when the request is dropped, because its client has gone.
@@ -420,12 +475,21 @@ impl Drop for GoneOnDrop {
     }
 }
 
-async fn post_mcp(State(s): Shared, body: Bytes) -> Response {
+async fn post_mcp(State(s): Shared, request: Request) -> Response {
+    let long = connections::long_message;
+    let message = body::take(request.into_body(), MCP_BODY, long);
+    let (body, long) = match message.await {
+        Ok(message) => message,
+        Err(refused) => return refused,
+    };
     let is_stop = body.len() <= SHORT_BODY && mcp::is_stop(&body);
     let lane = if is_stop { Lane::Stop } else { Lane::Mcp };
     let gone = Arc::new(AtomicBool::new(false));
     let _guard = GoneOnDrop(Arc::clone(&gone));
-    let work = move |s: &Service| mcp::handle(s, &body, || gone.load(Ordering::Acquire));
+    let work = move |s: &Service| {
+        let _long = long; // until the message isn't needed any more
+        mcp::handle(s, &body, || gone.load(Ordering::Acquire))
+    };
     match run(s, lane, work).await {
         Ok(Some(answer)) => json_response(StatusCode::OK, &answer),
         Ok(None) => (StatusCode::ACCEPTED, Body::empty()).into_response(),

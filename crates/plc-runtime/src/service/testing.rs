@@ -11,7 +11,7 @@ use plc_rt::JitterSnapshot;
 use plc_sim::SimulatedFieldbus;
 use plc_vm::Artifact;
 
-use super::{ScanSide, Service, Setup};
+use super::{ChangeView, Result, ScanSide, Service, Setup};
 use crate::bus::BusKind;
 use crate::state::State;
 use crate::Image;
@@ -65,6 +65,12 @@ pub fn without_scan() -> (Service, ScanSide) {
     Service::new(setup(compile("VAR A : INT; END_VAR A := 1;")))
 }
 
+/// An online change, as HTTP and MCP do it.
+pub fn change(service: &Service, artifact: &Artifact) -> Result<ChangeView> {
+    let upload = service.begin_upload()?;
+    service.change_program(&upload, &artifact.encode())
+}
+
 /// Calls `work` while another thread scans, without a bus and without an engine.
 pub fn scanning(setup: Setup, work: impl FnOnce(&Service)) {
     let (service, mut scan) = Service::new(setup);
@@ -77,7 +83,11 @@ pub fn scanning(setup: Setup, work: impl FnOnce(&Service)) {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                scan.host.step(&ScanContext::default(), &mut image);
+                let ctx = ScanContext {
+                    monotonic_ns: plc_rt::monotonic_now_ns(),
+                    ..ScanContext::default()
+                };
+                scan.host.step(&ctx, &mut image);
                 let frame = scan.host.frame(cycle, &image, &JitterSnapshot::default());
                 scan.channels.frames.publish(frame);
                 thread::sleep(PERIOD);

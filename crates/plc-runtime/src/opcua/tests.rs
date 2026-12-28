@@ -4,7 +4,7 @@ use std::time::Instant;
 use plc_project::Tag;
 
 use super::*;
-use crate::service::testing::{compile, scanning, setup};
+use crate::service::testing::{change as exchange, compile, scanning, setup};
 
 const FIRST: &str = "
 TYPE Step : (Idle, Busy := 5); END_TYPE
@@ -48,7 +48,7 @@ fn variables_tags_and_io_are_there_by_name() {
         tag("Unused", ""),
     ];
     scanning(setup, |service| {
-        let (_, values) = read(service).unwrap();
+        let values = read(service).unwrap().values;
         let port = NonZeroU16::new(4840).unwrap();
         let (server, _runner) = Server::loopback(port, NAMESPACE).unwrap();
         for (name, value) in &values {
@@ -91,16 +91,27 @@ fn variables_tags_and_io_are_there_by_name() {
     });
 }
 
+/// The nodes of a server that isn't running.
+fn nodes(now: Now) -> Vec<(String, Node)> {
+    let port = NonZeroU16::new(4840).unwrap();
+    let (server, _runner) = Server::loopback(port, NAMESPACE).unwrap();
+    let node = |(name, value): (String, Scalar)| {
+        let node = Node::add(&server, &name, value).unwrap();
+        (name, node)
+    };
+    now.values.into_iter().map(node).collect()
+}
+
 #[test]
 fn other_variables_need_another_server() {
     let source = |variables: &str| compile(&format!("VAR {variables} END_VAR"));
     scanning(setup(source("a : INT := 1; b : DINT := 2;")), |service| {
-        let (mut shown, first) = read(service).unwrap();
-        let mut change = |variables: &str| {
-            service.change_program(&source(variables).encode()).unwrap();
-            shown.fits(&service.values().unwrap())
+        let nodes = nodes(read(service).unwrap());
+        let change = |variables: &str| {
+            exchange(service, &source(variables)).unwrap();
+            update(&nodes, read(service).unwrap().values)
         };
-        // Another start value and a constant change nothing.
+        // Another start value changes nothing.
         assert!(change("a : INT := 5; b : DINT := 2;"));
         for other in [
             "b : DINT; a : INT;",
@@ -111,13 +122,29 @@ fn other_variables_need_another_server() {
         ] {
             assert!(!change(other), "{other}");
         }
-        // The places are those of the present program.
         assert!(change("a : INT := 1; b : DINT := 2;"));
-        let now = shown.scalars(service, &service.values().unwrap()).unwrap();
-        let names = |values: &[(String, Scalar)]| -> Vec<String> {
-            values.iter().map(|(name, _)| name.clone()).collect()
-        };
-        assert_eq!(names(&now), names(&first));
+    });
+}
+
+/// The names and types of the variables are the same, but not those of the tags.
+#[test]
+fn a_tag_never_shows_the_value_of_another_one() {
+    let program = |rest: &str| compile(&format!("VAR a : ARRAY[1..10000] OF INT; {rest} END_VAR"));
+    let mut setup = setup(program("Pressure : INT := 11; Speed : INT := 22;"));
+    setup.tags = vec![
+        tag("Main.Pressure", ""),
+        tag("Main.Speed", ""),
+        tag("Raw", "%IW64"),
+    ];
+    scanning(setup, |service| {
+        let first = read(service).unwrap();
+        assert_eq!(first.left_out, 2);
+        let nodes = nodes(first);
+        exchange(service, &program("Speed : INT := 22;")).unwrap();
+        assert!(!update(&nodes, read(service).unwrap().values));
+        // Also when the number of names is the same.
+        exchange(service, &program("Speed : INT; Pressure : INT;")).unwrap();
+        assert!(update(&nodes, read(service).unwrap().values));
     });
 }
 
@@ -131,19 +158,15 @@ fn values_come_from_the_places_of_the_program_that_runs() {
         ))
     };
     scanning(setup(source("0", "TRUE")), |service| {
-        let (mut shown, _) = read(service).unwrap();
-        let mut lamp = || {
-            let values = service.values().unwrap();
-            assert!(shown.fits(&values));
-            let now = shown.scalars(service, &values).unwrap();
+        let lamp = || {
+            let now = read(service).unwrap().values;
             let get = |name: &str| now.iter().find(|(n, _)| n == name).unwrap().1.clone();
             assert_eq!(get("Var.Main.b"), Scalar::Int16(2));
             get("Var.Main.Lamp")
         };
         assert_eq!(lamp(), Scalar::Bool(true));
         for (at, value, shown) in [("1", "TRUE", false), ("1", "FALSE", true)] {
-            let new = source(at, value);
-            service.change_program(&new.encode()).unwrap();
+            exchange(service, &source(at, value)).unwrap();
             assert_eq!(lamp(), Scalar::Bool(shown), "{at} {value}");
         }
     });
@@ -160,11 +183,11 @@ fn a_server_ends_with_its_program() {
     scanning(setup(compile("VAR a : INT; END_VAR")), |service| {
         let stop = AtomicBool::new(false);
         thread::scope(|scope| {
-            let server = scope.spawn(|| serve(port, service, &stop));
+            let server = scope.spawn(|| serve(port, service, &stop, &mut false, || ()));
             thread::sleep(UPDATE_INTERVAL * 4);
             assert!(!server.is_finished());
             let other = compile("VAR a : INT; b : INT; END_VAR");
-            service.change_program(&other.encode()).unwrap();
+            exchange(service, &other).unwrap();
             let start = Instant::now();
             while !server.is_finished() && start.elapsed() < Duration::from_secs(30) {
                 thread::sleep(UPDATE_INTERVAL);
@@ -174,7 +197,7 @@ fn a_server_ends_with_its_program() {
             assert!(server.join().unwrap().is_ok() && has_ended);
             stop.store(false, Ordering::Release);
             // The next one gets the same port.
-            let server = scope.spawn(|| serve(port, service, &stop));
+            let server = scope.spawn(|| serve(port, service, &stop, &mut false, || ()));
             thread::sleep(UPDATE_INTERVAL * 4);
             assert!(!server.is_finished());
             stop.store(true, Ordering::Release);

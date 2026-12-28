@@ -49,6 +49,14 @@ pub struct VariableView {
     pub retain: bool,
 }
 
+impl VariableView {
+    /// About as many bytes as it has in JSON. Characters that need more there are rare.
+    fn size(&self) -> usize {
+        let value = self.value.as_str().map_or(8, str::len);
+        self.name.len() + self.ty.len() + value + 48
+    }
+}
+
 /// A part of the list of variables.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Page {
@@ -63,6 +71,8 @@ pub struct Values {
     pub generation: u32,
     pub artifact: Artifact,
     pub cycle: u64,
+    /// See [`Snapshot::runs`].
+    pub runs: bool,
     /// The program time.
     pub now_ns: i64,
     /// The memory of the program from address 0.
@@ -79,8 +89,11 @@ struct Version {
 struct State {
     lines: ProgramLines,
     active: Version,
-    /// On its way to the scan.
-    sent: Option<Version>,
+    /// On its way to the scan, with what it does to the variables.
+    sent: Option<(Version, ChangeReport)>,
+    /// What the scan has taken and nobody has told about yet: the numbers of the programs, and
+    /// what became of the variables.
+    changes: Vec<(u32, ChangeReport)>,
     last_generation: u32,
 }
 
@@ -122,6 +135,7 @@ impl Desk {
                     copies,
                 },
                 sent: None,
+                changes: Vec::new(),
                 last_generation: FIRST_GENERATION,
             }),
             changing: Mutex::new(()),
@@ -137,7 +151,8 @@ impl Desk {
         while let Some(returned) = state.lines.returned.try_pop() {
             // There is one change at a time, so this is the one that was sent.
             let sent = state.sent.take();
-            if let Some(version) = sent.filter(|_| returned.accepted) {
+            if let Some((version, report)) = sent.filter(|_| returned.accepted) {
+                state.changes.push((version.artifact.program.id, report));
                 let old = std::mem::replace(&mut state.active, version);
                 done.push((returned, old));
             }
@@ -145,6 +160,11 @@ impl Desk {
         drop(state);
         // Freeing a large program takes time, so it happens without the lock.
         drop(done);
+    }
+
+    /// The exchanges since the last call.
+    pub fn take_changes(&self) -> Vec<(u32, ChangeReport)> {
+        std::mem::take(&mut lock(&self.state).changes)
     }
 
     /// The program that the scan runs now.
@@ -165,13 +185,18 @@ impl Desk {
             if active.generation == generation || is_last {
                 return read(active);
             }
-            if let Some(sent) = sent.as_mut().filter(|sent| sent.generation == generation) {
+            if let Some((sent, _)) = sent.as_mut().filter(|(v, _)| v.generation == generation) {
                 return read(sent);
             }
             // The program was exchanged since the frame, so there will be a newer one.
             drop(state);
             std::thread::sleep(NEXT_FRAME);
         }
+    }
+
+    /// The scan makes one as soon as it has the time.
+    pub fn ask_for_a_copy(&self) {
+        self.wanted.store(true, Ordering::Release);
     }
 
     /// Reads from a copy that is newer than the newest frame, so everything that was written
@@ -183,7 +208,7 @@ impl Desk {
     ) -> Result<R> {
         if !scan.has_ended() {
             let seen = scan.now().turn;
-            self.wanted.store(true, Ordering::Release);
+            self.ask_for_a_copy();
             let waited = scan.wait(&|frame| frame.data_turn > seen);
             if !scan.has_ended() {
                 waited?;
@@ -201,18 +226,30 @@ impl Desk {
         })
     }
 
-    /// Everything, for the file with the retained variables and for OPC UA.
+    /// Reads from the copy itself. `look` must not call the desk again.
+    pub fn look<R>(
+        &self,
+        scan: &dyn Scan,
+        look: impl FnOnce(&Artifact, &Snapshot) -> R,
+    ) -> Result<R> {
+        self.read(scan, |_, artifact, copy| look(artifact, copy))
+    }
+
+    /// Everything, for the file with the retained variables and for OPC UA. This is a copy of all
+    /// variables, so it is not for what clients ask.
     pub fn values(&self, scan: &dyn Scan) -> Result<Values> {
         self.read(scan, |generation, artifact, copy| Values {
             generation,
             artifact: artifact.clone(),
             cycle: copy.cycle,
+            runs: copy.runs,
             now_ns: copy.now_ns,
             data: copy.data.to_vec(),
         })
     }
 
-    /// The variables at or inside `prefix`, all of them when it is empty.
+    /// The variables at or inside `prefix`, all of them when it is empty. Fewer than `limit` when
+    /// they would make a page of more than [`PAGE_BYTES`].
     pub fn variables(
         &self,
         scan: &dyn Scan,
@@ -226,11 +263,20 @@ impl Desk {
                 return Err(unknown(symbols, prefix));
             }
             let leaves = symbols.leaves_from(prefix, offset).take(limit);
+            let mut room = PAGE_BYTES;
+            let mut variables = Vec::new();
+            for (name, leaf) in leaves {
+                let variable = view(symbols, name, &leaf, &copy.data);
+                let size = variable.size();
+                if size > room && !variables.is_empty() {
+                    break;
+                }
+                room = room.saturating_sub(size);
+                variables.push(variable);
+            }
             Ok(Page {
                 total: symbols.count(prefix),
-                variables: leaves
-                    .map(|(name, leaf)| view(symbols, name, &leaf, &copy.data))
-                    .collect(),
+                variables,
             })
         })?
     }
@@ -330,11 +376,12 @@ impl Desk {
         });
 
         let mut state = lock(&self.state);
-        state.sent = Some(Version {
+        let version = Version {
             generation,
             artifact: artifact.clone(),
             copies,
-        });
+        };
+        state.sent = Some((version, report.clone()));
         let full = state.lines.changes.try_push(change).is_err();
         if full {
             // Can't happen with one at a time. Better a refusal than a change that waits forever.
@@ -375,6 +422,9 @@ impl Desk {
     }
 }
 
+/// Of the names, types and values in one [`Page`]. 10,000 variables with names of 100 characters
+/// fit in it.
+const PAGE_BYTES: usize = 2 * 1024 * 1024;
 /// Between two looks for a frame of the program that was just exchanged.
 const NEXT_FRAME: Duration = Duration::from_micros(200);
 /// It comes at the end of the same scan.

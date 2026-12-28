@@ -100,7 +100,7 @@ Built on `serde` and `toml`. Unknown keys are errors that name the file and line
 
 ## plc-runtime
 
-- `plc-runtime --project DIR` needs `DIR/build/program.plcb`. If it is missing, or its `source_hash` differs from the files in `src/`, or it was made by a version of before phase 3, it stops with exit code 2 and says to run `plcctl build DIR`. Without `--project` it stops with exit code 2. There is no fallback.
+- `plc-runtime --project DIR` needs `DIR/build/program.plcb`. If it is missing, or its `source_hash` differs from the files in `src/`, or it was made for another `steps_per_scan` or needs more than the `memory_kib` of `machine.toml`, or by a version of before phase 3, it stops with exit code 2 and says to run `plcctl build DIR`. Without `--project` it stops with exit code 2. There is no fallback.
 - States: `STARTING`, `STOP`, `RUN`, `FAULT`. See [States](#states).
   - `STARTING`: the fieldbus starts. The program doesn't execute and all outputs are off.
   - `RUN`: the program executes.
@@ -110,7 +110,7 @@ Built on `serde` and `toml`. Unknown keys are errors that name the file and line
 - The program runs from the first scan on that has read the inputs. Until then all outputs are off.
 - Commands: `start`, `stop` and `reset`, as in the table of the states. Variables keep their values. The scan thread decides and answers, so a command never acts on an old state. A `stop` has its own way to the scan, so it waits behind no other request.
 - Forces: inputs before the program, outputs after it. Encoders can be forced too. In every state but `RUN` outputs are off, also when forced. Forces are put on a copy of the process image: the program doesn't read back a forced output, and nothing of a force is left after it is removed.
-- An online change (`PUT /api/program`) takes over between two scans. A variable with the same path and type keeps its value, also inside a running timer; the answer tells which are new, lost or have another type (chapter 14 of the language). It is allowed in every state and doesn't change it. The text of a fault stays that of the program that failed. It isn't stored: a restart loads the program in the project folder.
+- An online change (`PUT /api/program`) takes over between two scans. A variable with the same path and type keeps its value, also inside a running timer; the answer tells which are new, lost or have another type (chapter 14 of the language). It is allowed in every state and doesn't change it. The text of a fault stays that of the program that failed. The retained values of the old program are saved first. An event tells when the new program has taken over, also when that is after a request that got 503. It isn't stored: a restart loads the program in the project folder. A program that needs more memory than the `memory_kib` that the PLC started with is refused.
 - The scan can end by itself: bus error, watchdog or overrun limit. Then the outputs go off, the bus is stopped and the state is `FAULT`. Everything but the outputs still works: reading, variables, forces, online change. `reset` starts the bus again. With `--duration-s` the process stops at once with code 1 when nothing but a person can go on.
 - After a bug in the scan thread (fault 7) every change is refused with 409: "plc-runtime must be restarted".
 - `--max-bus-errors N`: the `N`th scan or exchange in a row that fails ends the scan.
@@ -118,9 +118,18 @@ Built on `serde` and `toml`. Unknown keys are errors that name the file and line
 - `--watchdog DEVICE` starts the hardware watchdog of the PC just before the first scan, and turns it off when the bus has stopped, also when the scan ended because it took too long. A bus that needs longer than 60 s to stop hangs, and then the PC gets a reset. A scan that hangs, or a bug in the scan, leaves it armed, so it resets the PC unless `plc-runtime` runs again within 5 s.
 - The watchdog time is 20 periods, at least 20 ms, and with `--no-rt` at least 500 ms. A scan that takes longer, or that starts longer after the end of the last one, is fault 5 with the measured time. It is found at the end of that scan.
 - `--max-overruns N`: a scan overruns when it ends after the next one should have started. `N` in a row are fault 6. The default is 20: with a scan every millisecond the PLC is then 20 ms behind. 0 means no limit. With `--no-rt` there is no limit by default, because another program can then hold up any number of scans.
-- A scan that never returns can't be stopped. A separate thread notices that there was no sign of life for the watchdog time and another second (or twice the watchdog time, when that is longer). It has a higher priority than the scan, runs on CPU core 0 (or 1 when the scan is on 0) when `--cpu` is given, and shares no lock with the scan. It sets fault 8, lets the Modbus thread turn the outputs off, waits up to 5 s for the confirmation, and ends the process with exit code 3. Until then the API answers with `FAULT`. Retained variables are then as they were at the last save, 5 s ago at most.
-- Retained variables are saved every 5 s when they changed, on `stop` and on exit, in a checksummed file that is replaced atomically: `retain.bin` in the project folder, or `--retain-path`. At start, a value is restored by the same rules as in an online change. An event tells how many; it is a `WARN` when a value is lost. A damaged file, or one of before phase 3, gives start values and a `WARN` event.
-- A web or OPC UA port that can't open, and real-time settings that don't work, are `WARN` events. The PLC runs.
+- A scan that never returns can't be stopped. A separate thread notices that there was no sign of life for the watchdog time and another second (or twice the watchdog time, when that is longer). It has a higher priority than the scan, runs on CPU core 0 (or 1 when the scan is on 0) when `--cpu` is given, and shares no lock with the scan. It sets fault 8, lets the Modbus thread turn the outputs off, waits up to 5 s for the confirmation, and ends the process with exit code 3. Until then the API answers with `FAULT`. Retained variables are then as they were at the last save.
+- Retained variables are saved every 5 s when they changed, before an online change, on `stop` and on exit, in a checksummed file that is replaced atomically: `retain.bin` in the project folder, or `--retain-path`. The program time and the times in timers change in every scan; when only these changed, they are saved once a minute, and on `stop` and on exit. At start, a value is restored by the same rules as in an online change. An event tells how many; it is a `WARN` when a value is lost.
+- A value in that file is only overwritten by a newer one of the same variable. The file is first kept under another name, `retain.bin.kept-N`, with the time in seconds since 1970 as `N`, when
+  - it can't be used: damaged, not readable, or of another version. Then the start values count.
+  - it was written by a project with another name. Its values are used.
+  - the program doesn't retain a variable of the file any more, or with another type, at a start or after an online change.
+
+  A `WARN` event has the reason, the variables and the name. To go back, stop the PLC and give the file its old name. There are 5 of these at most, and then the oldest one is deleted, which the event tells too. When the file can't be kept, nothing is saved.
+- When saving fails, a `WARN` event tells it the first time, and again on `stop` and on exit. An `INFO` event tells when it works again. The answer to `stop` is still a good one, because the PLC has stopped.
+- A web or OPC UA port that can't open, and real-time settings that don't work, are `WARN` events. The PLC runs. The OPC UA port is tried again every 10 s.
+- Scans that ended too late, and exchanges with the bus without an answer in time, are a `WARN` event with their number, at most once a minute. The program time doesn't count the time that late scans took too long.
+- A tag without an address, for which the program has no variable with its name and type, is a `WARN` event, at the start and after each online change.
 - Each event is also a line on stderr. When nobody reads stderr, lines are dropped and counted, and nothing waits. Only `--mcp-stdio` uses stdout, for JSON-RPC and nothing else.
 - Nothing in the runtime, simulator, trace, API or web page knows what a project does.
 
@@ -184,11 +193,11 @@ Nothing can turn outputs off after SIGKILL, a crash of the process or a power fa
 SIGTERM, SIGINT, SIGHUP and SIGQUIT stop the PLC, and so do `--duration-s` and the end of stdin with `--mcp-stdio`. `nohup` doesn't keep it running; use a service. In this order:
 
 1. The scan ends, at most one scan later, and the outputs go off. The API still answers, but refuses every change with 409.
-2. Retained variables are saved.
+2. Retained variables are saved. When that fails, the exit code is 1.
 3. The PLC waits up to 5 s for the device to confirm that its outputs are off.
 4. The web, MCP and OPC UA servers close.
 
-The exit code is 0 after a normal end. It is 1 when no scan ran because of a fault, when the device did not confirm, and when the state is `FAULT` at the end of `--duration-s`. It is 2 when the PLC did not start: wrong usage, a wrong project, or a project or bus that is in use. It is 3 when the scan hung. `deploy/rust-plc.service` starts the PLC again after 1 and 3, but not after 2, and gives up after 5 times in 5 minutes.
+The exit code is 0 after a normal end. It is 1 when no scan ran because of a fault, when the device did not confirm, when the retained variables could not be saved, and when the state is `FAULT` at the end of `--duration-s`. It is 2 when the PLC did not start: wrong usage, a wrong project, or a project or bus that is in use. It is 3 when the scan hung. `deploy/rust-plc.service` starts the PLC again after 1 and 3, but not after 2, and gives up after 5 times in 5 minutes.
 
 ### One PLC per project and bus
 
@@ -210,23 +219,25 @@ When the error flag of an encoder changes, an event says so, at most once per se
 
 On `127.0.0.1:8080` unless `--http HOST:PORT` or `--http off` is given. All bodies are JSON unless noted; the content type of a request doesn't matter. Every error has the body `{"error": "text"}`, also for an unknown path (404) or method (405).
 
-A change waits until a scan has taken it, so the next `GET` shows it (a trace only every 50 ms). When the scan doesn't answer within 3 periods and 1 s, the answer is 503; the change may still happen later. Reading variables also needs an answer of the scan, so that no old value is shown as a new one, and gives 503 too. After the scan has ended, the last values can be read. A bug in one request gives 500, and the PLC goes on.
+A change waits until a scan has taken it, so the next `GET` shows it (a trace only every 50 ms). When the scan doesn't answer within 3 periods and 1 s, the answer is 503; the change may still happen later. Reading variables and tags also needs an answer of the scan, so that no old value is shown as a new one, and gives 503 too. `/api/io` gives 503 when the newest scan is older than that. After the scan has ended, the last values can be read. `/api/status` always answers.
+
+To read variables, the scan makes a copy of all of them. All readers share it. While the bus runs, there is one in 10 ms at most, and copying takes about 2 % of the time at most, so a PLC with 16 MiB of variables makes one in about 100 ms. A scan after one that was too late makes none. So reading can't stop the PLC, and an answer can take that long. A bug in one request gives 500, and the PLC goes on.
 
 | Request | Result |
 |---|---|
 | `GET /api/status` | `{name, state, fault: null or {code, message}, outputs_off, recovery: null or {then, in_s}, cycle, period_us, fieldbus, lost_frames, active_forces, program: {crc, ops, layout_symbols}, timing: {avg_exec_us, max_exec_us, p99_jitter_us, max_jitter_us, overruns}, uptime_s}` |
-| `GET /api/variables?prefix=&offset=0&limit=1000` | `{total, variables: [{name, type, value, retain}]}`, all of one scan. `prefix` is a path and gives that variable and what is inside it; 404 when it doesn't exist. `total` counts everything under `prefix`. `limit` is at most 10000, otherwise 400. The form of each value is in [language.md](language.md), section 10 |
+| `GET /api/variables?prefix=&offset=0&limit=1000` | `{total, variables: [{name, type, value, retain}]}`, all of one scan. `prefix` is a path and gives that variable and what is inside it; 404 when it doesn't exist. `total` counts everything under `prefix`. `limit` is at most 10000, otherwise 400. An answer has at most about 2 MiB of names and values, so with very long names it can have fewer variables than `limit`: go on at `offset` plus the number of variables in the answer. The form of each value is in [language.md](language.md), section 10 |
 | `GET /api/variables/{path}` | one `{name, type, value, retain}`. The path ignores case. 404 when it doesn't exist, 400 when it is a structure, an array or an instance |
-| `PUT /api/variables/{path}` | body `{"value": ...}`. 400 for a value that the type doesn't take, 409 for a variable with an address (`AT`), 404 and 400 as above |
-| `GET /api/io` | `{di: [8 bytes], dq: [...], ai: [8], aq: [8], encoders: [4]}` as numbers |
+| `PUT /api/variables/{path}` | body `{"value": ...}` and nothing else. 400 for a value that the type doesn't take, 409 for a variable with an address (`AT`), 404 and 400 as above |
+| `GET /api/io` | `{di: [8 bytes], dq: [...], ai: [8], aq: [8], encoders: [4]}` as numbers, of the newest scan. 503 when that is too long ago |
 | `PUT /api/sim/inputs` | body like `{"%IX0.0": true, "%IW64": 5, "%ID80": 100}`; only with the simulator, otherwise 409. All are set or none, and one scan sees them together. 404 for an address that doesn't exist, 400 for an output or a wrong value |
-| `GET /api/tags` | the project's tags, each with its current value: of its address, or without an address of the variable with its name as the path. Otherwise null |
+| `GET /api/tags` | the project's tags, each with its current value: of its address, or without an address of the variable with its name as the path. Otherwise null. All values are from one scan. An output that is forced shows the forced value |
 | `GET /api/hardware` | the rack from `machine.toml` |
 | `GET /api/forces` | `[{address, value}]` |
 | `PUT /api/forces/{address}` | body `{"value": ...}`; address without `%`, such as `IX0.0`. 404 and 400 as for inputs |
 | `DELETE /api/forces/{address}`, `DELETE /api/forces` | remove one, remove all |
 | `POST /api/command` | body `{"command": "start" / "stop" / "reset"}`; 409 when the state doesn't allow it |
-| `PUT /api/program` | body: the raw `.plcb` file. Online change. The answer is the report: `{crc, kept, new: [path], lost: [path], retyped: [{name, old, new}], left_out}`. `kept` counts values. The lists name whole structures and instances, and ranges of elements; `left_out` counts names that didn't fit in the lists. 422 when it doesn't pass `decode`. 409 when there is too much to rearrange in one scan, or when the scan has not taken an earlier change yet |
+| `PUT /api/program` | body: the raw `.plcb` file. Online change. The answer is the report: `{crc, kept, new: [path], lost: [path], retyped: [{name, old, new}], left_out}`. `kept` counts values. The lists name whole structures and instances, and ranges of elements; `left_out` counts names that didn't fit in the lists. 422 when it doesn't pass `decode`. 409 when there is too much to rearrange in one scan, when the scan has not taken an earlier change yet, or when the program needs more memory than `memory_kib`. 503 at once while the PLC takes another program |
 | `POST /api/program/plan` | the same body and answer, but nothing changes: what `PUT` would do now |
 | `GET /api/trace` | `{frozen, trigger_cycle, samples: [...]}`: the last 256 scans. When a fault appears it records 64 scans more and freezes, or freezes at once when the scan has ended |
 | `GET /api/trace.csv` | the same as CSV, with a column for each byte and channel |
@@ -254,15 +265,30 @@ Shapes the web page and its mock (`tests/web/mock.mjs`) rely on:
 
 Limits:
 
-- Body 1 MiB, otherwise 413. It must arrive within 5 s, otherwise 408. For `/api/program` and `/api/program/plan` 64 MiB and 30 s.
+- Body 16 KiB, otherwise 413. It must arrive within 5 s, otherwise 408. For `/mcp` 1 MiB, and at most 4 bodies above 16 KiB at the same time, otherwise 503.
+- A program, for `PUT /api/program` and `POST /api/program/plan`: the `memory_kib` of the project plus 24 MiB, and 30 s. There is one at a time, from before its body is read until it is answered; for another one, also over MCP, the answer is 503 at once.
+- The line and the headers of a request: 32 KiB.
+- 16 answers of more than 64 KiB on their way at the same time, otherwise 503.
 - 64 connections. A new one always gets in: the PLC closes the one that has kept it waiting for the longest time. A connection without a request that is being worked on closes after 10 s.
 - 8 requests at the same time and 4 to `/mcp`; more wait. After 5 s the answer is 503. A `stop` doesn't wait for these.
+
+**Memory.** When the system has no memory left, it ends the process, and nothing turns the outputs off. So every limit above also counts for the memory. Counted together at their worst:
+
+| What | MiB |
+|---|---|
+| heads and bodies of 64 connections, 4 long MCP messages, and all of them as JSON | 50 |
+| answers that are being made: 8 requests and 4 MCP messages | 120 |
+| 16 large answers and 48 short ones on their way | 100 |
+| the running program: 6 times `memory_kib`, and its instructions, lines and names | 6 × M + 35 |
+| a new one: the same, the file, and the file taken apart | 9 × M + 75 |
+
+Together that is about 400 MiB with the default `memory_kib` of 1024, and 620 MiB with the highest of 16384. Measured with clients that do all of this at the same time: 89 and 381 MiB. `--opcua-port` adds up to 200 MiB for 16 clients on this computer. A PLC that nobody asks for anything takes 10 MiB, and 86 with 16 MiB of variables.
 
 A request with an `Origin` header that isn't this server is refused with 403, and so is a `Host` header that isn't an IP address, `localhost` or the host of `--http`. This counts for every path. No `Access-Control-Allow-*` headers.
 
 ### MCP
 
-`POST /mcp`, or `--mcp-stdio` with one message per line; the PLC stops when stdin closes. Tools: `plc_status`, `plc_variables` (with `prefix`, `offset` and `limit`), `plc_write_variable`, `plc_io`, `plc_set_inputs`, `plc_tags`, `plc_hardware`, `plc_forces`, `plc_force`, `plc_unforce`, `plc_command`, `plc_change_program` (the `.plcb` file in base64, and `only_plan` to change nothing), `plc_trace` (the newest 50 samples unless `samples` says otherwise), `plc_rearm_trace` and `plc_events`. A batch has 50 messages at most, otherwise nothing of it is done. It ends early when the client closes the connection. A tool gives the JSON of the HTTP API as text. A request that the PLC refuses is a result with `isError`.
+`POST /mcp`, or `--mcp-stdio` with one message per line; the PLC stops when stdin closes. Tools: `plc_status`, `plc_variables` (with `prefix`, `offset` and `limit`), `plc_write_variable`, `plc_io`, `plc_set_inputs`, `plc_tags`, `plc_hardware`, `plc_forces`, `plc_force`, `plc_unforce`, `plc_command`, `plc_change_program` (the `.plcb` file in base64, and `only_plan` to change nothing), `plc_trace` (the newest 50 samples unless `samples` says otherwise), `plc_rearm_trace` and `plc_events`. A batch has 50 messages at most, otherwise nothing of it is done. When the answers in it have more than 2 MiB together, the rest gets an error and isn't done. A message has 1 MiB and 10,000 values at most. So `plc_change_program` takes a file of about 750 KB; a larger one goes through `PUT /api/program` or `plcctl deploy`. It ends early when the client closes the connection. A tool gives the JSON of the HTTP API as text. A request that the PLC refuses is a result with `isError`.
 
 ### OPC UA
 
@@ -276,7 +302,7 @@ With `--opcua-port PORT`, on `127.0.0.1` only, read-only, updated every 50 ms. N
 | `Tag.NAME` | a tag that has a value |
 | `IO.DI0` to `IO.DI7`, the same for `DQ`, `AI`, `AQ`, and `IO.ENC0` to `IO.ENC3` | the process image, digital as bytes |
 
-When an online change adds, removes or retypes a variable, the server closes and starts again on the same port with the new names. Clients have to connect again.
+A variable whose name has more than 4,000 characters has no name here, and neither have those after the first 10,000; a `WARN` event tells how many. When an online change adds, removes or retypes a variable, or changes what a tag shows, the server closes and starts again on the same port with the new names. Clients have to connect again.
 
 ### What a client of the API must change
 
@@ -304,7 +330,10 @@ For clients of before phase 3. Everything that isn't here is as it was.
 
 7. Addresses count bytes. In forces, simulated inputs and tags `%IW0` to `%IW7` are now `%IW64`, `%IW66` to `%IW78`, the same for `%QW`, and `%ENC0` to `%ENC3` are `%ID80`, `%ID84`, `%ID88` and `%ID92`. The old ones give 404 with the new address in the text. The arrays of `/api/io` and the trace stay as they are.
 8. A tag can have any elementary type, and STRING. Its value has the forms of point 4.
-9. `GET /api/variables` and `GET /api/tags` can give 503 when the scan doesn't answer. Show that the values are old, and ask again.
+9. `GET /api/variables`, `GET /api/tags` and `GET /api/io` can give 503 when the scan doesn't answer. Show that the values are old, and ask again.
+10. A list of variables can have fewer than `limit` before the end, see `total`. A client that compares `offset` plus the number it got with `total` is right.
+11. Bodies have 16 KiB at most, and may only have the fields that are listed here. `PUT /api/variables/{path}` with `{"value": 1, "x": 2}` gives 400.
+12. While somebody else sends a program, `PUT /api/program` gives 503 at once. Try it again.
 
 ## Test files
 

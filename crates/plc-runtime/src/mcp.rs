@@ -4,7 +4,7 @@
 
 mod tools;
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use serde_json::{json, Value as Json};
@@ -22,6 +22,13 @@ const INTERNAL_ERROR: i32 = -32603;
 
 /// Each entry may wait for a few scans.
 const MAX_BATCH: usize = 50;
+/// Bytes of one message. A program of about 750 KB fits in it as base64.
+pub const MAX_MESSAGE: usize = 1024 * 1024;
+/// A value in JSON takes a few bytes, and hundreds in memory. All simulated inputs in each entry
+/// of a batch are half of this.
+const MAX_VALUES: usize = 10_000;
+/// Bytes of the answers to a batch, before the rest of it is refused.
+const MAX_ANSWERS: usize = 2 * 1024 * 1024;
 
 struct RpcError {
     code: i32,
@@ -42,6 +49,9 @@ pub fn handle(
     message: &[u8],
     client_has_gone: impl Fn() -> bool,
 ) -> Option<Json> {
+    if let Err(text) = check_size(message) {
+        return Some(answer(Json::Null, Err(rpc_error(INVALID_REQUEST, text))));
+    }
     match serde_json::from_slice(message) {
         Err(e) => Some(answer(
             Json::Null,
@@ -53,15 +63,62 @@ pub fn handle(
             Some(answer(Json::Null, Err(rpc_error(INVALID_REQUEST, text))))
         }
         Ok(Json::Array(batch)) if !batch.is_empty() => {
-            let answers: Vec<Json> = batch
-                .iter()
-                .take_while(|_| !client_has_gone())
-                .filter_map(|m| single(service, m))
-                .collect();
+            let mut answers = Vec::new();
+            let mut size = 0;
+            for message in batch.iter().take_while(|_| !client_has_gone()) {
+                let answer = match size > MAX_ANSWERS {
+                    true => not_done(message),
+                    false => single(service, message),
+                };
+                if let Some(answer) = answer {
+                    size += length(&answer);
+                    answers.push(answer);
+                }
+            }
             (!answers.is_empty()).then_some(Json::Array(answers))
         }
         Ok(message) => single(service, &message),
     }
+}
+
+/// Without reading it as JSON, because that is what takes the memory. The characters that start a
+/// value can't be in base64, so a program counts as one.
+fn check_size(message: &[u8]) -> Result<(), String> {
+    if message.len() > MAX_MESSAGE {
+        return Err(format!(
+            "a message has at most {MAX_MESSAGE} bytes. A larger program goes to the HTTP API, \
+             PUT /api/program, or with plcctl deploy"
+        ));
+    }
+    let values = message.iter().filter(|b| matches!(b, b',' | b'[' | b'{'));
+    match values.count() > MAX_VALUES {
+        true => Err(format!("a message has at most {MAX_VALUES} values")),
+        false => Ok(()),
+    }
+}
+
+/// The bytes of the answer.
+fn length(answer: &Json) -> usize {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = serde_json::to_writer(&mut count, answer); // writing never fails here
+    count.0
+}
+
+/// For the rest of a batch. A notification, which has no ID, isn't done either.
+fn not_done(message: &Json) -> Option<Json> {
+    let text = "this was not done: the answers before it in the batch are too long";
+    let id = message.get("id")?.clone();
+    Some(answer(id, Err(rpc_error(INTERNAL_ERROR, text))))
 }
 
 /// Whether this is one call that stops the PLC.
@@ -154,9 +211,18 @@ fn call(service: &Service, method: &str, params: &Json) -> Result<Json, RpcError
 }
 
 /// One message per line, until the input closes.
-pub fn serve(service: &Service, input: impl BufRead, mut output: impl Write) -> io::Result<()> {
-    for line in input.split(b'\n') {
-        let line = line?;
+pub fn serve(service: &Service, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        // One byte more than is allowed, so that `handle` refuses it.
+        let limit = MAX_MESSAGE as u64 + 1;
+        if (&mut input).take(limit).read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        if line.len() > MAX_MESSAGE && !line.ends_with(b"\n") {
+            skip_line(&mut input)?;
+        }
         if line.trim_ascii().is_empty() {
             continue;
         }
@@ -165,7 +231,18 @@ pub fn serve(service: &Service, input: impl BufRead, mut output: impl Write) -> 
             output.flush()?;
         }
     }
-    Ok(())
+}
+
+fn skip_line(input: &mut impl BufRead) -> io::Result<()> {
+    loop {
+        let part = input.fill_buf()?;
+        let end = part.iter().position(|b| *b == b'\n');
+        let (len, is_over) = (part.len(), end.is_some() || part.is_empty());
+        input.consume(end.map_or(len, |at| at + 1));
+        if is_over {
+            return Ok(());
+        }
+    }
 }
 
 #[cfg(test)]

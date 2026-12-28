@@ -375,6 +375,19 @@ impl HangingBus {
     }
 }
 
+/// A bus on which one scan takes a while, once a file exists. It removes the file first.
+pub struct PausingBus {
+    inner: InnerBus,
+    file: PathBuf,
+    time: Duration,
+}
+
+impl PausingBus {
+    pub fn new(inner: InnerBus, file: PathBuf, time: Duration) -> Self {
+        Self { inner, file, time }
+    }
+}
+
 /// A bus that starts only when it may.
 pub struct GatedBus {
     inner: InnerBus,
@@ -422,6 +435,17 @@ wrap_bus!(SlowBus, |_: &mut SlowBus| {}, |bus: &mut SlowBus| {
     }
     bus.scans_before = bus.scans_before.wrapping_sub(1);
 });
+
+wrap_bus!(
+    PausingBus,
+    |_: &mut PausingBus| {},
+    |bus: &mut PausingBus| {
+        if bus.file.exists() {
+            fs::remove_file(&bus.file).unwrap();
+            thread::sleep(bus.time);
+        }
+    }
+);
 
 wrap_bus!(
     HangingBus,

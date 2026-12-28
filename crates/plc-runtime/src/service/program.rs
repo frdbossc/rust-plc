@@ -1,6 +1,14 @@
 //! Variables, retained variables and the online change. The [`Desk`] does the work.
 
-use plc_vm::{Artifact, ArtifactError, ChangeReport};
+use std::panic::resume_unwind;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Instant;
+
+use plc_project::Tag;
+use plc_vm::memory::DATA_START;
+use plc_vm::{Artifact, ArtifactError, Symbols, TypeDef};
 use serde_json::Value as Json;
 
 use crate::desk::{Page, Scan, Values, VariableView};
@@ -8,11 +16,13 @@ use crate::events::Severity;
 use crate::host::Command;
 use crate::lock;
 use crate::program::{Outcome, ProgramFrame, Write};
+use crate::retain::{summary, Occasion, Told};
 
 use super::{ChangeView, Result, Service, ServiceError, LARGEST_PAGE};
 
-/// Names of variables in one line of the log. The answer to the request has all of them.
-const NAMES_IN_LOG: usize = 5;
+/// What a `.plcb` file has besides the start values of the variables: at most 1,000,000
+/// instructions, their lines, and the names.
+const REST_OF_PROGRAM: usize = 24 * 1024 * 1024;
 
 impl Scan for Service {
     fn now(&self) -> ProgramFrame {
@@ -31,11 +41,46 @@ impl Scan for Service {
     }
 
     fn has_ended(&self) -> bool {
-        self.scan_is_over.load(std::sync::atomic::Ordering::Acquire)
+        self.scan_is_over.load(Ordering::Acquire)
+    }
+}
+
+/// Runs `work` on a thread that has nothing else to do. The memory allocator keeps freed memory for
+/// the thread that had it, and a program would leave tens of megabytes behind in each thread of
+/// the web server.
+fn on_one_thread<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    let thread = thread::Builder::new().name("plc-program".to_string());
+    thread::scope(|scope| match thread.spawn_scoped(scope, work) {
+        Ok(thread) => thread.join().unwrap_or_else(|bug| resume_unwind(bug)),
+        Err(e) => panic!("cannot start a thread: {e}"), // as `thread::spawn` does
+    })
+}
+
+/// The right to send a program. There is one at a time, because a program can take a lot of
+/// memory. It is free again when this is dropped.
+pub struct Upload(Arc<AtomicBool>);
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
 impl Service {
+    /// To be called before the first byte of a program is taken.
+    pub fn begin_upload(&self) -> Result<Upload> {
+        if self.is_uploading.swap(true, Ordering::AcqRel) {
+            let text = "the PLC takes another program at the moment. Try again later";
+            return Err(ServiceError::Busy(text.to_string()));
+        }
+        Ok(Upload(Arc::clone(&self.is_uploading)))
+    }
+
+    /// The longest `.plcb` file that can fit in this PLC.
+    pub fn program_limit(&self) -> usize {
+        self.memory_limit as usize + REST_OF_PROGRAM
+    }
+
     /// The program that runs.
     pub fn artifact(&self) -> Artifact {
         self.desk.artifact(self)
@@ -65,76 +110,115 @@ impl Service {
     }
 
     /// Online change to the program in `plcb`, the content of a `.plcb` file.
-    pub fn change_program(&self, plcb: &[u8]) -> Result<ChangeView> {
-        let new = decode(plcb)?;
+    pub fn change_program(&self, _: &Upload, plcb: &[u8]) -> Result<ChangeView> {
+        on_one_thread(|| self.change_to(plcb))
+    }
+
+    fn change_to(&self, plcb: &[u8]) -> Result<ChangeView> {
+        let new = self.decode(plcb)?;
         self.check_scan()?;
+        // The new program may not have all of them.
+        self.save_retained(Occasion::Last);
         let report = self.desk.change(self, &new)?;
-        let text = format!(
-            "Online change to program 0x{:08X}: {}. A restart loads the one in the project folder",
-            new.program.id,
-            summary(&report)
-        );
-        self.log(Severity::Info, "Program", text);
+        self.log_changes();
+        self.save_retained(Occasion::Often);
         Ok(ChangeView::new(&new, report))
+    }
+
+    /// Puts each exchange of programs into the events, when it has happened. That can be long
+    /// after the request, which got no answer then.
+    pub(super) fn log_changes(&self) {
+        for (program, report) in self.desk.take_changes() {
+            let text = format!(
+                "Online change to program 0x{program:08X}: {}. A restart loads the one in the \
+                 project folder",
+                summary(&report)
+            );
+            self.log(Severity::Info, "Program", text);
+            self.check_tags();
+        }
+    }
+
+    /// A tag without an address needs a variable with its name. Without one it has no value, and
+    /// with another type it is not what `tags.toml` says.
+    pub fn check_tags(&self) {
+        let symbols = self.artifact().symbols;
+        let wrong = |tag: &Tag| {
+            let is_right = symbols.find(&tag.name).is_some_and(|leaf| {
+                symbols.get(leaf.ty).is_some_and(|ty| match ty {
+                    TypeDef::Elementary(ty) => tag.data_type == ty.name(),
+                    TypeDef::Text { .. } | TypeDef::Enumeration { .. } => tag.data_type == "STRING",
+                    TypeDef::Structure { .. } | TypeDef::Array { .. } => false,
+                })
+            });
+            (tag.address.is_empty() && !is_right)
+                .then(|| format!("{} ({})", tag.name, tag.data_type))
+        };
+        let wrong: Vec<_> = self.tags.iter().filter_map(wrong).collect();
+        if !wrong.is_empty() {
+            let text = format!(
+                "The program has no variable with the name and type of these tags: {}",
+                wrong.join(", ")
+            );
+            self.log(Severity::Warn, "Tags", text);
+        }
     }
 
     /// What [`Service::change_program`] would do with the variables. Nothing changes.
-    pub fn plan_change(&self, plcb: &[u8]) -> Result<ChangeView> {
-        let new = decode(plcb)?;
-        let report = self.desk.plan(self, &new)?;
-        Ok(ChangeView::new(&new, report))
+    pub fn plan_change(&self, _: &Upload, plcb: &[u8]) -> Result<ChangeView> {
+        on_one_thread(|| {
+            let new = self.decode(plcb)?;
+            let report = self.desk.plan(self, &new)?;
+            Ok(ChangeView::new(&new, report))
+        })
     }
 
-    /// Runs every few seconds. Asking for the program also frees the old one of an online change
-    /// that took too long for its client.
-    pub fn save_retained(&self) {
-        if self.artifact().symbols.retained().is_empty() {
-            return;
+    /// A program that can run here.
+    fn decode(&self, plcb: &[u8]) -> Result<Artifact> {
+        let new = Artifact::decode(plcb)
+            .map_err(|e: ArtifactError| ServiceError::BadProgram(e.to_string()))?;
+        let needed = new.program.memory_len.saturating_sub(DATA_START);
+        if needed > self.memory_limit {
+            return Err(ServiceError::Conflict(format!(
+                "the program needs {} KiB of memory, and this PLC has started with a limit of \
+                 {} KiB. It takes a new memory_kib of machine.toml only at a start",
+                needed.div_ceil(1024),
+                self.memory_limit / 1024
+            )));
         }
-        let values = self.values();
+        Ok(new)
+    }
+
+    /// `None` when nothing is retained. The scan doesn't need to make a copy then.
+    fn values_to_save(&self, symbols: &Symbols) -> Result<Option<Values>> {
+        match symbols.retained().is_empty() {
+            true => Ok(None),
+            false => self.values().map(Some),
+        }
+    }
+
+    /// Saves the retained variables. False when that is not possible.
+    pub fn save_retained(&self, occasion: Occasion) -> bool {
+        // Before the values are read. Otherwise somebody with older ones could be the last.
         let mut file = lock(&self.retain);
-        let result = match values {
-            Ok(values) => file.save(&values),
+        let symbols = self.artifact().symbols;
+        let told = match self.values_to_save(&symbols) {
+            Ok(None) => file.look_at_program(&symbols),
+            Ok(Some(values)) => file.save(&values, occasion, Instant::now()),
             // The scan is busy or hangs. The next time is soon, or never.
-            Err(ServiceError::NoAnswer(_)) => return,
-            Err(e) => file.fail(format!(
-                "the retained variables are not saved: {}",
-                e.text()
-            )),
+            Err(ServiceError::NoAnswer(_)) if occasion == Occasion::Often => return true,
+            Err(e) => {
+                let mut told = Told::default();
+                file.fail(e.text(), occasion, &mut told);
+                told
+            }
         };
         drop(file);
-        if let Err(e) = result {
-            self.log(Severity::Warn, "Retain", e);
+        for (severity, text) in told.events {
+            self.log(severity, "Retain", text);
         }
+        !told.is_failed
     }
-}
-
-fn decode(plcb: &[u8]) -> Result<Artifact> {
-    Artifact::decode(plcb).map_err(|e: ArtifactError| ServiceError::BadProgram(e.to_string()))
-}
-
-/// For the log: `12 values kept, 1 new (Main.Speed), 0 lost, 0 with another type`.
-pub(super) fn summary(report: &ChangeReport) -> String {
-    let named = |count: usize, what: &str, names: &mut dyn Iterator<Item = &String>| {
-        let mut shown: Vec<_> = names.take(NAMES_IN_LOG).cloned().collect();
-        if count > shown.len() {
-            shown.push("...".to_string());
-        }
-        let shown = shown.join(", ");
-        match count {
-            0 => format!("0 {what}"),
-            _ => format!("{count} {what} ({shown})"),
-        }
-    };
-    let retyped = &mut report.retyped.iter().map(|variable| &variable.path);
-    let values = if report.kept == 1 { "value" } else { "values" };
-    format!(
-        "{} {values} kept, {}, {}, {}",
-        report.kept,
-        named(report.new.len(), "new", &mut report.new.iter()),
-        named(report.lost.len(), "lost", &mut report.lost.iter()),
-        named(report.retyped.len(), "with another type", retyped),
-    )
 }
 
 #[cfg(test)]
@@ -142,6 +226,11 @@ impl Service {
     /// Holds the lock that everything needs, also the log.
     pub(crate) fn lock_frames_for_test(&self) -> impl Drop + '_ {
         lock(&self.frames)
+    }
+
+    /// Holds the lock of a save that takes long.
+    pub(crate) fn lock_retain_for_test(&self) -> impl Drop + '_ {
+        lock(&self.retain)
     }
 
     /// Holds the lock that most reads need.

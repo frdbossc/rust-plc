@@ -46,3 +46,22 @@ fn a_port_in_use_is_a_warning_and_the_plc_runs() {
     });
     assert_eq!(plc.state(), "RUN");
 }
+
+#[test]
+fn a_port_that_is_free_again_is_used() {
+    let project = Project::new(SOURCE);
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let mut options = project.options();
+    options.opcua_port = Some(port);
+    let plc = Plc::start(options);
+    plc.wait_for("/api/events", |e| {
+        common::has_event(e, "WARN", "It is tried again every 10 s")
+    });
+    drop(taken);
+    plc.wait_for("/api/events", |e| {
+        common::has_event(e, "INFO", "OPC UA is there again on")
+    });
+    let url = format!("opc.tcp://127.0.0.1:{port}");
+    assert!(discover_endpoints(&url, Duration::from_secs(3)).is_ok());
+}
