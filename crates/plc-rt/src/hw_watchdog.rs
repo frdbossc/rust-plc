@@ -3,7 +3,9 @@
 //! From the moment the device is open, something must write to it now and then, otherwise the
 //! hardware resets the PC. Only a `V` before the device closes turns it off.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
