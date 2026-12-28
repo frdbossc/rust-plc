@@ -233,18 +233,26 @@ fn compiles(files: &[SourceFile]) -> Option<&'static str> {
     error.map(|e| e.code)
 }
 
-/// A valid program with every kind of part and statement.
-const VALID: &str = include_str!("programs/all_statements.st");
+/// Valid programs: with every kind of part and statement, and with constants and types that need
+/// each other.
+const VALID: [&str; 2] = [
+    include_str!("programs/all_statements.st"),
+    include_str!("programs/constants.st"),
+];
 
 #[test]
 fn damaged_programs_are_read_to_the_end() {
-    assert_eq!(parse(FileId(0), VALID).problems, []);
+    VALID.iter().for_each(|valid| damage(valid));
+}
+
+fn damage(valid: &str) {
+    assert_eq!(parse(FileId(0), valid).problems, []);
     let mut rng = Rng(3);
-    let bounds: Vec<usize> = (0..=VALID.len())
-        .filter(|i| VALID.is_char_boundary(*i))
+    let bounds: Vec<usize> = (0..=valid.len())
+        .filter(|i| valid.is_char_boundary(*i))
         .collect();
     for _ in 0..20_000 {
-        let mut text = VALID.to_string();
+        let mut text = valid.to_string();
         let (a, b) = (
             bounds[rng.below(bounds.len())],
             bounds[rng.below(bounds.len())],
@@ -258,12 +266,57 @@ fn damaged_programs_are_read_to_the_end() {
             }
             2 => text.insert_str(a, WORDS[rng.below(WORDS.len())]),
             _ => {
-                let piece = VALID[a.min(b)..a.max(b)].to_string();
+                let piece = valid[a.min(b)..a.max(b)].to_string();
                 text.insert_str(a, &piece[..piece.floor_char_boundary(200)]);
             }
         }
         check_parser(&text);
         check_all(&text);
+    }
+}
+
+/// The syntax tree without the places in the source.
+fn tree_of(text: &str) -> Option<String> {
+    let parsed = parse(FileId(0), text);
+    if !parsed.problems.is_empty() {
+        return None;
+    }
+    // A span is shown as `12..15`.
+    let shown = format!("{:?}", parsed.parts);
+    let words = shown
+        .split("span: ")
+        .map(|part| match part.find([',', ' ', '}']) {
+            Some(end) => &part[end..],
+            None => part,
+        });
+    Some(words.collect())
+}
+
+/// The parser must not pass over a word without a message. So a program with one word less, or
+/// with one word twice, has an error or another tree.
+#[test]
+fn every_word_counts() {
+    for valid in VALID {
+        let tokens = tokenize(FileId(0), valid).tokens;
+        let words: Vec<_> = tokens
+            .iter()
+            .filter(|t| !t.kind.is_blank() && t.kind != TokenKind::End)
+            .map(|t| t.span().range())
+            .collect();
+        let expected = tree_of(valid);
+        assert!(expected.is_some() && words.len() > 500);
+        for word in &words {
+            let once = &valid[word.clone()];
+            for text in [String::new(), format!("{once} {once}")] {
+                let mut changed = valid.to_string();
+                changed.replace_range(word.clone(), &text);
+                // Behind END_STRUCT, END_CASE and the like a `;` may be left out.
+                let start = word.start.saturating_sub(40);
+                let is_free = once == ";" && valid[start..word.start].contains("END_");
+                let is_same = tree_of(&changed) == expected;
+                assert!(!is_same || is_free, "{:?}", &changed[start..word.end + 10]);
+            }
+        }
     }
 }
 
@@ -358,7 +411,11 @@ fn long_text_of_any_kind_is_read_in_bounded_time() {
 /// be read, so this reaches the checker.
 #[test]
 fn programs_with_exchanged_words_are_checked_to_the_end() {
-    let tokens = tokenize(FileId(0), VALID).tokens;
+    VALID.iter().for_each(|valid| exchange_words(valid));
+}
+
+fn exchange_words(valid: &str) {
+    let tokens = tokenize(FileId(0), valid).tokens;
     let words: Vec<_> = tokens
         .iter()
         .filter(|t| !t.kind.is_blank())
@@ -371,8 +428,8 @@ fn programs_with_exchanged_words_are_checked_to_the_end() {
             words[rng.below(words.len())].clone(),
             words[rng.below(words.len())].clone(),
         );
-        let mut text = VALID.to_string();
-        text.replace_range(at, &VALID[other]);
+        let mut text = valid.to_string();
+        text.replace_range(at, &valid[other]);
         check_all(&text);
         without_errors += usize::from(parse(FileId(0), &text).problems.is_empty());
     }

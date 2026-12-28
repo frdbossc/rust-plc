@@ -58,11 +58,34 @@ enum Ty {
 }
 
 const TYPES: &str = "TYPE
-    Color : (Red, Green := 5, Blue, Black := -7) := Green;
-    Small : STRUCT a : INT := 3; b : BOOL; c : REAL; END_STRUCT;
-    Big : STRUCT s : Small := (a := 4); t : STRING[8] := 'big'; m : ARRAY[1..3] OF DINT := [1, 2]; w : WORD; e : Color; l : LREAL := 0.5; END_STRUCT;
+    Color : (Red, Green := Cn5, Blue, Black := -7) := Green;
+    Small : STRUCT a : INT := Cn3; b : BOOL; c : REAL; END_STRUCT;
+    Big : STRUCT s : Small := (a := 4); t : STRING[Cn6 + Cn2] := 'big'; m : ARRAY[Cn1..Cn3] OF DINT := [1, 2]; w : WORD; e : Color; l : LREAL := 0.5; END_STRUCT;
 END_TYPE
 ";
+
+/// Bounds and lengths of the types. `Cn5` is a constant with the value 5.
+const NUMBERS: [i32; 10] = [0, 1, 2, 3, 4, 5, 6, 20, 80, 254];
+
+/// The constants in a random order. Some need others.
+fn numbers(rng: &mut Rng) -> String {
+    let mut lines: Vec<_> = NUMBERS
+        .iter()
+        .enumerate()
+        .map(|(i, number)| match i > 0 && rng.chance(50) {
+            true => {
+                let other = NUMBERS[rng.below(i)];
+                format!("    Cn{number} : INT := {} + Cn{other};\n", number - other)
+            }
+            false => format!("    Cn{number} : INT := {number};\n"),
+        })
+        .collect();
+    lines.push("    Usual : Color;\n".to_string());
+    lines.push("    Same : Color := Usual;\n".to_string());
+    lines.push("    Dark : Color := Color#Black;\n".to_string());
+    rng.shuffle(&mut lines);
+    format!("VAR_GLOBAL CONSTANT\n{}END_VAR\n", lines.concat())
+}
 const COLORS: [&str; 4] = ["Red", "Green", "Blue", "Black"];
 
 #[derive(Clone, PartialEq)]
@@ -127,16 +150,32 @@ fn larger_types() -> Vec<Ty> {
 }
 
 impl Gen<'_> {
-    fn name(&self, ty: &Ty) -> String {
+    /// A bound or a length: the number, or a constant with that value.
+    fn bound(&mut self, number: i32) -> String {
+        let all = [
+            number.to_string(),
+            match number < 0 {
+                true => format!("-Cn{}", -number),
+                false => format!("Cn{number}"),
+            },
+            format!("Cn3 + {}", number - 3),
+        ];
+        self.rng.pick(&all).clone()
+    }
+
+    fn name(&mut self, ty: &Ty) -> String {
         match ty {
             Ty::El(e) => e.name().to_string(),
             Ty::Text(80) => "STRING".to_string(),
-            Ty::Text(max) => format!("STRING[{max}]"),
+            Ty::Text(max) => format!("STRING[{}]", self.bound(i32::from(*max))),
             Ty::Color => "Color".to_string(),
             Ty::Small => "Small".to_string(),
             Ty::Big => "Big".to_string(),
             Ty::Array(bounds, element) => {
-                let bounds: Vec<_> = bounds.iter().map(|(a, b)| format!("{a}..{b}")).collect();
+                let bounds = bounds.iter();
+                let bounds: Vec<_> = bounds
+                    .map(|(low, high)| format!("{}..{}", self.bound(*low), self.bound(*high)))
+                    .collect();
                 format!("ARRAY[{}] OF {}", bounds.join(", "), self.name(element))
             }
             Ty::Block(i) => self.pous[*i].name.clone(),
@@ -1042,7 +1081,13 @@ impl Gen<'_> {
             let (_, high) = plc_lang::literal::range(e).expect("a range");
             labels.push(high.to_string());
         } else {
-            labels.extend(COLORS.iter().take(3).map(|c| format!("Color#{c}")));
+            // `Usual` is the start value of the type, which is green.
+            let green = ["Color#Green", "Usual", "Same"][self.rng.below(3)];
+            let labels_of = ["Color#Red", green, "Color#Blue"];
+            labels.extend(labels_of.map(str::to_string));
+            if self.rng.chance(50) {
+                labels.push("Dark".to_string());
+            }
         }
         self.rng.shuffle(&mut labels);
         let mut text = format!("CASE {selector} OF ");
@@ -1353,6 +1398,9 @@ pub fn program(rng: &mut Rng) -> Program {
     g.add("c1", &Ty::Big, false, false);
     g.add("c2", &array(&[(0, 2)], Ty::El(E::Int)), false, false);
     g.add("c3", &Ty::Text(20), false, false);
+    for name in ["Usual", "Same", "Dark"] {
+        g.add(name, &Ty::Color, false, false);
+    }
     for (name, ty, write) in [
         ("%IX0.3", E::Bool, false),
         ("%IB1", E::Byte, false),
@@ -1427,6 +1475,12 @@ pub fn program(rng: &mut Rng) -> Program {
             i + 1
         );
     }
+    // They can stand anywhere.
+    let numbers = numbers(g.rng);
+    text = match g.rng.chance(50) {
+        true => numbers + &text,
+        false => text + &numbers,
+    };
     Program {
         text: text + &main.text + "END_PROGRAM\n",
         statements,

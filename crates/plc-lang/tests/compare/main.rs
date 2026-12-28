@@ -7,6 +7,7 @@
 //! the program stops.
 
 mod blocks;
+mod constants;
 mod coverage;
 mod generator;
 mod interpreter;
@@ -277,14 +278,22 @@ fn random_programs_do_the_same_in_both() {
     coverage::check(&seen);
 }
 
-/// A program with every kind of part, declaration and statement, written by hand.
-const VALID: &str = include_str!("../programs/all_statements.st");
+/// Programs with every kind of part, declaration and statement, and with constants and types that
+/// need each other, written by hand.
+const VALID: [&str; 2] = [
+    include_str!("../programs/all_statements.st"),
+    include_str!("../programs/constants.st"),
+];
 
 /// One or two words of it become other words of it. Many of those programs are still right,
 /// and do things that nobody would write.
 #[test]
 fn programs_with_exchanged_words_do_the_same_in_both() {
-    let tokens = tokenize(FileId(0), VALID).tokens;
+    VALID.iter().for_each(|valid| exchange_words(valid));
+}
+
+fn exchange_words(valid: &str) {
+    let tokens = tokenize(FileId(0), valid).tokens;
     let words: Vec<_> = tokens
         .iter()
         .filter(|t| !t.kind.is_blank())
@@ -294,7 +303,7 @@ fn programs_with_exchanged_words_do_the_same_in_both() {
     let mut seen = Seen::default();
     let mut accepted = 0;
     for _ in 0..8_000 {
-        let mut text = VALID.to_string();
+        let mut text = valid.to_string();
         let mut places = [rng.below(words.len()), rng.below(words.len())];
         places.sort();
         let count = 1 + rng.below(2);
@@ -304,7 +313,7 @@ fn programs_with_exchanged_words_do_the_same_in_both() {
             let (kind, place) = words[at].clone();
             let same: Vec<_> = words.iter().filter(|(other, _)| *other == kind).collect();
             let (_, other) = same[rng.below(same.len())].clone();
-            text.replace_range(place, &VALID[other]);
+            text.replace_range(place, &valid[other]);
         }
         let artifact = match compiled(&text) {
             Ok(artifact) => artifact,

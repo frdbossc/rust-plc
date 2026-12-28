@@ -58,8 +58,6 @@ impl Default for Limits {
 pub const MAX_ERRORS: usize = 100;
 /// Most levels inside each other in the source (R-12.1.1).
 pub const MAX_NESTING: usize = 64;
-/// Most constants that need each other (R-12.1.2). For types see `plc_vm`.
-pub const MAX_CONSTANT_DEPTH: usize = 32;
 /// Most bytes of one file (R-12.1.6).
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 /// Most files, and most bytes of all files together (R-12.1.7).

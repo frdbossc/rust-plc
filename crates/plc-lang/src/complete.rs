@@ -238,3 +238,75 @@ impl Seen {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::reported::Reports;
+    use super::super::source::Problem;
+    use super::super::{analyze, SourceFile, Sources};
+    use super::*;
+
+    const TEXT: &str = "VAR_GLOBAL g : INT; END_VAR
+        FUNCTION F : INT VAR_INPUT a : INT; END_VAR F := a + 1; END_FUNCTION
+        PROGRAM P VAR i, k : INT; b : ARRAY[0..3] OF INT; END_VAR
+            IF i = 1 THEN k := 1; ELSE k := F(b[i]); END_IF;
+            CASE i OF 1, 2: ; 3..5: RETURN; ELSE k := 3; ; END_CASE;
+            FOR k := 1 TO 2 DO WHILE TRUE DO EXIT; END_WHILE; END_FOR;
+            REPEAT CONTINUE; UNTIL TRUE END_REPEAT;
+        END_PROGRAM";
+
+    /// What is missing after `change`.
+    fn after(change: impl FnOnce(&mut Checked, TypeId)) -> Option<String> {
+        let files = [SourceFile {
+            path: "src/a.st".to_string(),
+            text: TEXT.into(),
+        }];
+        let sources = Sources::new(&files);
+        let parsed = sources.parse();
+        let mut checked = analyze(&files).checked;
+        // Only for this test: a problem that isn't one of the program.
+        let problem = Problem {
+            code: crate::codes::INTERNAL,
+            file: FileId(0),
+            span: Span::default(),
+            message: String::new(),
+            help: None,
+        };
+        let unknown = TypeId::unknown(Reports::default().error(problem));
+        change(&mut checked, unknown);
+        missing(&parsed, &checked).map(|(_, _, what)| what)
+    }
+
+    #[test]
+    fn what_the_checker_loses_is_found() {
+        assert_eq!(after(|_, _| {}), None);
+        // The last POU is the PROGRAM.
+        let lost: [fn(&mut Checked, TypeId); 10] = [
+            |c, _| drop(c.pous.pop()),
+            |c, _| drop(c.globals.pop()),
+            |c, _| drop(c.pous[1].variables.pop()),
+            |c, _| drop(c.pous[1].body.pop()),
+            |c, _| match &mut c.pous[1].body[0].kind {
+                StatementKind::If { branches, .. } => branches[0].1.clear(),
+                other => panic!("{other:?}"),
+            },
+            |c, _| match &mut c.pous[1].body[1].kind {
+                StatementKind::Case { branches, .. } => drop(branches[0].ranges.pop()),
+                other => panic!("{other:?}"),
+            },
+            |c, _| match &mut c.pous[1].body[2].kind {
+                StatementKind::For { body, .. } => body.clear(),
+                other => panic!("{other:?}"),
+            },
+            |c, unknown| c.globals[0].ty = unknown,
+            |c, unknown| c.pous[0].variables[1].ty = unknown,
+            |c, unknown| match &mut c.pous[0].body[0].kind {
+                StatementKind::Assign { value, .. } => value.ty = unknown,
+                other => panic!("{other:?}"),
+            },
+        ];
+        for (i, change) in lost.into_iter().enumerate() {
+            assert!(after(change).is_some(), "{i}");
+        }
+    }
+}

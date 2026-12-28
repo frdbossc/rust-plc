@@ -8,6 +8,7 @@ use crate::support::*;
 #[test]
 fn a_program_with_everything_has_no_errors_and_no_warnings() {
     accepted(include_str!("../programs/all_statements.st"));
+    accepted(include_str!("../programs/constants.st"));
 }
 
 const KEYWORDS: &[&str] = &[
@@ -471,6 +472,18 @@ fn a_function_comes_before_those_that_call_it() {
         .iter()
         .map(|id| checked.pous[id.0 as usize].name.as_str());
     assert_eq!(names.collect::<Vec<_>>(), ["B", "A", "P"]);
+}
+
+/// The errors and the warnings are counted on their own, so many warnings can't hide an error.
+#[test]
+fn an_error_behind_many_warnings() {
+    let names: String = (0..12_000).map(|i| format!("v{i} : INT; ")).collect();
+    let text =
+        format!("VAR_GLOBAL {names} END_VAR PROGRAM P VAR {names} END_VAR\nx := 1;\nEND_PROGRAM");
+    let found = check(&text);
+    let warnings = found.iter().filter(|d| d.code == "W0101").count();
+    assert_eq!((warnings, found.len()), (100, 101));
+    assert_eq!((found[100].code, found[100].line), ("E0301", 2));
 }
 
 // R-13.1.1

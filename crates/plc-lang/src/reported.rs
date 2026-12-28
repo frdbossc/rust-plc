@@ -9,7 +9,7 @@
 
 use std::ops::Deref;
 
-use super::diag::{severity, Severity};
+use super::diag::{codes, severity, Severity};
 use super::source::Problem;
 use super::types::TypeId;
 
@@ -20,34 +20,41 @@ pub struct Reported(());
 /// Something, or the proof that there is an error in its place.
 pub type Outcome<T> = Result<T, Reported>;
 
-/// All problems of a part of the work. They can be read and added, never taken away.
+/// The problems of a part of the work. They can be read and added, never taken away.
 #[derive(Clone, Debug, Default)]
 pub struct Reports {
     problems: Vec<Problem>,
+    errors: usize,
+    warnings: usize,
     /// The last one isn't in the list.
     is_full: bool,
 }
 
-/// Nobody reads more than [`MAX_ERRORS`](super::MAX_ERRORS), and a file can have an error in
-/// each byte. Far more than are shown, because they are sorted by place later.
+/// Most errors, and most warnings, that are kept. A file can have one in each byte, and
+/// nobody reads more than [`MAX_ERRORS`](super::MAX_ERRORS). These are more, because the ones
+/// that are shown are the first ones in the file and not the first ones that were found.
 const MOST: usize = 100 * super::MAX_ERRORS;
 
 impl Reports {
-    /// `problem` must be an error, not a warning.
-    pub fn error(&mut self, problem: Problem) -> Reported {
-        debug_assert_eq!(severity(problem.code), Severity::Error);
-        self.add(problem);
+    /// The first error is always kept, whatever came before.
+    pub fn error(&mut self, mut problem: Problem) -> Reported {
+        if severity(problem.code) != Severity::Error {
+            problem.code = codes::INTERNAL;
+        }
+        self.errors += 1;
+        self.add(problem, self.errors);
         Reported(())
     }
 
     /// Something that doesn't keep the program from running, so it proves nothing.
     pub fn warning(&mut self, problem: Problem) {
         debug_assert_eq!(severity(problem.code), Severity::Warning);
-        self.add(problem);
+        self.warnings += 1;
+        self.add(problem, self.warnings);
     }
 
-    fn add(&mut self, problem: Problem) {
-        self.is_full = self.problems.len() >= MOST;
+    fn add(&mut self, problem: Problem, count: usize) {
+        self.is_full = count > MOST;
         if !self.is_full {
             self.problems.push(problem);
         }
