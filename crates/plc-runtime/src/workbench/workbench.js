@@ -15,30 +15,78 @@ function themeName(stored) {
 function formatValue(type, value) {
   if (value === null || value === undefined) return "\u2014";
   if (type === "BOOL") return value ? "TRUE" : "FALSE";
-  if (type === "REAL" && typeof value === "number") return String(Number(value.toPrecision(12)));
+  if ((type === "REAL" || type === "LREAL") && typeof value === "number") return String(Number(value.toPrecision(12)));
   return String(value);
 }
 
-/** Turns typed text into a value of the given type. */
+const INT_RANGES = {
+  SINT: [-128, 127],
+  USINT: [0, 255],
+  BYTE: [0, 255],
+  INT: [-32768, 32767],
+  UINT: [0, 65535],
+  WORD: [0, 65535],
+  DINT: [-2147483648, 2147483647],
+  UDINT: [0, 4294967295],
+  DWORD: [0, 4294967295],
+};
+
+const BIG_INT_RANGES = {
+  LINT: [BigInt("-9223372036854775808"), BigInt("9223372036854775807")],
+  ULINT: [BigInt(0), BigInt("18446744073709551615")],
+  LWORD: [BigInt(0), BigInt("18446744073709551615")],
+};
+
+/** Turns typed text into a value of the given IEC 61131-3 type. */
 function parseValue(type, text) {
+  const upper = String(type || "").toUpperCase();
+  if (upper === "STRING" || upper.startsWith("STRING[")) {
+    return { ok: true, value: String(text) };
+  }
   const t = String(text).trim();
-  if (type === "BOOL") {
+  if (upper === "BOOL") {
     if (/^(true|1|on)$/i.test(t)) return { ok: true, value: true };
     if (/^(false|0|off)$/i.test(t)) return { ok: true, value: false };
     return { ok: false, error: "Type TRUE or FALSE." };
   }
-  if (type === "INT") {
+  if (Object.prototype.hasOwnProperty.call(INT_RANGES, upper)) {
+    const [lo, hi] = INT_RANGES[upper];
     const n = Number(t);
-    if (!/^[+-]?\d+$/.test(t) || n < -2147483648 || n > 2147483647) {
-      return { ok: false, error: "Type a whole number from -2147483648 to 2147483647." };
+    if (!/^[+-]?\d+$/.test(t) || !Number.isSafeInteger(n) || n < lo || n > hi) {
+      return { ok: false, error: `Type a whole number from ${lo} to ${hi}.` };
     }
     return { ok: true, value: n };
   }
-  const n = Number(t);
-  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?$/i.test(t) || !Number.isFinite(n)) {
-    return { ok: false, error: "Type a number, such as 12.5." };
+  if (Object.prototype.hasOwnProperty.call(BIG_INT_RANGES, upper)) {
+    const [lo, hi] = BIG_INT_RANGES[upper];
+    if (!/^[+-]?\d+$/.test(t)) return { ok: false, error: `Type a whole number from ${lo} to ${hi}.` };
+    const b = BigInt(t);
+    if (b < lo || b > hi) return { ok: false, error: `Type a whole number from ${lo} to ${hi}.` };
+    return { ok: true, value: b.toString() };
   }
-  return { ok: true, value: n };
+  if (upper === "REAL" || upper === "LREAL") {
+    const n = Number(t);
+    if (!/^[+-]?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?$/i.test(t) || !Number.isFinite(n)) {
+      return { ok: false, error: "Type a number, such as 12.5." };
+    }
+    return { ok: true, value: n };
+  }
+  if (upper === "TIME") {
+    if (!/^(T|TIME)#/i.test(t)) return { ok: false, error: "Type a duration such as T#150ms or T#1m30s." };
+    return { ok: true, value: t };
+  }
+  // Enumeration or custom named type: validated server-side (400 lists valid members)
+  if (!t) return { ok: false, error: `Type a valid ${type} value.` };
+  return { ok: true, value: t };
+}
+
+/** Normalizes /api/variables responses: { total, variables } or legacy array. */
+function extractVariables(resp) {
+  if (Array.isArray(resp)) return { total: resp.length, variables: resp };
+  if (resp && Array.isArray(resp.variables)) {
+    return { total: typeof resp.total === "number" ? resp.total : resp.variables.length, variables: resp.variables };
+  }
+  return { total: 0, variables: [] };
 }
 
 function formatDuration(seconds) {
@@ -75,15 +123,16 @@ function normAddress(address) {
 const KINDS = {
   di: { prefix: "IX", bits: true, count: 64, input: true, title: "Digital inputs" },
   dq: { prefix: "QX", bits: true, count: 64, input: false, title: "Digital outputs" },
-  ai: { prefix: "IW", bits: false, count: 8, input: true, title: "Analog inputs" },
-  aq: { prefix: "QW", bits: false, count: 8, input: false, title: "Analog outputs" },
-  encoders: { prefix: "ENC", bits: false, count: 4, input: true, title: "Encoders" },
+  ai: { prefix: "IW", bits: false, count: 8, input: true, base: 64, stride: 2, title: "Analog inputs" },
+  aq: { prefix: "QW", bits: false, count: 8, input: false, base: 64, stride: 2, title: "Analog outputs" },
+  encoders: { prefix: "ID", bits: false, count: 4, input: true, base: 80, stride: 4, title: "Encoders" },
 };
 
-/** Address without "%", such as IX1.2 or IW3. */
+/** Byte-based address without "%", such as IX1.2, IW64, QW66, or ID80. */
 function pointAddress(kind, index) {
   const k = KINDS[kind];
-  return k.bits ? `${k.prefix}${index >> 3}.${index & 7}` : `${k.prefix}${index}`;
+  if (k.bits) return `${k.prefix}${index >> 3}.${index & 7}`;
+  return `${k.prefix}${k.base + index * k.stride}`;
 }
 
 function bitOf(bytes, index) {
@@ -467,12 +516,12 @@ function main() {
         { id: "w-hdr1", type: "label", label: "System Status & Controls", bind: "", action: "", x: 1, y: 1, w: 12, h: 1, min: 0, max: 100, unit: "", confirm: false },
         { id: "w-l1", type: "light", label: "Safety OK", bind: "%IX0.0", action: "", x: 1, y: 2, w: 3, h: 2, min: 0, max: 100, unit: "", confirm: false },
         { id: "w-l2", type: "light", label: "Process Output Q0.0", bind: "%QX0.0", action: "", x: 4, y: 2, w: 3, h: 2, min: 0, max: 100, unit: "", confirm: false },
-        { id: "w-d1", type: "display", label: "Analog Input 0", bind: "%IW0", action: "", x: 7, y: 2, w: 3, h: 2, min: 0, max: 32767, unit: "cnt", confirm: false },
-        { id: "w-d2", type: "display", label: "Encoder 0", bind: "%ENC0", action: "", x: 10, y: 2, w: 3, h: 2, min: 0, max: 10000, unit: "pls", confirm: false },
+        { id: "w-d1", type: "display", label: "Analog Input 0", bind: "%IW64", action: "", x: 7, y: 2, w: 3, h: 2, min: 0, max: 32767, unit: "cnt", confirm: false },
+        { id: "w-d2", type: "display", label: "Encoder 0", bind: "%ID80", action: "", x: 10, y: 2, w: 3, h: 2, min: 0, max: 10000, unit: "pls", confirm: false },
         { id: "w-b1", type: "button", label: "Start CPU", bind: "", action: "cmd:start", x: 1, y: 4, w: 3, h: 2, min: 0, max: 100, unit: "", confirm: false },
         { id: "w-b2", type: "button", label: "Stop CPU", bind: "", action: "cmd:stop", x: 4, y: 4, w: 3, h: 2, min: 0, max: 100, unit: "", confirm: true },
-        { id: "w-g1", type: "gauge", label: "Analog Channel 0", bind: "%IW0", action: "", x: 7, y: 4, w: 6, h: 2, min: 0, max: 32767, unit: "", confirm: false },
-        { id: "w-a1", type: "alarms", label: "Recent Alarms & Events", bind: "", action: "", x: 1, y: 6, w: 12, h: 3, min: 0, max: 100, unit: "", confirm: false },
+        { id: "w-g1", type: "gauge", label: "Analog Channel 0", bind: "%IW64", action: "", x: 7, y: 4, w: 6, h: 2, min: 0, max: 32767, unit: "", confirm: false },
+        { id: "w-a1", type: "alarms", label: "Active PLC Alarms", bind: "", action: "", x: 1, y: 6, w: 12, h: 3, min: 0, max: 100, unit: "", confirm: false },
       ],
     },
     {
@@ -481,7 +530,7 @@ function main() {
       widgets: [
         { id: "w-mh1", type: "label", label: "Manual Jog & Setpoints", bind: "", action: "", x: 1, y: 1, w: 12, h: 1, min: 0, max: 100, unit: "", confirm: false },
         { id: "w-mt1", type: "toggle", label: "Force Output %QX0.0", bind: "%QX0.0", action: "toggle", x: 1, y: 2, w: 4, h: 2, min: 0, max: 100, unit: "", confirm: false },
-        { id: "w-mi1", type: "input", label: "Setpoint Variable", bind: "Setpoint", action: "", x: 5, y: 2, w: 4, h: 2, min: 0, max: 1000, unit: "", confirm: false },
+        { id: "w-mi1", type: "input", label: "Setpoint Variable", bind: "Main.Setpoint", action: "", x: 5, y: 2, w: 4, h: 2, min: 0, max: 1000, unit: "", confirm: false },
         { id: "w-mb1", type: "button", label: "Reset Fault", bind: "", action: "cmd:reset", x: 9, y: 2, w: 4, h: 2, min: 0, max: 100, unit: "", confirm: false },
       ],
     },
@@ -491,23 +540,23 @@ function main() {
     { type: "light", title: "Pilot Light", desc: "BOOL indicator lamp", w: 3, h: 2, bind: "%IX0.0", action: "" },
     { type: "button", title: "Push Button", desc: "Write value or CPU cmd", w: 3, h: 2, bind: "", action: "cmd:start" },
     { type: "toggle", title: "Toggle Switch", desc: "Toggle BOOL var or I/O", w: 4, h: 2, bind: "%QX0.0", action: "toggle" },
-    { type: "display", title: "Numeric Display", desc: "Live readout with unit", w: 3, h: 2, bind: "%IW0", action: "" },
-    { type: "input", title: "Setpoint Input", desc: "Write INT/REAL to PLC", w: 4, h: 2, bind: "Setpoint", action: "" },
-    { type: "gauge", title: "Bar Gauge", desc: "Analog progress bar", w: 6, h: 2, bind: "%IW0", action: "" },
-    { type: "alarms", title: "Alarm List", desc: "Live diagnostics feed", w: 12, h: 3, bind: "", action: "" },
+    { type: "display", title: "Numeric Display", desc: "Live readout with unit", w: 3, h: 2, bind: "%IW64", action: "" },
+    { type: "input", title: "Setpoint Input", desc: "Write INT/REAL to PLC", w: 4, h: 2, bind: "Main.Setpoint", action: "" },
+    { type: "gauge", title: "Bar Gauge", desc: "Analog progress bar", w: 6, h: 2, bind: "%IW64", action: "" },
+    { type: "alarms", title: "Alarm List", desc: "Live PLC alarms feed", w: 12, h: 3, bind: "", action: "" },
     { type: "label", title: "Section Header", desc: "Static title divider", w: 12, h: 1, bind: "", action: "" },
   ];
 
   function loadHmiScreens() {
     try {
-      const parsed = JSON.parse(stored("plc_hmi_screens_v1"));
+      const parsed = JSON.parse(stored("plc_hmi_screens_v2"));
       if (Array.isArray(parsed) && parsed.length) return parsed;
     } catch { /* fallback */ }
     return JSON.parse(JSON.stringify(DEFAULT_HMI_SCREENS));
   }
 
   function saveHmiScreens() {
-    store("plc_hmi_screens_v1", JSON.stringify(state.hmiScreens));
+    store("plc_hmi_screens_v2", JSON.stringify(state.hmiScreens));
   }
 
   const DEFAULT_ALARM_CONFIG = {
@@ -545,27 +594,27 @@ function main() {
         id: 2001,
         kind: "analog",
         class: "warning",
-        trigger: "%IW0",
+        trigger: "%IW64",
         when: true,
         operator: ">",
         limit: 25000,
         deadband: 500,
         area: "Analog",
-        text: "Analog input %IW0 exceeded high warning limit (25000)",
+        text: "Analog input %IW64 exceeded high warning limit (25000)",
       },
     ],
   };
 
   function loadAlarmConfig() {
     try {
-      const parsed = JSON.parse(stored("plc_alarms_v1"));
+      const parsed = JSON.parse(stored("plc_alarms_v2"));
       if (parsed && Array.isArray(parsed.classes) && Array.isArray(parsed.alarms)) return parsed;
     } catch { /* fallback */ }
     return JSON.parse(JSON.stringify(DEFAULT_ALARM_CONFIG));
   }
 
   function saveAlarmConfig() {
-    store("plc_alarms_v1", JSON.stringify(state.alarmConfig));
+    store("plc_alarms_v2", JSON.stringify(state.alarmConfig));
   }
 
   const state = {
@@ -628,9 +677,15 @@ function main() {
     addModalKind: "FC",
     alarmConfig: loadAlarmConfig(),
     alarmTab: "active", // "active" | "discrete" | "analog" | "classes"
-    alarmRuntime: new Map(), // id -> { active, acked, sinceMs, sinceCycle, lastVal }
+    alarmRuntime: new Map(), // id -> { active, acked, since_ms, since_cycle, liveText }
     activeAlarms: [],
-    runtimeAlarmsMode: null, // null (unprobed) | true (GET /api/alarms exists) | false (fallback)
+    runtimeAlarmsMode: null,
+    varsOffset: 0,
+    varsLimit: 200,
+    varsTotal: 0,
+    varsPrefix: "",
+    staleValues: false,
+    pendingPlan: null, // { fileName, bytes, report }
   };
 
   function captureOnlineBaseline(crc) {
@@ -670,14 +725,14 @@ function main() {
 
   function loadWatchTables() {
     try {
-      const parsed = JSON.parse(stored("plc_watch_tables_v1"));
+      const parsed = JSON.parse(stored("plc_watch_tables_v2"));
       if (Array.isArray(parsed) && parsed.length) return parsed;
     } catch { /* fallback */ }
-    return [{ name: "Watch_table_1", items: [{ kind: "io", ref: "IX0.0" }, { kind: "io", ref: "QX0.0" }, { kind: "io", ref: "IW0" }, { kind: "io", ref: "ENC0" }] }];
+    return [{ name: "Watch_table_1", items: [{ kind: "io", ref: "IX0.0" }, { kind: "io", ref: "QX0.0" }, { kind: "io", ref: "IW64" }, { kind: "io", ref: "ID80" }] }];
   }
 
   function saveWatchTables() {
-    store("plc_watch_tables_v1", JSON.stringify(state.watchTables));
+    store("plc_watch_tables_v2", JSON.stringify(state.watchTables));
   }
 
   // ---------- storage
@@ -795,7 +850,9 @@ function main() {
     try { data = text ? JSON.parse(text) : null; } catch { data = undefined; }
     if (!response.ok) {
       const plain = text.trim().slice(0, 240);
-      throw new Error((data && data.error) || plain || `HTTP ${response.status} ${response.statusText}`);
+      const err = new Error((data && data.error) || plain || `HTTP ${response.status} ${response.statusText}`);
+      err.status = response.status;
+      throw err;
     }
     if (method === "GET" && (data === undefined || data === null)) {
       throw new Error(`The answer from ${path} is not JSON.`);
@@ -845,34 +902,56 @@ function main() {
       setOnline(true);
       if (current()) showStatus(status);
       const data = {};
+      let sawStale = false;
+      const fetchSafe = async (key, path) => {
+        try {
+          data[key] = await request("GET", path);
+        } catch (err) {
+          if (err && err.status === 503 && (key === "variables" || key === "tags")) {
+            sawStale = true;
+            data[key] = key === "variables" ? { total: state.varsTotal, variables: state.lastVariables } : state.lastTags;
+          } else if (err && err.status === 404 && key === "variables" && path.includes("prefix=")) {
+            data[key] = { total: 0, variables: [] };
+          } else {
+            throw err;
+          }
+        }
+      };
       if (view) {
         for (const [name, path] of Object.entries(view.paths())) {
-          data[name] = await request("GET", path);
+          await fetchSafe(name, path);
         }
       }
       if (state.drawerOpen && state.drawerTab === "events" && !data.events) {
-        data.events = await request("GET", "/api/events");
+        await fetchSafe("events", "/api/events");
       }
       const needSimIo = status.fieldbus === "sim" && !state.rightCollapsed && state.rightTab === "online";
       if (needSimIo && !data.io) {
-        data.io = await request("GET", "/api/io");
+        await fetchSafe("io", "/api/io");
       }
       if (status.alarms_enabled && !data.alarms) {
-        data.alarms = await request("GET", "/api/alarms");
+        await fetchSafe("alarms", "/api/alarms");
         state.runtimeAlarmsMode = true;
       } else {
         state.runtimeAlarmsMode = false;
-        if (!data.variables) data.variables = await request("GET", "/api/variables");
-        if (!data.io) data.io = await request("GET", "/api/io");
+        if (!data.variables) await fetchSafe("variables", "/api/variables?limit=1000");
+        if (!data.io) await fetchSafe("io", "/api/io");
       }
       if (state.kioskOpen) {
-        if (!data.variables) data.variables = await request("GET", "/api/variables");
-        if (!data.io) data.io = await request("GET", "/api/io");
-        if (!data.events) data.events = await request("GET", "/api/events");
+        if (!data.variables) await fetchSafe("variables", "/api/variables?limit=1000");
+        if (!data.io) await fetchSafe("io", "/api/io");
+        if (!data.events) await fetchSafe("events", "/api/events");
       }
       if (current()) {
+        state.staleValues = sawStale;
         if (data.events) state.lastEvents = data.events;
-        if (data.variables) state.lastVariables = data.variables;
+        if (data.variables) {
+          const ex = extractVariables(data.variables);
+          state.lastVariables = ex.variables;
+          state.varsTotal = ex.total;
+          data.variables = ex.variables;
+          data.variablesTotal = ex.total;
+        }
         if (data.tags) state.lastTags = data.tags;
         if (data.io) state.lastIo = data.io;
         refreshPlcAlarms(data);
@@ -880,7 +959,7 @@ function main() {
         if (state.kioskOpen && state.kioskUpdater) state.kioskUpdater.update(data);
         if (state.drawerOpen && state.drawerTab === "events") renderDrawer();
         if (status.fieldbus === "sim" && data.io) syncSimPanel(data.io);
-        showPollError("");
+        showPollError(sawStale ? "Scan did not answer in time (503) \u2014 showing previous values as stale; retrying..." : "");
       }
     } catch (e) {
       if (e instanceof Offline) setOnline(false);
@@ -1656,7 +1735,13 @@ function main() {
       }
       return null;
     }
-    const v = varMap.get(clean.toLowerCase());
+    let v = varMap.get(clean.toLowerCase());
+    if (!v) {
+      const suffix = "." + clean.toLowerCase();
+      for (const [k, item] of varMap) {
+        if (k.endsWith(suffix)) { v = item; break; }
+      }
+    }
     if (!v) return null;
     return { isBool: v.type === "BOOL", value: v.value, text: formatValue(v.type, v.value) };
   }
@@ -1703,6 +1788,46 @@ function main() {
       poll();
     }
 
+    function formatChangeReport(rep) {
+      if (!rep) return "";
+      const bits = [
+        `CRC ${formatCrc(rep.crc)}`,
+        `${rep.kept ?? 0} kept`,
+        `${(rep.new || []).length} new`,
+        `${(rep.lost || []).length} lost`,
+        `${(rep.retyped || []).length} retyped`,
+      ];
+      if (rep.left_out) bits.push(`${rep.left_out} omitted`);
+      return bits.join(" \u00b7 ");
+    }
+
+    async function planPlcbBytes(bytes, label) {
+      state.stErrorLine = null;
+      setStStatus("", `Planning online change for ${label} (${bytes.byteLength} bytes)...`);
+      try {
+        const res = await fetch("/api/program/plan", {
+          method: "POST",
+          cache: "no-store",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: bytes,
+        });
+        const text = await res.text();
+        let data = null;
+        try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+        if (!res.ok) {
+          throw new Error((data && data.error) || text.trim().slice(0, 200) || `HTTP ${res.status}`);
+        }
+        state.pendingPlan = { fileName: label, bytes, report: data };
+        setStStatus("ok", `Plan ready (${label}): ${formatChangeReport(data)}. Review below and click Apply Online Change.`);
+        addLog(`Planned .plcb (${label}): ${formatChangeReport(data)}`);
+        state.stViewMode = "compare";
+        remountProgram();
+      } catch (e) {
+        setStStatus("err", "Plan rejected: " + e.message);
+        addLog("Plan failed: " + e.message);
+      }
+    }
+
     async function deployPlcbBytes(bytes, label) {
       state.stErrorLine = null;
       setStStatus("", `Deploying compiled ${label} (${bytes.byteLength} bytes) to PLC...`);
@@ -1721,9 +1846,11 @@ function main() {
           throw new Error((data && data.error) || text.trim().slice(0, 200) || `HTTP ${res.status}`);
         }
         const newCrc = data && data.program ? data.program.crc : (data && data.crc);
+        state.pendingPlan = null;
         captureOnlineBaseline(newCrc);
         updateSyncBadge();
-        const msg = `Online change active (${label}, CRC ${formatCrc(newCrc)}).`;
+        const detail = data && typeof data.kept === "number" ? formatChangeReport(data) : `CRC ${formatCrc(newCrc)}`;
+        const msg = `Online change active (${label}: ${detail}).`;
         setStStatus("ok", msg);
         addLog(msg);
         showError("");
@@ -1736,12 +1863,14 @@ function main() {
       poll();
     }
 
+    let plcbActionMode = "plan";
     plcbInput.addEventListener("change", async () => {
       const f = plcbInput.files && plcbInput.files[0];
       if (!f) return;
       const buf = await f.arrayBuffer();
       plcbInput.value = "";
-      await deployPlcbBytes(buf, f.name);
+      if (plcbActionMode === "plan") await planPlcbBytes(buf, f.name);
+      else await deployPlcbBytes(buf, f.name);
     });
 
     function saveLocal() {
@@ -2063,7 +2192,8 @@ function main() {
       const impactBox = el("div", { class: "impact-box" + (impact.safetyTouched.length ? " has-safety" : "") },
         el("div", { class: "impact-row" },
           el("strong", null, hasChanges ? `Online vs. Offline Diff: +${impact.added} added, -${impact.removed} removed` : "Online and Offline programs are identical (0 differences)."),
-          el("button", { type: "button", class: "sbtn sbtn-primary", onclick: () => plcbInput.click() }, "Deploy compiled .plcb"),
+          el("button", { type: "button", class: "sbtn sbtn-primary", onclick: () => { plcbActionMode = "plan"; plcbInput.click(); }, title: "Dry-run POST /api/program/plan to inspect variable impact before applying" }, "Plan .plcb change"),
+          el("button", { type: "button", class: "sbtn", onclick: () => { plcbActionMode = "deploy"; plcbInput.click(); }, title: "Upload raw compiled .plcb directly via PUT /api/program" }, "Deploy .plcb"),
           el("button", { type: "button", class: "sbtn", onclick: saveLocal }, "Export .st"),
           el("button", {
             type: "button",
@@ -2088,6 +2218,34 @@ function main() {
         ),
       );
 
+      let planCard = null;
+      if (state.pendingPlan && state.pendingPlan.report) {
+        const rep = state.pendingPlan.report;
+        const lostList = rep.lost || [];
+        const newList = rep.new || [];
+        const retypedList = rep.retyped || [];
+        planCard = el("div", { class: "impact-box" + (lostList.length || retypedList.length ? " has-safety" : "") },
+          el("div", { class: "impact-row" },
+            el("strong", null, `PLC Online-Change Plan (${state.pendingPlan.fileName}): ${formatChangeReport(rep)}`),
+            el("button", {
+              type: "button",
+              class: "sbtn sbtn-primary",
+              onclick: () => deployPlcbBytes(state.pendingPlan.bytes, state.pendingPlan.fileName),
+            }, "Apply Online Change"),
+            el("button", {
+              type: "button",
+              class: "sbtn",
+              onclick: () => { state.pendingPlan = null; remountProgram(); },
+            }, "Discard plan"),
+          ),
+          newList.length ? el("div", { class: "mono" }, `New variables (${newList.length}): ${newList.join(", ")}`) : null,
+          lostList.length ? el("div", { class: "mono" }, `Lost variables (${lostList.length}): ${lostList.join(", ")}`) : null,
+          retypedList.length
+            ? el("div", { class: "mono" }, `Retyped variables (${retypedList.length}): ${retypedList.map((r) => `${r.name} (${r.old} \u2192 ${r.new})`).join(", ")}`)
+            : null,
+        );
+      }
+
       const diffWrap = el("div", { class: "diff-wrap" },
         el("div", { class: "diff-head" }, el("div", null, "On#"), el("div", null, "Off#"), el("div", null, ""), el("div", null, "Online (Running) vs. Offline (Proposed / AI Agent)")),
       );
@@ -2101,7 +2259,9 @@ function main() {
           el("div", { class: "diff-code" }, op.text),
         ));
       }
-      root.append(impactBox, diffWrap, statusBanner);
+      root.append(impactBox);
+      if (planCard) root.append(planCard);
+      root.append(diffWrap, statusBanner);
       return {
         paths: () => ({ tags: "/api/tags" }),
         update() {},
@@ -2175,14 +2335,14 @@ function main() {
       poll();
     });
 
-    const addIn = el("input", { class: "in-sm mono", placeholder: "Variable name or %IX0.0 / %QX0.0 / %IW0", style: "width:240px;", "aria-label": "Watch item" });
+    const addIn = el("input", { class: "in-sm mono", placeholder: "Main.SortedParts or %IX0.0 / %QX0.0 / %IW64", style: "width:260px;", "aria-label": "Watch item" });
     const view = table("Watch table", ["Item", "Source", "Live value", "Status", "Actions"]);
     const sync = keyed(view.body);
 
     function addWatchItem() {
       const raw = addIn.value.trim();
       if (!raw) return;
-      const isIo = raw.startsWith("%") || /^(IX|QX|IW|QW|ENC)\d/i.test(raw);
+      const isIo = raw.startsWith("%") || /^(IX|QX|IW|QW|ID|QD)\d/i.test(raw);
       const item = isIo ? { kind: "io", ref: normAddress(raw) } : { kind: "var", ref: raw };
       if (!wt.items.some((x) => x.kind === item.kind && x.ref.toLowerCase() === item.ref.toLowerCase())) {
         wt.items.push(item);
@@ -2220,7 +2380,7 @@ function main() {
             const valPill = el("span", { class: "pill mono" }, "\u2014");
             const stPill = el("span", { class: "muted" }, "Normal");
             const acts = el("div", { class: "inline-actions" });
-            if (it.kind === "io" && !it.ref.startsWith("ENC")) {
+            if (it.kind === "io" && !it.ref.startsWith("ID")) {
               if (it.ref.startsWith("IX") || it.ref.startsWith("QX")) {
                 acts.append(
                   el("button", { type: "button", class: "sbtn", onclick: () => send("PUT", "/api/forces/" + it.ref, { value: true }, `Forced %${it.ref} = TRUE`) }, "Force 1"),
@@ -2356,22 +2516,72 @@ function main() {
       return row;
     }
 
+    const prefixIn = el("input", {
+      type: "search",
+      class: "in-sm mono",
+      value: state.varsPrefix,
+      placeholder: "Prefix (e.g. Main.Pusher)",
+      autocomplete: "off",
+      spellcheck: "false",
+      style: "width:190px;",
+    });
+    prefixIn.addEventListener("change", () => {
+      state.varsPrefix = prefixIn.value.trim();
+      state.varsOffset = 0;
+      poll();
+    });
+    const prevBtn = el("button", {
+      type: "button",
+      class: "sbtn",
+      onclick: () => {
+        state.varsOffset = Math.max(0, state.varsOffset - state.varsLimit);
+        poll();
+      },
+    }, "\u2190 Prev");
+    const nextBtn = el("button", {
+      type: "button",
+      class: "sbtn",
+      onclick: () => {
+        if (state.varsOffset + state.varsLimit < state.varsTotal) {
+          state.varsOffset += state.varsLimit;
+          poll();
+        }
+      },
+    }, "Next \u2192");
+
     root.append(
-      el("div", { class: "toolbar" }, filterBox("variables", "Filter variables...", applyFilter), count),
+      el("div", { class: "toolbar" },
+        el("label", null, "Prefix", prefixIn),
+        filterBox("variables", "Filter page...", applyFilter),
+        prevBtn,
+        nextBtn,
+        count,
+      ),
       view.node,
-      el("p", { class: "note" }, "Press Enter to write a value to the PLC. Press Escape to cancel."),
+      el("p", { class: "note" }, "Supports all IEC types (BOOL, INT..ULINT, REAL/LREAL, TIME, STRING, enums). Press Enter to write, Escape to cancel."),
     );
     return {
-      paths: () => ({ variables: "/api/variables" }),
-      update({ variables }) {
+      paths: () => {
+        const q = new URLSearchParams({ offset: String(state.varsOffset), limit: String(state.varsLimit) });
+        if (state.varsPrefix) q.set("prefix", state.varsPrefix);
+        return { variables: "/api/variables?" + q.toString() };
+      },
+      update({ variables, variablesTotal }) {
+        const list = Array.isArray(variables) ? variables : extractVariables(variables).variables;
+        const total = typeof variablesTotal === "number" ? variablesTotal : list.length;
+        prevBtn.disabled = state.varsOffset <= 0;
+        nextBtn.disabled = state.varsOffset + list.length >= total;
         shown = [];
-        sync(variables, (v) => JSON.stringify([v.name, v.type]), createRow, (row, v) => {
+        sync(list, (v) => JSON.stringify([v.name, v.type]), createRow, (row, v) => {
           row.value = v.value;
           row.show();
           setText(row.retain, v.retain ? "RETAIN" : "No");
           shown.push(row);
         });
         applyFilter();
+        const from = total ? state.varsOffset + 1 : 0;
+        const to = state.varsOffset + list.length;
+        setText(count, `Showing ${from}\u2013${to} of ${total} variables` + (state.staleValues ? " (stale)" : ""));
       },
     };
   }
@@ -2739,7 +2949,7 @@ function main() {
         const cls = clsMap.get(a.class) || { id: a.class, name: a.class, severity: "WARN", ack_required: false };
         let rt = state.alarmRuntime.get(a.id);
         if (!rt) {
-          rt = { active: false, acked: true, sinceMs: 0, sinceCycle: 0, liveText: "\u2014" };
+          rt = { active: false, acked: true, since_ms: 0, since_cycle: 0, liveText: "\u2014" };
           state.alarmRuntime.set(a.id, rt);
         }
         const ev = evalSingleAlarmCondition(a, rt.active, varMap, io);
@@ -2747,33 +2957,33 @@ function main() {
         if (ev.triggered && !rt.active) {
           rt.active = true;
           rt.acked = !cls.ack_required;
-          rt.sinceMs = Date.now();
-          rt.sinceCycle = state.status ? state.status.cycle : 0;
+          rt.since_ms = Date.now();
+          rt.since_cycle = state.status ? state.status.cycle : 0;
         } else if (!ev.triggered && rt.active) {
           rt.active = false;
           if (!cls.ack_required) rt.acked = true;
         }
         if (rt.active || (cls.ack_required && !rt.acked)) {
-          const stateLabel = rt.active
+          const state_label = rt.active
             ? (rt.acked ? (cls.ack_required ? "Active (Acked)" : "Active") : "Incoming (Unacked)")
             : "Cleared (Unacked)";
           activeList.push({
             id: a.id,
-            stateLabel,
+            state_label,
             active: rt.active,
             acked: rt.acked,
-            ackRequired: Boolean(cls.ack_required),
-            className: cls.name,
+            ack_required: Boolean(cls.ack_required),
+            class_name: cls.name,
             severity: cls.severity || "WARN",
             area: a.area || "General",
             trigger: a.trigger,
             text: a.text,
-            sinceMs: rt.sinceMs || Date.now(),
-            sinceCycle: rt.sinceCycle,
+            since_ms: rt.since_ms || Date.now(),
+            since_cycle: rt.since_cycle,
           });
         }
       }
-      activeList.sort((x, y) => eventRank(y.severity) - eventRank(x.severity) || y.sinceMs - x.sinceMs);
+      activeList.sort((x, y) => eventRank(y.severity) - eventRank(x.severity) || y.since_ms - x.since_ms);
       state.activeAlarms = activeList;
     }
 
@@ -2877,7 +3087,7 @@ function main() {
     if (state.alarmTab === "active") {
       const activeBtnRef = seg.children[0];
       const view = table("Active PLC alarms", ["ID", "State", "Class", "Area", "Trigger", "Time / Cycle", "Alarm text", "Action"]);
-      const emptyNote = el("p", { class: "note" }, "No active or unacknowledged PLC alarms. (Tip: toggle %IX0.7 or %IX0.6 or set %IW0 > 25000 in Online tools \u2192 PLCSIM to test live triggering & latching.)");
+      const emptyNote = el("p", { class: "note" }, "No active or unacknowledged PLC alarms. (Tip: toggle %IX0.7 or %IX0.6 or set %IW64 > 25000 in Online tools \u2192 PLCSIM to test live triggering & latching.)");
       root.append(view.node, emptyNote);
 
       function renderActive() {
@@ -2886,8 +3096,8 @@ function main() {
         emptyNote.hidden = state.activeAlarms.length > 0;
         for (const al of state.activeAlarms) {
           const rank = eventRank(al.severity);
-          const clsPill = el("span", { class: "pill " + (rank === 2 ? "pill-err" : rank === 1 ? "pill-warn" : "pill-ok") }, al.className);
-          const stPill = el("span", { class: "pill " + (!al.acked ? "pill-warn" : al.active ? "pill-err" : "") }, al.stateLabel);
+          const clsPill = el("span", { class: "pill " + (rank === 2 ? "pill-err" : rank === 1 ? "pill-warn" : "pill-ok") }, al.class_name);
+          const stPill = el("span", { class: "pill " + (!al.acked ? "pill-warn" : al.active ? "pill-err" : "") }, al.state_label);
           const ackCell = el("td");
           if (!al.acked) {
             ackCell.append(el("button", {
@@ -2904,7 +3114,7 @@ function main() {
             el("td", null, clsPill),
             el("td", null, al.area),
             el("td", { class: "mono" }, al.trigger),
-            el("td", { class: "mono nowrap" }, `${new Date(al.sinceMs).toTimeString().slice(0, 8)} (cyc ${al.sinceCycle})`),
+            el("td", { class: "mono nowrap" }, `${new Date(al.since_ms).toTimeString().slice(0, 8)} (cyc ${al.since_cycle})`),
             el("td", { class: "name" }, al.text),
             ackCell,
           ));
@@ -3019,7 +3229,7 @@ function main() {
       const nextId = () => Math.max(2000, ...state.alarmConfig.alarms.map((a) => Number(a.id) || 0)) + 1;
       const inId = el("input", { class: "in-sm mono", type: "number", value: String(nextId()), style: "width:74px;" });
       const inCls = el("select", { class: "in-sm" }, ...state.alarmConfig.classes.map((c) => el("option", { value: c.id }, c.name)));
-      const inTrig = el("input", { class: "in-sm mono", placeholder: "Signal (%IW0 or Var)", style: "width:140px;" });
+      const inTrig = el("input", { class: "in-sm mono", placeholder: "Signal (%IW64 or Var)", style: "width:140px;" });
       const inOp = el("select", { class: "in-sm mono" }, ...[">", ">=", "<", "<="].map((op) => el("option", { value: op }, op)));
       const inLim = el("input", { class: "in-sm mono", type: "number", value: "25000", style: "width:88px;", placeholder: "Limit" });
       const inDb = el("input", { class: "in-sm mono", type: "number", value: "500", style: "width:76px;", placeholder: "Deadband" });
@@ -3189,8 +3399,8 @@ function main() {
     { module: "EL1809", part_number: "16x DI 24VDC", role: "Digital Input", category: "Digital I/O", address_range: "%IX1.0 .. %IX2.7", description: "16-channel 24VDC digital input terminal" },
     { module: "EL2008", part_number: "8x DO 24VDC", role: "Digital Output", category: "Digital I/O", address_range: "%QX1.0 .. %QX1.7", description: "8-channel 24VDC 0.5A digital output terminal" },
     { module: "EL2809", part_number: "16x DO 24VDC", role: "Digital Output", category: "Digital I/O", address_range: "%QX1.0 .. %QX2.7", description: "16-channel 24VDC 0.5A digital output terminal" },
-    { module: "EL3004", part_number: "4x AI +/-10V / RTD", role: "Analog Input", category: "Analog I/O", address_range: "%IW0 .. %IW3", description: "4-channel 16-bit analog input terminal" },
-    { module: "EL4004", part_number: "4x AO 0..10V", role: "Analog Output", category: "Analog I/O", address_range: "%QW0 .. %QW3", description: "4-channel 12-bit analog output terminal" },
+    { module: "EL3004", part_number: "4x AI +/-10V / RTD", role: "Analog Input", category: "Analog I/O", address_range: "%IW64 .. %IW70", description: "4-channel 16-bit analog input terminal" },
+    { module: "EL4004", part_number: "4x AO 0..10V", role: "Analog Output", category: "Analog I/O", address_range: "%QW64 .. %QW70", description: "4-channel 12-bit analog output terminal" },
     { module: "EL5101", part_number: "Incremental Encoder / HSC", role: "Encoder / Counter", category: "Encoders & HSC", address_range: "Encoder0 (32-bit ABZ)", description: "32-bit incremental ABZ encoder and high-speed counter" },
     { module: "EL5001", part_number: "SSI Absolute Encoder", role: "Encoder / Counter", category: "Encoders & HSC", address_range: "Encoder1 (SSI)", description: "1-channel SSI absolute encoder interface" },
     { module: "CiA402-Axis", part_number: "Servo Drive CSP", role: "Motion Axis", category: "Drives & Motion", address_range: "EtherCAT.Slave", description: "EtherCAT CiA 402 Cyclic Synchronous Position servo drive" },
@@ -3685,8 +3895,8 @@ function main() {
               for (const al of state.activeAlarms.slice(0, 8)) {
                 const rank = eventRank(al.severity);
                 const row = el("div", { class: "hmi-alarm-row" },
-                  el("span", { class: "pill " + (rank === 2 ? "pill-err" : rank === 1 ? "pill-warn" : "pill-ok") }, al.className),
-                  el("span", { class: "mono muted" }, new Date(al.sinceMs).toTimeString().slice(0, 8)),
+                  el("span", { class: "pill " + (rank === 2 ? "pill-err" : rank === 1 ? "pill-warn" : "pill-ok") }, al.class_name),
+                  el("span", { class: "mono muted" }, new Date(al.since_ms).toTimeString().slice(0, 8)),
                   el("span", { style: "flex:1;" }, `[${al.area || "PLC"}] ${al.text}`),
                 );
                 if (interactive && !al.acked) {
@@ -3838,7 +4048,7 @@ function main() {
       inLabel.addEventListener("change", () => { selWidget.label = inLabel.value; saveHmiScreens(); remountHmi(); });
       addField("Label", inLabel);
 
-      const inBind = el("input", { class: "in-sm mono", value: selWidget.bind || "", placeholder: "e.g. %IX0.0, %QX0.0, %IW0, Setpoint" });
+      const inBind = el("input", { class: "in-sm mono", value: selWidget.bind || "", placeholder: "e.g. %IX0.0, %QX0.0, %IW64, Main.Setpoint" });
       inBind.addEventListener("change", () => { selWidget.bind = inBind.value.trim(); saveHmiScreens(); remountHmi(); });
       addField("PLC Binding", inBind);
 
@@ -4290,17 +4500,17 @@ function main() {
       simBitButtons.push({ btn, valSpan });
       grid.append(btn);
     }
-    simAiInput = el("input", { class: "in-sm mono", type: "number", value: "0", "aria-label": "Simulated IW0" });
-    simEncInput = el("input", { class: "in-sm mono", type: "number", value: "0", "aria-label": "Simulated ENC0" });
+    simAiInput = el("input", { class: "in-sm mono", type: "number", value: "0", "aria-label": "Simulated IW64" });
+    simEncInput = el("input", { class: "in-sm mono", type: "number", value: "0", "aria-label": "Simulated ID80" });
     body.append(
       grid,
       el("div", { class: "sim-row" },
-        el("label", { class: "mono" }, "%IW0"),
+        el("label", { class: "mono" }, "%IW64"),
         simAiInput,
         el("button", { type: "button", class: "sbtn", onclick: () => { state.simAi0 = Number(simAiInput.value) || 0; pushSimInputs(); } }, "Set"),
       ),
       el("div", { class: "sim-row" },
-        el("label", { class: "mono" }, "%ENC0"),
+        el("label", { class: "mono" }, "%ID80"),
         simEncInput,
         el("button", { type: "button", class: "sbtn", onclick: () => { state.simEnc0 = Number(simEncInput.value) || 0; pushSimInputs(); } }, "Set"),
       ),
@@ -4327,7 +4537,7 @@ function main() {
   }
 
   function pushSimInputs() {
-    const payload = { "%IW0": state.simAi0, "%ENC0": state.simEnc0 };
+    const payload = { "%IW64": state.simAi0, "%ID80": state.simEnc0 };
     for (let b = 0; b < 8; b++) payload[`%IX0.${b}`] = Boolean(state.simBits[b]);
     send("PUT", "/api/sim/inputs", payload, "Updated PLCSIM inputs");
   }
@@ -4557,7 +4767,7 @@ if (typeof module !== "undefined" && module.exports) {
     commandsFor, matchesFilter, normAddress, pointAddress, bitOf, ioValue, eventRank,
     filterEvents, signalInfo, allSignalIds, signalValue, defaultSignals, laneRange, cyclePosition,
     linkProgramBlocks, extractLadderNetworks, diffLines, analyzeDiffImpact,
-    inferBlockKind, parseDbDeclarations,
+    inferBlockKind, parseDbDeclarations, extractVariables,
   };
 }
 if (typeof document !== "undefined") main();
