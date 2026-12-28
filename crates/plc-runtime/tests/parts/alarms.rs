@@ -10,7 +10,7 @@ use plc_runtime::alarms::{
 };
 use plc_runtime::desk::Desk;
 use plc_runtime::host::Command;
-use plc_runtime::program::{Change, Loaded, Outcome, ScanProgram};
+use plc_runtime::program::{Change, Loaded, Outcome, ScanProgram, Write};
 use plc_runtime::service::ServiceError;
 use plc_runtime::state::State;
 use plc_vm::{Artifact, Machine};
@@ -409,7 +409,8 @@ fn without_the_program_no_alarm_comes_or_goes() {
 // A-2.1, A-2.5
 #[test]
 fn somebody_who_writes_the_bits_changes_the_alarm() {
-    let (desk, bench) = Bench::new(&compile(TWO), State::Run);
+    let program = compile(TWO);
+    let (desk, bench) = Bench::new(&program, State::Run);
     set(&desk, &bench, "Main.A", true);
     bench.command(Command::Stop);
     let last = &mut 0;
@@ -420,6 +421,25 @@ fn somebody_who_writes_the_bits_changes_the_alarm() {
     assert_eq!(news(&desk, last), ["acknowledged Main.a_"]);
     let frame = bench.lock().program_frame();
     assert_eq!((frame.alarms_active, frame.alarms_waiting), (0, 0));
+    // Both in one turn: the write was first, so there is nothing left to acknowledge.
+    set(&desk, &bench, "Main.a_.Waiting", true);
+    news(&desk, last);
+    let leaf = program.symbols.find("Main.a_.Waiting").unwrap();
+    let plc_vm::Place::Byte(at) = leaf.place else {
+        panic!()
+    };
+    bench.push(
+        0,
+        Command::Write(Write {
+            generation: 1,
+            at,
+            len: 1,
+            bytes: [0; plc_runtime::program::MAX_VALUE],
+        }),
+    );
+    assert_eq!(names(desk.acknowledge(&bench, None).unwrap()), [""; 0]);
+    assert_eq!(news(&desk, last), ["acknowledged Main.a_"]);
+
     set(&desk, &bench, "Main.w_.Active", true);
     assert_eq!(list(&desk, &bench), ["Main.w_ A-"]);
     assert_eq!(news(&desk, last), ["came Main.w_"]);
