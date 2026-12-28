@@ -15,5 +15,5 @@ ethercrab = { version = "0.7.1", optional = true, default-features = false, feat
 futures-lite = { version = "2", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.31", optional = true, features = ["event", "net", "poll", "socket"] }
+nix = { version = "0.32", optional = true, features = ["event", "net", "poll", "socket"] }
 rustix = { version = "1", optional = true, features = ["net"] }
