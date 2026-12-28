@@ -305,8 +305,7 @@ fn status_of(error: &ServiceError) -> StatusCode {
 
 /// The body as JSON. The content type doesn't matter, so `curl -d` works as it is.
 fn parse<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T> {
-    serde_json::from_slice(body)
-        .map_err(|e| ServiceError::Invalid(format!("the body is not what is expected here: {e}")))
+    plc_http::parse_object(body).map_err(ServiceError::Invalid)
 }
 
 /// A body like `{"value": true}`.
@@ -373,9 +372,10 @@ async fn post_command(State(s): Shared, body: Bytes) -> Response {
     struct Command {
         command: String,
     }
-    let is_stop = body.len() <= SHORT_BODY
-        && parse::<Command>(&body).is_ok_and(|body| body.command == "stop");
-    let lane = if is_stop { Lane::Stop } else { Lane::Request };
+    let lane = match plc_http::is_stop(&body) {
+        true => Lane::Stop,
+        false => Lane::Request,
+    };
     change_in(lane, s, move |s| {
         s.command(&parse::<Command>(&body)?.command)
     })

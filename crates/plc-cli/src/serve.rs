@@ -4,6 +4,7 @@
 mod files;
 mod forward;
 
+use std::fs::{File, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -11,13 +12,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path as UrlPath, Query, Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
-use axum::middleware::map_response;
+use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use plc_http::body::{self, Limit};
-use plc_http::{connections, error};
+use plc_http::{connections, error, is_stop, parse_object};
 use plc_project::Project;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -25,8 +25,9 @@ use serde_json::{json, Value as Json};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
-use self::files::{Files, List, Refused, MAX_FILE};
+use self::files::{hash_of, Files, List, Refused, MAX_FILE};
 use self::forward::Forward;
+use crate::args::DeployOptions;
 use crate::client::Plc;
 use crate::output::Outcome;
 use crate::{project, testing};
@@ -88,6 +89,10 @@ pub fn run(dir: &Path, port: u16, url: &str, json: bool) -> ExitCode {
         Ok(started) => started,
         Err(e) => return Outcome::failed(format!("cannot serve on {HOST}:{port}: {e}")).emit(json),
     };
+    let _lock = match lock(dir) {
+        Ok(lock) => lock,
+        Err(e) => return Outcome::failed(e).emit(json),
+    };
     let service = Service::new(dir, Plc::new(url));
     let (page, plc_url) = (format!("http://{address}"), service.plc.url());
     let name = name_of(dir).unwrap_or_else(|| dir.display().to_string());
@@ -100,6 +105,31 @@ pub fn run(dir: &Path, port: u16, url: &str, json: bool) -> ExitCode {
         .emit(json);
     runtime.block_on(connections::serve(listener, router(service)));
     code
+}
+
+/// S-1.7: one service for a folder. The system releases the lock when the process ends, however
+/// it ends. The file stays behind, and that doesn't matter.
+fn lock(dir: &Path) -> Result<File, String> {
+    let cannot = |e| format!("cannot lock {}: {e}", dir.display());
+    // Every path to the folder gives the same name.
+    let real = dir.canonicalize().map_err(cannot)?;
+    let hash = hash_of(real.as_os_str().as_encoded_bytes());
+    let path = std::env::temp_dir().join(format!("plcctl-serve-{}.lock", &hash[..16]));
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .or_else(|_| File::open(&path)) // of another user
+        .map_err(cannot)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(format!(
+            "another plcctl serve has {} open already",
+            dir.display()
+        )),
+        Err(TryLockError::Error(e)) => Err(cannot(e)),
+    }
 }
 
 impl Service {
@@ -136,17 +166,7 @@ fn router(service: Service) -> Router {
         .route("/api/project/online", get(get_online))
         .fallback(others)
         .with_state(Arc::new(service));
-    plc_http::protect(router, HOST).layer(map_response(not_in_a_frame))
-}
-
-/// Another web page could show this one in a frame, and lead a click to its buttons.
-async fn not_in_a_frame(mut response: Response) -> Response {
-    let policy = HeaderValue::from_static("frame-ancestors 'none'");
-    let headers = response.headers_mut();
-    headers
-        .entry(header::CONTENT_SECURITY_POLICY)
-        .or_insert(policy);
-    response
+    plc_http::protect(router, HOST)
 }
 
 /// Runs `work` where it may block. It goes on when the client has gone.
@@ -182,10 +202,7 @@ fn json_response(status: StatusCode, body: &impl Serialize) -> Response {
 async fn read_body<T: DeserializeOwned>(request: Request, limit: Limit) -> Result<T, Response> {
     let (bytes, _) = body::take(request.into_body(), limit, || Some(())).await?;
     let bytes = if bytes.is_empty() { b"{}" } else { &bytes[..] };
-    serde_json::from_slice(bytes).map_err(|e| {
-        let text = format!("the body is not what is expected here: {e}");
-        error(StatusCode::BAD_REQUEST, &text)
-    })
+    parse_object(bytes).map_err(|e| error(StatusCode::BAD_REQUEST, &e))
 }
 
 /// A line on stderr.
@@ -208,7 +225,7 @@ async fn with_files<T: Serialize + Send + 'static>(
     let status = match &refused {
         Refused::Path(_) => StatusCode::BAD_REQUEST,
         Refused::Missing(_) => StatusCode::NOT_FOUND,
-        Refused::Changed(..) | Refused::Exists(_) => StatusCode::CONFLICT,
+        Refused::Changed(..) | Refused::Exists(_) | Refused::InUse(_) => StatusCode::CONFLICT,
         Refused::TooLong(_) => StatusCode::PAYLOAD_TOO_LARGE,
         Refused::NotText(_) => StatusCode::UNPROCESSABLE_ENTITY,
         Refused::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -371,14 +388,14 @@ async fn plan(State(s): Shared, request: Request) -> Response {
 }
 
 async fn deploy(State(s): Shared, request: Request) -> Response {
-    #[derive(Default, Deserialize)]
-    #[serde(default, deny_unknown_fields)]
-    struct Options {
-        skip_tests: bool,
-        other_machine: bool,
-    }
-    let work = |s: &Service, o: Options| {
-        testing::deploy_command(&s.dir, o.skip_tests, o.other_machine, s.plc.url())
+    let work = |s: &Service, options: DeployOptions| {
+        if options.skip_tests {
+            log("deploy: without tests");
+        }
+        if options.other_machine {
+            log("deploy: also to a PLC with another name or scan period");
+        }
+        testing::deploy_command(&s.dir, &options, s.plc.url())
     };
     command(s, request, "deploy", work).await
 }
@@ -393,22 +410,33 @@ async fn get_online(State(s): Shared) -> Response {
 
 /// Section 4 of the rules.
 fn online(service: &Service) -> Json {
-    let unknown = |reason: String| json!({ "state": "unknown", "crc": null, "plc_crc": null, "reason": reason });
-    let crc = match project::load(&service.dir) {
-        Ok(checked) => checked.artifact.program.id,
-        Err(problems) => {
+    let checked = project::load(&service.dir);
+    let status = service.plc.status_within(PLC_STATUS_TIMEOUT);
+    let crc = checked.as_ref().ok().map(|c| c.artifact.program.id);
+    let (state, reason) = match (&checked, &status) {
+        (Err(problems), _) => {
             let first = problems.first().map(ToString::to_string);
-            let first = first.unwrap_or_default();
-            return unknown(format!("the files have mistakes: {first}"));
+            let reason = format!("the files have mistakes: {}", first.unwrap_or_default());
+            ("unknown", Some(reason))
+        }
+        (_, Err(e)) => ("unknown", Some(e.clone())),
+        (Ok(checked), Ok(status)) => {
+            let other = testing::is_other_machine(&service.plc, status, &checked.project);
+            match other {
+                Some(why) => ("other_machine", Some(why)),
+                None if crc.map(u64::from) == Some(status.crc) => ("same", None),
+                None => ("different", None),
+            }
         }
     };
-    let plc_crc = match service.plc.status_within(PLC_STATUS_TIMEOUT) {
-        Ok(status) => status.crc,
-        Err(e) => return unknown(e),
-    };
-    let is_same = plc_crc == u64::from(crc);
-    let state = if is_same { "same" } else { "different" };
-    json!({ "state": state, "crc": crc, "plc_crc": plc_crc, "reason": null })
+    let status = status.ok();
+    json!({
+        "state": state,
+        "crc": crc,
+        "plc_crc": status.as_ref().map(|s| s.crc),
+        "plc": status.map(|s| json!({ "name": s.name, "state": s.state })),
+        "reason": reason,
+    })
 }
 
 /// S-1.3: what isn't about the project is for the PLC.
@@ -423,12 +451,14 @@ async fn others(State(s): Shared, request: Request) -> Response {
         Ok(taken) => taken,
         Err(refused) => return refused,
     };
+    let is_stop =
+        head.method == Method::POST && head.uri.path() == "/api/command" && is_stop(&body);
     let places = Arc::clone(&s.plc_requests);
     let work = move || {
         let _long = long; // until the PLC has it
         s.forward.send(&head, &body)
     };
-    match run_work(Some(&places), work).await {
+    match run_work((!is_stop).then_some(&places), work).await {
         Ok(Ok(answer)) => answer,
         Ok(Err(e)) => error(StatusCode::BAD_GATEWAY, &e),
         Err(response) => response,

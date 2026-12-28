@@ -4,7 +4,6 @@
 //! same answer on every system. Then each part must be in its folder under exactly that name, and
 //! be no link. So nothing that a system does with names can lead to another file.
 
-use std::fmt::Display;
 use std::fs::{self, File, FileType};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -13,7 +12,7 @@ use std::sync::{Mutex, PoisonError};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::disk::{is_draft, Draft};
+use crate::disk::{is_draft, is_in_use, patiently, Draft, IN_USE};
 
 /// As for the compiler, R-12.1.6.
 pub const MAX_FILE: usize = 1024 * 1024;
@@ -33,10 +32,13 @@ pub enum Refused {
     /// The path is none of a file that may be used.
     Path(String),
     Missing(String),
-    /// The file isn't the one that the client has seen. With the hash that it has now.
+    /// The file isn't the one that the client has seen. With the hash that it has now, or `None`
+    /// when it is gone.
     Changed(String, Option<String>),
     /// There is something in the way.
     Exists(String),
+    /// Another program has the file open, perhaps only for a moment.
+    InUse(String),
     TooLong(String),
     NotText(String),
     /// The system said no.
@@ -50,6 +52,7 @@ impl Refused {
             | Refused::Missing(text)
             | Refused::Changed(text, _)
             | Refused::Exists(text)
+            | Refused::InUse(text)
             | Refused::TooLong(text)
             | Refused::NotText(text)
             | Refused::Failed(text) => text,
@@ -173,12 +176,20 @@ fn look(folder: &Path, name: &str) -> io::Result<Option<FileType>> {
     Ok(None)
 }
 
-fn failed<E: Display>(what: &'static str, path: &str) -> impl Fn(E) -> Refused {
+fn failed(what: &'static str, path: &str) -> impl Fn(io::Error) -> Refused {
     let path = path.to_string();
-    move |e| Refused::Failed(format!("cannot {what} {path}: {e}"))
+    move |e| match is_in_use(&e) {
+        true => Refused::InUse(format!("cannot {what} {path}: {IN_USE} ({e})")),
+        false => Refused::Failed(format!("cannot {what} {path}: {e}")),
+    }
 }
 
-fn hash_of(bytes: &[u8]) -> String {
+/// Each attempt has to look again whether the file has changed: who has it open may save it.
+fn retry<T>(attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    patiently(|refused| matches!(refused, Refused::InUse(_)), attempt)
+}
+
+pub fn hash_of(bytes: &[u8]) -> String {
     let hash = Sha256::digest(bytes);
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -319,7 +330,7 @@ impl Files {
     }
 
     pub fn read(&self, path: &str) -> Result<Contents> {
-        let bytes = read(&self.existing(path)?, path)?;
+        let bytes = retry(|| read(&self.existing(path)?, path))?;
         Ok(Contents {
             path: path.to_string(),
             hash: hash_of(&bytes),
@@ -337,14 +348,18 @@ impl Files {
         match (self.find(path)?, seen) {
             (Some(file), Some(seen)) => {
                 let draft = Draft::new(&file, text.as_bytes()).map_err(&cannot)?;
-                // As late as possible: others write in this folder too.
-                expect(&file, path, seen)?;
-                draft.place(&file).map_err(&cannot)?;
+                retry(|| {
+                    // As late as possible: others write in this folder too.
+                    expect(&file, path, seen)?;
+                    draft.place(&file).map_err(&cannot)
+                })?;
             }
             (Some(file), None) => {
-                let hash = read(&file, path).ok().map(|bytes| hash_of(&bytes));
                 let text = format!("{path} is there already");
-                return Err(Refused::Changed(text, hash));
+                return Err(match read(&file, path) {
+                    Ok(bytes) => Refused::Changed(text, Some(hash_of(&bytes))),
+                    Err(_) => Refused::Exists(text),
+                });
             }
             (None, Some(_)) => {
                 let text = format!("{path} has been removed since it was read");
@@ -369,8 +384,10 @@ impl Files {
     pub fn remove(&self, path: &str, seen: &str) -> Result<()> {
         let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         let file = self.existing(path)?;
-        expect(&file, path, seen)?;
-        fs::remove_file(&file).map_err(failed("remove", path))
+        retry(|| {
+            expect(&file, path, seen)?;
+            fs::remove_file(&file).map_err(failed("remove", path))
+        })
     }
 
     pub fn rename(&self, from: &str, to: &str, seen: &str) -> Result<Written> {
@@ -381,17 +398,22 @@ impl Files {
         }
         expect(&old, from, seen)?;
         let new = self.new_place(to)?;
-        // Where the system ignores case, the name is taken by the file itself. `to` as it is
-        // written here isn't there, so nothing else can be in the way.
+        // Where the system ignores case, the name can be taken by the file itself.
+        let is_same =
+            || matches!((old.canonicalize(), new.canonicalize()), (Ok(a), Ok(b)) if a == b);
         let claimed = match claim(&new, to) {
-            Err(Refused::Exists(_)) if from.eq_ignore_ascii_case(to) => false,
+            Err(Refused::Exists(_)) if is_same() => false,
             claimed => claimed.map(|()| true)?,
         };
-        if let Err(e) = fs::rename(&old, &new) {
+        let renamed = retry(|| {
+            expect(&old, from, seen)?;
+            fs::rename(&old, &new).map_err(failed("rename", from))
+        });
+        if let Err(refused) = renamed {
             if claimed {
                 let _ = fs::remove_file(&new);
             }
-            return Err(failed("rename", from)(e));
+            return Err(refused);
         }
         Ok(Written {
             path: to.to_string(),
@@ -462,9 +484,13 @@ impl List {
             let file_name = entry.file_name();
             let path = format!("{name}/{}", file_name.to_string_lossy());
             let file = entry.path();
-            // Follows links, as the compiler does.
-            let is_folder = file.is_dir();
-            if !is_folder && !has_extension(&path, extension) {
+            // Follows links, as the compiler does. It stops when that leads nowhere, because a
+            // part of the program could have been there.
+            let is_part = match fs::metadata(&file) {
+                Ok(found) => found.is_dir() || has_extension(&path, extension),
+                Err(_) => true,
+            };
+            if !is_part {
                 continue;
             }
             let kind = match entry.file_type() {

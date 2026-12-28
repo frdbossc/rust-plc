@@ -1,7 +1,7 @@
 //! With a PLC that is off, or that misbehaves. The real one is in `real_plc.rs`.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -47,48 +47,69 @@ pub fn online(service: &Service) -> Value {
     reply.json()
 }
 
-// S-4.1, S-4.2, S-4.3
+// S-4.1, S-4.2, S-4.3, S-4.4
 #[test]
 fn online_tells_whether_the_plc_runs_these_files() {
     let folder = Folder::tested();
     let stub = plc_that_needs(Duration::ZERO);
     let service = Service::start(folder.path(), &stub.url);
+    let plc = json!({"name": "Demo", "state": "RUN"});
+    let answer = |state: &str, crc: &Value, plc_crc: &Value| json!({"state": state, "crc": crc, "plc_crc": plc_crc, "plc": plc, "reason": null});
     let before = online(&service);
-    assert_eq!(before["state"], "different");
-    assert_eq!(
-        (&before["plc_crc"], &before["reason"]),
-        (&json!(1), &json!(null))
-    );
+    assert_eq!(before, answer("different", &before["crc"], &json!(1)));
     // It writes nothing.
     assert!(!folder.path().join("build").exists());
 
     let deploy = service.send("POST", "/api/project/deploy", "").json();
     assert_eq!(deploy["ok"], true, "{deploy}");
     let crc = &deploy["crc"];
-    let same = json!({"state": "same", "crc": crc, "plc_crc": crc, "reason": null});
-    assert_eq!(online(&service), same);
+    assert_eq!(&before["crc"], crc);
+    assert_eq!(online(&service), answer("same", crc, crc));
 
     // Only a comment, and still another program.
-    folder.write("src/main.st", &format!("{SOURCE}// comment\n"));
+    folder.write("src/main.st", &format!("{SOURCE}(* comment *)\n"));
     let different = online(&service);
-    assert_eq!(different["state"], "different");
-    assert_eq!(&different["plc_crc"], crc);
     assert_ne!(&different["crc"], crc);
+    assert_eq!(different, answer("different", &different["crc"], crc));
+    folder.write("src/main.st", SOURCE);
 
-    let unknown = |service: &Service, reason: &str| {
-        let answer = online(service);
-        assert_eq!(answer["state"], "unknown");
-        assert_eq!(
-            (&answer["crc"], &answer["plc_crc"]),
-            (&json!(null), &json!(null))
-        );
-        let text = answer["reason"].as_str().unwrap();
-        assert!(text.contains(reason), "{text}");
-    };
-    let without = Service::start(folder.path(), NO_PLC);
-    unknown(&without, "cannot reach the PLC");
+    // The same program, in a PLC with another name or scan period.
+    for (name, period_us) in [("Other", 1000), ("Demo", 2000)] {
+        let machine = format!("[plc]\nname = \"{name}\"\nscan_period_us = {period_us}\n");
+        folder.write("machine.toml", &machine);
+        let other = online(&service);
+        assert_eq!(other["state"], "other_machine");
+        assert_eq!((&other["crc"], &other["plc_crc"]), (crc, crc));
+        assert_eq!(other["plc"], plc);
+        let reason = other["reason"].as_str().unwrap();
+        let text = "is \"Demo\" with a scan period of 1000 us, the project is";
+        assert!(reason.contains(text), "{reason}");
+        assert!(!reason.contains("--"), "{reason}");
+    }
+
     folder.write("src/broken.st", "nonsense");
-    unknown(&service, "mistakes: src/broken.st:1");
+    let broken = online(&service);
+    assert_eq!(broken["state"], "unknown");
+    assert_eq!((&broken["crc"], &broken["plc_crc"]), (&json!(null), crc));
+    assert_eq!(broken["plc"], plc);
+    let reason = broken["reason"].as_str().unwrap();
+    assert!(reason.contains("mistakes: src/broken.st:1"), "{reason}");
+}
+
+// S-4.3
+#[test]
+fn online_without_a_plc_is_unknown() {
+    let folder = Folder::project();
+    let service = Service::start(folder.path(), NO_PLC);
+    let answer = online(&service);
+    assert_eq!(answer["state"], "unknown");
+    assert!(answer["crc"].is_number());
+    assert_eq!(
+        (&answer["plc_crc"], &answer["plc"]),
+        (&json!(null), &json!(null))
+    );
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(reason.contains("cannot reach the PLC"), "{reason}");
 }
 
 // S-1.3
@@ -212,6 +233,91 @@ fn an_answer_of_the_plc_has_a_limit() {
     }
 }
 
+/// Sends a request for the PLC, and doesn't wait for the answer.
+fn begin_get(service: &Service) -> TcpStream {
+    let mut stream = service.connect();
+    let request = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    stream.write_all(request.as_bytes()).unwrap();
+    stream
+}
+
+/// A PLC that answers every POST at once and nothing else, and tells when it has such a request.
+fn plc_that_only_takes_commands() -> (String, Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (send, begun) = channel();
+    thread::spawn(move || {
+        let mut silent = Vec::new();
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).unwrap();
+            if request.starts_with(b"POST ") {
+                let head = "HTTP/1.1 200 X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n";
+                stream
+                    .write_all((head.to_string() + "{}").as_bytes())
+                    .unwrap();
+                // Closing with a part of the request unread would break the connection off.
+                let _ = stream.read_to_end(&mut Vec::new());
+            } else {
+                silent.push(stream);
+                let _ = send.send(());
+            }
+        }
+    });
+    (url, begun)
+}
+
+// S-1.8
+#[test]
+fn a_stop_waits_for_no_other_request() {
+    let folder = Folder::project();
+    let (url, begun) = plc_that_only_takes_commands();
+    let service = Service::start(folder.path(), &url);
+    let mut waiting = Vec::new();
+    for _ in 0..32 {
+        waiting.push(begin_get(&service));
+        begun.recv_timeout(DEADLINE).unwrap();
+    }
+    waiting.push(begin_get(&service)); // for this one there is no place
+
+    for body in [r#"{"command":"stop"}"#, " { \"command\" : \"stop\" }\n"] {
+        let asked = Instant::now();
+        let stop = service.send("POST", "/api/command", body);
+        assert_eq!((stop.status, stop.body.as_str()), (200, "{}"));
+        assert!(asked.elapsed() < Duration::from_secs(2));
+    }
+    // All other requests wait for a place, and there comes none.
+    let start = service.send("POST", "/api/command", r#"{"command":"start"}"#);
+    assert_eq!(start.status, 503, "{}", start.body);
+}
+
+// S-1.9
+#[test]
+fn a_change_without_an_answer_may_have_happened() {
+    let folder = Folder::project();
+    let (url, seen) = plc_that_says("");
+    let text = "may have done it all the same";
+    {
+        let service = Service::start(folder.path(), &url);
+        for (method, is_change) in [
+            ("GET", false),
+            ("POST", true),
+            ("PUT", true),
+            ("DELETE", true),
+        ] {
+            let reply = service.send(method, "/api/forces/IX0.0", "{}");
+            assert_eq!(reply.status, 502);
+            assert_eq!(reply.error().contains(text), is_change, "{}", reply.body);
+            assert!(seen.try_recv().is_ok());
+        }
+    }
+    // Without a connection it can't have.
+    let service = Service::start(folder.path(), NO_PLC);
+    let reply = service.send("POST", "/api/command", r#"{"command":"start"}"#);
+    assert_eq!(reply.status, 502);
+    assert!(!reply.error().contains(text), "{}", reply.body);
+}
+
 // S-1.3
 #[test]
 fn a_plc_that_hangs_does_not_hold_up_the_project() {
@@ -221,13 +327,10 @@ fn a_plc_that_hangs_does_not_hold_up_the_project() {
     let url = format!("http://{}", silent.local_addr().unwrap());
     let service = Service::start(folder.path(), &url);
     let start = Instant::now();
-    let request = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     // More than there are connections. One after the other, so that each gets as far as it can.
     let (mut waiting, mut arrived) = (Vec::new(), Vec::new());
     for i in 0..80 {
-        let mut stream = service.connect();
-        stream.write_all(request.as_bytes()).unwrap();
-        waiting.push(stream);
+        waiting.push(begin_get(&service));
         if i < 32 {
             arrived.push(silent.accept().unwrap());
         }

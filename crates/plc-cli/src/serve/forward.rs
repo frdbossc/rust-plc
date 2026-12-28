@@ -1,12 +1,14 @@
 //! Hands the requests for the PLC on: rules S-1.3 and S-1.6 of docs/design/serve.md.
 
+use std::io::ErrorKind;
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::request::Parts;
-use axum::http::{header, HeaderName, HeaderValue, Request};
+use axum::http::{header, HeaderName, HeaderValue, Method, Request};
 use axum::response::Response;
 use plc_http::Unchanged;
+use ureq::Timeout;
 
 use crate::client::{agent_config, Plc};
 
@@ -20,6 +22,23 @@ const FROM_PLC: [HeaderName; 2] = [header::ALLOW, header::CONTENT_TYPE];
 /// An answer of the PLC that the browser shows as a page can't run a script here. It could write
 /// files otherwise.
 const NO_SCRIPT: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";
+
+/// Whether the PLC can't have the request, because there was no connection.
+fn was_not_sent(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::BadUri(_)
+        | ureq::Error::Timeout(Timeout::Resolve | Timeout::Connect) => true,
+        ureq::Error::Io(e) => matches!(
+            e.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+        ),
+        _ => false,
+    }
+}
 
 pub struct Forward {
     plc: String,
@@ -42,8 +61,14 @@ impl Forward {
 
     /// The error is for the user.
     pub fn send(&self, request: &Parts, body: &[u8]) -> Result<Response, String> {
-        self.exchange(request, body)
-            .map_err(|e| format!("cannot reach the PLC at {}: {e}", self.plc))
+        self.exchange(request, body).map_err(|e| {
+            let is_change = ![Method::GET, Method::HEAD].contains(&request.method);
+            let more = match is_change && !was_not_sent(&e) {
+                true => ". The PLC may have done it all the same: look at its state",
+                false => "",
+            };
+            format!("cannot reach the PLC at {}: {e}{more}", self.plc)
+        })
     }
 
     fn exchange(&self, request: &Parts, body: &[u8]) -> Result<Response, ureq::Error> {

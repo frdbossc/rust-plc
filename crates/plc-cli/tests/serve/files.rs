@@ -170,6 +170,8 @@ fn links_are_not_followed() {
     symlink("../.git/config", at("src/config.st")).unwrap();
     symlink("main.st", at("src/same.st")).unwrap();
     symlink(outside.path().join("new.st"), at("src/broken.st")).unwrap();
+    // The compiler stops at this one: a part of the program could be behind it.
+    symlink("/nowhere", at("src/notes")).unwrap();
     symlink(outside.path(), at("tests")).unwrap();
     symlink(outside.path().join("x.st"), at("tags.toml")).unwrap();
     let service = Service::start(folder.path(), NO_PLC);
@@ -212,6 +214,7 @@ fn links_are_not_followed() {
         "src/broken.st",
         "src/config.st",
         "src/file.st",
+        "src/notes",
         "src/out",
         "src/same.st",
         "tags.toml",
@@ -264,6 +267,14 @@ fn only_a_file_is_read_as_a_file() {
         "src/pipe.st",
     ];
     assert_eq!(paths(&answer["closed"]), closed);
+
+    fs::rename(&pipe, folder.path().join("tags.toml")).unwrap();
+    let answer = service.get("/api/project").json();
+    assert_eq!(answer["name"], Value::Null);
+    let closed = answer["closed"].as_array().unwrap();
+    assert_eq!(closed.last().unwrap()["path"], "tags.toml");
+    let check = service.send("POST", "/api/project/check", "").json();
+    assert_eq!(check["problems"][0]["file"], "tags.toml");
 }
 
 // S-2.1
@@ -274,6 +285,10 @@ fn a_file_has_a_limit() {
     let reply = service.put("src/new.st", &"x".repeat(1024 * 1024 + 1), None);
     assert_eq!(reply.status, 413, "{}", reply.body);
     assert!(!folder.path().join("src/new.st").exists());
+    // One that is too long already. Without a hash, because `null` would say that it is gone.
+    folder.write("src/long.st", &"x".repeat(1024 * 1024 + 1));
+    let reply = service.put("src/long.st", "x", None);
+    assert_eq!((reply.status, reply.json().get("hash")), (409, None));
     // Each character takes six in JSON when it is written like this.
     let encoded = r"\u0078".repeat(600 * 1024);
     let body = format!(r#"{{"text": "{encoded}", "hash": null}}"#);

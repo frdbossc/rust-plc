@@ -483,6 +483,24 @@ fn the_source_hash_covers_names_and_borders_but_not_the_order() {
     }
 }
 
+#[test]
+fn the_source_hash_is_the_same_with_other_line_ends() {
+    let hash = |text: &str| source_hash(&[("a".to_string(), text.as_bytes().to_vec())]);
+    let expected = hash("a\n\nb\n");
+    assert_eq!(hash("a\r\n\r\nb\r\n"), expected);
+    assert_eq!(hash("a\r\n\nb\n"), expected);
+    // A CR that ends a line by itself stays what it is.
+    for other in [
+        "a\r\rb\r",
+        "a\n\nb\n\r",
+        "a\n\nb",
+        "\ra\n\nb\n",
+        "a\r\r\n\nb\n",
+    ] {
+        assert_ne!(hash(other), expected, "{other:?}");
+    }
+}
+
 // Faults
 
 #[test]

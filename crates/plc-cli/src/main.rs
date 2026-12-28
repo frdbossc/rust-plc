@@ -33,18 +33,13 @@ fn main() -> ExitCode {
         Command::Test { dir } => testing::test_command(&dir),
         Command::Deploy {
             dir,
-            other_machine,
+            options,
             plan: true,
             plc,
-            ..
-        } => testing::plan_command(&dir, other_machine, &plc.url),
+        } => testing::plan_command(&dir, options.other_machine, &plc.url),
         Command::Deploy {
-            dir,
-            skip_tests,
-            other_machine,
-            plc,
-            ..
-        } => testing::deploy_command(&dir, skip_tests, other_machine, &plc.url),
+            dir, options, plc, ..
+        } => testing::deploy_command(&dir, &options, &plc.url),
         Command::Serve { dir, port, plc } => return serve::run(&dir, port, &plc.url, cli.json),
         Command::Remote(command) => remote::run(command),
     };

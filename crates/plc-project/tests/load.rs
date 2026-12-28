@@ -79,6 +79,26 @@ fn unreadable_files_are_errors() {
     assert!(folder.error().starts_with("tags.toml: cannot read: "));
 }
 
+/// Reading a pipe would never end. A folder is no file either, and every system has those.
+#[test]
+fn only_a_file_is_read() {
+    for name in ["machine.toml", "tags.toml"] {
+        let folder = Folder::new(&[("machine.toml", MACHINE)]);
+        let path = folder.path().join(name);
+        let _ = fs::remove_file(&path);
+        fs::create_dir(&path).unwrap();
+        let expected = format!("{name}: cannot read: this is not a file that can be read");
+        assert_eq!(folder.error(), expected);
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&path).unwrap();
+            let made = std::process::Command::new("mkfifo").arg(&path).status();
+            assert!(made.unwrap().success());
+            assert_eq!(folder.error(), expected);
+        }
+    }
+}
+
 #[test]
 fn errors_in_files_reach_the_caller() {
     let folder = Folder::new(&[

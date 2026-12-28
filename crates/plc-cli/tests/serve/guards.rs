@@ -33,13 +33,33 @@ fn what_it_can_not_open_is_an_error() {
     let folder = Folder::project();
     let service = Service::start(folder.path(), NO_PLC);
     let port = service.address.port().to_string();
-    let run = plcctl(&["serve", folder.arg(), "--port", &port, "--json"]);
+    let other = Folder::project();
+    let run = plcctl(&["serve", other.arg(), "--port", &port, "--json"]);
     assert_eq!(run.code, 1);
     let error = run.json()["error"].as_str().unwrap().to_string();
     assert!(error.contains(&format!("127.0.0.1:{port}")), "{error}");
     let run = plcctl(&["serve", "no-such-folder"]);
     assert_eq!(run.code, 1);
     assert!(run.stderr.contains("not a folder"), "{}", run.stderr);
+}
+
+// S-1.7
+#[test]
+fn a_folder_has_one_service() {
+    let folder = Folder::project();
+    let mut service = Service::start(folder.path(), NO_PLC);
+    let same = folder.path().join("src").join("..");
+    for path in [folder.path(), &same] {
+        let run = plcctl(&["serve", path.to_str().unwrap(), "--port", "0", "--json"]);
+        assert_eq!(run.code, 1, "{}", run.stdout);
+        let error = run.json()["error"].as_str().unwrap().to_string();
+        assert!(error.contains("another plcctl serve has"), "{error}");
+    }
+    let other = Folder::project();
+    Service::start(other.path(), NO_PLC);
+    // Nobody has to clean up after a crash.
+    service.kill();
+    Service::start(&same, NO_PLC);
 }
 
 // S-1.2, S-1.5
@@ -119,6 +139,12 @@ fn another_web_page_is_refused() {
     assert_eq!(service.hash("src/main.st"), hash);
     assert!(!folder.path().join("build").exists());
 
+    // No answer stays in the browser, wherever it comes from.
+    for path in ["/", "/api/project", "/api/status", "/nope"] {
+        let head = service.get(path).head;
+        assert!(head.contains("cache-control: no-store"), "{path}: {head}");
+        assert!(head.contains("frame-ancestors 'none'"), "{path}: {head}");
+    }
     // The page itself is allowed.
     let header = format!("Origin: http://{}\r\n", service.address);
     let path = "/api/project/files/src/main.st";

@@ -1,13 +1,16 @@
 //! What Windows does with names and files, and Linux doesn't.
 
 use std::fs::{self, File};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::os::windows::fs::{symlink_dir, symlink_file, OpenOptionsExt};
 use std::path::Path;
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::commands::plc_that_needs;
 use crate::common::{Folder, MACHINE, SOURCE};
 use crate::files::{all, paths, HASH_OF_ABC};
 use crate::{Reply, Service, NO_PLC};
@@ -199,15 +202,30 @@ fn a_file_has_one_name() {
 fn a_rename_can_change_only_the_case() {
     let folder = Folder::project();
     folder.write("src/pump.st", "abc");
+    folder.write("src/É.st", "abc");
     folder.write("src/lib/x.st", "abc");
     let service = Service::start(folder.path(), NO_PLC);
-    let reply = rename(&service, "src/pump.st", "src/Pump.ST", HASH_OF_ABC);
-    assert_eq!(reply.status, 200, "{}", reply.body);
-    // The folder has the other name, and there is no second one.
-    let reply = rename(&service, "src/lib/x.st", "src/Lib/x.st", HASH_OF_ABC);
-    assert_eq!(reply.status, 409, "{}", reply.body);
+    for (from, to) in [("src/pump.st", "src/Pump.ST"), ("src/É.st", "src/é.st")] {
+        let reply = rename(&service, from, to, HASH_OF_ABC);
+        assert_eq!(reply.status, 200, "{}", reply.body);
+    }
+    // Another file in the way stays, and a folder keeps its name.
+    for (from, to) in [
+        ("src/Pump.ST", "src/MAIN.st"),
+        ("src/Pump.ST", "src/lib/X.st"),
+        ("src/lib/x.st", "src/Lib/x.st"),
+    ] {
+        let reply = rename(&service, from, to, HASH_OF_ABC);
+        assert_eq!(reply.status, 409, "{}", reply.body);
+    }
     let answer = service.get("/api/project").json();
-    let expected = ["machine.toml", "src/Pump.ST", "src/lib/x.st", "src/main.st"];
+    let expected = [
+        "machine.toml",
+        "src/Pump.ST",
+        "src/lib/x.st",
+        "src/main.st",
+        "src/é.st",
+    ];
     assert_eq!(paths(&answer["files"]), expected);
     assert_eq!(service.hash("src/Pump.ST"), HASH_OF_ABC);
 }
@@ -259,41 +277,120 @@ fn devices_and_streams_are_no_files() {
     assert_eq!(added.unwrap_err().kind(), ErrorKind::NotFound);
 }
 
+fn open(file: &Path, share: u32) -> File {
+    let mut options = File::options();
+    options.read(true).write(true).share_mode(share);
+    options.open(file).unwrap()
+}
+
 // S-2.2, S-2.3
 #[test]
-fn a_file_that_an_editor_has_open() {
+fn a_file_that_an_editor_keeps_open_is_not_changed() {
     let folder = Folder::project();
     let file = folder.path().join("src/main.st");
     let service = Service::start(folder.path(), NO_PLC);
     let hash = service.hash("src/main.st");
-    let open = |share| {
-        let mut options = File::options();
-        options.read(true).share_mode(share).open(&file).unwrap()
-    };
     let delete = format!("/api/project/files/src/main.st?hash={hash}");
     for share in [SHARE_NOTHING, SHARE_READ] {
-        let editor = open(share);
-        let reply = service.get("/api/project/files/src/main.st");
-        let expected = if share == SHARE_READ { 200 } else { 500 };
-        assert_eq!(reply.status, expected, "{}", reply.body);
+        let editor = open(&file, share);
+        // While somebody has it open for writing, others can't read it either.
+        let read = service.get("/api/project/files/src/main.st");
         for reply in [
+            read,
             service.put("src/main.st", "mine", Some(&hash)),
             service.send("DELETE", &delete, ""),
             rename(&service, "src/main.st", "src/b.st", &hash),
         ] {
-            assert_eq!(reply.status, 500, "{}", reply.body);
-            assert!(reply.error().contains("src/main.st: "), "{}", reply.body);
+            // Rust itself opens files so that others may write in them.
+            if reply.status == 200 {
+                assert_eq!(
+                    (share, reply.json()["text"].as_str()),
+                    (SHARE_READ, Some(SOURCE))
+                );
+                continue;
+            }
+            assert_eq!(reply.status, 409, "{}", reply.body);
+            let error = reply.error();
+            let text = "src/main.st: another program has it open";
+            assert!(error.contains(text), "{error}");
         }
         drop(editor);
         assert_eq!(fs::read_to_string(&file).unwrap(), SOURCE);
         assert_eq!(all(&folder.path().join("src")).len(), 1);
     }
-    // Most editors, and this program, let others replace the file.
+    // Most editors let others replace the file.
     let editor = File::open(&file).unwrap();
     let reply = service.put("src/main.st", "mine", Some(&hash));
     assert_eq!(reply.status, 200, "{}", reply.body);
     assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
     drop(editor);
+}
+
+// S-2.2
+#[test]
+fn a_file_that_is_open_for_a_moment_is_waited_for() {
+    let folder = Folder::project();
+    let file = folder.path().join("src/main.st");
+    let service = Service::start(folder.path(), NO_PLC);
+    let for_a_moment = |saves: Option<&'static str>| {
+        let mut other = open(&file, SHARE_NOTHING);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            if let Some(text) = saves {
+                other.set_len(0).unwrap();
+                other.write_all(text.as_bytes()).unwrap();
+            }
+        })
+    };
+    // A virus scanner.
+    let hash = service.hash("src/main.st");
+    let scanner = for_a_moment(None);
+    let reply = service.put("src/main.st", "mine", Some(&hash));
+    scanner.join().unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    // An editor. What it saves in this moment must not be lost.
+    let hash = service.hash("src/main.st");
+    let editor = for_a_moment(Some("abc"));
+    let reply = service.put("src/main.st", "again", Some(&hash));
+    editor.join().unwrap();
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert_eq!(reply.json()["hash"], HASH_OF_ABC);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "abc");
+}
+
+// S-3.1
+#[test]
+fn a_program_file_that_is_open_is_an_error_with_the_reason() {
+    let folder = Folder::tested();
+    folder.write("build/program.plcb", "old");
+    let file = folder.path().join("build/program.plcb");
+    let stub = plc_that_needs(Duration::ZERO);
+    let service = Service::start(folder.path(), &stub.url);
+    let send = |command: &str| {
+        let path = format!("/api/project/{command}");
+        service.send("POST", &path, "").json()
+    };
+    let reader = open(&file, SHARE_READ);
+    for (command, text) in [
+        ("build", "another program has it open"),
+        ("deploy", "the PLC has the new program, but"),
+    ] {
+        let answer = send(command);
+        assert_eq!(answer["ok"], false);
+        let error = answer["error"].as_str().unwrap();
+        assert!(error.contains(text), "{error}");
+        assert!(error.contains("another program has it open"), "{error}");
+    }
+    drop(reader);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+    assert_eq!(files_of_build(&folder), 1);
+    for command in ["build", "deploy"] {
+        assert_eq!(send(command)["ok"], true);
+    }
+}
+
+fn files_of_build(folder: &Folder) -> usize {
+    fs::read_dir(folder.path().join("build")).unwrap().count()
 }
 
 // S-2.1

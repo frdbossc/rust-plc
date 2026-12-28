@@ -17,7 +17,11 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use serde::Deserialize;
 use serde_json::json;
+
+/// A command is much shorter than this. Longer bodies are not read to find out what they are.
+const SHORT_COMMAND: usize = 1024;
 
 /// The web page.
 pub fn workbench<S: Clone + Send + Sync + 'static>() -> Router<S> {
@@ -77,10 +81,34 @@ async fn finish(method: Method, uri: Uri, request: Request, next: Next) -> Respo
             response.headers_mut().insert(header::ALLOW, allow);
         }
     }
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // Another web page could show this one in a frame, and lead a click to its buttons.
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static("frame-ancestors 'none'"));
     response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+}
+
+/// The body of a request as JSON. Only an object: serde would also take a list, with the fields in
+/// the order in which the code has them.
+pub fn parse_object<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, String> {
+    let parsed = match body.trim_ascii_start().first() {
+        Some(b'{') => serde_json::from_slice(body).map_err(|e| e.to_string()),
+        _ => Err("it is no JSON object".to_string()),
+    };
+    parsed.map_err(|e| format!("the body is not what is expected here: {e}"))
+}
+
+/// Whether this body of `POST /api/command` stops the PLC. Such a request waits for no other one.
+pub fn is_stop(body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Command<'a> {
+        command: &'a str,
+    }
+    body.len() <= SHORT_COMMAND
+        && parse_object::<Command>(body).is_ok_and(|body| body.command == "stop")
 }
 
 pub fn error(status: StatusCode, text: &str) -> Response {

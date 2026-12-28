@@ -165,6 +165,8 @@ fn text_routes_and_the_page() {
             .contains(&format!("content-type: {content_type}")));
         assert!(answer.headers.contains("cache-control: no-store"));
         assert!(!answer.headers.contains("access-control-allow"));
+        // No other page can show this one in a frame.
+        assert!(answer.headers.contains("frame-ancestors 'none'"));
         assert!(answer.text.contains(part), "{path}");
     }
 
@@ -586,7 +588,7 @@ fn every_error_is_json() {
     assert!(text.contains("DELETE /api/status"), "{text}");
     plc.call("GET", "/mcp", b"").refused(405);
     plc.call("POST", "/api/forces/IX0.0", b"").refused(405);
-    for body in [&b"{"[..], b"", b"[]", b"\"stop\"", b"\xff\xfe"] {
+    for body in [&b"{"[..], b"", b"[]", b"[\"stop\"]", b"\"stop\"", b"\xff\xfe"] {
         plc.call("POST", "/api/command", body).refused(400);
         plc.call("PUT", "/api/variables/Main.Count", body)
             .refused(400);

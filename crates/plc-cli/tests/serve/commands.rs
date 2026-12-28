@@ -98,6 +98,11 @@ fn a_wrong_request_runs_nothing() {
         ("deploy", r#"{"skip_test": true}"#),
         ("deploy", r#"{"skip_tests": "yes"}"#),
         ("deploy", "skip_tests"),
+        ("deploy", "[true, true, null]"),
+        ("deploy", r#"{"crc": -1}"#),
+        ("check", "[]"),
+        ("rename", r#"["src/main.st", "src/a.st", "x"]"#),
+        ("plan", r#"{"crc": 1}"#),
         ("deploy", r#"{"url": "http://127.0.0.1:1"}"#),
         ("plan", r#"{"skip_tests": true}"#),
     ] {
@@ -107,6 +112,62 @@ fn a_wrong_request_runs_nothing() {
     assert_eq!(service.get("/api/project/deploy").status, 405);
     assert_eq!(stub.seen(), [""; 0]);
     assert!(!folder.path().join("build").exists());
+}
+
+// S-3.4
+#[test]
+fn a_deploy_sends_only_the_program_that_the_plan_showed() {
+    let folder = Folder::tested();
+    let stub = plc_that_needs(Duration::ZERO);
+    let service = Service::start(folder.path(), &stub.url);
+    let plan = service.send("POST", "/api/project/plan", "").json();
+    let planned = plan["crc"].as_u64().unwrap().to_string();
+    let args = [
+        "deploy",
+        folder.arg(),
+        "--crc",
+        &planned,
+        "--url",
+        &stub.url,
+        "--json",
+    ];
+    // Changed by git, an editor or an agent.
+    folder.write("src/new.st", "FUNCTION_BLOCK New\nEND_FUNCTION_BLOCK\n");
+    let body = format!(r#"{{"crc": {planned}}}"#);
+    let deploy = service.send("POST", "/api/project/deploy", &body);
+    assert_eq!((deploy.status, &deploy.json()["ok"]), (200, &json!(false)));
+    let error = deploy.error();
+    assert!(
+        error.contains("the files have changed since the plan"),
+        "{error}"
+    );
+    assert_ne!(deploy.json()["crc"], plan["crc"]);
+    assert_eq!(plcctl(&args).json(), deploy.json());
+    assert!(!stub.seen().iter().any(|r| r.starts_with("PUT")));
+    assert!(!folder.path().join("build").exists());
+
+    fs::remove_file(folder.path().join("src/new.st")).unwrap();
+    let deploy = service.send("POST", "/api/project/deploy", &body).json();
+    assert_eq!(
+        (&deploy["ok"], &deploy["crc"]),
+        (&json!(true), &plan["crc"])
+    );
+    assert_eq!(plcctl(&args).code, 0);
+    assert_eq!(plcctl(&[&args[..], &["--plan"]].concat()).code, 2);
+}
+
+// S-3.3
+#[test]
+fn the_log_says_what_a_deploy_left_out() {
+    let folder = Folder::tested();
+    let stub = plc_that_needs(Duration::ZERO);
+    let service = Service::start(folder.path(), &stub.url);
+    let body = r#"{"skip_tests": true, "other_machine": true}"#;
+    let deploy = service.send("POST", "/api/project/deploy", body).json();
+    assert_eq!(deploy["ok"], true, "{deploy}");
+    service.logs("deploy: without tests\n");
+    service.logs("deploy: also to a PLC with another name or scan period\n");
+    service.logs("deploy: ok\n");
 }
 
 // S-3.2, S-1.3. The deploy takes longer than a client may keep the service waiting.

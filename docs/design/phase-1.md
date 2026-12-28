@@ -287,7 +287,7 @@ Limits:
 
 Together that is about 400 MiB with the default `memory_kib` of 1024, and 620 MiB with the highest of 16384. Measured with clients that do all of this at the same time: 89 and 381 MiB. `--opcua-port` adds up to 200 MiB for 16 clients on this computer. A PLC that nobody asks for anything takes 10 MiB, and 86 with 16 MiB of variables.
 
-A request with an `Origin` header that isn't this server is refused with 403, and so is a `Host` header that isn't an IP address, `localhost` or the host of `--http`. This counts for every path. No `Access-Control-Allow-*` headers.
+A request with an `Origin` header that isn't this server is refused with 403, and so is a `Host` header that isn't an IP address, `localhost` or the host of `--http`. This counts for every path. No `Access-Control-Allow-*` headers. Every answer has `Content-Security-Policy: frame-ancestors 'none'`: another web page could show this one in a frame, and lead a click to its buttons.
 
 ### MCP
 
@@ -381,8 +381,9 @@ A step restarts the PLC when it says so, sets inputs, runs, then checks. Keys ar
 All take `--json`. Commands that talk to a PLC, `deploy` and `serve` take `--url` (default `http://127.0.0.1:8080`; `http://` may be left out; there is no TLS and no proxy). Exit code 2 is wrong usage.
 
 ```text
-plcctl deploy DIR [--skip-tests] [--other-machine]
-                                     --skip-tests prints a warning
+plcctl deploy DIR [--skip-tests] [--other-machine] [--crc N]
+                                     --skip-tests prints a warning; --crc sends nothing when
+                                     the files make another program than N, which --plan showed
 plcctl deploy DIR --plan             only shows the report. Runs no tests, writes and sends nothing
 plcctl serve DIR [--port 8090]       port 0 takes a free one
 plcctl vars [PREFIX]                 such as `vars Main.Pump`; at most 10000
@@ -407,13 +408,13 @@ plcctl trace [--csv | --rearm]
 
 `deploy` compiles once: the bytes that it tests are the bytes that it sends and writes. In this order:
 
-1. Compile and test.
+1. Compile, compare with `--crc`, and test.
 2. Read the status. Nothing is sent when the PLC's `name` or `period_us` differs from the project's `name` or `scan_period_us`; the error shows both. `--other-machine` goes on anyway.
 3. Ask the PLC what becomes of its variables, and show it.
 4. `PUT /api/program`. After a refusal `deploy` stops. After a 503 or a lost connection nobody knows whether the change still happens, so that is a warning and `deploy` goes on; the report of step 3 is then the only one.
 5. Read the status until `program.crc` is the one of the new program. After 5 s without it, `deploy` fails.
 6. Write `build/program.plcb`. Not earlier: `plc-runtime` loads this file at its next start, and a program that the PLC refused must not run then. When the file can't be written, `deploy` fails and says that the PLC runs a program that a restart doesn't load.
-7. When the PLC is in RUN, let it run 50 scans, or as many as fit in 2 s. Then show the state. A FAULT that wasn't there before step 4 is exit code 1 with the text of the fault. In another state the program doesn't run yet, and `deploy` says so with exit code 0.
+7. When the PLC is in RUN, let it run 50 scans, or as many as fit in 2 s. Then show the state. When the PLC has another program by now, somebody else sent one, and `deploy` fails. A FAULT that wasn't there before step 4 is exit code 1 with the text of the fault. In another state the program doesn't run yet, and `deploy` says so with exit code 0.
 
 A program can pass its tests and still stop in the PLC, because the PLC keeps the values of the old one and a scenario starts without them. The error then says how to find and correct such a value. The file is written also in this case: it is what the PLC has.
 
@@ -451,7 +452,7 @@ A problem is `{"severity": "error"/"warning", "file", "line": number or null, "c
 | `build` | `problems`, `artifact` (path), `bytes`, `crc` |
 | `test` | `problems` (project warnings and scenario files that didn't load), `scenarios` |
 | `deploy` | those of `test` (only `problems` with `--skip-tests`), `skipped_tests`, `crc`, `url`, `change`: the report of the PLC (left out when it gave none), `state` and `fault`: as in the status, after the change |
-| `deploy --plan` | `problems`, `url`, `change` |
+| `deploy --plan` | `problems`, `crc` of the program, `url`, `change` |
 | `serve` | `url` of the page, and `plc`: the URL of the PLC. One line when it is ready |
 | `status`, `vars`, `io`, `events`, `trace` | `data`: the body of the API answer |
 | `trace --csv` | `data`: `{"csv": text}` |
