@@ -1,4 +1,4 @@
-//! Tests of the VM of phase 3 on programs that are made by hand or at random.
+//! Tests of the VM on programs that are made by hand or at random.
 
 mod builder;
 mod check;

@@ -595,7 +595,7 @@ Command::Write { generation: u32, offset: u32, len: u8, bytes: [u8; 255] }    //
 
 ### Retained variables
 
-The retain file, version 2, holds the symbols of the program that wrote it, the program time, and the bytes of the retained ranges. At start, `plan` with `Filter::Retained` on both sides gives the ranges to copy into the new machine. So a restart and an online change follow the same rules (R-3.5.3), with one piece of code. The program time and the hidden times in timers change in every scan. So the comparison "did something change since the last save" leaves both out: these members have the flag `clock`. When something else changed, everything is written together, so the times in one file always belong to each other. Other symbols are a reason to write too. The plan has no limit on its ranges here, because nobody waits for the copy. Files of version 1 are refused with a `WARN` event, and start values are used.
+The retain file, version 3, holds the name of the project, the symbols of the program that wrote it, the program time, and the bytes of the retained ranges. At start, `plan` with `Filter::Retained` on both sides gives the ranges to copy into the new machine. So a restart and an online change follow the same rules (R-3.5.3), with one piece of code. The program time and the hidden times in timers change in every scan. So the comparison "did something change since the last save" leaves both out: these members have the flag `clock`. When something else changed, everything is written together, so the times in one file always belong to each other. Other symbols are a reason to write too. When only the times changed, they are written once a minute, on `stop` and at the end. The plan has no limit on its ranges here, because nobody waits for the copy. Files of another version are refused with a `WARN` event, and start values are used. A file with values that would be lost is kept under another name before it is overwritten; [phase-1.md](phase-1.md) says when.
 
 ## 10. Symbols and values
 
@@ -645,11 +645,11 @@ The data itself goes through a triple buffer. Each of its three buffers has a tu
 
 The scan makes a copy at the end of a turn when
 
-- a reader asked for one since the last copy (one `AtomicBool`),
+- a reader asked for one since the last copy (one `AtomicBool`), the last one for a reader was at least 10 ms and 50 times the time of a copy ago, and the scan before wasn't too late,
 - the program is new in this turn, because its buffers still have the start values,
 - the state leaves RUN, or a run of the engine ends (`PlcProgram::on_engine_end`). So the last values are always there, also for saving.
 
-**What a copy costs.** Each copy is of all variables, also when somebody asks for one of them, or when only a few are retained. Saving asks for one every 5 s, when the program has retained variables, and OPC UA for 20 in each second. It is one copy of memory at the end of a scan. Measured in the release build on the laptop of section 8, as the time of a whole scan: 0.12 ms with 1 MB of variables, which is the default limit, and 1.3 ms with 16 MB, at most 2.5 ms. That is fine for now. When it becomes too long for a scan, copy only the retained ranges for saving, or a part in each scan.
+**What a copy costs.** Each copy is of all variables, also when somebody asks for one of them, or when only a few are retained. Saving asks for one every 5 s, when the program has retained variables, and OPC UA for 20 in each second. It is one copy of memory at the end of a scan. Measured in the release build on the laptop of section 8, as the time of a whole scan: 0.12 ms with 1 MB of variables, which is the default limit, and 1.3 ms with 16 MB, at most 2.5 ms. All readers share a copy, and copying takes about 2 % of the time at most, so reading can make a scan late but can't stop the PLC. When it becomes too long for a scan, copy only the retained ranges for saving, or a part in each scan.
 
 The inputs and outputs in the copy come from the process image, because the `Machine` only gets them in a scan. So a variable with `AT` is right in every state.
 
@@ -664,7 +664,7 @@ GET /api/variables?prefix=Main.pumps&offset=0&limit=1000
 ```
 
 - The list has only variables of an elementary type, STRING or enumeration, each with its full path, in the order of declaration. Structures, arrays and instances appear as their members and elements.
-- `prefix` is a path. It gives that variable, or everything inside it. `limit` is 1,000 by default and at most 10,000. `total` counts everything under `prefix`, so a client sees when there is more.
+- `prefix` is a path. It gives that variable, or everything inside it. `limit` is 1,000 by default and at most 10,000. `total` counts everything under `prefix`, so a client sees when there is more. An answer has about 2 MiB of names and values at most, so it can have fewer variables than `limit`.
 - `GET` and `PUT /api/variables/{path}` take one variable from this list. A path to a structure, array or instance gives 400. `[`, `]` and `,` may be percent-encoded.
 - A variable with `AT` can be read. Writing it gives 409: use a force or a simulated input.
 
@@ -742,8 +742,8 @@ The switch (section 13) has made these changes, and [phase-1.md](phase-1.md) has
 | a program that passes `verify` can only stop on the step budget | F0001 to F0004 |
 | `VmProgram`, `VarImage`, `VmState` are `Copy`; 512 instructions | section 5 |
 | `/api/variables` is a list | an object with `total` and `variables` |
-| request body up to 1 MiB | up to 64 MiB for `PUT /api/program`; the rest stays |
-| `.plcb` and retain file version 1 | version 2; version 1 is refused with a clear message |
+| request body up to 1 MiB | up to `memory_kib` plus 24 MiB for a program, one at a time; 1 MiB for `/mcp`; 16 KiB for the rest |
+| `.plcb` and retain file version 1 | `.plcb` version 2 and retain file version 3; others are refused with a clear message |
 
 `Hysteresis`, `Pid`, `RTrig` and `FTrig` of `plc-core` had no user any more and are deleted. The edges are in `plc_vm::blocks`.
 
@@ -773,7 +773,7 @@ A1 to A4 and B1 to B5 run at the same time.
 
 - `plc-project`: reads `src/`, `[limits]`, and addresses by the new map. `Address` is one of the points of R-10.4.2 and tells its byte, bit and size.
 - `plc-testing`: `Machine`, paths and values of all types.
-- `plc-runtime`: `IoBytes`, `Change`, reading values, requests with a generation, retain file version 2, forces, simulated inputs and tags with the new addresses, fault texts, the API of section 10, MCP and OPC UA (a name for each variable of the list, up to 10,000). The library for OPC UA can't take a name away, so the server starts again when an online change adds, removes or retypes a variable.
+- `plc-runtime`: `IoBytes`, `Change`, reading values, requests with a generation, retain file version 3, forces, simulated inputs and tags with the new addresses, fault texts, the API of section 10, MCP and OPC UA (a name for each variable of the list, up to 10,000). The library for OPC UA can't take a name away, so the server starts again when an online change adds, removes or retypes a variable.
 - `plcctl`: paths, new values, the new answer of `/api/variables`. The web page follows in another change.
 - Both examples move to the new language, with their tests, tags and address texts. The PID of one of them becomes a block in ST.
 - The old compiler, VM, their tests and `v2` as a name go away. The files move one level up.
