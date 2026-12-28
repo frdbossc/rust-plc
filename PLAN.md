@@ -254,7 +254,7 @@ flowchart LR
 *Proof*
 - [ ] 3.13 Run the same test programs through our compiler, IronPLC and RuSTy, and compare every variable. Use them as separate tools in CI only, never as part of the product.
 - [x] 3.14 Fuzz the compiler and VM with random text and random valid programs. No input may crash either.
-- [ ] 3.15 Benchmark in CI, and fail on a clear slowdown.
+- [x] 3.15 Benchmark in CI, and fail on a clear slowdown. *Proof: `xtask/src/main.rs` (`bench`), `crates/plc-vm/benches/scan.rs`, `crates/plc-lang/benches/compile.rs`, `.github/workflows/ci.yml`.*
 
 *Tools*
 - [ ] 3.16 `plcctl fmt`: one fixed layout, so git shows only real changes.

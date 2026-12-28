@@ -2,7 +2,9 @@
 //! program takes: `cargo bench -p plc-lang`. The target for the scan is 500 microseconds
 //! (section 8 of `docs/design/language.md`).
 
+use std::env;
 use std::fmt::Write;
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use plc_lang::{analyze, compile, Limits, SourceFile, Sources};
@@ -77,7 +79,63 @@ fn show(name: &str, (best, median): (Duration, Duration)) {
     println!("{name:<44} {best:>12.1?} {median:>12.1?}");
 }
 
-fn main() {
+struct Checker {
+    enabled: bool,
+    scale: f64,
+    failures: Vec<String>,
+}
+
+impl Checker {
+    fn from_args() -> Self {
+        let mut enabled = false;
+        let mut scale = 1.0;
+        let mut args = env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--check" => enabled = true,
+                "--scale" => {
+                    let value = args.next().expect("--scale needs a positive number");
+                    scale = value.parse::<f64>().expect("invalid --scale");
+                    assert!(scale > 0.0 && scale.is_finite(), "invalid --scale");
+                }
+                "--bench" => {}
+                other => panic!("unknown argument: {other}"),
+            }
+        }
+        Self {
+            enabled,
+            scale,
+            failures: Vec::new(),
+        }
+    }
+
+    fn verify(&mut self, name: &str, best: Duration, limit: Duration) {
+        if !self.enabled {
+            return;
+        }
+        let budget = Duration::from_secs_f64(limit.as_secs_f64() * self.scale);
+        if best > budget {
+            self.failures.push(format!(
+                "{name}: best {best:.1?} exceeded budget {budget:.1?}"
+            ));
+        }
+    }
+
+    fn finish(self) -> ExitCode {
+        if self.failures.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            eprintln!("\nBenchmark slowdown detected:");
+            for failure in &self.failures {
+                eprintln!("  - {failure}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let mut checker = Checker::from_args();
     let text = program(500);
     let files = [SourceFile {
         path: "src/main.st".to_string(),
@@ -96,29 +154,31 @@ fn main() {
         program.memory_len
     );
     println!("{:<44} {:>12} {:>12}", "", "best", "median");
-    show(
-        "read the text",
-        time(50, || {
-            Sources::new(&files).parse();
-        }),
-    );
-    show(
-        "read and check",
-        time(50, || {
-            analyze(&files);
-        }),
-    );
-    show(
+    let parse_t = time(50, || {
+        Sources::new(&files).parse();
+    });
+    show("read the text", parse_t);
+    let analyze_t = time(50, || {
+        analyze(&files);
+    });
+    show("read and check", analyze_t);
+    let compile_t = time(50, || {
+        compile(&files, &Limits::default());
+    });
+    show("compile, with the verifier", compile_t);
+    checker.verify(
         "compile, with the verifier",
-        time(50, || {
-            compile(&files, &Limits::default());
-        }),
+        compile_t.0,
+        Duration::from_millis(200),
     );
-    show(
+    let roundtrip_t = time(50, || {
+        Artifact::decode(&artifact.encode()).expect("a file");
+    });
+    show("write the file and read it back", roundtrip_t);
+    checker.verify(
         "write the file and read it back",
-        time(50, || {
-            Artifact::decode(&artifact.encode()).expect("a file");
-        }),
+        roundtrip_t.0,
+        Duration::from_millis(50),
     );
     let mut machine = Machine::new(program.clone());
     let mut io = IoBytes::default();
@@ -126,16 +186,22 @@ fn main() {
         machine.scan(10_000_000, &mut io).expect("no error");
     });
     show("one scan", scan);
+    checker.verify(
+        "one scan (10,000 statements)",
+        scan.0,
+        Duration::from_micros(800),
+    );
     println!(
         "{:.1} ns for a statement",
         scan.0.as_nanos() as f64 / 10_000.0
     );
-    alarms();
+    alarms(&mut checker);
+    checker.finish()
 }
 
 /// As many alarms as a program can have, in 100 instances of a block with 50, each called in
 /// every scan.
-fn alarms() {
+fn alarms(checker: &mut Checker) {
     let all = |line: &dyn Fn(usize) -> String| (1..=50).map(line).collect::<String>();
     let declared = all(&|i| format!("a{i} : ALARM := (Text := 'Something is wrong with {i}');\n"));
     let calls = all(&|i| {
@@ -164,14 +230,14 @@ fn alarms() {
         machine.scan(10_000_000, &mut io).expect("no error");
     });
     show("one scan that calls all of them", scan);
+    checker.verify("5,000 alarms scan", scan.0, Duration::from_micros(800));
     println!(
         "{:.1} ns for an alarm, with its condition",
         scan.0.as_nanos() as f64 / count as f64
     );
-    show(
-        "the list with paths, places and texts",
-        time(50, || {
-            artifact.alarms.list(&artifact.symbols);
-        }),
-    );
+    let list_t = time(50, || {
+        artifact.alarms.list(&artifact.symbols);
+    });
+    show("the list with paths, places and texts", list_t);
+    checker.verify("5,000 alarms list", list_t.0, Duration::from_millis(10));
 }
