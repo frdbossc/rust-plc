@@ -3,7 +3,7 @@
 use super::places::{Found, Target};
 use super::*;
 use crate::ast::{Expr, Label, Stmt};
-use crate::consts::{evaluate, integer_value};
+use crate::consts::integer_value;
 use crate::tree::{Base, CaseBranch, Statement, StatementKind};
 use crate::types::{is_bits, is_integer, Type};
 
@@ -23,7 +23,8 @@ impl<'a> Checker<'a, '_> {
     fn block(&mut self, statements: &'a [Node<Stmt>]) -> Vec<Statement> {
         let mut result = Vec::with_capacity(statements.len());
         for statement in statements {
-            if let Some(kind) = self.statement(statement) {
+            // A statement with an error is left out: there will be no program.
+            if let Ok(Some(kind)) = self.statement(statement) {
                 result.push(Statement {
                     kind,
                     span: statement.span,
@@ -33,10 +34,11 @@ impl<'a> Checker<'a, '_> {
         result
     }
 
-    /// `None` for an empty statement and after an error.
-    fn statement(&mut self, node: &'a Node<Stmt>) -> Option<StatementKind> {
-        match &node.value {
-            Stmt::Bad | Stmt::Empty => None,
+    /// `None` for an empty statement.
+    fn statement(&mut self, node: &'a Node<Stmt>) -> Outcome<Option<StatementKind>> {
+        let kind = match &node.value {
+            Stmt::Empty => return Ok(None),
+            Stmt::Bad(reported) => Err(*reported),
             Stmt::Assign { target, value } => self.assignment(target, value),
             Stmt::Call(call) => self.call_statement(call, node.span),
             Stmt::If {
@@ -50,12 +52,12 @@ impl<'a> Checker<'a, '_> {
                 let otherwise = otherwise
                     .as_ref()
                     .map_or(Vec::new(), |body| self.block(body));
-                let branches: Option<Vec<_>> = branches
+                let branches: Outcome<Vec<_>> = branches
                     .into_iter()
-                    .map(|(condition, body)| Some((condition?, body)))
+                    .map(|(condition, body)| Ok((condition?, body)))
                     .collect();
-                Some(StatementKind::If {
-                    branches: branches?,
+                branches.map(|branches| StatementKind::If {
+                    branches,
                     otherwise,
                 })
             }
@@ -74,33 +76,28 @@ impl<'a> Checker<'a, '_> {
             Stmt::While { condition, body } => {
                 let condition = self.condition(condition, "WHILE");
                 let body = self.loop_body(body);
-                Some(StatementKind::While {
-                    condition: condition?,
-                    body,
-                })
+                condition.map(|condition| StatementKind::While { condition, body })
             }
             Stmt::Repeat { body, until } => {
                 let body = self.loop_body(body);
                 let until = self.condition(until, "UNTIL");
-                Some(StatementKind::Repeat {
-                    body,
-                    until: until?,
-                })
+                until.map(|until| StatementKind::Repeat { body, until })
             }
             Stmt::Exit => self.in_loop("EXIT", node.span, StatementKind::Exit),
             Stmt::Continue => self.in_loop("CONTINUE", node.span, StatementKind::Continue),
-            Stmt::Return => Some(StatementKind::Return),
-        }
+            Stmt::Return => Ok(StatementKind::Return),
+        };
+        kind.map(Some)
     }
 
-    fn in_loop(&mut self, word: &str, span: Span, kind: StatementKind) -> Option<StatementKind> {
+    fn in_loop(&mut self, word: &str, span: Span, kind: StatementKind) -> Outcome<StatementKind> {
         if self.loops == 0 {
             let message = format!("{word} is only for FOR, WHILE and REPEAT");
-            self.report(codes::NOT_IN_A_LOOP, span, message);
+            let reported = self.report(codes::NOT_IN_A_LOOP, span, message);
             self.help("RETURN ends the POU");
-            return None;
+            return Err(reported);
         }
-        Some(kind)
+        Ok(kind)
     }
 
     fn loop_body(&mut self, body: &'a [Node<Stmt>]) -> Vec<Statement> {
@@ -114,33 +111,29 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         target: &'a Node<Expr>,
         value: &'a Node<Expr>,
-    ) -> Option<StatementKind> {
+    ) -> Outcome<StatementKind> {
         let found = match self.target(target) {
-            Target::Found(found) => Some(found),
-            Target::Bad => None,
+            Target::Found(found) => Ok(found),
+            Target::Bad(reported) => Err(reported),
             Target::NoPlace => {
                 let message = "a value can only be assigned to a variable or an output %Q";
-                self.report(codes::NOT_WRITABLE, target.span, message);
-                None
+                Err(self.report(codes::NOT_WRITABLE, target.span, message))
             }
         };
-        if let Some(found) = &found {
+        if let Ok(found) = &found {
             if self.types.has_block(found.place.ty) && !found.is_bit {
                 let name = self.types.name(found.place.ty);
                 let message =
                     format!("an instance of {name} can't be assigned; only its inputs can");
-                self.report(codes::TYPE_MISMATCH, target.span, message);
-                return None;
+                return Err(self.report(codes::TYPE_MISMATCH, target.span, message));
             }
         }
         // The value can have errors of its own.
         let operand = self.expression(value);
         let found = found?;
-        if !self.check_writable(&found, target.span) {
-            return None;
-        }
+        self.check_writable(&found, target.span)?;
         let value = self.assigned(operand, Self::place_type(&found.place), value.span)?;
-        Some(StatementKind::Assign {
+        Ok(StatementKind::Assign {
             to: found.place,
             value,
         })
@@ -153,7 +146,7 @@ impl<'a> Checker<'a, '_> {
         selector: &'a Node<Expr>,
         branches: &'a [ast::CaseBranch],
         otherwise: Option<&'a [Node<Stmt>]>,
-    ) -> Option<StatementKind> {
+    ) -> Outcome<StatementKind> {
         let operand = self.expression(selector);
         let value = self.defaulted(operand, selector.span).and_then(|value| {
             let fits = match self.types.get(value.ty) {
@@ -161,25 +154,29 @@ impl<'a> Checker<'a, '_> {
                 Type::Enumeration(_) => true,
                 _ => false,
             };
-            if !fits {
-                let name = self.types.name(value.ty);
-                let message =
-                    format!("CASE needs an integer, a bit string or an enumeration, got {name}");
-                self.report(codes::TYPE_MISMATCH, selector.span, message);
-                if value.ty == TypeId::BOOL {
-                    self.help("use IF for a BOOL");
-                }
+            if fits {
+                return Ok(value);
             }
-            fits.then_some(value)
+            let name = self.types.name(value.ty);
+            let message =
+                format!("CASE needs an integer, a bit string or an enumeration, got {name}");
+            let reported = self.report(codes::TYPE_MISMATCH, selector.span, message);
+            if value.ty == TypeId::BOOL {
+                self.help("use IF for a BOOL");
+            }
+            Err(reported)
         });
-        let ty = value.as_ref().map_or(TypeId::UNKNOWN, |value| value.ty);
+        let ty = value
+            .as_ref()
+            .map_or_else(|r| TypeId::unknown(*r), |value| value.ty);
         // Low, high and place of every label, to find values that are there twice.
         let mut all: Vec<(i128, i128, Span)> = Vec::new();
         let mut result = Vec::with_capacity(branches.len());
         for branch in branches {
             let first = all.len();
             for label in &branch.labels {
-                if let Some((low, high)) = self.label(label, ty) {
+                // A label with an error is left out: there will be no program.
+                if let Ok((low, high)) = self.label(label, ty) {
                     let span = label
                         .high
                         .as_ref()
@@ -197,47 +194,30 @@ impl<'a> Checker<'a, '_> {
         }
         let otherwise = otherwise.map_or(Vec::new(), |body| self.block(body));
         self.double_labels(all, ty);
-        Some(StatementKind::Case {
+        Ok(StatementKind::Case {
             selector: value?,
             branches: result,
             otherwise,
         })
     }
 
-    fn label(&mut self, label: &'a Label, ty: TypeId) -> Option<(i128, i128)> {
-        let low = self.label_value(&label.low, ty);
+    fn label(&mut self, label: &'a Label, ty: TypeId) -> Outcome<(i128, i128)> {
+        let low = self.constant_of(&label.low, ty);
         let Some(high) = &label.high else {
             return low.map(|low| (low, low));
         };
-        let high_value = self.label_value(high, ty);
+        let high_value = self.constant_of(high, ty);
         let (low, high_value) = (low?, high_value?);
         let span = label.low.span.to(high.span);
         if matches!(self.types.get(ty), Type::Enumeration(_)) {
             let message = "an enumeration has no ranges; write its values with commas";
-            self.report(codes::TYPE_MISMATCH, span, message);
-            return None;
+            return Err(self.report(codes::TYPE_MISMATCH, span, message));
         }
         if low > high_value {
             let message = format!("this range is empty: {low} is above {high_value}");
-            self.report(codes::BAD_CASE_LABEL, span, message);
-            return None;
+            return Err(self.report(codes::BAD_CASE_LABEL, span, message));
         }
-        Some((low, high_value))
-    }
-
-    fn label_value(&mut self, node: &'a Node<Expr>, ty: TypeId) -> Option<i128> {
-        let before = std::mem::replace(&mut self.in_constant, true);
-        let operand = self.expression(node);
-        self.in_constant = before;
-        let value = self.assigned(operand, ty, node.span)?;
-        match evaluate(&self.types, &value) {
-            Ok(Value::Int(value)) => Some(value),
-            Ok(_) => None,
-            Err(failure) => {
-                self.report_constant(failure, node.span);
-                None
-            }
-        }
+        Ok((low, high_value))
     }
 
     /// R-7.4.4.
@@ -279,36 +259,40 @@ impl<'a> Checker<'a, '_> {
         to: &'a Node<Expr>,
         by: Option<&'a Node<Expr>>,
         body: &'a [Node<Stmt>],
-    ) -> Option<StatementKind> {
+    ) -> Outcome<StatementKind> {
         let position = self.loop_variable(variable);
-        let ty = position.map_or(TypeId::UNKNOWN, |i| {
-            self.variable(VarRef::Local(self.pou.unwrap_or(0), i)).ty
+        let ty = position.and_then(|i| {
+            let var = VarRef::Local(self.pou.unwrap_or(0), i);
+            self.variable_type(var, variable.span)
         });
+        let ty = ty.unwrap_or_else(TypeId::unknown);
         let limit = |c: &mut Self, node: &'a Node<Expr>| {
             let operand = c.expression(node);
             c.assigned(operand, ty, node.span)
         };
         let (from, to_value) = (limit(self, from), limit(self, to));
         let step = match by {
-            None => Some(Self::one(to.span)),
+            None => Ok(Self::one(to.span)),
             Some(node) => {
                 let operand = self.expression(node);
                 let value = self.assigned(operand, TypeId::LINT, node.span);
-                if let Some(0) = value.as_ref().and_then(|v| integer_value(&self.types, v)) {
-                    let message = "a step of 0 never ends the loop";
-                    self.report(codes::STEP_IS_ZERO, node.span, message);
-                }
-                value
+                value.and_then(|value| match integer_value(&self.types, &value) {
+                    Some(0) => {
+                        let message = "a step of 0 never ends the loop";
+                        Err(self.report(codes::STEP_IS_ZERO, node.span, message))
+                    }
+                    _ => Ok(value),
+                })
             }
         };
-        if let Some(position) = position {
+        if let Ok(position) = position {
             self.loop_variables.push(position);
         }
         let body = self.loop_body(body);
-        if position.is_some() {
+        if position.is_ok() {
             self.loop_variables.pop();
         }
-        Some(StatementKind::For {
+        Ok(StatementKind::For {
             variable: position? as u32,
             from: from?,
             to: to_value?,
@@ -318,52 +302,49 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// R-7.5.1. Gives the position in the variables of the POU.
-    fn loop_variable(&mut self, node: &'a Node<Expr>) -> Option<usize> {
+    fn loop_variable(&mut self, node: &'a Node<Expr>) -> Outcome<usize> {
         let found = match self.target(node) {
             Target::Found(found) => found,
-            Target::Bad => return None,
+            Target::Bad(reported) => return Err(reported),
             Target::NoPlace => {
-                self.report(codes::BAD_LOOP_VARIABLE, node.span, "FOR needs a variable");
-                return None;
+                let message = "FOR needs a variable";
+                return Err(self.report(codes::BAD_LOOP_VARIABLE, node.span, message));
             }
         };
         if found.is_loop_variable {
-            self.check_writable(&found, node.span);
-            return None;
+            self.check_writable(&found, node.span)?;
         }
-        let why = self.loop_variable_problem(&found);
-        if let Some(why) = why {
-            self.report(codes::BAD_LOOP_VARIABLE, node.span, why);
+        self.good_loop_variable(&found).map_err(|why| {
+            let reported = self.report(codes::BAD_LOOP_VARIABLE, node.span, why);
             self.help("declare an integer for it in VAR or VAR_TEMP of this POU");
-            return None;
-        }
-        match found.place.base {
-            Base::Local(i) => Some(i as usize),
-            _ => None,
-        }
+            reported
+        })
     }
 
-    fn loop_variable_problem(&self, found: &Found) -> Option<String> {
-        let Base::Local(i) = found.place.base else {
-            return Some(
-                "the variable of a FOR can't be a global variable or an address".to_string(),
-            );
+    /// Its position, or why it can't be the variable of a FOR.
+    fn good_loop_variable(&self, found: &Found) -> Result<usize, String> {
+        let (Base::Local(i), Some(pou)) = (found.place.base, self.pou) else {
+            let why = "the variable of a FOR can't be a global variable or an address";
+            return Err(why.to_string());
         };
+        let i = i as usize;
         if !found.place.steps.is_empty() || found.place.bit.is_some() {
-            return Some("the variable of a FOR can't be a member, element or bit".to_string());
+            let why = "the variable of a FOR can't be a member, element or bit";
+            return Err(why.to_string());
         }
-        let info = self.variable(VarRef::Local(self.pou?, i as usize));
+        let info = self.variable(VarRef::Local(pou, i));
         let what = match info.class {
             Class::Var | Class::Temp => {
                 let has_address = info.declaration.is_some_and(|d| d.at.is_some());
                 if has_address {
-                    return Some("the variable of a FOR can't have an address".to_string());
+                    return Err("the variable of a FOR can't have an address".to_string());
                 }
-                if self.types.elementary(info.ty).is_some_and(is_integer) {
-                    return None;
+                let ty = found.place.ty;
+                if self.types.elementary(ty).is_some_and(is_integer) {
+                    return Ok(i);
                 }
-                let name = self.types.name(info.ty);
-                return Some(format!(
+                let name = self.types.name(ty);
+                return Err(format!(
                     "the variable of a FOR must be an integer, not {name}"
                 ));
             }
@@ -373,6 +354,6 @@ impl<'a> Checker<'a, '_> {
             Class::Result => "the result of the function",
             Class::Constant => "a constant",
         };
-        Some(format!("the variable of a FOR can't be {what}"))
+        Err(format!("the variable of a FOR can't be {what}"))
     }
 }

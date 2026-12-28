@@ -52,11 +52,11 @@ fn check_tokens(text: &str) {
     let last = lexed.tokens.last().map(|token| token.kind);
     assert_eq!(last, Some(TokenKind::End));
     // What is wrong always has an error.
-    let wrong = |kind| matches!(kind, TokenKind::Unknown | TokenKind::Bad);
+    let wrong = |kind| matches!(kind, TokenKind::Unknown(_) | TokenKind::Bad(_));
     if lexed.tokens.iter().any(|token| wrong(token.kind)) {
         assert!(!lexed.problems.is_empty(), "{text:?}");
     }
-    for problem in &lexed.problems {
+    for problem in lexed.problems.iter() {
         assert!(problem.span.end as usize <= text.len(), "{text:?}");
         assert!(
             text.is_char_boundary(problem.span.start as usize),

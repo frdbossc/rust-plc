@@ -118,8 +118,18 @@ pub enum Step { Member(u32), Index(Vec<Expression>) }                           
 - Both sides of an operation have the same type. Only TIME with a number has operations of its own.
 - A constant with a single value is a `Const`, so it needs no memory. Structures and arrays that are constant are loaded from the constants.
 - `TypeId`s are equal exactly when R-4.6.1 and R-4.6.2 call the types the same. An own start value of a type (R-2.5.1) isn't in the `TypeId`, but in the `Start` of each variable.
-- Something with an error has the type `TypeId::UNKNOWN` and stays silent from then on. When there is no error, it doesn't occur.
+- After an error the checker goes on with something in the place of what is wrong, see below.
 - `analyze(files)` does everything up to here. `compile` starts from its result when there is no error.
+
+### Nothing gets lost without an error
+
+A statement with an error is left out of the checked tree, because there will be no program anyway. When there is no error in that place, the PLC would run a program that isn't the one in the source, and nobody would know. Three things keep that from happening.
+
+1. **Proof.** `reported::Reported` is a value without content that nobody can make, except `Reports::error`, which adds an error to the list. Everything that stands for "wrong, and already reported" holds one: the `Bad` nodes of the syntax tree, bad tokens, `Operand::Bad`, an unknown type (`TypeId::unknown(reported)`), and every `Err` of the checker (`Outcome<T>` is `Result<T, Reported>`). So a silent one doesn't compile. A function that finds something impossible calls `bug`, which reports E0901 and so also gives the proof. The list of problems can't be cut: `Reports` has no way to take one out.
+2. **"Not yet" isn't "wrong".** A type or constant that nobody has worked out yet is `Lazy::NotYet`. Whoever needs it works it out at that moment, at its own place in the source, and reports its errors there. `Lazy::Busy` is a circle.
+3. **A second look.** When there is no error, `complete::missing` counts the variables, statements and CASE labels of the syntax tree and of the checked tree, and looks for unknown types. A difference is E0901.
+
+Types and constants need each other in any order. `Checker::deeper` counts how many are in a row, for R-12.1.2, and limits the recursion with that.
 
 ### Emitter
 
@@ -702,6 +712,7 @@ fn a_product_wraps_in_the_type_of_its_operands() {
 - The step only finds a missing test, not a bad one. A review compares the test with the text of the rule.
 - Rule tests that compile and run are in `crates/plc-lang/tests/rules/`, one file for each chapter. A helper compiles a text, runs scans with given inputs and gives values by path. Rules about the runtime (R-3.5.1, R-9.1.3, R-11.1.1, chapter 14) are tested in `plc-runtime` or `plc-vm`, those about files in `plc-project` or `plc-cli`.
 - The results in language.md, in tables and examples, are in the tests exactly as they stand there.
+- `crates/plc-lang/tests/tables/` has more than a thousand results that people worked out by hand from language.md, most of them from an independent review. The form is explained in its `main.rs`. When one of them differs, first read the rule: change the table only when the rule says so, not because the compiler does. Every program there also runs with its parts and declarations in other orders, and random constant expressions are compared with the running program.
 - **A second interpreter.** `crates/plc-lang/tests/compare/` makes random valid programs with every kind of statement, expression, call and type, and runs them in two ways: compiled in the VM, and by walking the checked tree with a simple interpreter that knows no addresses and uses nothing of the VM. Each statement runs alone in a scan. After each scan all variables, the outputs and the message of an error must be equal.
   - A test counts what the interpreter did and compares it with lists that follow from the tables of the language: every operator with every type, every conversion, every function. Every instruction must occur too.
   - Functions with a result change what the expression around them reads. Without them, the comparison missed mistakes in the order of evaluation that were put into the emitter on purpose.

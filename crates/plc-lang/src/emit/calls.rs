@@ -93,7 +93,7 @@ impl<'a> Emitter<'a> {
             }
             Callee::Instance(_, ty, None) => match self.checked.types.get(ty) {
                 crate::types::Type::StandardBlock(block) => TypeId::of(block.members()[i].ty),
-                _ => TypeId::UNKNOWN,
+                _ => TypeId::BOOL,
             },
         }
     }

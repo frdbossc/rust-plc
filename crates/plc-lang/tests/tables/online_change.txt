@@ -1,0 +1,234 @@
+# Chapter 14: what a new program takes over.
+
+=== rename reorder
+VAR_GLOBAL g1 : INT; g2 : INT; END_VAR
+PROGRAM Main VAR a : INT; b : INT; c : DINT; n : INT := 1; END_VAR a := 11; b := 22; c := 33; g1 := 1; g2 := 2; n := 7; END_PROGRAM
+@change
+VAR_GLOBAL G2 : INT; x : INT; g1 : INT; END_VAR
+PROGRAM MAIN VAR c : DINT; b2 : INT := 5; B : INT; a : INT; n : INT := 5; END_VAR END_PROGRAM
+@then Main.a = 11
+@then Main.b = 22
+@then Main.c = 33
+@then Main.b2 = 5
+@then g1 = 1
+@then g2 = 2
+@then x = 0
+@then Main.n = 7
+
+=== move to global and between files
+@file src/z.st
+VAR_GLOBAL g : INT; END_VAR
+TYPE S : STRUCT a : INT; b : INT; END_STRUCT END_TYPE
+@file src/b.st
+PROGRAM Main VAR a : INT; s : S; END_VAR a := 5; g := 6; s.a := 1; s.b := 2; END_PROGRAM
+@change
+@file src/a2.st
+TYPE S : STRUCT b : INT; c : INT := 9; a : INT; END_STRUCT END_TYPE
+VAR_GLOBAL a : INT; g : INT; END_VAR
+PROGRAM Main VAR s : S; END_VAR END_PROGRAM
+@then a = 0
+@then g = 6
+@then Main.s.a = 1
+@then Main.s.b = 2
+@then Main.s.c = 9
+
+=== type inside struct in array
+TYPE In : STRUCT x : INT; y : INT; END_STRUCT; Out : STRUCT p : INT; i : ARRAY[1..3] OF In; q : INT; END_STRUCT END_TYPE
+PROGRAM Main VAR o : ARRAY[1..2] OF Out; k : INT; j : INT; END_VAR
+FOR k := 1 TO 2 DO o[k].p := k; o[k].q := k * 10; FOR j := 1 TO 3 DO o[k].i[j].x := k * 100 + j; o[k].i[j].y := k * 1000 + j; END_FOR END_FOR END_PROGRAM
+@change
+TYPE In : STRUCT x : DINT := 7; y : INT; END_STRUCT; Out : STRUCT q : INT; i : ARRAY[0..2] OF In; p : INT; END_STRUCT END_TYPE
+PROGRAM Main VAR o : ARRAY[0..2] OF Out; END_VAR END_PROGRAM
+@then Main.o[1].p = 1
+@then Main.o[2].q = 20
+@then Main.o[2].i[2].y = 2002
+@then Main.o[2].i[1].y = 2001
+@then Main.o[2].i[0].y = 0
+@then Main.o[2].i[2].x = 7
+@then Main.o[0].p = 0
+@then Main.o[1].i[1].y = 1001
+
+=== array bounds two dims
+PROGRAM Main VAR m : ARRAY[1..3, 1..4] OF INT; i : INT; j : INT; v : ARRAY[1..5] OF INT; END_VAR
+FOR i := 1 TO 3 DO FOR j := 1 TO 4 DO m[i, j] := i * 10 + j; END_FOR END_FOR FOR i := 1 TO 5 DO v[i] := i; END_FOR END_PROGRAM
+@change
+PROGRAM Main VAR m : ARRAY[2..5, 0..2] OF INT := [12(-1)]; v : ARRAY[0..7] OF INT := [8(-1)]; END_VAR END_PROGRAM
+@then Main.m[2,1] = 21
+@then Main.m[2,2] = 22
+@then Main.m[3,2] = 32
+@then Main.m[2,0] = -1
+@then Main.m[4,1] = -1
+@then Main.v[0] = -1
+@then Main.v[1] = 1
+@then Main.v[5] = 5
+@then Main.v[6] = -1
+
+=== array dims changed
+PROGRAM Main VAR m : ARRAY[1..4] OF INT := [1,2,3,4]; n : ARRAY[1..2] OF ARRAY[1..2] OF INT := [[1,2],[3,4]]; END_VAR END_PROGRAM
+@change
+PROGRAM Main VAR m : ARRAY[1..2,1..2] OF INT; n : ARRAY[1..2,1..2] OF INT; END_VAR END_PROGRAM
+@then Main.m[1,1] = 0
+@then Main.n[2,1] = 0
+
+=== enumeration changes
+TYPE E : (A, B, C); F : (A, B, C); H : (A, B); END_TYPE
+PROGRAM Main VAR e1 : E; f1 : F; h1 : H; a1 : ARRAY[1..2] OF E; END_VAR e1 := E#C; f1 := F#C; h1 := H#B; a1[2] := E#B; END_PROGRAM
+@change
+TYPE E : (A, X := 7, C := 2, B := 1); F : (A, C, B); H : (A); END_TYPE
+PROGRAM Main VAR e1 : E; f1 : F; h1 : H; a1 : ARRAY[1..2] OF E; END_VAR END_PROGRAM
+@then Main.e1 = #2
+@then Main.f1 = #0
+@then Main.h1 = #0
+@then Main.a1[2] = #1
+
+=== struct to block and back
+TYPE S : STRUCT a : INT; END_STRUCT END_TYPE
+FUNCTION_BLOCK B VAR_INPUT a : INT; END_VAR END_FUNCTION_BLOCK
+PROGRAM Main VAR s1 : S; b1 : B; END_VAR s1.a := 5; b1(a := 6); END_PROGRAM
+@change
+TYPE B : STRUCT a : INT; END_STRUCT END_TYPE
+FUNCTION_BLOCK S VAR_INPUT a : INT; END_VAR END_FUNCTION_BLOCK
+PROGRAM Main VAR s1 : S; b1 : B; END_VAR END_PROGRAM
+@then Main.s1.a = 0
+@then Main.b1.a = 0
+
+=== timers go on
+PROGRAM Main VAR t : TON; f : TOF; p : TP; r : R_TRIG; e : INT; x : BOOL := TRUE; fi : BOOL := TRUE; END_VAR
+t(IN := TRUE, PT := T#100ms); f(IN := fi, PT := T#100ms); fi := FALSE; p(IN := TRUE, PT := T#100ms); r(CLK := x); IF r.Q THEN e := e + 1; END_IF END_PROGRAM
+@scans 4
+@then Main.t.ET = 30000000ns
+@then Main.f.ET = 20000000ns
+@change
+FUNCTION_BLOCK W VAR a : LREAL; END_VAR END_FUNCTION_BLOCK
+PROGRAM Main VAR e : INT; z : ARRAY[1..3] OF TON; w1 : W; x : BOOL := TRUE; r : R_TRIG; p : TP; q : BOOL; f : TOF; t : TON; END_VAR
+t(IN := TRUE, PT := T#100ms); f(IN := FALSE, PT := T#100ms); p(IN := TRUE, PT := T#100ms); r(CLK := x); IF r.Q THEN e := e + 1; END_IF END_PROGRAM
+@scans 1
+@then Main.t.ET = 40000000ns
+@then Main.f.ET = 30000000ns
+@then Main.p.ET = 40000000ns
+@then Main.p.Q = TRUE
+@then Main.e = 1
+
+=== timer kind changed
+PROGRAM Main VAR t : TON; tt : ARRAY[1..2] OF TON; END_VAR t(IN := TRUE, PT := T#1s); tt[2](IN := TRUE, PT := T#1s); END_PROGRAM
+@scans 4
+@change
+PROGRAM Main VAR t : TOF; tt : ARRAY[2..3] OF TON; END_VAR tt[2](IN := TRUE); END_PROGRAM
+@then Main.t.ET = 0ns
+@then Main.tt[2].ET = 40000000ns
+@then Main.tt[3].ET = 0ns
+
+=== block members and nested
+FUNCTION_BLOCK B VAR_INPUT i : INT; END_VAR VAR t : TON; v : INT; k : R_TRIG; END_VAR t(IN := TRUE, PT := T#1s); v := v + 1; k(CLK := TRUE); END_FUNCTION_BLOCK
+FUNCTION_BLOCK C VAR b : ARRAY[1..2] OF B; n : INT; END_VAR b[1](i := 5); b[2](i := 6); n := n + 1; END_FUNCTION_BLOCK
+PROGRAM Main VAR c1 : C; END_VAR c1(); END_PROGRAM
+@scans 3
+@change
+FUNCTION_BLOCK C VAR n : INT; x : LREAL; b : ARRAY[2..3] OF B; END_VAR b[2](); b[3](); END_FUNCTION_BLOCK
+FUNCTION_BLOCK B VAR k : R_TRIG; e : INT; v : INT; t : TON; END_VAR VAR_OUTPUT i : INT; END_VAR t(IN := TRUE, PT := T#1s); k(CLK := TRUE); IF k.Q THEN e := e + 1; END_IF END_FUNCTION_BLOCK
+PROGRAM Main VAR c1 : C; END_VAR c1(); END_PROGRAM
+@then Main.c1.n = 3
+@then Main.c1.b[2].v = 3
+@then Main.c1.b[2].i = 6
+@then Main.c1.b[2].t.ET = 30000000ns
+@then Main.c1.b[2].e = 0
+@then Main.c1.b[3].e = 1
+@then Main.c1.b[3].t.ET = 0ns
+
+=== AT added and removed
+PROGRAM Main VAR a : INT; b AT %QW64 : INT; c AT %QW66 : INT; END_VAR a := 5; b := 6; c := 7; END_PROGRAM
+@output 64 6
+@change
+PROGRAM Main VAR a AT %QW64 : INT; b : INT := 3; c AT %QW64 : INT; d : INT; END_VAR d := c; IF FALSE THEN a := 1; END_IF END_PROGRAM
+@then Main.b = 3
+@then Main.d = 6
+@output 64 6
+@output 66 0
+
+=== outputs not written
+PROGRAM Main %QB0 := 16#FF; %QB1 := 16#FF; %QW2 := 16#FFFF; END_PROGRAM
+@output 0 255
+@change
+FUNCTION Never VAR_IN_OUT w : WORD; END_VAR END_FUNCTION
+FUNCTION Unc : INT %QX1.7 := TRUE; END_FUNCTION
+PROGRAM Main VAR v AT %QB1 : BYTE; END_VAR IF FALSE THEN %QX0.3 := TRUE; v.2 := TRUE; Never(%QW2); END_IF END_PROGRAM
+@output 0 8
+@output 1 4
+@output 2 255
+@output 3 255
+
+=== unreachable write
+PROGRAM Main %QB0 := 16#FF; END_PROGRAM
+@change
+PROGRAM Main RETURN; %QB0 := 1; END_PROGRAM
+@output 0 0
+
+=== string length and alias
+TYPE Sp : INT; END_TYPE
+PROGRAM Main VAR s : STRING[20] := 'abc'; t : STRING[80] := 'x'; u : INT := 4; w : WORD := 7; END_VAR s := 'zz'; t := 'yy'; u := 8; END_PROGRAM
+@change
+TYPE Sp : INT; END_TYPE
+PROGRAM Main VAR s : STRING[40]; t : STRING; u : Sp; w : UINT; END_VAR END_PROGRAM
+@then Main.s = ''
+@then Main.t = 'yy'
+@then Main.u = 8
+@then Main.w = 0
+
+=== sections and retain
+FUNCTION_BLOCK B VAR a : INT; END_VAR VAR RETAIN r : INT; END_VAR VAR_INPUT i : INT; END_VAR a := 1; r := 2; END_FUNCTION_BLOCK
+PROGRAM Main VAR b : B; x : INT; END_VAR x := 4; b(i := 3); END_PROGRAM
+@change
+FUNCTION_BLOCK B VAR r : INT; END_VAR VAR_OUTPUT i : INT; END_VAR VAR RETAIN a : INT; END_VAR END_FUNCTION_BLOCK
+PROGRAM Main VAR RETAIN x : INT; b : B; END_VAR END_PROGRAM
+@then Main.b.a = 1
+@then Main.b.r = 2
+@then Main.b.i = 3
+@then Main.x = 4
+
+=== constant to var and back
+VAR_GLOBAL CONSTANT c : INT := 5; END_VAR VAR_GLOBAL v : INT; END_VAR
+PROGRAM Main v := 9; END_PROGRAM
+@change
+VAR_GLOBAL CONSTANT v : INT := 1; END_VAR VAR_GLOBAL c : INT := 2; o : INT; END_VAR
+PROGRAM Main o := v; END_PROGRAM
+@then o = 1
+@then c = 2
+
+=== program renamed
+PROGRAM Main VAR a : INT; END_VAR a := 5; END_PROGRAM
+@change
+PROGRAM Main2 VAR a : INT; END_VAR END_PROGRAM
+@then Main2.a = 0
+
+=== edge over change
+PROGRAM Main VAR r : R_TRIG; f : F_TRIG; n : INT; m : INT; c : CTU; b : BOOL := TRUE; END_VAR r(CLK := b); f(CLK := b); c(CU := b, PV := 3); IF r.Q THEN n := n + 1; END_IF IF f.Q THEN m := m + 1; END_IF END_PROGRAM
+@change
+PROGRAM Main VAR c : CTU; m : INT; f : F_TRIG; x : INT; r : R_TRIG; n : INT; b : BOOL; END_VAR b := FALSE; r(CLK := TRUE); f(CLK := b); c(CU := TRUE, PV := 3); IF r.Q THEN n := n + 1; END_IF IF f.Q THEN m := m + 1; END_IF END_PROGRAM
+@then Main.n = 1
+@then Main.m = 1
+@then Main.c.CV = 1
+
+=== io overlap
+PROGRAM Main VAR w AT %QW0 : WORD; b AT %QX1.0 : BOOL; r AT %QD64 : REAL; raw AT %QD64 : DWORD; x : BOOL; y : BYTE; iw AT %IW0 : INT; i2 : INT; ix : BOOL; q : WORD; u : UINT; bb : BYTE; s8 : SINT; e : DINT; END_VAR
+w := 16#1234; y := %QB0; x := b; %QB0 := 16#01; ix := %QX0.0; q := w; b := TRUE; u := WORD_TO_UINT(w); r := 1.0; i2 := iw; w.15 := TRUE; bb := %QB1; e := DWORD_TO_DINT(%ID80);
+s8 := BYTE_TO_SINT(%IB1);
+END_PROGRAM
+@input 0 254
+@input 1 255
+@input 80 255
+@input 81 255
+@input 82 255
+@input 83 255
+@then Main.y = 52
+@then Main.x = FALSE
+@then Main.ix = TRUE
+@then Main.q = 4609
+@then Main.u = 4865
+@then Main.i2 = -2
+@then Main.raw = 1065353216
+@then Main.bb = 147
+@then Main.e = -1
+@then Main.s8 = -1
+@output 0 1
+@output 1 147
+@output 66 128

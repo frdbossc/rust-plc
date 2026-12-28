@@ -1,7 +1,7 @@
 //! Tokens to syntax tree.
 //!
 //! One function for each rule of the grammar. After an error, a function reports it and gives
-//! `Failed`. The nearest list of statements or declarations then puts a `Bad` node in the tree
+//! the proof of that. The nearest list of statements or declarations then puts a `Bad` node in the tree
 //! and goes on behind the next `;` or at the next keyword. So a mistake gives one error, and the
 //! rest of the file is still read.
 //!
@@ -11,13 +11,14 @@ mod declarations;
 mod expressions;
 mod statements;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::ast::*;
 use super::codes;
 use super::lexer::{tokenize, Sym, Token, TokenKind};
 use super::literal;
 use super::names::{Keyword, NoCase};
+use super::reported::{Outcome, Reported, Reports};
 use super::source::{FileId, Problem, Span};
 use super::MAX_NESTING;
 
@@ -35,10 +36,13 @@ pub struct Parsed {
 /// is the same.
 pub fn parse(file: FileId, text: &str) -> Parsed {
     let lexed = tokenize(file, text);
-    let mut parser = Parser::new(file, text, &lexed.tokens, lexed.open_comment);
+    let mut parser = Parser::new(file, text, &lexed.tokens);
     parser.problems = lexed.problems;
+    parser.wrong_names = lexed.wrong_names;
+    parser.open_comment = lexed.open_comment;
+    parser.lost_end = lexed.lost_end;
     let parts = parser.parts();
-    let problems = parser.problems;
+    let problems = parser.problems.into_vec();
     Parsed {
         file,
         tokens: lexed.tokens,
@@ -46,10 +50,6 @@ pub fn parse(file: FileId, text: &str) -> Parsed {
         problems,
     }
 }
-
-/// The error is already reported.
-struct Failed;
-type Parse<T> = Result<T, Failed>;
 
 /// A token that isn't blank.
 #[derive(Copy, Clone)]
@@ -60,7 +60,7 @@ struct Seen {
     /// The first one on its line.
     starts_line: bool,
     /// Something that doesn't belong here stands in front of it. That has its own error.
-    after_unknown: bool,
+    after_unknown: Option<Reported>,
 }
 
 /// A statement that is not closed yet.
@@ -74,6 +74,8 @@ struct Open {
     suspect: Option<Span>,
     /// Has `ELSE IF`, which needs an `END_IF` of its own.
     else_if: bool,
+    /// The error that it has no end, when it is there before the end is looked for.
+    not_closed: Option<Reported>,
 }
 
 struct Parser<'a> {
@@ -81,13 +83,15 @@ struct Parser<'a> {
     text: &'a str,
     tokens: Vec<Seen>,
     pos: usize,
-    problems: Vec<Problem>,
-    open_comment: bool,
+    problems: Reports,
+    wrong_names: HashMap<u32, Reported>,
+    open_comment: Option<Reported>,
+    lost_end: Option<Reported>,
     /// Levels inside each other at this place.
     nesting: usize,
     open: Vec<Open>,
     /// This POU is nested too deep to go on.
-    gave_up: bool,
+    gave_up: Option<Reported>,
     /// Sections that stand between the statements. That is an error, but their names count.
     late_sections: Vec<Section>,
     /// Words of the language that this file declares as names. That is an error, but their uses
@@ -101,13 +105,15 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(file: FileId, text: &'a str, all: &[Token], open_comment: bool) -> Self {
+    fn new(file: FileId, text: &'a str, all: &[Token]) -> Self {
         let mut tokens = Vec::with_capacity(all.len() / 2 + 1);
         let mut starts_line = true;
-        let mut after_unknown = false;
+        let mut after_unknown = None;
         for token in all {
             starts_line |= token.kind == TokenKind::LineEnd;
-            after_unknown |= token.kind == TokenKind::Unknown;
+            if let TokenKind::Unknown(reported) = token.kind {
+                after_unknown = Some(reported);
+            }
             if token.kind.is_blank() {
                 continue;
             }
@@ -123,18 +129,20 @@ impl<'a> Parser<'a> {
                 starts_line,
                 after_unknown,
             });
-            (starts_line, after_unknown) = (false, false);
+            (starts_line, after_unknown) = (false, None);
         }
         Self {
             file,
             text,
             tokens,
             pos: 0,
-            problems: Vec::new(),
-            open_comment,
+            problems: Reports::default(),
+            wrong_names: HashMap::new(),
+            open_comment: None,
+            lost_end: None,
             nesting: 0,
             open: Vec::new(),
-            gave_up: false,
+            gave_up: None,
             late_sections: Vec::new(),
             as_names: HashSet::new(),
             missing_ends: HashSet::new(),
@@ -205,6 +213,7 @@ impl<'a> Parser<'a> {
         Name {
             text: text.trim_start_matches('#').trim_matches('"').into(),
             span: token.span,
+            wrong: self.wrong_names.get(&token.span.start).copied(),
         }
     }
 
@@ -218,76 +227,93 @@ impl<'a> Parser<'a> {
 
     // Reporting
 
-    fn report(&mut self, code: &'static str, span: Span, message: impl Into<String>) {
-        self.problems.push(Problem {
+    fn report(&mut self, code: &'static str, span: Span, message: impl Into<String>) -> Reported {
+        self.problems.error(Problem {
             code,
             file: self.file,
             span,
             message: message.into(),
             help: None,
-        });
+        })
     }
 
     fn help(&mut self, help: impl Into<String>) {
-        if let Some(problem) = self.problems.last_mut() {
-            problem.help = Some(help.into());
-        }
+        self.problems.help(help);
     }
 
-    /// Whether what is wrong at this token has an error already.
-    fn is_known(&self) -> bool {
+    /// The lexer and this parser don't agree. That is a mistake in the compiler, and the user
+    /// must know that something of the program is missing.
+    fn bug(&mut self, span: Span) -> Reported {
+        let message = "a bug in the compiler: this can't be read";
+        self.report(codes::INTERNAL, span, message)
+    }
+
+    /// The error that what is wrong at this token has already.
+    fn known(&self) -> Option<Reported> {
         let token = self.cur();
-        token.after_unknown
-            || token.kind == TokenKind::Bad
-            || (token.kind == TokenKind::End && self.open_comment)
+        let its_own = match token.kind {
+            TokenKind::Bad(reported) => Some(reported),
+            TokenKind::End => token.after_unknown.or(self.open_comment),
+            _ => token.after_unknown,
+        };
+        // Nobody knows where a wrong literal should have ended.
+        its_own.or(match self.last().kind {
+            TokenKind::Bad(reported) => Some(reported),
+            _ => None,
+        })
+    }
+
+    /// Reports that something has no end word, unless that is in a string without an end.
+    fn no_end(&mut self, span: Span, message: impl Into<String>) -> Reported {
+        match self.known().or(self.lost_end) {
+            Some(reported) => reported,
+            None => self.report(codes::NOT_CLOSED, span, message),
+        }
     }
 
     /// Reports something at this token, unless it has an error already.
-    fn fail(&mut self, message: impl Into<String>) -> Failed {
-        if !self.is_known() {
-            self.report(codes::SYNTAX, self.cur().span, message);
+    fn fail(&mut self, message: impl Into<String>) -> Reported {
+        match self.known() {
+            Some(reported) => reported,
+            None => self.report(codes::SYNTAX, self.cur().span, message),
         }
-        Failed
     }
 
     /// Reports that `what` is missing here. When this token is on another line, the place is the
     /// end of the token before it.
-    fn missing(&mut self, what: &str) -> Failed {
-        if self.is_known() {
-            return Failed;
+    fn missing(&mut self, what: &str) -> Reported {
+        if let Some(reported) = self.known() {
+            return reported;
         }
         let token = self.cur();
         if self.pos > 0 && (token.starts_line || token.kind == TokenKind::End) {
             let last = self.last();
             let message = format!("expected {what} after {}", self.describe(last));
-            self.report(codes::SYNTAX, last.span.after(), message);
+            self.report(codes::SYNTAX, last.span.after(), message)
         } else {
             let message = format!("expected {what}, got {}", self.describe(token));
-            self.report(codes::SYNTAX, token.span, message);
+            self.report(codes::SYNTAX, token.span, message)
         }
-        Failed
     }
 
-    fn expect(&mut self, sym: Sym) -> Parse<()> {
+    fn expect(&mut self, sym: Sym) -> Outcome<()> {
         if self.take_symbol(sym) {
             return Ok(());
         }
         Err(self.missing(&format!("'{}'", sym.text())))
     }
 
-    fn unsupported(&mut self, feature: &str, span: Span) -> Failed {
+    fn unsupported(&mut self, feature: &str, span: Span) -> Reported {
         let word = self.slice(span).to_string();
         let message = format!("'{word}': this version doesn't support {feature}");
-        self.report(codes::NOT_SUPPORTED, span, message);
-        Failed
+        self.report(codes::NOT_SUPPORTED, span, message)
     }
 
     /// Runs `inner` one level deeper.
-    fn nested<T>(&mut self, span: Span, inner: impl FnOnce(&mut Self) -> Parse<T>) -> Parse<T> {
+    fn nested<T>(&mut self, span: Span, inner: impl FnOnce(&mut Self) -> Outcome<T>) -> Outcome<T> {
         if self.nesting >= MAX_NESTING {
             let message = format!("more than {MAX_NESTING} levels inside each other");
-            self.report(codes::NESTED_TOO_DEEP, span, message);
-            return Err(Failed);
+            return Err(self.report(codes::NESTED_TOO_DEEP, span, message));
         }
         self.nesting += 1;
         let result = inner(self);
@@ -342,7 +368,7 @@ impl<'a> Parser<'a> {
 
     /// `;` behind a declaration or statement. When it is missing at the end of a line, the next
     /// line is read as if it was there.
-    fn end_of_line(&mut self, what: &str) -> Parse<()> {
+    fn end_of_line(&mut self, what: &str) -> Outcome<()> {
         if self.take_symbol(Sym::Semicolon) {
             return Ok(());
         }
@@ -395,7 +421,7 @@ impl<'a> Parser<'a> {
     /// Something at the start of a part that starts no part.
     fn outside(&mut self, token: Seen, was_lost: bool) {
         self.advance();
-        if was_lost || token.after_unknown || token.kind == TokenKind::Bad {
+        if was_lost || token.after_unknown.is_some() || matches!(token.kind, TokenKind::Bad(_)) {
             return;
         }
         let end_of = [
@@ -461,12 +487,12 @@ impl<'a> Parser<'a> {
         while self.cur().keyword.and_then(section_kind).is_some() {
             sections.push(self.section());
         }
-        self.gave_up = false;
+        self.gave_up = None;
         self.open.clear();
         let body = self.statements();
         sections.append(&mut self.late_sections);
 
-        if self.gave_up {
+        if self.gave_up.is_some() {
             while !is_part(self.cur().keyword)
                 && !is_end_of_pou(self.cur().keyword)
                 && self.cur().kind != TokenKind::End
@@ -479,18 +505,21 @@ impl<'a> Parser<'a> {
                 let text = self.describe(self.cur());
                 self.fail(format!("expected {}, got {text}", end.text()));
                 self.advance();
-            } else if !self.is_known() {
+            } else {
                 let message = format!("this {} has no {}", kind.text(), end.text());
-                self.report(codes::NOT_CLOSED, start.to(name.span), message);
+                self.no_end(start.to(name.span), message);
             }
         }
+        let span = start.to(self.last().span);
+        // One may stand behind the end of every part.
+        self.take_symbol(Sym::Semicolon);
         Part::Pou(Pou {
             kind,
             name,
             result,
             sections,
             body,
-            span: start.to(self.last().span),
+            span,
         })
     }
 
@@ -498,17 +527,16 @@ impl<'a> Parser<'a> {
     fn name_of_part(&mut self, what: &str) -> Name {
         let token = self.cur();
         let on_this_line = !token.starts_line && token.kind == TokenKind::Word;
-        if on_this_line || self.is_name(token) {
-            if let Ok(name) = self.declared_name() {
-                return name;
-            }
+        let name = if on_this_line || self.is_name(token) {
+            self.declared_name()
         } else {
-            self.missing(&format!("the name of the {what}"));
-        }
-        Name {
+            Err(self.missing(&format!("the name of the {what}")))
+        };
+        name.unwrap_or_else(|reported| Name {
             text: "".into(),
             span: self.last().span.after(),
-        }
+            wrong: Some(reported),
+        })
     }
 }
 

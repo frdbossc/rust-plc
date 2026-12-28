@@ -112,6 +112,9 @@ pub fn emit(
     let Some(main) = checked.order.last().map(|id| &checked.pous[id.0 as usize]) else {
         return Err(vec![internal(None, "there is no PROGRAM")]);
     };
+    if !layouts.is_complete {
+        return Err(vec![internal(Some(main), "a type has no size")]);
+    }
     let is_used = used(checked);
     let homes = Homes::new(checked, &layouts, &is_used);
     let order = checked.order.iter().map(|id| id.0 as usize);

@@ -1,0 +1,689 @@
+# Whole programs: declarations, statements, functions and blocks.
+
+=== case labels constant expressions
+n : INT := 3; x : INT; w : WORD; by1 : BYTE;
+@statement ok CASE n OF 7 MOD 4: x := 1; END_CASE
+@statement ok CASE w OF WORD#1 OR WORD#2: x := 1; END_CASE
+@statement ok CASE w OF WORD#1 AND WORD#3: x := 1; END_CASE
+@statement ok CASE w OF NOT WORD#1: x := 1; END_CASE
+@statement ok CASE w OF WORD#1 & WORD#3: x := 1; END_CASE
+@statement ok CASE w OF WORD#1 XOR WORD#3: x := 1; END_CASE
+@statement ok CASE n OF (7 MOD 4): x := 1; END_CASE
+@statement ok CASE n OF -3: x := 1; END_CASE
+@statement ok CASE n OF 1+2: x := 1; END_CASE
+@statement ok CASE n OF -3..-1, 5*2: x := 1; END_CASE
+@statement ok CASE n OF INT#3: x := 1; END_CASE
+@statement ok CASE n OF SINT#3: x := 1; END_CASE
+@statement E0401 CASE n OF DINT#3: x := 1; END_CASE
+@statement E0404 CASE n OF 40000: x := 1; END_CASE
+@statement E0401 CASE n OF 3.0: x := 1; END_CASE
+@statement E0409 CASE n OF 3: x := 1; 1..5: x := 2; END_CASE
+@statement E0409 CASE n OF 5..1: x := 1; END_CASE
+@statement E0409 CASE n OF 1, 1: x := 1; END_CASE
+@statement E0403 CASE n OF x: x := 1; END_CASE
+@statement E0401 CASE TRUE OF TRUE: x := 1; END_CASE
+@statement ok CASE ABS(-5) OF 5: x := 1; END_CASE
+@statement ok CASE 5 OF 5: x := 1; END_CASE
+@statement E0201 CASE n OF END_CASE x := ;
+
+=== case limits
+PROGRAM Main
+VAR a : ULINT := 18446744073709551615; b : LINT := -9223372036854775808; c : SINT := -128; d : USINT := 255; e : LWORD := 16#8000000000000000;
+f : ULINT := 9223372036854775808; ra : INT; rb : INT; rc : INT; rd : INT; re : INT; rf : INT; rg : INT; END_VAR
+CASE a OF 0..9223372036854775807: ra := 1; 9223372036854775808..18446744073709551614: ra := 2; 18446744073709551615: ra := 3; END_CASE
+CASE b OF -9223372036854775808..-9223372036854775807: rb := 1; ELSE rb := 9; END_CASE
+CASE c OF -128: rc := 1; -127..127: rc := 2; END_CASE
+CASE d OF 0..254: rd := 1; 255: rd := 2; END_CASE
+CASE e OF 16#7FFFFFFFFFFFFFFF: re := 1; 16#8000000000000000..16#FFFFFFFFFFFFFFFF: re := 2; 0: re := 3; END_CASE
+CASE f OF 0..5: rf := 1; 9223372036854775807..9223372036854775808: rf := 2; ELSE rf := 3; END_CASE
+CASE d OF 1: rg := 1; ELSE rg := 2; END_CASE
+END_PROGRAM
+@then Main.ra = 3
+@then Main.rb = 1
+@then Main.rc = 1
+@then Main.rd = 2
+@then Main.re = 2
+@then Main.rf = 2
+@then Main.rg = 2
+
+=== nested case and if
+PROGRAM Main
+VAR i : INT; j : INT; r : INT; q : INT; END_VAR
+FOR i := 1 TO 4 DO
+ CASE i OF
+  1: CASE j OF 0: r := r + 1; j := 5; ELSE r := r + 10; END_CASE
+  2: IF j = 5 THEN r := r + 100; ELSE r := r + 1000; END_IF
+  3, 4: ; 
+ ELSE r := 0;
+ END_CASE
+ CASE i OF 4: q := i; END_CASE;
+END_FOR
+END_PROGRAM
+@then Main.r = 101
+@then Main.q = 4
+@then Main.i = 5
+
+=== for limits
+PROGRAM Main
+VAR i : INT; u : USINT; n1 : INT; n2 : INT; n3 : INT; n4 : INT; n5 : INT; n6 : INT; n7 : INT; n8 : INT; un : UINT; s : SINT; sl : LINT; ul : ULINT; a : INT := 5; st : INT := 2; z : INT; di : DINT; b : USINT; END_VAR
+FOR i := 1 TO 3 DO n1 := n1 + 1; END_FOR;
+n2 := i;
+FOR u := 0 TO 255 DO n3 := n3 + 1; END_FOR;
+FOR un := 2 TO 0 BY -1 DO n4 := n4 + 1; END_FOR;
+FOR s := -128 TO 127 BY 100 DO n5 := n5 + 1; END_FOR;
+i := 5;
+FOR i := 1 TO i DO n6 := n6 + 1; END_FOR;
+FOR i := 1 TO a BY st DO a := 100; st := 50; n7 := n7 + 1; END_FOR;
+FOR ul := 18446744073709551613 TO 18446744073709551615 DO n8 := n8 + 1; END_FOR;
+FOR sl := 9223372036854775800 TO 9223372036854775807 BY 5 DO z := z + 1; END_FOR;
+FOR di := 10 TO 1 DO z := 99; END_FOR;
+FOR b := 250 TO 10 BY -100 DO di := di + 1000; END_FOR;
+END_PROGRAM
+@then Main.n1 = 3
+@then Main.n2 = 4
+@then Main.n3 = 256
+@then Main.u = 255
+@then Main.n4 = 3
+@then Main.un = 0
+@then Main.n5 = 3
+@then Main.s = 72
+@then Main.n6 = 5
+@then Main.n7 = 3
+@then Main.n8 = 3
+@then Main.ul = 18446744073709551615
+@then Main.z = 2
+@then Main.sl = 9223372036854775805
+@then Main.di = 3010
+@then Main.b = 50
+
+=== for step zero
+PROGRAM Main
+VAR i : INT; s : INT; END_VAR
+FOR i := 5 TO 1 BY s DO ; END_FOR;
+END_PROGRAM
+@stops F0003
+
+=== for refused
+i : INT; j : INT; r : REAL; a : ARRAY[1..3] OF INT; u : USINT; w : WORD; b : BOOL; l : LINT; ul : ULINT;
+@statement E0408 FOR i := 1 TO 3 BY 0 DO ; END_FOR
+@statement E0408 FOR i := 1 TO 3 BY 1 - 1 DO ; END_FOR
+@statement E0407 FOR i := 1 TO 3 DO i := 5; END_FOR
+@statement E0407 FOR i := 1 TO 3 DO FOR i := 1 TO 2 DO ; END_FOR END_FOR
+@statement E0407 FOR i := 1 TO 3 DO FOR j := 1 TO 3 DO i := 1; END_FOR END_FOR
+@statement E0413 FOR a[1] := 1 TO 3 DO ; END_FOR
+@statement E0413 FOR r := 1.0 TO 3.0 DO ; END_FOR
+@statement E0413 FOR w := 1 TO 3 DO ; END_FOR
+@statement E0401 FOR i := 1.0 TO 3 DO ; END_FOR
+@statement E0401 FOR i := 1 TO l DO ; END_FOR
+@statement E0404 FOR u := 1 TO 256 DO ; END_FOR
+@statement E0401 FOR i := 1 TO 3 BY ul DO ; END_FOR
+@statement E0401 FOR i := 1 TO 3 BY 1.0 DO ; END_FOR
+@statement ok FOR u := 1 TO 3 BY l DO ; END_FOR
+@statement ok FOR i := 1 TO 3 DO ; END_FOR i := 1;
+@statement E0206 EXIT;
+@statement E0206 IF b THEN CONTINUE; END_IF
+@statement ok WHILE b DO EXIT; END_WHILE
+@statement ok REPEAT CONTINUE; UNTIL TRUE; END_REPEAT
+@statement ok REPEAT CONTINUE; UNTIL TRUE END_REPEAT;
+@statement E0401 WHILE 1 DO ; END_WHILE
+@statement E0401 IF i THEN ; END_IF
+@statement E0201 i := j := 5;
+@statement E0201 i += 1;
+@statement E0201 a[1] = 5;
+@statement E0401 a := 5;
+@statement E0401+E0411 i := a;  j := a[1][2];
+@statement E0404 i := a[4];
+@statement E0404 i := a[0];
+@statement E0404 a[2+2] := 1;
+@statement E0401 i := a[ul];
+@statement E0401 i := a[1.0];
+@statement E0401 i := a[w];
+@statement E0411 i := a[1, 2];
+@statement E0402 %IX0.0 := TRUE;
+@statement ok %QX0.0 := %IX0.0;
+@statement E0401 i := %IW64;
+@statement ok w := %IW64;
+@statement E0104 b := %IX8.0;
+@statement E0103 b := %IX0.8;
+@statement E0103 b := %IW64.3;
+@statement E0104 w := %IW7;
+@statement ok w := %IW65;
+@statement E0104 w := %QW79;
+@statement E0204 b := %MX0.0;
+@statement E0204 l := %IL0;
+@statement E0201 5 := i;
+@statement E0201 i + 1 := i;
+@statement E0201 F(1) := 5;
+
+=== continue repeat
+PROGRAM Main
+VAR i : INT; n : INT; m : INT; k : INT; END_VAR
+i := 0;
+REPEAT i := i + 1; IF i = 2 THEN CONTINUE; END_IF; n := n + i; UNTIL i >= 4 END_REPEAT;
+i := 0;
+WHILE i < 10 DO i := i + 1; IF i MOD 2 = 0 THEN CONTINUE; END_IF; IF i > 6 THEN EXIT; END_IF; m := m + i; END_WHILE;
+FOR k := 1 TO 10 DO IF k = 4 THEN EXIT; END_IF; END_FOR;
+RETURN;
+k := 100;
+END_PROGRAM
+@then Main.n = 8
+@then Main.m = 9
+@then Main.i = 7
+@then Main.k = 4
+
+=== order side effects
+VAR_GLOBAL g : INT := 1; log : DINT; arr : ARRAY[1..5] OF INT; END_VAR
+FUNCTION Up : INT g := g + 1; Up := g; END_FUNCTION
+FUNCTION L : INT VAR_INPUT v : INT; END_VAR log := log * 10 + v; L := v; END_FUNCTION
+FUNCTION LB : BOOL VAR_INPUT v : INT; r : BOOL; END_VAR log := log * 10 + v; LB := r; END_FUNCTION
+FUNCTION SetG : INT VAR_INPUT v : INT; END_VAR g := v; SetG := 7; END_FUNCTION
+FUNCTION Three : INT VAR_INPUT a : INT; b : INT; c : INT; END_VAR Three := a * 100 + b * 10 + c; END_FUNCTION
+PROGRAM Main
+VAR a : INT; b : INT; l1 : DINT; l2 : DINT; l3 : DINT; l4 : DINT; l5 : DINT; l6 : DINT; t : INT; u : INT; bb : BOOL; m : INT; x : INT; y : INT; END_VAR
+a := g + Up();
+b := Up() + g + Up();
+l1 := 0;
+log := 0; t := L(1) + L(2) * L(3) - L(4); l1 := log;
+log := 0; t := Three(c := L(3), a := L(1), b := L(2)); l2 := log;
+log := 0; u := LIMIT(MX := L(3), MN := L(1), IN := L(2)); l3 := log;
+log := 0; bb := LB(1, TRUE) OR LB(2, TRUE); bb := LB(3, FALSE) AND LB(4, TRUE); bb := LB(5, TRUE) XOR LB(6, TRUE); l4 := log;
+g := 1; arr[g] := SetG(3); 
+g := 2; m := Three(g, SetG(5), g);
+g := 1; x := g + SetG(4) * g;
+g := 1; y := SEL(TRUE, g, SetG(4) + g);
+log := 0; bb := LB(1, FALSE) AND LB(2, TRUE) OR LB(3, TRUE); l5 := log;
+log := 0; arr[L(2)] := L(1); l6 := log;
+END_PROGRAM
+@then Main.a = 3
+@then Main.b = 10
+@then Main.l1 = 1234
+@then Main.l2 = 312
+@then Main.t = 123
+@then Main.l3 = 312
+@then Main.u = 2
+@then Main.l4 = 1356
+@then arr[1] = 0
+@then arr[3] = 7
+@then Main.m = 275
+@then Main.x = 29
+@then Main.y = 11
+@then Main.l5 = 13
+@then Main.l6 = 12
+
+=== index checked before next
+VAR_GLOBAL g : INT; m : ARRAY[1..2, 1..2] OF INT; END_VAR
+FUNCTION Up : INT g := g + 1; Up := 1; END_FUNCTION
+PROGRAM Main VAR i : INT := 3; END_VAR
+m[i, Up()] := 5;
+END_PROGRAM
+@stops F0001: index 3 is outside 1..2
+@then g = 0
+
+=== short circuit guards
+PROGRAM Main VAR a : ARRAY[1..10] OF INT; i : INT := 11; z : INT; b : BOOL; c : BOOL := TRUE; END_VAR
+IF i <= 10 AND a[i] > 0 THEN b := TRUE; END_IF
+c := z <> 0 AND 10 / z > 1;
+b := z = 0 OR 10 / z > 1;
+c := c OR (b AND NOT (i > 10 OR a[i] = 0));
+END_PROGRAM
+@then Main.b = TRUE
+@then Main.c = FALSE
+
+=== or with bits evaluates both
+PROGRAM Main VAR w : ARRAY[1..2] OF WORD; i : INT := 3; r : WORD; END_VAR
+r := WORD#0 AND w[i];
+END_PROGRAM
+@stops F0001
+
+=== hides
+VAR_GLOBAL x : INT := 5; y : INT := 6; Mode : INT := 3; END_VAR
+FUNCTION Calc : INT VAR_INPUT v : INT; END_VAR Calc := v + x; END_FUNCTION
+FUNCTION_BLOCK Fb VAR_INPUT x : INT; END_VAR VAR_OUTPUT o : INT; END_VAR o := x + y; END_FUNCTION_BLOCK
+PROGRAM Main
+VAR x : INT := 100; f : Fb; Calc : INT := 1; Left : INT; s : STRING; r1 : INT; r2 : INT; r3 : INT; MAX : INT := 9; END_VAR
+r1 := Calc(1);
+r2 := Calc;
+f(x := 1);
+s := LEFT('abc', 2);
+r3 := MAX(MAX, 3);
+Left := 5;
+END_PROGRAM
+@then Main.r1 = 6
+@then Main.r2 = 1
+@then Main.f.o = 7
+@then Main.s = 'ab'
+@then Main.r3 = 9
+@then x = 5
+
+=== enum vs variable
+TYPE Mode : (Off, Auto := 10, Test); END_TYPE
+TYPE St : STRUCT Auto : INT := 77; END_STRUCT; END_TYPE
+PROGRAM Main
+VAR Mode : St; a : INT; b : Mode; END_VAR
+a := Mode.Auto;
+b := Mode#Auto;
+END_PROGRAM
+@then Main.a = 77
+@then Main.b = #10
+
+=== enum rules
+@parts TYPE Mode : (Off, Auto := 10, Test); Other : (Off, Auto); M2 : Mode := Mode#Test; END_TYPE
+m : Mode; o : Other; i : INT; b : BOOL; m2 : M2;
+@gives m ==> Mode #0
+@gives m2 ==> Mode #11
+@gives Mode_TO_INT(Mode#Test) ==> INT 11
+@gives mode_to_int(m) ==> INT 0
+@gives m = Mode.Off ==> BOOL TRUE
+@gives m < Mode.Auto ==> E0401
+@gives m = 0 ==> E0401
+@gives m = o ==> E0401
+@gives m = Auto ==> E0301
+@gives Mode#Nope ==> E0301
+@gives Mode_TO_DINT(m) ==> E0501
+@gives INT_TO_Mode(1) ==> E0501
+@gives M2#Auto ==> Mode #10
+@gives M2_TO_INT(m) ==> INT 0
+@gives SEL(TRUE, m, Mode#Auto) ==> Mode #10
+@gives m + 1 ==> E0401
+
+=== enum test value
+TYPE Mode : (Off, Auto := 10, Test); M2 : Mode := Mode#Test; END_TYPE
+PROGRAM Main VAR m : M2; END_VAR END_PROGRAM
+@then Main.m = #11
+
+=== start values nested
+TYPE
+Speed : REAL := 1.5;
+Inner : STRUCT a : INT := 3; b : Speed; c : ARRAY[1..2] OF INT := [7]; END_STRUCT;
+Row : ARRAY[1..3] OF INT := [10, 20, 30];
+InnerD : Inner := (a := 50);
+Outer : STRUCT i1 : Inner; i2 : InnerD; i3 : Inner := (b := 9.0); r : Row; n : ARRAY[0..1] OF Inner := [(a := 1)]; s : STRING[5] := 'abcdefg'; END_STRUCT
+Al : Row;
+END_TYPE
+VAR_GLOBAL CONSTANT N : INT := 2; END_VAR
+PROGRAM Main
+VAR o : Outer; o2 : Outer := (i2 := (b := 2.0), r := [1]); sp : Speed; sq : Speed := 4; rr : ARRAY[1..2] OF Row; r2 : ARRAY[1..2] OF Row := [[5]];
+m : ARRAY[1..2, 1..3] OF INT := [1, 2, N(9), 5]; al : Al; q : ARRAY[1..5] OF INT := [1, 3(0), 2]; x, y : INT := 5; t : TON := (PT := T#5s); tt : ARRAY[1..3] OF TON := [(PT := T#1s), 2((PT := T#2s))]; END_VAR
+END_PROGRAM
+@then Main.o.i1.a = 3
+@then Main.o.i1.b = 1.5
+@then Main.o.i1.c[1] = 7
+@then Main.o.i1.c[2] = 0
+@then Main.o.i2.a = 50
+@then Main.o.i2.b = 1.5
+@then Main.o.i3.a = 3
+@then Main.o.i3.b = 9.0
+@then Main.o.r[3] = 30
+@then Main.o.n[0].a = 1
+@then Main.o.n[1].a = 3
+@then Main.o.n[1].b = 1.5
+@then Main.o.s = 'abcde'
+@then Main.o2.i2.a = 3
+@then Main.o2.i2.b = 2.0
+@then Main.o2.r[1] = 1
+@then Main.o2.r[2] = 0
+@then Main.sp = 1.5
+@then Main.sq = 4.0
+@then Main.rr[2][2] = 20
+@then Main.r2[1][1] = 5
+@then Main.r2[1][2] = 0
+@then Main.r2[2][1] = 10
+@then Main.m[1,1] = 1
+@then Main.m[1,2] = 2
+@then Main.m[1,3] = 9
+@then Main.m[2,1] = 9
+@then Main.m[2,2] = 5
+@then Main.m[2,3] = 0
+@then Main.al[2] = 20
+@then Main.q[5] = 2
+@then Main.y = 5
+@then Main.t.PT = 5000000000ns
+@then Main.tt[3].PT = 2000000000ns
+
+=== block start values
+FUNCTION_BLOCK F VAR_INPUT a : INT := 3; s : STRING[4] := 'hey'; END_VAR VAR_OUTPUT q : INT := 9; END_VAR VAR v : INT := 11; t : TON := (PT := T#3s); END_VAR VAR_TEMP z : INT := 4; END_VAR
+q := q + z; z := 100; END_FUNCTION_BLOCK
+FUNCTION_BLOCK G VAR f : F := (a := 8); gg : ARRAY[1..2] OF F := [(s := 'x')]; END_VAR f(); END_FUNCTION_BLOCK
+PROGRAM Main VAR g : G; h : F := (a := 1); END_VAR g(); h(); END_PROGRAM
+@scans 2
+@then Main.g.f.a = 8
+@then Main.g.f.s = 'hey'
+@then Main.g.f.q = 17
+@then Main.g.f.v = 11
+@then Main.g.gg[1].s = 'x'
+@then Main.g.gg[1].a = 3
+@then Main.g.gg[2].s = 'hey'
+@then Main.h.a = 1
+@then Main.h.t.PT = 3000000000ns
+
+=== const lookups any order
+VAR_GLOBAL CONSTANT A : INT := B + 1; B : INT := C * 2; C : INT := 3; S : STRING[A] := 'abcdefghij'; R : REAL := A; M : ARRAY[1..A] OF INT := [A(B)]; END_VAR
+PROGRAM Main VAR x : INT; ss : STRING; rr : REAL; y : INT; z : ARRAY[C..A] OF INT; i : INT := 4; END_VAR
+x := A; ss := S; rr := R; y := M[i + 3]; z[7] := M[2];
+END_PROGRAM
+@then Main.x = 7
+@then Main.ss = 'abcdefg'
+@then Main.rr = 7.0
+@then Main.y = 6
+@then Main.z[7] = 6
+
+=== const circle
+VAR_GLOBAL CONSTANT A : INT := B; B : INT := A; END_VAR
+PROGRAM Main END_PROGRAM
+@errors E0308
+
+=== const errors
+VAR_GLOBAL CONSTANT A : INT := INT#32767 + INT#1; B : REAL := REAL#1.0E38 * REAL#10.0; D : SINT := -SINT#-128; E : LREAL := LREAL#1.0 / LREAL#0.0; F : INT := 5 / 0; G : UINT := UINT#1 - UINT#2; END_VAR
+PROGRAM Main END_PROGRAM
+@errors E0404 E0404 E0404 E0404 E0404 E0410
+
+=== fault line and path
+FUNCTION_BLOCK Mixer
+VAR_INPUT d : INT; END_VAR
+VAR x : INT; END_VAR
+x := 5
+  + 7 /
+  d;
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Outer VAR m : ARRAY[1..3] OF Mixer; END_VAR
+m[1](d := 1);
+m[2](d := 0);
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR o : Outer; n : INT; END_VAR
+n := 1;
+o();
+n := 2;
+END_PROGRAM
+@stops F0002: division by zero, at src/a.st:5 in Mixer (Main.o.m[2])
+@then Main.n = 1
+
+=== fault through inout and writes before
+VAR_GLOBAL gm : ARRAY[0..1] OF B; END_VAR
+FUNCTION_BLOCK B VAR a : ARRAY[1..10] OF INT; END_VAR VAR_INPUT i : INT; END_VAR
+a[1] := 5;
+a[i] := 6;
+a[2] := 7;
+END_FUNCTION_BLOCK
+FUNCTION Go VAR_IN_OUT b : B; END_VAR b(i := 11); END_FUNCTION
+PROGRAM Main
+%QB0 := 5;
+Go(gm[1]);
+END_PROGRAM
+@stops F0001: index 11 is outside 1..10, at src/a.st:4 in B (gm[1])
+@then gm[1].a[1] = 5
+@then gm[1].a[2] = 0
+
+=== fault for and endless
+PROGRAM Main
+VAR i : INT; s : LINT; END_VAR
+i := 9;
+FOR i := 1
+ TO 5
+ BY s
+DO ; END_FOR
+END_PROGRAM
+@stops F0003: the step of a FOR is 0, at src/a.st:4 in Main
+
+=== endless
+PROGRAM Main VAR i : INT; END_VAR
+WHILE TRUE DO i := i + 1; END_WHILE
+END_PROGRAM
+@stops F0004
+
+=== assignment order right then index fault
+VAR_GLOBAL g : INT; END_VAR
+FUNCTION F : INT g := g + 1; F := 9; END_FUNCTION
+PROGRAM Main VAR a : ARRAY[1..2] OF INT; i : INT := 5; END_VAR
+a[i] := F();
+END_PROGRAM
+@stops F0001
+@then g = 1
+
+=== all args evaluated even select
+PROGRAM Main VAR a : ARRAY[1..2] OF INT; i : INT := 5; r : INT; END_VAR
+r := SEL(i <= 2, 0, a[i]);
+END_PROGRAM
+@stops F0001
+
+=== struct array funcs
+TYPE P : STRUCT x : INT; y : INT; END_STRUCT; A3 : ARRAY[1..3] OF P; END_TYPE
+FUNCTION Mk : P VAR_INPUT x : INT; y : INT := 8; END_VAR Mk.x := x; Mk.y := y; END_FUNCTION
+FUNCTION Rev : A3 VAR_INPUT a : A3; END_VAR VAR i : INT; END_VAR FOR i := 1 TO 3 DO Rev[i] := a[4 - i]; END_FOR END_FUNCTION
+FUNCTION Tot : INT VAR_INPUT a : A3; p : P; END_VAR VAR i : INT; END_VAR FOR i := 1 TO 3 DO Tot := Tot + a[i].x; END_FOR Tot := Tot * 10 + p.y; a := a; END_FUNCTION
+PROGRAM Main VAR a : A3; b : A3; t : INT; i : INT := 2; END_VAR
+a[1] := Mk(x := 1); a[i] := Mk(y := 5, x := 2); a[3] := a[i]; a[3].x := 3;
+b := Rev(a); a := Rev(Rev(b));
+t := Tot(Rev(b), Mk(0, 4));
+END_PROGRAM
+@errors E0402
+
+=== bits
+PROGRAM Main VAR w : ARRAY[1..2] OF WORD; i : INT := 1; b : BOOL; l : LWORD; y : BYTE := 16#FF; j : INT; END_VAR
+w[i].15 := TRUE; w[i + 1].%X0 := TRUE; w[i].0 := w[2].0; l.63 := TRUE; y.7 := FALSE; b := l.63 AND NOT y.7; l.0 := b;
+END_PROGRAM
+@then Main.w[1] = 32769
+@then Main.w[2] = 1
+@then Main.l = 9223372036854775809
+@then Main.y = 127
+@then Main.b = TRUE
+
+=== timers table
+PROGRAM Main VAR n : INT; a : TON; b : TOF; c : TP; in2 : BOOL; q1 : DINT; e1 : LINT; q2 : DINT; q3 : DINT; e2 : LINT; e3 : LINT; t0 : TON; t15 : TON; s0 : INT; s15 : INT; tof0 : TOF; so : INT; tp0 : TP; sp : INT; END_VAR
+n := n + 1;
+a(IN := n < 5, PT := T#20ms); b(IN := n = 1, PT := T#20ms); c(IN := n = 1 OR n >= 4, PT := T#20ms);
+q1 := q1 * 10 + BOOL_TO_DINT(a.Q); e1 := e1 * 100 + TIME_TO_LINT(a.ET);
+q2 := q2 * 10 + BOOL_TO_DINT(b.Q); e2 := e2 * 100 + TIME_TO_LINT(b.ET);
+q3 := q3 * 10 + BOOL_TO_DINT(c.Q); e3 := e3 * 100 + TIME_TO_LINT(c.ET);
+t0(IN := TRUE); IF t0.Q AND s0 = 0 THEN s0 := n; END_IF
+t15(IN := TRUE, PT := T#15ms); IF t15.Q AND s15 = 0 THEN s15 := n; END_IF
+tof0(IN := n = 1); IF NOT tof0.Q AND so = 0 THEN so := n; END_IF
+tp0(IN := TRUE); IF tp0.Q THEN sp := n; END_IF
+END_PROGRAM
+@scans 5
+@then Main.q1 = 110
+@then Main.e1 = 10202000
+@then Main.q2 = 11100
+@then Main.e2 = 102020
+@then Main.q3 = 11011
+@then Main.e3 = 10000010
+@then Main.s0 = 1
+@then Main.s15 = 3
+@then Main.so = 2
+@then Main.sp = 0
+
+=== timer PT changes
+PROGRAM Main VAR n : INT; a : TON; b : TOF; c : TP; pt : TIME; q : DINT; e : LINT; eb : LINT; ec : LINT; x : TON; ex : LINT; END_VAR
+n := n + 1; pt := SEL(n >= 5, T#20ms, T#50ms);
+a(IN := TRUE, PT := pt); q := q * 10 + BOOL_TO_DINT(a.Q); e := e * 100 + TIME_TO_LINT(a.ET);
+b(IN := n = 1, PT := pt); eb := eb * 100 + TIME_TO_LINT(b.ET);
+c(IN := TRUE, PT := pt); ec := ec * 100 + TIME_TO_LINT(c.ET);
+IF n = 1 OR n = 4 OR n = 6 THEN x(IN := TRUE, PT := T#1s); x(); END_IF ex := TIME_TO_LINT(x.ET);
+END_PROGRAM
+@scans 6
+@then Main.q = 1100
+@then Main.e = 1020203040
+@then Main.eb = 10202020
+@then Main.ec = 1020202020
+@then Main.ex = 50
+
+=== counters
+PROGRAM Main VAR n : INT; u : CTU; d : CTD; b : CTUD; r1 : INT; r2 : INT; r3 : INT; x : INT; END_VAR
+n := n + 1;
+u(CU := n MOD 2 = 1, R := n = 5, PV := 2); d(CD := n MOD 2 = 1, LD := n = 1, PV := 3); b(CU := n MOD 2 = 1, CD := n = 3, R := FALSE, LD := n = 2, PV := 10);
+IF u.Q THEN r1 := r1 + n; END_IF
+END_PROGRAM
+@scans 7
+@then Main.u.CV = 1
+@then Main.r1 = 7
+@then Main.d.CV = 0
+@then Main.d.Q = TRUE
+@then Main.b.CV = 12
+@then Main.b.QU = TRUE
+
+=== scan time
+PROGRAM Main VAR t : TIME; f : TIME; n : INT; END_VAR n := n + 1; IF n = 1 THEN f := TIME(); END_IF t := TIME(); END_PROGRAM
+@scans 4
+@then Main.f = 0ns
+@then Main.t = 30000000ns
+
+=== warnings
+@source ok VAR_GLOBAL t1 : TON; END_VAR
+@source W0101 VAR_GLOBAL N : INT; END_VAR FUNCTION_BLOCK B VAR CONSTANT N : INT := 1; END_VAR END_FUNCTION_BLOCK PROGRAM Main END_PROGRAM
+
+=== uncalled POU rules
+FUNCTION Bad : INT Bad := 1.5; END_FUNCTION
+PROGRAM Main END_PROGRAM
+@errors E0401
+
+=== uncalled ok
+FUNCTION_BLOCK Big VAR a : ARRAY[1..1000000] OF LINT; END_VAR a[1] := 1; END_FUNCTION_BLOCK
+PROGRAM Main END_PROGRAM
+@accepted
+
+=== inst program var other pou
+FUNCTION F : INT F := Main.x; END_FUNCTION
+PROGRAM Main VAR x : INT; END_VAR END_PROGRAM
+@errors E0412
+
+=== local same as type and pou in declaration
+TYPE Speed : INT := 7; END_TYPE
+FUNCTION_BLOCK Pump VAR_OUTPUT q : INT := 3; END_VAR END_FUNCTION_BLOCK
+PROGRAM Main VAR Speed : Speed; Pump : Pump; x : Speed; y : INT; END_VAR Pump(); y := Speed + Pump.q; END_PROGRAM
+@then Main.y = 10
+@then Main.x = 7
+
+=== external
+VAR_GLOBAL a : INT := 3; END_VAR
+FUNCTION_BLOCK B VAR_EXTERNAL a : INT; END_VAR VAR_OUTPUT o : INT; END_VAR a := a + 1; o := a; END_FUNCTION_BLOCK
+PROGRAM Main VAR b : B; END_VAR b(); a := a * 2; END_PROGRAM
+@then a = 8
+@then Main.b.o = 4
+
+=== elsif chain
+PROGRAM Main VAR i : INT; r : ARRAY[1..5] OF INT; END_VAR
+FOR i := 1 TO 5 DO IF i = 1 THEN r[i] := 1; ELSIF i < 3 THEN r[i] := 2; ELSIF i = 2 THEN r[i] := 99; ELSIF i = 4 THEN ; ELSE r[i] := 5; END_IF END_FOR
+END_PROGRAM
+@then Main.r[1] = 1
+@then Main.r[2] = 2
+@then Main.r[3] = 5
+@then Main.r[4] = 0
+@then Main.r[5] = 5
+
+=== N above the types
+VAR_GLOBAL CONSTANT N : INT := 3; END_VAR
+TYPE A : ARRAY[1..N] OF INT; B : ARRAY[1..N] OF INT; END_TYPE
+PROGRAM Main
+VAR x : A; y : B; i : INT := 2; r : INT; END_VAR
+x[i] := 5; y[i] := 6; r := x[i] + y[i];
+END_PROGRAM
+@then Main.r = 11
+
+=== N in an earlier file
+VAR_GLOBAL CONSTANT N : INT := 3; END_VAR
+@file src/b.st
+TYPE A : ARRAY[1..N] OF INT; B : ARRAY[1..N] OF INT; END_TYPE
+@file src/c.st
+PROGRAM Main
+VAR x : A; y : B; i : INT := 2; r : INT; END_VAR
+x[i] := 5; y[i] := 6; r := x[i] + y[i];
+END_PROGRAM
+@then Main.r = 11
+
+=== N above global arrays, no TYPE
+VAR_GLOBAL CONSTANT N : INT := 3; END_VAR
+VAR_GLOBAL A1 : ARRAY[1..N] OF INT; A2 : ARRAY[1..N] OF INT; END_VAR
+PROGRAM Main
+A2[2] := 6;
+END_PROGRAM
+@then A2[2] = 6
+
+=== N above, function input silent
+VAR_GLOBAL CONSTANT N : INT := 3; END_VAR
+TYPE A : ARRAY[1..N] OF INT; B : ARRAY[1..N] OF INT; END_TYPE
+FUNCTION Sum : INT VAR_INPUT x : B; END_VAR Sum := x[1] + x[2]; END_FUNCTION
+PROGRAM Main VAR y : A := [1, 2, 3]; r : INT := 77; END_VAR
+r := Sum(y);
+END_PROGRAM
+@then Main.r = 3
+
+=== F1 spreads through a constant
+TYPE Mode : (Off, Auto) := Auto; END_TYPE
+PROGRAM Main
+VAR CONSTANT c : Mode; d : Mode := c; END_VAR VAR m : Mode := Mode#Off; END_VAR
+m := d;
+END_PROGRAM
+@then Main.m = #1
+
+=== struct array funcs ok
+TYPE P : STRUCT x : INT; y : INT; END_STRUCT; A3 : ARRAY[1..3] OF P; END_TYPE
+FUNCTION Mk : P VAR_INPUT x : INT; y : INT := 8; END_VAR Mk.x := x; Mk.y := y; END_FUNCTION
+FUNCTION Rev : A3 VAR_INPUT a : A3; END_VAR VAR i : INT; END_VAR FOR i := 1 TO 3 DO Rev[i] := a[4 - i]; END_FOR END_FUNCTION
+FUNCTION Tot : INT VAR_INPUT a : A3; p : P; END_VAR VAR i : INT; END_VAR FOR i := 1 TO 3 DO Tot := Tot * 10 + a[i].x; END_FOR Tot := Tot * 10 + p.y; END_FUNCTION
+PROGRAM Main VAR a : A3; b : A3; t : INT; i : INT := 2; u : INT; END_VAR
+a[1] := Mk(x := 1); a[i] := Mk(y := 5, x := 2); a[3] := a[i]; a[3].x := 3;
+b := Rev(a); u := Tot(b, a[1]); a := Rev(Rev(b));
+t := Tot(Rev(b), Mk(0, 4));
+END_PROGRAM
+@then Main.b[1].x = 3
+@then Main.b[1].y = 5
+@then Main.b[3].y = 8
+@then Main.u = 3218
+@then Main.a[1].x = 3
+@then Main.t = 1234
+
+=== small rules
+@source E0303 TYPE Mode : (A, B); END_TYPE FUNCTION Mode_TO_INT : INT END_FUNCTION PROGRAM Main END_PROGRAM
+@source ok FUNCTION WORD_TO_REAL : REAL VAR_INPUT w : WORD; END_VAR END_FUNCTION PROGRAM Main VAR r : REAL; END_VAR r := WORD_TO_REAL(16#1); END_PROGRAM
+@source E0404 PROGRAM Main VAR a : ARRAY[1..3] OF INT; END_VAR a[INT#32767 + INT#1] := 1; END_PROGRAM
+@source E0410 PROGRAM Main VAR a : INT; END_VAR a := 5 / (INT#32767 + INT#1 + INT#-32768); END_PROGRAM
+@source E0408 PROGRAM Main VAR a : INT; END_VAR FOR a := 1 TO 3 BY INT#32767 + INT#1 + INT#-32768 DO ; END_FOR END_PROGRAM
+@source E0308 VAR_GLOBAL CONSTANT C0 : ARRAY[1..N0] OF INT := [1]; N0 : INT := N1; N1 : INT := N0; END_VAR
+@source E0404 TYPE A : ARRAY[1..C] OF INT; END_TYPE VAR_GLOBAL CONSTANT C : STRING[N] := 'x'; N : INT := INT#200 * INT#200; END_VAR
+
+=== const struct with start of the type
+TYPE S : STRUCT a : INT; m : Mode; END_STRUCT; S2 : S := (a := 4, m := Mode#On); Mode : (Off, On); R : ARRAY[1..2] OF INT := [8, 9]; END_TYPE
+PROGRAM Main VAR CONSTANT c : S2; d : R; END_VAR VAR x : INT; y : INT; m : Mode; i : INT := 2; END_VAR
+x := c.a; m := c.m; y := d[i] + d[1]; END_PROGRAM
+@then Main.x = 4
+@then Main.m = #1
+@then Main.y = 17
+
+=== consts as start and count
+TYPE Motor : STRUCT Speed : INT := NOM; Max : INT := NOM * 2; Names : ARRAY[1..2] OF STRING[8] := [2('m')]; END_STRUCT; END_TYPE
+VAR_GLOBAL CONSTANT NOM : INT := 1500; END_VAR
+PROGRAM Main VAR m : ARRAY[1..3] OF Motor; END_VAR END_PROGRAM
+@then Main.m[3].Speed = 1500
+@then Main.m[3].Max = 3000
+
+=== realistic: one length for two types
+TYPE
+  Recipe : STRUCT Name : STRING[20]; Dose : ARRAY[1..PUMPS] OF REAL; END_STRUCT;
+  Pumps_ : STRUCT On : ARRAY[1..PUMPS] OF BOOL; END_STRUCT;
+END_TYPE
+VAR_GLOBAL CONSTANT PUMPS : INT := 4; END_VAR
+FUNCTION AllOff : BOOL
+VAR_INPUT p : Pumps_; END_VAR
+VAR i : INT; END_VAR
+AllOff := TRUE;
+FOR i := 1 TO PUMPS DO
+  IF p.On[i] THEN AllOff := FALSE; END_IF
+END_FOR
+END_FUNCTION
+PROGRAM Main VAR r : Recipe; q : Pumps_; o : BOOL; END_VAR
+q.On[1] := TRUE; o := AllOff(q); r.Dose[2] := 1.5;
+END_PROGRAM
+@then Main.o = FALSE
+
+=== interlock that is silently gone
+VAR_GLOBAL CONSTANT Stopped : State; END_VAR
+TYPE State : (Running, Stop, Fault) := Stop; END_TYPE
+PROGRAM Main
+VAR s : State := State#Running; END_VAR
+%QX0.0 := TRUE;
+s := State#Stop;
+IF s = Stopped THEN
+  %QX0.0 := FALSE;
+END_IF
+END_PROGRAM
+@output 0 0

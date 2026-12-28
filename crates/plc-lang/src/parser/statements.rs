@@ -22,7 +22,7 @@ impl Parser<'_> {
     /// CASE, or the end of the POU.
     pub(super) fn statements(&mut self) -> Vec<Node<Stmt>> {
         let mut statements = Vec::new();
-        while !self.gave_up {
+        while self.gave_up.is_none() {
             let token = self.cur();
             if token.kind == TokenKind::End
                 || is_part(token.keyword)
@@ -50,15 +50,15 @@ impl Parser<'_> {
             let from = self.pos;
             let value = match self.statement() {
                 Ok(statement) => statement,
-                Err(Failed) => {
+                Err(reported) => {
                     // Always go on, also when nothing was read.
                     if self.pos == from {
                         self.advance();
                     }
-                    if !self.gave_up {
+                    if self.gave_up.is_none() {
                         self.skip_statement();
                     }
-                    Stmt::Bad
+                    Stmt::Bad(reported)
                 }
             };
             statements.push(Node {
@@ -131,7 +131,7 @@ impl Parser<'_> {
                     && next(3, Sym::Assign)))
     }
 
-    fn statement(&mut self) -> Parse<Stmt> {
+    fn statement(&mut self) -> Outcome<Stmt> {
         let token = self.cur();
         let simple = |p: &mut Self, statement| {
             p.advance();
@@ -155,13 +155,13 @@ impl Parser<'_> {
             }
             Some(Keyword::Unsupported(feature)) => {
                 self.advance();
-                let failed = self.unsupported(feature, token.span);
+                let reported = self.unsupported(feature, token.span);
                 let word = self.slice(token.span).to_string();
                 if !word.eq_ignore_ascii_case("GOTO") && self.skip_to_end_of(&word) {
                     self.take_symbol(Sym::Semicolon);
-                    return Ok(Stmt::Bad);
+                    return Ok(Stmt::Bad(reported));
                 }
-                Err(failed)
+                Err(reported)
             }
             _ => {
                 if self.take_symbol(Sym::Semicolon) {
@@ -175,7 +175,7 @@ impl Parser<'_> {
         }
     }
 
-    fn assignment_or_call(&mut self) -> Parse<Stmt> {
+    fn assignment_or_call(&mut self) -> Outcome<Stmt> {
         let first = self.cur();
         let (target, name) = if first.kind == TokenKind::Address {
             let target = self.primary()?;
@@ -207,7 +207,7 @@ impl Parser<'_> {
             TokenKind::Symbol(Sym::Assign) => {
                 self.advance();
             }
-            TokenKind::Symbol(Sym::Equal) if !self.is_known() => {
+            TokenKind::Symbol(Sym::Equal) if self.known().is_none() => {
                 self.fail(format!("write {name} := ... to assign; = compares"));
                 self.advance();
             }
@@ -247,19 +247,20 @@ impl Parser<'_> {
     // Statements with a body
 
     fn indent(&self, token: Seen) -> Option<u32> {
-        let before = &self.text[..token.span.start as usize];
-        let start = before.rfind(['\r', '\n']).map_or(0, |i| i + 1);
-        // Tabs and spaces count the same; people don't mix them in one file.
-        token.starts_line.then(|| token.span.start - start as u32)
+        // Only then, because a line can be as long as the file.
+        token.starts_line.then(|| {
+            let before = &self.text[..token.span.start as usize];
+            let start = before.rfind(['\r', '\n']).map_or(0, |i| i + 1);
+            // Tabs and spaces count the same; people don't mix them in one file.
+            token.span.start - start as u32
+        })
     }
 
     /// Reads a statement that ends with `end`. Starts at its keyword.
-    fn block(&mut self, end: Keyword, inner: fn(&mut Self) -> Parse<Stmt>) -> Parse<Stmt> {
+    fn block(&mut self, end: Keyword, inner: fn(&mut Self) -> Outcome<Stmt>) -> Outcome<Stmt> {
         let token = self.cur();
-        if self.nesting >= MAX_NESTING {
-            self.gave_up = true;
-        }
-        self.nested(token.span, |p| {
+        let is_too_deep = self.nesting >= MAX_NESTING;
+        let statement = self.nested(token.span, |p| {
             p.open.push(Open {
                 keyword: token.keyword.unwrap_or(end),
                 end,
@@ -267,6 +268,7 @@ impl Parser<'_> {
                 indent: p.indent(token),
                 suspect: None,
                 else_if: false,
+                not_closed: None,
             });
             let depth = p.open.len();
             p.advance();
@@ -276,11 +278,15 @@ impl Parser<'_> {
                 p.close(open);
             }
             statement
-        })
+        });
+        if let (true, Err(reported)) = (is_too_deep, &statement) {
+            self.gave_up = Some(*reported);
+        }
+        statement
     }
 
     fn close(&mut self, open: Open) {
-        if self.gave_up {
+        if self.gave_up.is_some() || open.not_closed.is_some() {
             return;
         }
         let token = self.cur();
@@ -297,41 +303,47 @@ impl Parser<'_> {
             self.take_symbol(Sym::Semicolon);
             return;
         }
-        if self.is_known() {
-            return;
+        self.not_closed(&open);
+    }
+
+    /// Reports that this statement has no end.
+    fn not_closed(&mut self, open: &Open) -> Reported {
+        if let Some(reported) = self.gave_up.or(self.known()).or(self.lost_end) {
+            return reported;
         }
         let word = open.keyword.text();
         let message = format!("this {word} has no {}", open.end.text());
-        self.report(
-            codes::NOT_CLOSED,
-            open.suspect.unwrap_or(open.span),
-            message,
-        );
+        let place = open.suspect.unwrap_or(open.span);
+        let reported = self.report(codes::NOT_CLOSED, place, message);
         if open.else_if && open.suspect.is_none() {
             self.help("write ELSIF for ELSE IF, or give the second IF its own END_IF");
         }
+        reported
     }
 
     /// An expression up to `end`, such as `THEN`. After an error, `end` is still found.
     fn header(&mut self, end: Keyword) -> Node<Expr> {
         let first = self.cur().span;
-        let Ok(condition) = self.expression() else {
-            self.skip_header(end);
-            return bad(first);
-        };
-        if self.is_symbol(Sym::Assign) {
-            self.fail("write = to compare; := assigns");
-        } else if self.take_keyword(end) {
-            return condition;
-        } else {
-            let next_line = self.cur().starts_line;
-            self.missing(end.text());
-            if next_line {
-                return condition;
+        let reported = match self.expression() {
+            Err(reported) => reported,
+            Ok(condition) => {
+                if self.take_keyword(end) {
+                    return condition;
+                }
+                if self.is_symbol(Sym::Assign) {
+                    self.fail("write = to compare; := assigns")
+                } else {
+                    let next_line = self.cur().starts_line;
+                    let reported = self.missing(end.text());
+                    if next_line {
+                        return condition;
+                    }
+                    reported
+                }
             }
-        }
+        };
         self.skip_header(end);
-        bad(first)
+        bad(first, reported)
     }
 
     /// Skips to behind `end`, but not over the end of the line's statement.
@@ -369,7 +381,7 @@ impl Parser<'_> {
         }
     }
 
-    fn if_statement(&mut self) -> Parse<Stmt> {
+    fn if_statement(&mut self) -> Outcome<Stmt> {
         let mut branches = Vec::new();
         loop {
             let condition = self.header(Keyword::Then);
@@ -411,16 +423,16 @@ impl Parser<'_> {
         outer.iter().any(|open| open.accepts(keyword))
     }
 
-    fn case_statement(&mut self) -> Parse<Stmt> {
+    fn case_statement(&mut self) -> Outcome<Stmt> {
         let selector = self.header(Keyword::Of);
         let mut branches = Vec::new();
         loop {
+            let token = self.cur();
             if !self.is_label() {
-                let token = self.cur();
                 if token.kind == TokenKind::End
                     || is_end(token.keyword)
                     || is_part(token.keyword)
-                    || self.gave_up
+                    || self.gave_up.is_some()
                 {
                     break;
                 }
@@ -445,11 +457,14 @@ impl Parser<'_> {
             }
             let labels = match self.labels() {
                 Ok(labels) => labels,
-                Err(Failed) => {
+                Err(reported) => {
                     while !self.is_symbol(Sym::Colon) && self.cur().kind != TokenKind::End {
                         self.advance();
                     }
-                    Vec::new()
+                    vec![Label {
+                        low: bad(token.span, reported),
+                        high: None,
+                    }]
                 }
             };
             if !self.take_symbol(Sym::Colon) {
@@ -470,7 +485,7 @@ impl Parser<'_> {
         })
     }
 
-    fn labels(&mut self) -> Parse<Vec<Label>> {
+    fn labels(&mut self) -> Outcome<Vec<Label>> {
         let mut labels = Vec::new();
         loop {
             let low = self.expression()?;
@@ -486,30 +501,52 @@ impl Parser<'_> {
         }
     }
 
-    /// Whether a label of an open CASE starts here: values and a colon. No statement looks like
-    /// that.
+    /// Whether a label of an open CASE starts here: an expression and a colon. No statement looks
+    /// like that.
     fn is_label(&self) -> bool {
         if !self.open.iter().any(|open| open.keyword == Keyword::Case) {
             return false;
         }
         let mut after_value = false;
+        // Brackets of a call that are open here.
+        let mut depth = 0usize;
         for (i, token) in self.tokens[self.pos..].iter().enumerate() {
+            if depth > 0 {
+                match token.kind {
+                    TokenKind::Symbol(Sym::Open) => depth += 1,
+                    TokenKind::Symbol(Sym::Close) => depth -= 1,
+                    TokenKind::Symbol(Sym::Semicolon) | TokenKind::End => return false,
+                    _ => {}
+                }
+                continue;
+            }
             let is_value = match token.kind {
                 TokenKind::Symbol(sym) => match sym {
                     Sym::Colon => return i > 0,
                     Sym::Comma | Sym::Range | Sym::Point | Sym::Hash => false,
-                    Sym::Plus | Sym::Minus | Sym::Times | Sym::Divide => false,
-                    // Behind a value this is a call.
-                    Sym::Open if !after_value => false,
+                    Sym::Plus | Sym::Minus | Sym::Times | Sym::Divide | Sym::Power => false,
+                    // A label is a constant expression, so it can compare too.
+                    Sym::And | Sym::Equal | Sym::NotEqual => false,
+                    Sym::Less | Sym::LessEqual | Sym::Greater | Sym::GreaterEqual => false,
+                    // Behind a value this is a call. That can't be a label, but `F(1):` is meant
+                    // as one.
+                    Sym::Open if after_value => {
+                        depth = 1;
+                        continue;
+                    }
+                    Sym::Open => false,
                     Sym::Close => {
                         after_value = false;
                         true
                     }
                     _ => return false,
                 },
-                TokenKind::Number | TokenKind::Text | TokenKind::Time | TokenKind::Bad => true,
+                TokenKind::Number | TokenKind::Text | TokenKind::Time | TokenKind::Bad(_) => true,
                 TokenKind::Word => match token.keyword {
                     Some(Keyword::True | Keyword::False) => true,
+                    Some(
+                        Keyword::And | Keyword::Or | Keyword::Xor | Keyword::Mod | Keyword::Not,
+                    ) => false,
                     _ if self.is_name(*token) => true,
                     _ => return false,
                 },
@@ -523,14 +560,15 @@ impl Parser<'_> {
         false
     }
 
-    fn for_statement(&mut self) -> Parse<Stmt> {
+    fn for_statement(&mut self) -> Outcome<Stmt> {
         let first = self.cur().span;
         let header = self.for_header();
         let (variable, from, to, by) = match header {
             Ok(header) => header,
-            Err(Failed) => {
+            Err(reported) => {
                 self.skip_header(Keyword::Do);
-                (bad(first), bad(first), bad(first), None)
+                let bad = || bad(first, reported);
+                (bad(), bad(), bad(), None)
             }
         };
         Ok(Stmt::For {
@@ -542,7 +580,7 @@ impl Parser<'_> {
         })
     }
 
-    fn for_header(&mut self) -> Parse<ForHeader> {
+    fn for_header(&mut self) -> Outcome<ForHeader> {
         let token = self.cur();
         if !self.is_name(token) {
             return Err(self.missing("the variable of the FOR"));
@@ -573,24 +611,23 @@ impl Parser<'_> {
         Ok((variable, from, to, by))
     }
 
-    fn while_statement(&mut self) -> Parse<Stmt> {
+    fn while_statement(&mut self) -> Outcome<Stmt> {
         Ok(Stmt::While {
             condition: self.header(Keyword::Do),
             body: self.statements(),
         })
     }
 
-    fn repeat_statement(&mut self) -> Parse<Stmt> {
+    fn repeat_statement(&mut self) -> Outcome<Stmt> {
         let body = self.statements();
         let first = self.cur().span;
-        let mut until = bad(first);
-        if self.take_keyword(Keyword::Until) {
+        let until = if self.take_keyword(Keyword::Until) {
             match self.expression() {
                 Ok(condition) => {
-                    until = condition;
                     self.take_symbol(Sym::Semicolon);
+                    condition
                 }
-                Err(Failed) => {
+                Err(reported) => {
                     while !is_end(self.cur().keyword)
                         && !is_part(self.cur().keyword)
                         && self.cur().kind != TokenKind::End
@@ -599,18 +636,31 @@ impl Parser<'_> {
                         self.advance();
                     }
                     self.take_symbol(Sym::Semicolon);
+                    bad(first, reported)
                 }
             }
         } else if self.is_keyword(Keyword::EndRepeat) {
-            self.missing("UNTIL and a condition");
-        }
+            bad(first, self.missing("UNTIL and a condition"))
+        } else {
+            // There is no end either, so this is all that will be said about it.
+            let reported = match self.open.pop() {
+                Some(mut open) => {
+                    let reported = self.not_closed(&open);
+                    open.not_closed = Some(reported);
+                    self.open.push(open);
+                    reported
+                }
+                None => self.bug(first),
+            };
+            bad(first, reported)
+        };
         Ok(Stmt::Repeat { body, until })
     }
 }
 
-fn bad(span: Span) -> Node<Expr> {
+fn bad(span: Span, reported: Reported) -> Node<Expr> {
     Node {
-        value: Expr::Bad,
+        value: Expr::Bad(reported),
         span,
     }
 }

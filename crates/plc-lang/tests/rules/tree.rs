@@ -40,7 +40,7 @@ fn show(node: &Node<Expr>) -> String {
             let arguments: Vec<_> = arguments.collect();
             format!("{}[{}]", show_variable(&call.target), arguments.join("; "))
         }
-        Expr::Bad => "bad".to_string(),
+        Expr::Bad(_) => "bad".to_string(),
     }
 }
 
@@ -82,6 +82,6 @@ pub fn show_start(start: &Start) -> String {
                 .map(|(name, value)| format!("{} := {}", name.text, show_start(&value.value)));
             format!("({})", members.collect::<Vec<_>>().join(", "))
         }
-        Start::Bad => "bad".to_string(),
+        Start::Bad(_) => "bad".to_string(),
     }
 }

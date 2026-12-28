@@ -127,7 +127,7 @@ impl<'a> Emitter<'a> {
             Home::Io(address) => self.base_spot(Base::Io(address)),
             Home::Constant => {
                 let (Base::Global(position) | Base::Local(position)) = base else {
-                    return Spot::at(0);
+                    return self.no_place();
                 };
                 let key = (key, position);
                 if let Some(at) = self.placed.get(&key) {
@@ -140,6 +140,12 @@ impl<'a> Emitter<'a> {
                 Spot::at(at)
             }
         }
+    }
+
+    /// For a place that can't exist.
+    fn no_place(&mut self) -> Spot {
+        self.broken();
+        Spot::at(0)
     }
 
     /// Finds the memory of a place. A variable index leaves an address on the stack, and each
@@ -162,7 +168,7 @@ impl<'a> Emitter<'a> {
                         Type::Structure(structure) => structure.members[member].ty,
                         Type::Block(pou, _) => checked.pous[pou.0 as usize].variables[member].ty,
                         Type::StandardBlock(block) => TypeId::of(block.members()[member].ty),
-                        _ => TypeId::UNKNOWN,
+                        _ => return self.no_place(),
                     };
                 }
                 (Step::Index(indexes), Type::Array { bounds, element }) => {
@@ -193,7 +199,7 @@ impl<'a> Emitter<'a> {
                         };
                     }
                 }
-                _ => self.broken(),
+                _ => return self.no_place(),
             }
         }
         if let (Some(bit), Some(whole)) = (place.bit, mem_type(types, ty)) {

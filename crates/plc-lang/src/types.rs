@@ -8,6 +8,7 @@ use plc_vm::memory::align_up;
 use plc_vm::{Block, Elementary};
 
 use super::literal::Value;
+use super::reported::Reported;
 use super::tree::PouId;
 
 /// Two types are the same (R-4.6.1, R-4.6.2) exactly when their numbers are equal.
@@ -15,9 +16,8 @@ use super::tree::PouId;
 pub struct TypeId(u32);
 
 impl TypeId {
-    /// The type of something with an error. It fits everything, so that there is no second
-    /// error. A checked program without errors doesn't have it.
-    pub const UNKNOWN: TypeId = TypeId(0);
+    /// The number of [`Type::Unknown`].
+    const UNKNOWN: TypeId = TypeId(0);
     pub const BOOL: TypeId = TypeId::of(Elementary::Bool);
     pub const INT: TypeId = TypeId::of(Elementary::Int);
     pub const DINT: TypeId = TypeId::of(Elementary::Dint);
@@ -28,6 +28,16 @@ impl TypeId {
 
     pub const fn of(ty: Elementary) -> TypeId {
         TypeId(1 + ty as u32)
+    }
+
+    /// The type of something with an error. Everything that meets it stays silent, see
+    /// [`reported`](crate::reported). A checked program without errors doesn't have it.
+    pub fn unknown(_: Reported) -> TypeId {
+        Self::UNKNOWN
+    }
+
+    pub fn is_unknown(self) -> bool {
+        self == Self::UNKNOWN
     }
 
     pub fn index(self) -> usize {

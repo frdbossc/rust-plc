@@ -209,7 +209,7 @@ fn what_can_stand_in_a_file() {
     let program = "PROGRAM P END_PROGRAM\n";
     assert_eq!(errors(&format!("{program}x := 1;")), [("E0201", 2)]);
     assert_eq!(
-        errors("FUNCTION F END_FUNCTION\n;\nPROGRAM P END_PROGRAM"),
+        errors("FUNCTION F END_FUNCTION\n;;\nPROGRAM P END_PROGRAM"),
         [("E0201", 2)]
     );
     for section in [

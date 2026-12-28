@@ -3,6 +3,7 @@
 
 mod addresses;
 mod calls;
+mod constants;
 mod conversions;
 mod errors;
 mod expressions;

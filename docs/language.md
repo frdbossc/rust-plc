@@ -38,7 +38,7 @@ This is the Structured Text of rust-plc, version 1. It follows IEC 61131-3, edit
 - **R-1.3.3** A name has at most 128 characters (E0306).
 - **R-1.3.4** The SCL forms `#name` and `"name"` are refused (E0108). The message says to write `name`. They are no part of the standard, and one name has one way to write it.
 - **R-1.3.5** A keyword from the table can't be a name (E0303).
-- **R-1.3.6** The names of standard functions and blocks of chapter 9, and of the conversions of chapter 5, can't be the name of a POU or a type (E0303). They can be the name of a variable, a parameter or a member: `Left : BOOL;` is fine, and `LEFT(s, 2)` still calls the function.
+- **R-1.3.6** The names of standard functions and blocks of chapter 9, and of the conversions of chapter 5, can't be the name of a POU or a type (E0303). That includes the conversion that an enumeration of the project brings, such as `Mode_TO_INT` (R-4.3.6). They can be the name of a variable, a parameter or a member: `Left : BOOL;` is fine, and `LEFT(s, 2)` still calls the function.
 
 | Keywords | |
 |---|---|
@@ -101,7 +101,7 @@ A minus sign in front of a number is an operator, except straight after `#`. R-6
 
 - **R-2.1.1** All files with the extension `.st` (in any case) in the folder `src` of the project and its subfolders form one program. Other files are ignored.
 - **R-2.1.2** The order of files, and of parts inside a file, has no influence. Something may be used before it is declared, except a local variable, which stands above the code anyway.
-- **R-2.1.3** A file holds any number of `PROGRAM`, `FUNCTION_BLOCK`, `FUNCTION`, `TYPE` and `VAR_GLOBAL` parts. Statements outside a POU are refused (E0201), and so are sections other than `VAR_GLOBAL` (E0309, R-3.1.1), and a `;` between two parts (E0201). An empty file, or one with only comments, is fine.
+- **R-2.1.3** A file holds any number of `PROGRAM`, `FUNCTION_BLOCK`, `FUNCTION`, `TYPE` and `VAR_GLOBAL` parts. Statements outside a POU are refused (E0201), and so are sections other than `VAR_GLOBAL` (E0309, R-3.1.1). One `;` may stand behind the end of a part or section, such as `END_VAR;` and `END_FUNCTION;`; a second one is refused (E0201). An empty file, or one with only comments, is fine.
 - **R-2.1.4** A project without `.st` files in `src` is refused (E0001). When there is a `main.st` next to `machine.toml`, the message says to move it into `src`.
 
 This replaces the single `main.st` of phase 1. The old text goes inside a PROGRAM:
@@ -139,7 +139,7 @@ END_PROGRAM
 
 ### 2.5 TYPE
 
-- **R-2.5.1** `TYPE ... END_TYPE` holds one or more types, each ending with `;`. After `END_STRUCT` the `;` may be left out.
+- **R-2.5.1** `TYPE ... END_TYPE` holds any number of types, also none, each ending with `;`. After `END_STRUCT` the `;` may be left out.
 
 ```iecst
 TYPE
@@ -183,9 +183,9 @@ END_TYPE
 ### 3.2 Constants
 
 - **R-3.2.1** A variable in a CONSTANT section never changes. Writing it is refused (E0402). It must have a start value (E0403), except where its type was declared with one, such as `TYPE Speed : REAL := 1.5; END_TYPE`.
-- **R-3.2.2** A **constant expression** has only literals, constants of an elementary type, STRING or enumeration, enumeration values, operators and brackets. It is needed for start values, array bounds, string lengths, enumeration values and CASE labels. Anything else there is refused (E0403), also a function call.
+- **R-3.2.2** A **constant expression** has only literals, constants of an elementary type, STRING or enumeration, single bits of such a constant (`w.3`), enumeration values, operators and brackets. It is needed for start values, array bounds, string lengths, enumeration values and CASE labels. Anything else there is refused (E0403), also a function call.
 - **R-3.2.3** In a constant expression a result outside its type is refused (E0404), where the same calculation in a statement would wrap around: `VAR CONSTANT c : INT := INT#32767 + INT#1; END_VAR` is an error. A REAL or LREAL that would be infinite or NaN is refused too (E0404): `LREAL#1.0 / LREAL#0.0`.
-- **R-3.2.4** Constants may refer to each other in any order. A circle is refused (E0308).
+- **R-3.2.4** Constants and types may refer to each other in any order. A circle is refused (E0308), also one through a type: `C1 : STRING[C1] := 'a';`, or `TYPE E : (A := C2); END_TYPE` with `C2 : E := E#A;`. A constant with its own value doesn't need the start value of its type.
 - **R-3.2.5** A constant can't be an instance (E0305). It may be a structure, array or string.
 
 ### 3.3 Start values
@@ -265,7 +265,7 @@ A path is the full name of a variable for the API, scenario files, retained valu
 
 - **R-4.3.1** `(A, B := 5, C)` gives each name a number: the first is 0, each next one is one more than the one before, unless it has its own. Here 0, 5 and 6.
 - **R-4.3.2** The numbers are of type INT (E0404). The same name or the same number twice in one enumeration is refused (E0302).
-- **R-4.3.3** A value is written `Mode#Auto` or, as in TwinCAT, `Mode.Auto`. The name alone is refused (E0301). There are no blanks around the `#`. In `Mode.Auto`, a variable called `Mode` goes first.
+- **R-4.3.3** A value is written `Mode#Auto` or, as in TwinCAT, `Mode.Auto`. The name alone is refused (E0301). There are no blanks around the `#`. In `Mode.Auto`, a variable called `Mode` goes first. `T#` and `TIME#` always start a time (R-1.5.1), so a value of an enumeration called `T` is written `T.Auto`.
 - **R-4.3.4** The start value of the type is its first value, or the one after the list: `TYPE Mode : (Off, Auto) := Auto; END_TYPE`. Inside the type the name stands alone.
 - **R-4.3.5** Two values of the same enumeration can be compared with `=` and `<>`, and assigned. Other operators, numbers and other enumerations are refused (E0401).
 - **R-4.3.6** `Mode_TO_INT(m)`, with the name of the type, gives the number. There is no conversion from a number to an enumeration, so a variable always holds a value of its list.
@@ -439,6 +439,7 @@ A constant with a name has the type of its declaration. It isn't untyped.
 - **R-6.4.7** Reals follow IEEE 754, each operation rounded to the nearest value of its own type and halves to even. They never stop the program: with `a : REAL := 1.0;` and `z : REAL;`, `a / z` and `a / 0.0` are infinity and `z / z` is NaN.
 - **R-6.4.8** `-` with one operand works on signed integers, reals and TIME. The lowest integer stays itself. For unsigned types it is refused (E0401). `+` with one operand works on all numbers and TIME and changes nothing.
 - **R-6.4.9** `**` takes the common type of its operands. An integer type then becomes REAL when it converts to REAL by itself, LREAL when it converts to LREAL, and is otherwise refused (E0401). The result has that type: with `i : INT := 3;`, `i ** 2` is the REAL 9.0. It is the function `EXPT` (R-9.6.3).
+- **R-6.4.10** A divisor, an index (R-4.5.3) or a step (R-7.5.6) with only constants is checked with the value that it would have in the running program, so with wrap-around: `5 / (INT#32767 + INT#1 + INT#-32768)` is refused (E0410), because the divisor is 0.
 
 ### 6.5 TIME
 
@@ -553,9 +554,9 @@ END_CASE;
 
 ### 8.1 Arguments
 
-- **R-8.1.1** A name before `(` is first looked up as an instance, and otherwise as a function. A name that is neither is refused (E0501).
+- **R-8.1.1** A name before `(` is first looked up as an instance, and otherwise as a function. Only a variable whose type is a block counts as an instance. With any other variable of that name, also an array of instances, the function is called. A name that is neither is refused (E0501).
 - **R-8.1.2** With names: `F(IN := a, IO := b, Q => c)`. The order is free. An unknown name is E0505, the same name twice E0507. `:=` is for `VAR_INPUT` and `VAR_IN_OUT`, `=>` for `VAR_OUTPUT`; the wrong one is E0505.
-- **R-8.1.3** Without names: `F(a, b)`. This is only for functions. The values fill `VAR_INPUT` and `VAR_IN_OUT` in the order of declaration, and all of them must be there (E0506 for too few, E0507 for too many). `VAR_OUTPUT` can't be reached in this way.
+- **R-8.1.3** Without names: `F(a, b)`. This is only for functions. The values fill `VAR_INPUT` and `VAR_IN_OUT` in the order of declaration, and all of them must be there (E0506 for too few, E0507 for too many). `F()` has no values at all, so it counts as a call with names (R-8.3.2). `VAR_OUTPUT` can't be reached in this way.
 - **R-8.1.4** A mix of both, and an instance call without names, is refused (E0508).
 - **R-8.1.5** An input converts as in an assignment. An output converts to its target in the same way (E0401).
 - **R-8.1.6** `Q => c` copies the output to a variable after the call, in the order in which it is written. The indexes in `c` are evaluated at that moment. What is copied, and the result of a function, are always those of this call: in `x := F(Q => a[G()], R => b);` they don't change when `G` calls `F` too. The target must be writable (E0402). Outputs may always be left out.
@@ -574,7 +575,7 @@ END_CASE;
 ### 8.3 Functions
 
 - **R-8.3.1** A function with a result is used in an expression, or as a statement. Then the result is dropped.
-- **R-8.3.2** Inputs that are left out in a call with names get their declared start value. For standard functions all inputs must be given (E0506).
+- **R-8.3.2** Inputs that are left out in a call with names get their declared start value. In `F()` these are all inputs. For standard functions all inputs must be given (E0506).
 - **R-8.3.3** `F(x).Member` and `F(x)[1]` are refused (E0201). Assign the result first.
 
 ### 8.4 Instances
@@ -855,7 +856,7 @@ F0005 is an internal error: the PLC found something that its own checks should h
 | Rule | What | Limit | Error |
 |---|---|---|---|
 | **R-12.1.1** | statements, brackets, one-operand operators, calls and indexes inside each other, counted together | 64 levels | E0203 |
-| **R-12.1.2** | structures, arrays, blocks and other names for types inside each other; constants that need other constants | 32 levels | E0203 |
+| **R-12.1.2** | structures, arrays, blocks and other names for types inside each other, and constants that need other constants, counted together where they need each other | 32 levels | E0203 |
 | **R-12.1.3** | values that one expression holds at the same time | 64 | E0602 |
 | **R-12.1.4** | POUs that call each other, with the PROGRAM as the first; reported once | 32 levels | E0604 |
 | **R-12.1.5** | instructions of the compiled program | 1,000,000 | E0601 |
@@ -970,7 +971,7 @@ An online change puts a new program in the place of the running one, between two
 - **R-14.2.3** New members of a structure or block, and new elements of an array, get their start value. The others keep theirs: when `ARRAY[1..5]` becomes `ARRAY[0..7]`, the elements 1 to 5 stay.
 - **R-14.2.4** Instances keep everything, also their hidden state. A running timer goes on as if there was no change, and an edge isn't seen twice or missed.
 - **R-14.2.5** Constants always have the value of the new program.
-- **R-14.2.6** Outputs keep their value until the new program writes them. A bit of an output that no statement of the new program writes goes to FALSE. Passing it to a `VAR_IN_OUT` counts as writing, also when the statement doesn't run. Otherwise it would stay on with nothing to turn it off.
+- **R-14.2.6** Outputs keep their value until the new program writes them. A bit of an output that no statement of the new program writes goes to FALSE. Otherwise it would stay on with nothing to turn it off. Passing it to a `VAR_IN_OUT` counts as writing. A statement counts also when it doesn't run now, such as in an IF, but not when it can never run, because no way leads to it: with `RETURN; %QB0 := 1;` as the whole PROGRAM, `%QB0` goes to 0.
 - **R-14.2.7** No scan is left out, and the new program starts at its first statement.
 - **R-14.2.8** Before the change, the tools can show which variables are kept, new, lost, or have another type.
 - **R-14.2.9** An online change is also allowed in STOP and FAULT, with the same rules. The state doesn't change.

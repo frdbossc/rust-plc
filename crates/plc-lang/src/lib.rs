@@ -4,6 +4,7 @@
 
 pub mod ast;
 mod check;
+mod complete;
 pub mod consts;
 pub mod diag;
 mod emit;
@@ -12,11 +13,13 @@ pub mod lexer;
 pub mod literal;
 pub mod names;
 pub mod parser;
+pub mod reported;
 pub mod source;
 pub mod stdlib;
 pub mod tree;
 pub mod types;
 
+use diag::severity;
 use plc_vm::{source_hash, verify, Artifact};
 
 pub use check::check;
@@ -76,8 +79,20 @@ pub fn analyze(files: &[SourceFile]) -> Analysis {
     let sources = Sources::new(files);
     let parsed = sources.parse();
     let (checked, found) = check(&sources, &parsed);
+    let is_error = |problem: &Problem| severity(problem.code) == Severity::Error;
+    let mut in_files = parsed.iter().flat_map(|file| &file.problems);
+    let has_error = in_files.any(is_error) || found.iter().any(is_error);
+    let lost = match has_error {
+        true => None,
+        false => complete::missing(&parsed, &checked),
+    };
     let mut problems: Vec<Problem> = parsed.into_iter().flat_map(|file| file.problems).collect();
     problems.extend(found);
+    problems.extend(lost.map(|(file, span, why)| Problem {
+        file,
+        span,
+        ..emit::internal(None, &why)
+    }));
     Analysis {
         checked,
         diagnostics: sources.diagnostics(problems),

@@ -8,7 +8,7 @@ use super::{
 };
 
 /// Number of a file, in the order of the paths.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileId(pub u16);
 
 /// Bytes of a file, from `start` up to but not including `end`.

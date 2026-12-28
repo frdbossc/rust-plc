@@ -8,7 +8,7 @@ use plc_lang::{analyze, consts, Diagnostic, FileId, LineIndex, Problem, SourceFi
 
 /// The problems of the lexer.
 pub fn lexer_problems(text: &str) -> Vec<Problem> {
-    tokenize(FileId(0), text).problems
+    tokenize(FileId(0), text).problems.into_vec()
 }
 
 /// Code and line of each error of the lexer.
@@ -34,6 +34,14 @@ pub fn tokens(text: &str) -> Vec<(TokenKind, &str)> {
     seen.filter(|t| t.kind != TokenKind::End)
         .map(|t| (t.kind, &text[t.span().range()]))
         .collect()
+}
+
+/// The text of the only token, which must be a wrong literal.
+pub fn one_bad_token(text: &str) -> &str {
+    match tokens(text)[..] {
+        [(TokenKind::Bad(_), text)] => text,
+        ref other => panic!("{text}: {other:?}"),
+    }
 }
 
 /// The texts of the tokens that the parser sees.

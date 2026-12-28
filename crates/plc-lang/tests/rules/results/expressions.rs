@@ -93,6 +93,31 @@ fn dividing_an_integer_by_zero() {
     }
 }
 
+// R-6.4.10
+#[test]
+fn only_constants_as_divisor_index_or_step() {
+    let variables = "x : INT := 5; a : ARRAY[-32768..-32767] OF INT; b : ARRAY[0..3] OF INT; t : TIME; i : INT;";
+    // 32767 + 1 is -32768 in the running program, and -32768 - 32767 is 1.
+    let zero = "(INT#32767 + INT#1 + INT#-32768)";
+    for (code, statement) in [
+        ("E0410", format!("x := x / {zero};")),
+        ("E0410", format!("x := x MOD {zero};")),
+        ("E0410", format!("t := t / {zero};")),
+        ("E0408", format!("FOR i := 1 TO 2 BY {zero} DO END_FOR;")),
+        ("E0404", "x := b[INT#32767 + INT#1];".to_string()),
+        ("E0404", "x := a[INT#32767];".to_string()),
+    ] {
+        let text = crate::support::main_with(variables, &statement);
+        assert_eq!(crate::support::errors(&text), [(code, 5)], "{statement}");
+    }
+    let mut plc = Plc::main(
+        variables,
+        "a[INT#32767 + INT#1] := 7; x := 6 / (INT#32767 + INT#1 + INT#-32767); i := x;",
+    );
+    plc.scan();
+    assert_eq!(plc.show_all(&["Main.a[-32768]", "Main.i"]), "7 6");
+}
+
 // R-6.4.7
 #[test]
 fn reals_never_stop() {

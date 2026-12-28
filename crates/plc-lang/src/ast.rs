@@ -1,8 +1,8 @@
 //! The syntax tree of one file.
 //!
 //! It has everything as written. Whether a name exists or a type fits is not known yet. A part
-//! that could not be read is `Bad`; its error is already reported, so nothing else complains
-//! about it.
+//! that could not be read is `Bad`, with the proof that this has an error, so nothing else
+//! complains about it.
 //!
 //! Comments aren't in the tree. A comment belongs to the node whose span is around it; the
 //! tokens of the file have them all.
@@ -10,6 +10,7 @@
 use plc_vm::Elementary;
 
 pub use super::literal::{Address, Literal};
+use super::reported::{Outcome, Reported};
 use super::source::Span;
 
 /// Something with its place in the file.
@@ -24,6 +25,8 @@ pub struct Node<T> {
 pub struct Name {
     pub text: Box<str>,
     pub span: Span,
+    /// It is written in a way that has an error, as `#name` or with a foreign letter.
+    pub wrong: Option<Reported>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -106,7 +109,7 @@ pub struct Section {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Declaration {
     pub names: Vec<Name>,
-    pub at: Option<Node<Option<Address>>>,
+    pub at: Option<Node<Outcome<Address>>>,
     pub ty: Node<TypeExpr>,
     pub start: Option<Node<Start>>,
     pub span: Span,
@@ -133,7 +136,7 @@ pub enum TypeBody {
     Structure {
         members: Vec<Declaration>,
     },
-    Bad,
+    Bad(Reported),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -152,7 +155,7 @@ pub enum TypeExpr {
         element: Box<Node<TypeExpr>>,
     },
     Name(Name),
-    Bad,
+    Bad(Reported),
 }
 
 /// What stands behind `:=` in a declaration.
@@ -163,7 +166,7 @@ pub enum Start {
     List(Vec<StartItem>),
     /// `(Run := TRUE)`.
     Members(Vec<(Name, Node<Start>)>),
-    Bad,
+    Bad(Reported),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -247,7 +250,7 @@ pub enum Expr {
     },
     Brackets(Box<Node<Expr>>),
     Call(Box<Call>),
-    Bad,
+    Bad(Reported),
 }
 
 /// `a.b[i].3`.
@@ -322,7 +325,7 @@ pub enum Stmt {
     Continue,
     Return,
     Empty,
-    Bad,
+    Bad(Reported),
 }
 
 #[derive(Clone, Debug, PartialEq)]

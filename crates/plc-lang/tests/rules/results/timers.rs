@@ -181,6 +181,102 @@ fn another_preset_time() {
     assert_eq!(plc.step("Main.p", time(100), &all), "FALSE 10000000ns");
 }
 
+/// Runs a timer with another `PT` in each scan. Gives `Q` and `ET` in milliseconds.
+fn with_times(block: &str, scans: &[(bool, i64, bool, i64)]) {
+    let mut plc = Plc::main(
+        &format!("t : {block}; i : BOOL; p : TIME;"),
+        "t(IN := i, PT := p);",
+    );
+    for (scan, (input, pt, q, et)) in scans.iter().enumerate() {
+        plc.set("Main.i", yes(*input));
+        let found = plc.step("Main.p", Value::Time(pt * MS), &["Main.t.Q", "Main.t.ET"]);
+        let q = if *q { "TRUE" } else { "FALSE" };
+        assert_eq!(
+            found,
+            format!("{q} {}ns", et * MS),
+            "{block}, scan {}",
+            scan + 1
+        );
+    }
+}
+
+// R-9.2.6
+#[test]
+fn another_preset_time_for_every_timer() {
+    // Longer after it has come on, then shorter.
+    with_times(
+        "TON",
+        &[
+            (T, 10, F, 0),
+            (T, 10, T, 10),
+            (T, 30, F, 20),
+            (T, 30, T, 30),
+            (T, 5, T, 5),
+            (T, 25, F, 15),
+        ],
+    );
+    // Shorter and longer while it runs. After the end nothing changes.
+    with_times(
+        "TOF",
+        &[
+            (T, 50, T, 0),
+            (F, 50, T, 0),
+            (F, 50, T, 10),
+            (F, 90, T, 20),
+            (F, 25, F, 25),
+            (F, 90, F, 25),
+            (F, 5, F, 25),
+            (T, 5, T, 0),
+        ],
+    );
+    with_times(
+        "TP",
+        &[
+            (T, 50, T, 0),
+            (T, 50, T, 10),
+            (T, 90, T, 20),
+            (T, 25, F, 25),
+            (T, 90, F, 25),
+            (T, 5, F, 25),
+            (F, 90, F, 0),
+            (T, 90, T, 0),
+        ],
+    );
+}
+
+// R-9.2.7
+#[test]
+fn a_negative_preset_time() {
+    with_times(
+        "TON",
+        &[
+            (F, -10, F, 0),
+            (T, -10, T, 0),
+            (T, -10, T, 0),
+            (F, -10, F, 0),
+        ],
+    );
+    with_times(
+        "TOF",
+        &[
+            (T, -10, T, 0),
+            (T, -10, T, 0),
+            (F, -10, F, 0),
+            (F, 50, F, 0),
+        ],
+    );
+    with_times(
+        "TP",
+        &[
+            (T, -10, F, 0),
+            (T, -10, F, 0),
+            (F, -10, F, 0),
+            (T, 50, T, 0),
+            (T, -10, F, 0),
+        ],
+    );
+}
+
 /// Runs a block with one input in each scan and gives its output.
 fn edges(block: &str, inputs: &[bool]) -> Vec<bool> {
     let mut plc = Plc::main(&format!("e : {block}; i : BOOL;"), "e(CLK := i);");
