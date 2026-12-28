@@ -1,5 +1,6 @@
 //! The commands that talk to a PLC.
 
+mod alarms;
 pub mod show;
 
 use plc_project::Address;
@@ -20,6 +21,8 @@ pub fn run(command: Remote) -> Outcome {
         Remote::Vars { prefix, plc } => variables(&Plc::new(&plc.url), prefix.as_deref()),
         Remote::Io(plc) => read(&Plc::new(&plc.url), "/api/io", show::io),
         Remote::Events(plc) => read(&Plc::new(&plc.url), "/api/events", show::events),
+        Remote::Alarms { all, history, plc } => alarms::list(&Plc::new(&plc.url), all, history),
+        Remote::Ack { name, plc, .. } => alarms::acknowledge(&Plc::new(&plc.url), name.as_deref()),
         Remote::Set { name, value, plc } => set(&Plc::new(&plc.url), &name, &value),
         Remote::Start(plc) => mode(&Plc::new(&plc.url), "start", watch::some_scans),
         Remote::Stop(plc) => mode(&Plc::new(&plc.url), "stop", watch::for_outputs_off),

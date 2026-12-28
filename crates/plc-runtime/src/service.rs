@@ -3,6 +3,7 @@
 //! The methods block: a change waits until the scan has taken it, so what is read afterwards
 //! shows it. Never call them from the scan.
 
+mod alarms;
 mod points;
 mod program;
 mod trace;
@@ -32,6 +33,7 @@ use crate::retain::{Occasion, RetainFile};
 use crate::state::{Machine, State};
 use crate::{lock, Forces, Image, Trace, ENCODERS};
 
+pub use alarms::{AcknowledgeView, DEFAULT_HISTORY};
 pub use program::Upload;
 pub use views::{ChangeView, ForceView, IoView, SampleView, StatusView, TagView, TraceView};
 
@@ -381,7 +383,7 @@ impl Service {
 
     /// Looks at what nobody may have asked for, so it gets into the events.
     pub fn watch(&self) {
-        self.desk.collect();
+        self.desk.update_alarms();
         self.log_changes();
         let off = self.outputs_off(); // reads a frame too
         if off && self.owes_confirmation.swap(false, Ordering::AcqRel) {
@@ -408,8 +410,8 @@ impl Service {
                 )));
             }
         };
-        let (frame, outcome) = self.request(command)?;
-        if outcome != Outcome::Accepted {
+        let (frame, answer) = self.request(command)?;
+        if answer.outcome != Outcome::Accepted {
             return Err(ServiceError::Conflict(format!(
                 "cannot {name} while the PLC is in {}",
                 frame.state
@@ -497,8 +499,8 @@ impl Service {
         }
     }
 
-    /// Gives a command to the scan and waits. Also gives what became of it.
-    fn request(&self, command: Command) -> Result<(Frame, Outcome)> {
+    /// Gives a command to the scan and waits for what became of it.
+    fn request(&self, command: Command) -> Result<(Frame, Answer)> {
         let mut line = lock(match command {
             Command::Stop => &self.stops,
             _ => &self.changes,
@@ -511,8 +513,8 @@ impl Service {
             return Err(no_answer());
         }
         let answer = line.answer;
-        let frame = self.wait(|frame| answer(frame).id == id)?;
-        Ok((frame, answer(&frame).outcome))
+        self.wait(|frame| answer(frame).id == id)
+            .map(|frame| (frame, answer(&frame)))
     }
 
     /// Waits until a scan has run that started after this call. While no scan runs, a look at the

@@ -15,7 +15,8 @@ struct CachePadded<T>(T);
 struct RingInner<T, const N: usize> {
     head: CachePadded<AtomicUsize>,
     tail: CachePadded<AtomicUsize>,
-    buffer: [UnsafeCell<MaybeUninit<T>>; N],
+    /// `N` places. On the heap from the start: a long queue doesn't fit on a stack.
+    buffer: Box<[UnsafeCell<MaybeUninit<T>>]>,
 }
 
 unsafe impl<T: Send, const N: usize> Send for RingInner<T, N> {}
@@ -53,8 +54,8 @@ pub fn channel<T, const N: usize>() -> (Producer<T, N>, Consumer<T, N>) {
         "SPSC ring buffer capacity N must be a power of two >= 2"
     );
 
-    let buffer: [UnsafeCell<MaybeUninit<T>>; N] =
-        core::array::from_fn(|_| UnsafeCell::new(MaybeUninit::uninit()));
+    let place = || UnsafeCell::new(MaybeUninit::uninit());
+    let buffer = std::iter::repeat_with(place).take(N).collect();
 
     let inner = Arc::new(RingInner {
         head: CachePadded(AtomicUsize::new(0)),

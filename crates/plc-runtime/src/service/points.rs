@@ -21,8 +21,9 @@ impl Service {
 
     pub fn tags(&self) -> Result<Vec<TagView>> {
         let forces = self.current_forces();
-        let values = self.desk.look(self, |artifact, copy| {
-            self.tag_values(artifact, &copy.data, copy.runs.then_some(&forces))
+        let values = self.desk.look(self, |seen| {
+            let forces = seen.copy.runs.then_some(&forces);
+            self.tag_values(seen.artifact, &seen.copy.data, forces)
         })?;
         let tags = self.tags.iter().zip(values);
         let view = |(tag, value): (&Tag, Option<(TypeDef, Value)>)| TagView {

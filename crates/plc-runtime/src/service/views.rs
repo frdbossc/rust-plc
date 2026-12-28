@@ -28,6 +28,7 @@ pub struct StatusView {
     /// Exchanges with the bus that got no answer in time, since the start of the process.
     pub lost_frames: u64,
     pub active_forces: usize,
+    pub alarms: AlarmCountView,
     pub program: ProgramView,
     pub timing: TimingView,
     pub uptime_s: u64,
@@ -37,6 +38,14 @@ pub struct StatusView {
 pub struct FaultView {
     pub code: u16,
     pub message: String,
+}
+
+/// How many alarms there are now.
+#[derive(Debug, Serialize)]
+pub struct AlarmCountView {
+    pub active: u16,
+    /// Nobody has acknowledged these yet.
+    pub waiting: u16,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +108,10 @@ impl StatusView {
             fieldbus: service.bus.as_str(),
             lost_frames: service.lost_frames(),
             active_forces,
+            alarms: AlarmCountView {
+                active: frame.program.alarms_active,
+                waiting: frame.program.alarms_waiting,
+            },
             program: ProgramView {
                 crc: artifact.program.id,
                 ops: artifact.program.code.len(),
@@ -127,6 +140,20 @@ impl StatusView {
             "Exchanges with the bus without an answer in time",
             self.lost_frames.to_string(),
         );
+        for (name, help, count) in [
+            (
+                "plc_alarms_active",
+                "Alarms that are active",
+                self.alarms.active,
+            ),
+            (
+                "plc_alarms_waiting",
+                "Alarms that nobody has acknowledged yet",
+                self.alarms.waiting,
+            ),
+        ] {
+            add(name, "gauge", help, count.to_string());
+        }
         let running = u8::from(self.state == "RUN");
         let fault = self.fault.as_ref().map_or(0, |fault| fault.code);
         let t = &self.timing;

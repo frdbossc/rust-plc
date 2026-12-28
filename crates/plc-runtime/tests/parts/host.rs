@@ -119,6 +119,7 @@ fn many_requests_are_spread_over_turns_in_order() {
     let expected = Answer {
         id: REQUEST_QUEUE as u32,
         outcome: Outcome::Accepted,
+        alarms: 0,
     };
     assert_eq!(last.answer, expected);
 }
@@ -145,6 +146,7 @@ fn a_stop_waits_behind_nothing_and_wins() {
     let accepted = Answer {
         id: 7,
         outcome: Outcome::Accepted,
+        alarms: 0,
     };
     assert_eq!(frame.stop_answer, accepted);
     assert_eq!(frame.state, State::Stop);

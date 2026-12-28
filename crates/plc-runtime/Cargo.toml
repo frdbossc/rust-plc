@@ -39,3 +39,7 @@ tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "t
 allocation-counter = "0.8.1"
 opcua-kit = { version = "0.2.0", default-features = false, features = ["discovery", "server"] }
 plc-lang = { path = "../plc-lang" }
+
+[[bench]]
+name = "alarms"
+harness = false

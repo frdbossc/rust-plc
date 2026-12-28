@@ -109,6 +109,27 @@ fn answer(request: &Request) -> (u16, String) {
         ("GET", "/api/events") => json!([
             {"seq": 1, "cycle": 2, "severity": "INFO", "source": "CPU", "message": "up\u{1b}[2J"}
         ]),
+        ("GET", "/api/alarms?limit=10000") => json!({ "total": 3, "alarms": [
+            alarm("Main.v[2].t", true, true, 1_798_478_000_000u64),
+            alarm("Main.w", false, true, 1_798_470_000_000u64),
+        ] }),
+        ("GET", "/api/alarms?all=true&limit=10000") => json!({ "total": 1, "alarms": [
+            { "name": "Main.n", "active": false, "waiting": false, "class": "Info", "text": "n",
+              "came_ms": null, "came_cycle": null, "gone_ms": null }
+        ] }),
+        ("GET", "/api/alarms/history?limit=1000") => json!([
+            {"seq": 9, "name": null, "change": "missing", "class": null, "text": "7 changes",
+             "cycle": 5, "unix_ms": 1_798_478_000_000u64},
+            {"seq": 8, "name": "Main.w", "change": "came", "class": "Error", "text": "wrong",
+             "cycle": 4, "unix_ms": 1_798_477_999_000u64},
+        ]),
+        ("POST", "/api/alarms/Main.v%5B2%5D.t/ack") => json!({ "count": 1, "acknowledged": [
+            { "name": "Main.v[2].t", "class": "Error", "text": "wrong", "active": true }
+        ] }),
+        ("POST", "/api/alarms/Main.w/ack") => json!({ "count": 0, "acknowledged": [] }),
+        ("POST", "/api/alarms/ack") => json!({ "count": 3, "acknowledged": [
+            { "name": "Main.v[2].t", "class": "Error", "text": "wrong", "active": false }
+        ] }),
         ("GET", "/api/forces") => json!([{"address": "IX0.0", "value": true}]),
         ("GET", "/api/trace") => json!({
             "frozen": true, "trigger_cycle": 8,
@@ -118,6 +139,11 @@ fn answer(request: &Request) -> (u16, String) {
         _ => json!({}),
     };
     (200, body.to_string())
+}
+
+fn alarm(name: &str, active: bool, waiting: bool, came_ms: u64) -> Value {
+    json!({ "name": name, "active": active, "waiting": waiting, "class": "Error",
+            "text": "wrong\u{1b}[2J", "came_ms": came_ms, "came_cycle": 5, "gone_ms": null })
 }
 
 fn variable(path: &str) -> (u16, String) {
@@ -782,7 +808,7 @@ fn deploy_reports_a_refusal() {
 }
 
 /// Every command that changes something.
-const CHANGES: [&[&str]; 8] = [
+const CHANGES: [&[&str]; 10] = [
     &["start"],
     &["stop"],
     &["reset"],
@@ -791,6 +817,8 @@ const CHANGES: [&[&str]; 8] = [
     &["unforce", "IX0.0"],
     &["unforce", "--all"],
     &["trace", "--rearm"],
+    &["ack", "Main.w"],
+    &["ack", "--all"],
 ];
 
 #[test]
@@ -873,5 +901,62 @@ fn deploy_refuses_another_machine() {
         let run = call(&stub, &["deploy", project.arg(), "--other-machine"]);
         assert_eq!(run.code, 0, "{}", run.stderr);
         assert!(run.stdout.contains("deployed "));
+    }
+}
+
+#[test]
+fn alarms_are_a_table_for_people() {
+    let stub = Stub::start(plc());
+    let run = call(&stub, &["alarms"]);
+    let expected = "\
+came (UTC)           state           class    alarm
+2026-12-28 17:13:20  active, waiting Error    Main.v[2].t: wrong [2J
+2026-12-28 15:00:00  gone, waiting   Error    Main.w: wrong [2J
+... 2 of 3
+";
+    assert_eq!((run.code, run.stdout.as_str()), (0, expected));
+    let run = call(&stub, &["alarms", "--all"]);
+    assert!(run
+        .stdout
+        .ends_with("\n-                    -               Info     Main.n: n\n"));
+    let run = call(&stub, &["alarms", "--history"]);
+    let expected = "\
+time (UTC)           change       class    alarm
+2026-12-28 17:13:20  missing      -        7 changes
+2026-12-28 17:13:19  came         Error    Main.w: wrong
+";
+    assert_eq!((run.code, run.stdout.as_str()), (0, expected));
+    let json = call(&stub, &["alarms", "--json"]).json();
+    assert_eq!(json["data"]["total"], 3);
+    assert_eq!(call(&stub, &["alarms", "--all", "--history"]).code, 2);
+}
+
+#[test]
+fn ack_says_what_it_has_acknowledged() {
+    let stub = Stub::start(plc());
+    let still = "acknowledged Main.v[2].t (still active): wrong\n";
+    for (args, expected) in [
+        (&["ack", "Main.v[2].t"][..], still),
+        (&["ack", "Main.w"], "Main.w was not waiting for anybody\n"),
+        (
+            &["ack", "--all"],
+            "acknowledged Main.v[2].t: wrong\nand 2 more\n",
+        ),
+    ] {
+        let before = stub.seen().len();
+        let run = call(&stub, args);
+        assert_eq!(
+            (run.code, run.stdout.as_str()),
+            (0, expected),
+            "{}",
+            run.stderr
+        );
+        assert_eq!(stub.seen()[before], "GET /api/status");
+        assert_eq!(stub.seen().len(), before + 2);
+    }
+    let json = call(&stub, &["ack", "--all", "--json"]).json();
+    assert_eq!(json["data"]["count"], 3);
+    for args in [&["ack"][..], &["ack", "Main.w", "--all"]] {
+        assert_eq!(call(&stub, args).code, 2, "{args:?}");
     }
 }

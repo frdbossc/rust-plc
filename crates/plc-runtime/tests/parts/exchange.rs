@@ -12,8 +12,8 @@ use plc_rt::{
     Pulse, ScanChannels, SpscProducer, TripleBufferReader,
 };
 use plc_runtime::desk::{Desk, Result, Scan};
-use plc_runtime::host::{Command, Frame, ProgramHost, Request, Requests, REQUEST_QUEUE};
-use plc_runtime::program::{Outcome, ProgramFrame, Write};
+use plc_runtime::host::{Answer, Command, Frame, ProgramHost, Request, Requests, REQUEST_QUEUE};
+use plc_runtime::program::{Acknowledge, Outcome, ProgramFrame, Write};
 use plc_runtime::service::ServiceError;
 use plc_runtime::state::{Machine as States, State};
 use plc_runtime::{Forces, Image, Trace};
@@ -196,18 +196,19 @@ impl Plc {
         self.wait_frame(|frame| frame.state == state).unwrap()
     }
 
-    fn request(&self, command: Command) -> Result<Outcome> {
+    fn request(&self, command: Command) -> Result<Answer> {
         let mut guard = self.requests.lock().unwrap();
         let (line, last_id) = &mut *guard;
         *last_id += 1;
         let id = *last_id;
         line.try_push(Request { id, command }).unwrap();
         let frame = self.wait_frame(|frame| frame.answer.id == id)?;
-        Ok(frame.answer.outcome)
+        Ok(frame.answer)
     }
 
     fn command(&self, command: Command) {
-        assert_eq!(self.request(command), Ok(Outcome::Accepted));
+        let answer = self.request(command).unwrap();
+        assert_eq!(answer.outcome, Outcome::Accepted);
     }
 
     fn change(&self, artifact: &Artifact) {
@@ -265,6 +266,11 @@ impl Scan for Plc {
     }
     fn write(&self, write: Write) -> Result<Outcome> {
         self.request(Command::Write(write))
+            .map(|answer| answer.outcome)
+    }
+    fn acknowledge(&self, what: Acknowledge) -> Result<(Outcome, usize)> {
+        self.request(Command::Acknowledge(what))
+            .map(|answer| (answer.outcome, answer.alarms.into()))
     }
     fn has_ended(&self) -> bool {
         self.stop.load(Ordering::Acquire)

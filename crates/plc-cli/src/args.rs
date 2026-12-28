@@ -78,6 +78,27 @@ pub enum Remote {
         #[command(flatten)]
         plc: PlcArgs,
     },
+    /// The alarms that are active or that nobody has acknowledged yet
+    Alarms {
+        /// Every alarm of the program
+        #[arg(long, conflicts_with = "history")]
+        all: bool,
+        /// The last changes: came, gone, acknowledged or removed
+        #[arg(long)]
+        history: bool,
+        #[command(flatten)]
+        plc: PlcArgs,
+    },
+    /// Acknowledge an alarm, or all of them
+    #[command(group(ArgGroup::new("alarm").required(true).args(["name", "all"])))]
+    Ack {
+        /// The full path, such as Main.Pump.Overload
+        name: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[command(flatten)]
+        plc: PlcArgs,
+    },
     /// Process image
     Io(PlcArgs),
     /// Go to RUN
