@@ -257,7 +257,7 @@ flowchart LR
 - [x] 3.15 Benchmark in CI, and fail on a clear slowdown. *Proof: `xtask/src/main.rs` (`bench`), `crates/plc-vm/benches/scan.rs`, `crates/plc-lang/benches/compile.rs`, `.github/workflows/ci.yml`.*
 
 *Tools*
-- [ ] 3.16 `plcctl fmt`: one fixed layout, so git shows only real changes.
+- [x] 3.16 `plcctl fmt`: one fixed layout, so git shows only real changes. *Proof: `crates/plc-lang/src/format.rs` (`formats_all_test_programs_and_examples_idempotently`, `preserves_leading_trailing_and_multiline_comments`), `crates/plc-cli/src/fmt.rs`, `crates/plc-cli/tests/local.rs` (`fmt_checks_formats_and_refuses_syntax_errors`).*
 - [ ] 3.17 Language server and a VS Code extension: errors while typing, completion, go to definition, rename.
 - [x] 3.18 Rewrite both examples in standard ST, then remove the old dialect. That includes `%ENC0`, and `%IW2` meaning channel 2 instead of byte 2.
 
@@ -273,7 +273,7 @@ flowchart LR
 
 **Result:** the project files are the only source of truth.
 
-- [ ] 4.1 Build `plc-project` with typed files, a format version and precise errors. The runtime, CLI and tests all use it.
+- [x] 4.1 Build `plc-project` with typed files, a format version and precise errors. The runtime, CLI and tests all use it. *Proof: `crates/plc-project/src/lib.rs` (`FORMAT_VERSION`), `crates/plc-project/src/parse/tests.rs` (`format_version_defaults_to_current_and_rejects_unsupported_versions`), `crates/plc-project/tests/schemas.rs`.*
 - [x] 4.2 Publish JSON Schemas for each file, so editors and agents get completion and checks. *Proof: `schemas/machine.schema.json`, `schemas/tags.schema.json`, `schemas/scenario.schema.json`, `crates/plc-project/tests/schemas.rs`.*
 - [ ] 4.3 Generate the ST globals from `tags.toml`. Move the examples to names. Names and addresses share the same memory.
 - [ ] 4.4 Give the process image a size set by the project at load time, instead of 8/8/8/8 and 2 axes. Allocate once, before RUN.

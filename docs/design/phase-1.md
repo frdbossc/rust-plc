@@ -59,6 +59,7 @@ pub struct SourceFile { pub path: String, pub text: Vec<u8> }         // the pat
 pub struct Limits { pub memory: u32, pub steps_per_scan: u32 }        // memory in bytes
 pub struct Output { pub artifact: Option<Artifact>, pub diagnostics: Vec<Diagnostic> }
 pub fn compile(files: &[SourceFile], limits: &Limits) -> Output;
+pub fn format(path: &str, text: &str) -> Result<String, Vec<Diagnostic>>;
 ```
 
 There is an artifact exactly when no diagnostic is an error. All errors come together. Codes are stable; chapter 13 of the language lists them.
@@ -76,7 +77,7 @@ impl Project {
 }
 ```
 
-Built on `serde` and `toml`. Unknown keys are errors that name the file and line. Which files under `src/` count, and how large they may be, is in chapter 12 of the language. A `main.st` in the project folder itself is an error that says where it belongs now.
+Built on `serde` and `toml`. Unknown keys are errors that name the file and line. `machine.toml` and `tags.toml` accept a top-level `format_version` (`plc_project::FORMAT_VERSION = 1`, defaulting to `1` when omitted) and reject unsupported versions with file and line. Which files under `src/` count, and how large they may be, is in chapter 12 of the language. A `main.st` in the project folder itself is an error that says where it belongs now.
 
 `Address` is one of the points outside the program that a force, a simulated input, a tag or a scenario can name, see [language.md](language.md), section 10.
 

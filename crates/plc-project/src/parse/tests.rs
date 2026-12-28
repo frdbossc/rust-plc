@@ -642,3 +642,28 @@ fn safe_outputs_are_parsed_and_validated() {
         assert!(error.starts_with("machine.toml:"), "{line} -> {error}");
     }
 }
+
+#[test]
+fn format_version_defaults_to_current_and_rejects_unsupported_versions() {
+    assert_eq!(machine(&plc("")).unwrap().format_version, FORMAT_VERSION);
+    assert_eq!(
+        machine(&format!("format_version = 1\n{}", plc("")))
+            .unwrap()
+            .format_version,
+        1
+    );
+    assert!(tags("format_version = 1\n").unwrap().is_empty());
+
+    for bad in [0u32, 2, 99] {
+        let err = machine_error(&format!("format_version = {bad}\n{}", plc("")));
+        assert_eq!(
+            err,
+            format!("machine.toml:1: format_version is {bad}, this tool supports format version {FORMAT_VERSION}")
+        );
+        let err = tags_error(&format!("format_version = {bad}\n"));
+        assert_eq!(
+            err,
+            format!("tags.toml:1: format_version is {bad}, this tool supports format version {FORMAT_VERSION}")
+        );
+    }
+}

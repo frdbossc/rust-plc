@@ -12,7 +12,7 @@ use toml::Spanned;
 
 use crate::{
     rack, Address, AfterBusFault, Limits, MachineConfig, PlcConfig, Problem, ProjectError,
-    RackSlot, SafeOutput, SafeValue, Tag, MACHINE_FILE, TAGS_FILE,
+    RackSlot, SafeOutput, SafeValue, Tag, FORMAT_VERSION, MACHINE_FILE, TAGS_FILE,
 };
 
 const DEFAULT_SCAN_PERIOD_US: u64 = 1000;
@@ -27,6 +27,7 @@ const TAG_TYPES: [&str; 17] = [
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MachineFile {
+    format_version: Option<Spanned<u32>>,
     plc: PlcFile,
     #[serde(default)]
     limits: LimitsFile,
@@ -83,6 +84,7 @@ struct SlotFile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TagsFile {
+    format_version: Option<Spanned<u32>>,
     #[serde(default)]
     tags: Vec<TagFile>,
 }
@@ -171,6 +173,7 @@ fn plain_message(message: &str) -> String {
 pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
     let file: MachineFile = from_toml(MACHINE_FILE, text)?;
     let mut checks = Checks::new(MACHINE_FILE, text);
+    let format_version = check_format_version(&mut checks, file.format_version);
     let plc = file.plc;
 
     if plc.name.get_ref().trim().is_empty() {
@@ -321,6 +324,7 @@ pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
     safe_outputs.sort_by_key(|entry| entry.address);
 
     let config = MachineConfig {
+        format_version,
         plc: PlcConfig {
             name: plc.name.into_inner(),
             model: plc.model,
@@ -344,6 +348,7 @@ pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
 pub(crate) fn tags(text: &str) -> Result<Vec<Tag>, ProjectError> {
     let file: TagsFile = from_toml(TAGS_FILE, text)?;
     let mut checks = Checks::new(TAGS_FILE, text);
+    check_format_version(&mut checks, file.format_version);
     let mut names = HashSet::new();
     let mut tags = Vec::new();
 
@@ -394,6 +399,23 @@ pub(crate) fn tags(text: &str) -> Result<Vec<Tag>, ProjectError> {
         });
     }
     checks.finish(tags)
+}
+
+fn check_format_version(checks: &mut Checks<'_>, given: Option<Spanned<u32>>) -> u32 {
+    match given {
+        None => FORMAT_VERSION,
+        Some(v) if *v.get_ref() == FORMAT_VERSION => FORMAT_VERSION,
+        Some(v) => {
+            let found = *v.get_ref();
+            checks.add(
+                &v,
+                format!(
+                    "format_version is {found}, this tool supports format version {FORMAT_VERSION}"
+                ),
+            );
+            found
+        }
+    }
 }
 
 #[cfg(test)]
