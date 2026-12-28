@@ -54,7 +54,7 @@ impl Number {
     /// `op` is one of `+ - * / MOD **`. MOD needs integers.
     pub fn calculate(self, op: Operation, right: Number) -> Result<Number, Why> {
         if let (Self::Int(a), Self::Int(b), true) = (self, right, op != Operation::Power) {
-            let value = integer(op, a, b)?.ok_or(Why::OutOfRange)?;
+            let value = integer(op, a, b, true)?.ok_or(Why::OutOfRange)?;
             let (low, high) = UNTYPED;
             let fits = (low..=high).contains(&value);
             return if fits {
@@ -92,8 +92,10 @@ fn int_real(int: i128, real: f64) -> Ordering {
 }
 
 /// `None` when it doesn't even fit in 128 bits.
-fn integer(op: Operation, a: i128, b: i128) -> Result<Option<i128>, Why> {
+/// `None` when it doesn't even fit 128 bits. When not `exact`, the low bits are right.
+fn integer(op: Operation, a: i128, b: i128, exact: bool) -> Result<Option<i128>, Why> {
     Ok(match op {
+        Operation::Multiply if !exact => Some(a.wrapping_mul(b)),
         Operation::Add => a.checked_add(b),
         Operation::Subtract => a.checked_sub(b),
         Operation::Multiply => a.checked_mul(b),
@@ -175,7 +177,7 @@ fn calculate(types: &TypeTable, expression: &Expression, exact: bool) -> Result<
             let mut left = calculate(types, first, exact)?;
             for link in rest {
                 let right = calculate(types, &link.right, exact)?;
-                let value = operate(link.op, left, right, link.right.span, link.span)?;
+                let value = operate(link.op, left, right, link.right.span, link.span, exact)?;
                 left = in_range(types, link.ty, value, link.span, exact)?;
             }
             Ok(left)
@@ -238,6 +240,7 @@ fn operate(
     right: Value,
     right_span: Span,
     span: Span,
+    exact: bool,
 ) -> Result<Value, Failure> {
     use Operation::*;
     let order = |order: Option<Ordering>| {
@@ -266,7 +269,7 @@ fn operate(
             And => a & b,
             Or => a | b,
             Xor => a ^ b,
-            _ => match integer(op, a, b) {
+            _ => match integer(op, a, b, exact) {
                 Ok(Some(value)) => value,
                 Ok(None) => return Err((Why::OutOfRange, span)),
                 Err(why) => return Err((why, right_span)),

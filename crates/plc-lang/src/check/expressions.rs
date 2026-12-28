@@ -206,11 +206,15 @@ impl<'a> Checker<'a, '_> {
     }
 
     fn enum_value(&mut self, ty: &'a ast::Name, name: &'a ast::Name) -> Operand {
-        let Some(Item::Type(index)) = self.names.get(&NoCase(&ty.text)) else {
+        let item = match self.item(&ty.text) {
+            Ok(item) => item,
+            Err(reported) => return Operand::Bad(reported),
+        };
+        let Some(Item::Type(index)) = item else {
             let message = format!("there is no enumeration '{}'", ty.text);
             return Operand::Bad(self.report(codes::UNDECLARED, ty.span, message));
         };
-        let id = match self.type_by_index(*index, ty.span) {
+        let id = match self.type_by_index(index, ty.span) {
             Ok(id) => id,
             Err(reported) => return Operand::Bad(reported),
         };

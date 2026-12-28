@@ -48,6 +48,8 @@ enum Item {
     Pou(usize),
     Type(usize),
     Global(usize),
+    /// It has an error, such as two declarations. The place is that of the first one.
+    Wrong(Reported, FileId, Span),
 }
 
 /// What a name in a POU is, before the names of the project.
@@ -56,6 +58,8 @@ enum Local {
     Variable(usize),
     /// `VAR_EXTERNAL`: the global variable.
     External(Outcome<usize>),
+    /// It is declared twice. The place is that of the first one.
+    Wrong(Reported, Span),
 }
 
 /// A variable of the project or of a POU.
@@ -119,6 +123,8 @@ struct PouInfo<'a> {
     /// Positions of the `VAR_IN_OUT`, and of these and the inputs.
     in_outs: Vec<usize>,
     inputs: Vec<usize>,
+    /// A parameter is declared twice, so nobody knows how many there are.
+    wrong_parameters: Option<Reported>,
     /// The POUs it calls, with the place of the first call of each.
     calls: Vec<(usize, Span)>,
     body: Vec<tree::Statement>,
@@ -248,6 +254,14 @@ impl<'a, 's> Checker<'a, 's> {
         }
     }
 
+    /// What the project has with this name.
+    fn item(&self, name: &str) -> Outcome<Option<Item>> {
+        match self.names.get(&NoCase(name)) {
+            Some(Item::Wrong(reported, ..)) => Err(*reported),
+            item => Ok(item.copied()),
+        }
+    }
+
     /// The local variable with this name, or else the global one. An error when it is a wrong
     /// `VAR_EXTERNAL`.
     fn find_variable(&self, name: &str) -> Outcome<Option<VarRef>> {
@@ -255,11 +269,12 @@ impl<'a, 's> Checker<'a, 's> {
             match self.pous[pou].names.get(&NoCase(name)) {
                 Some(Local::Variable(i)) => return Ok(Some(VarRef::Local(pou, *i))),
                 Some(Local::External(global)) => return Ok(Some(VarRef::Global((*global)?))),
+                Some(Local::Wrong(reported, _)) => return Err(*reported),
                 None => {}
             }
         }
-        Ok(match self.names.get(&NoCase(name)) {
-            Some(Item::Global(i)) => Some(VarRef::Global(*i)),
+        Ok(match self.item(name)? {
+            Some(Item::Global(i)) => Some(VarRef::Global(i)),
             _ => None,
         })
     }

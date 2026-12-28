@@ -61,27 +61,55 @@ impl<'a> Checker<'a, '_> {
                 }
             }
         }
-        // `Mode_TO_INT` belongs to the enumeration `Mode`.
-        for pou in 0..self.pous.len() {
-            let name = &self.pous[pou].ast.name;
-            let Some((from, _)) =
-                split_conversion(&name.text).filter(|(_, to)| to.eq_ignore_ascii_case("INT"))
-            else {
-                continue;
+        self.reserve_conversions();
+    }
+
+    /// `Mode_TO_INT` belongs to the enumeration `Mode`, and to every other name of it (R-1.3.6).
+    fn reserve_conversions(&mut self) {
+        let pous = self.pous.iter().map(|pou| (pou.file, &pou.ast.name));
+        let types = self
+            .type_infos
+            .iter()
+            .map(|ty| (ty.file, &ty.declaration.name));
+        let reserved: Vec<_> = pous
+            .chain(types)
+            .filter(|(_, name)| {
+                split_conversion(&name.text)
+                    .filter(|(_, to)| to.eq_ignore_ascii_case("INT"))
+                    .is_some_and(|(from, _)| self.names_enumeration(from))
+            })
+            .collect();
+        for (file, name) in reserved {
+            self.file = file;
+            let message = format!(
+                "'{}' is the conversion of the enumeration '{}'",
+                name.text,
+                &name.text[..name.text.len() - "_TO_INT".len()]
+            );
+            let reported = self.report(codes::RESERVED_NAME, name.span, message);
+            let wrong = Item::Wrong(reported, file, name.span);
+            self.names.insert(NoCase(&name.text), wrong);
+        }
+    }
+
+    /// Whether this is an enumeration or another name of one. Nothing is worked out yet.
+    fn names_enumeration(&self, name: &str) -> bool {
+        let mut name = name;
+        // As many names as there can be inside each other.
+        for _ in 0..=MAX_TYPE_DEPTH {
+            let Some(Item::Type(ty)) = self.names.get(&NoCase(name)) else {
+                return false;
             };
-            let Some(Item::Type(ty)) = self.names.get(&NoCase(from)) else {
-                continue;
-            };
-            let body = &self.type_infos[*ty].declaration.body;
-            if matches!(body, TypeBody::Enumeration { .. }) {
-                self.file = self.pous[pou].file;
-                let message = format!(
-                    "'{}' is the conversion of the enumeration '{from}'",
-                    name.text
-                );
-                self.report(codes::RESERVED_NAME, name.span, message);
+            match &self.type_infos[*ty].declaration.body {
+                TypeBody::Enumeration { .. } => return true,
+                TypeBody::Alias { ty, .. } => match &ty.value {
+                    TypeExpr::Name(next) => name = &next.text,
+                    _ => return false,
+                },
+                TypeBody::Structure { .. } | TypeBody::Bad(_) => return false,
             }
         }
+        false
     }
 
     /// Adds a name of the project (R-2.2.1).
@@ -94,7 +122,9 @@ impl<'a> Checker<'a, '_> {
                 "'{}' is a name of the standard library; only a variable can have it",
                 name.text
             );
-            self.report(codes::RESERVED_NAME, name.span, message);
+            let reported = self.report(codes::RESERVED_NAME, name.span, message);
+            let wrong = Item::Wrong(reported, self.file, name.span);
+            self.names.insert(NoCase(&name.text), wrong);
             return;
         }
         if let Some(first) = self.names.get(&NoCase(&name.text)) {
@@ -105,13 +135,17 @@ impl<'a> Checker<'a, '_> {
                     (info.file, info.declaration.name.span)
                 }
                 Item::Global(i) => (self.globals[i].file, self.globals[i].name.span),
+                Item::Wrong(_, file, span) => (file, span),
             };
             let place = self.place_text(file, span);
             let message = format!(
                 "'{}' is already declared on {place} (upper and lower case are the same)",
                 name.text
             );
-            self.report(codes::DUPLICATE_NAME, name.span, message);
+            let reported = self.report(codes::DUPLICATE_NAME, name.span, message);
+            // Nobody knows which one is meant where the name is used.
+            let wrong = Item::Wrong(reported, file, span);
+            self.names.insert(NoCase(&name.text), wrong);
             return;
         }
         self.names.insert(NoCase(&name.text), item);
@@ -132,6 +166,7 @@ impl<'a> Checker<'a, '_> {
             variables: Vec::new(),
             in_outs: Vec::new(),
             inputs: Vec::new(),
+            wrong_parameters: None,
             calls: Vec::new(),
             body: Vec::new(),
         });
@@ -453,8 +488,9 @@ impl<'a> Checker<'a, '_> {
         name: &'a ast::Name,
     ) {
         let external = section.kind == SectionKind::External;
-        let global = match self.names.get(&NoCase(&name.text)) {
-            Some(Item::Global(i)) => Some(*i),
+        let global = match self.item(&name.text) {
+            Ok(Some(Item::Global(i))) => Some(Ok(i)),
+            Err(reported) => Some(Err(reported)),
             _ => None,
         };
         let pou = &self.pous[index];
@@ -462,6 +498,7 @@ impl<'a> Checker<'a, '_> {
         if is_pou || pou.names.contains_key(&NoCase(&name.text)) {
             let first = match pou.names.get(&NoCase(&name.text)) {
                 Some(Local::Variable(i)) if !is_pou => pou.variables[*i].name.span,
+                Some(Local::Wrong(_, first)) => *first,
                 _ => pou.ast.name.span,
             };
             let place = self.place_text(self.file, first);
@@ -469,23 +506,34 @@ impl<'a> Checker<'a, '_> {
                 "'{}' is already declared on {place} (upper and lower case are the same)",
                 name.text
             );
-            self.report(codes::DUPLICATE_NAME, name.span, message);
+            let reported = self.report(codes::DUPLICATE_NAME, name.span, message);
             // It still has a type and a start value to check.
             if !external {
                 let info = self.new_variable(section, declaration, name);
                 self.pous[index].variables.push(info);
             }
+            let pou = &mut self.pous[index];
+            let wrong = Local::Wrong(reported, first);
+            let before = pou.names.insert(NoCase(&name.text), wrong);
+            let is_parameter = |i: usize| {
+                let class = pou.variables[i].class;
+                matches!(class, Class::Input | Class::Output | Class::InOut)
+            };
+            let was_parameter = matches!(before, Some(Local::Variable(i)) if is_parameter(i));
+            if was_parameter || !external && is_parameter(pou.variables.len() - 1) {
+                pou.wrong_parameters = Some(reported);
+            }
             return;
         }
         let local = if external {
-            Local::External(global.ok_or_else(|| {
+            Local::External(global.unwrap_or_else(|| {
                 let message = format!("there is no global variable '{}'", name.text);
                 let reported = self.report(codes::EXTERNAL_MISMATCH, name.span, message);
                 self.help("declare it in VAR_GLOBAL");
-                reported
+                Err(reported)
             }))
         } else {
-            if let Some(global) = global {
+            if let Some(Ok(global)) = global {
                 let (file, span) = (self.globals[global].file, self.globals[global].name.span);
                 let place = self.place_text(file, span);
                 let message = format!("'{}' hides the global variable on {place}", name.text);
@@ -501,10 +549,11 @@ impl<'a> Checker<'a, '_> {
     /// R-3.1.6.
     fn check_external(&mut self, section: &Section, declaration: &'a Declaration, ty: TypeId) {
         for name in &declaration.names {
-            let Some(Item::Global(global)) = self.names.get(&NoCase(&name.text)) else {
+            // Without one, or with two, it has an error already.
+            let Ok(Some(Item::Global(global))) = self.item(&name.text) else {
                 continue;
             };
-            let var = VarRef::Global(*global);
+            let var = VarRef::Global(global);
             let is_constant = self.variable(var).class == Class::Constant;
             // An error in one of the types is there already.
             let types = (self.variable_type(var, name.span), ty.known());
@@ -625,7 +674,9 @@ impl<'a> Checker<'a, '_> {
             }
             Lazy::Busy => {
                 let message = format!("the type '{}' needs itself", info.declaration.name.text);
-                Err(self.report(codes::NEEDS_ITSELF, span, message))
+                let reported = self.report(codes::NEEDS_ITSELF, span, message);
+                self.type_infos[index].ty = Lazy::Done(TypeId::unknown(reported));
+                Err(reported)
             }
             Lazy::NotYet if self.depth >= MAX_TYPE_DEPTH => Err(self.too_deep(span)),
             Lazy::NotYet => self.named_type(index),
@@ -633,18 +684,20 @@ impl<'a> Checker<'a, '_> {
     }
 
     fn type_with_name(&mut self, name: &'a ast::Name) -> Outcome<TypeId> {
+        let item = self.item(&name.text)?;
         if let Some(block) = Block::from_name(&name.text) {
             return Ok(self.types.standard_block(block));
         }
-        let what = match self.names.get(&NoCase(&name.text)) {
-            Some(Item::Type(i)) => return self.type_by_index(*i, name.span),
+        let what = match item {
+            Some(Item::Type(i)) => return self.type_by_index(i, name.span),
             Some(Item::Pou(i)) => {
-                if let Some(block) = self.pous[*i].block {
+                if let Some(block) = self.pous[i].block {
                     return Ok(block);
                 }
-                format!("'{}' is a {}", name.text, self.pous[*i].ast.kind.text())
+                format!("'{}' is a {}", name.text, self.pous[i].ast.kind.text())
             }
             Some(Item::Global(_)) => format!("'{}' is a variable", name.text),
+            Some(Item::Wrong(reported, ..)) => return Err(reported),
             None => {
                 let message = format!("there is no type '{}'", name.text);
                 let reported = self.report(codes::BAD_TYPE, name.span, message);
@@ -667,7 +720,7 @@ impl<'a> Checker<'a, '_> {
         let declared = self.names.iter().filter_map(|(name, item)| match item {
             Item::Type(_) => Some(name.0),
             Item::Pou(i) => self.pous[*i].block.map(|_| name.0),
-            Item::Global(_) => None,
+            Item::Global(_) | Item::Wrong(..) => None,
         });
         let elementary = plc_vm::Elementary::ALL.iter().map(|ty| ty.name());
         let blocks = Block::ALL.iter().map(|block| block.name());
@@ -760,7 +813,9 @@ impl<'a> Checker<'a, '_> {
             if let Some(first) = names.insert(NoCase(&name.text), name.span) {
                 let place = self.place_text(self.file, first);
                 let message = format!("'{}' is already in this list, on {place}", name.text);
-                complete = Err(self.report(codes::DUPLICATE_NAME, name.span, message));
+                let reported = self.report(codes::DUPLICATE_NAME, name.span, message);
+                // Without this value, the ones behind it would have other numbers.
+                (next, complete) = (Err(reported), Err(reported));
                 continue;
             }
             let number = match number {
@@ -779,7 +834,8 @@ impl<'a> Checker<'a, '_> {
             };
             if let Some(other) = numbers.insert(number, &name.text) {
                 let message = format!("'{}' and '{other}' are both {number}", name.text);
-                complete = Err(self.report(codes::DUPLICATE_NAME, name.span, message));
+                let reported = self.report(codes::DUPLICATE_NAME, name.span, message);
+                (next, complete) = (Err(reported), Err(reported));
                 continue;
             }
             result.push((name.text.to_string(), number));
@@ -796,25 +852,29 @@ impl<'a> Checker<'a, '_> {
             let message = format!("the structure '{}' has no members", declaration.name.text);
             self.report(codes::SYNTAX, declaration.name.span, message);
         }
-        let mut names: HashMap<NoCase<'a>, Span> = HashMap::new();
-        let (mut result, mut nodes) = (Vec::new(), Vec::new());
+        let mut names: HashMap<NoCase<'a>, (Span, usize)> = HashMap::new();
+        let (mut result, mut nodes): (Vec<Member>, _) = (Vec::new(), Vec::new());
         for member in members {
             if let Some(at) = &member.at {
                 let message = "a member of a structure can't have an address";
                 self.report(codes::BAD_AT, at.span, message);
             }
-            let ty = self.type_of(&member.ty);
+            let mut ty = self.type_of(&member.ty);
             if self.types.has_block(ty) {
                 let message = "a structure can't hold an instance; use a FUNCTION_BLOCK";
-                self.report(codes::BAD_TYPE, member.ty.span, message);
+                // A block of the program has no size yet, so nothing can be made of it.
+                ty = TypeId::unknown(self.report(codes::BAD_TYPE, member.ty.span, message));
             }
             for name in &member.names {
-                if let Some(first) = names.insert(NoCase(&name.text), name.span) {
+                if let Some((first, position)) = names.get(&NoCase(&name.text)).copied() {
                     let place = self.place_text(self.file, first);
                     let message = format!("the member '{}' is already on {place}", name.text);
-                    self.report(codes::DUPLICATE_NAME, name.span, message);
+                    let reported = self.report(codes::DUPLICATE_NAME, name.span, message);
+                    // Nobody knows which one is meant where the name is used.
+                    result[position].ty = TypeId::unknown(reported);
                     continue;
                 }
+                names.insert(NoCase(&name.text), (name.span, result.len()));
                 result.push(Member {
                     name: name.text.to_string(),
                     ty,
@@ -1095,11 +1155,13 @@ impl<'a> Checker<'a, '_> {
         match &info.start {
             Lazy::Done(start) => return start.clone(),
             Lazy::Busy => {
-                return Err(self.elsewhere(file, None, |c| {
+                let reported = self.elsewhere(file, None, |c| {
                     let name = &declaration.name;
                     let message = format!("the start value of '{}' needs itself", name.text);
                     c.report(codes::NEEDS_ITSELF, name.span, message)
-                }));
+                });
+                self.type_infos[index].start = Lazy::Done(Err(reported));
+                return Err(reported);
             }
             Lazy::NotYet => info.start = Lazy::Busy,
         }

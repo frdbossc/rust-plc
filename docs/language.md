@@ -38,7 +38,7 @@ This is the Structured Text of rust-plc, version 1. It follows IEC 61131-3, edit
 - **R-1.3.3** A name has at most 128 characters (E0306).
 - **R-1.3.4** The SCL forms `#name` and `"name"` are refused (E0108). The message says to write `name`. They are no part of the standard, and one name has one way to write it.
 - **R-1.3.5** A keyword from the table can't be a name (E0303).
-- **R-1.3.6** The names of standard functions and blocks of chapter 9, and of the conversions of chapter 5, can't be the name of a POU or a type (E0303). That includes the conversion that an enumeration of the project brings, such as `Mode_TO_INT` (R-4.3.6). They can be the name of a variable, a parameter or a member: `Left : BOOL;` is fine, and `LEFT(s, 2)` still calls the function.
+- **R-1.3.6** The names of standard functions and blocks of chapter 9, and of the conversions of chapter 5, can't be the name of a POU or a type (E0303). That includes the conversions that the enumerations of the project bring, such as `Mode_TO_INT`, with every name of the enumeration (R-4.3.6). They can be the name of a variable, a parameter or a member: `Left : BOOL;` is fine, and `LEFT(s, 2)` still calls the function.
 
 | Keywords | |
 |---|---|
@@ -172,7 +172,7 @@ END_TYPE
 | `VAR_EXTERNAL` | yes | yes | yes | no | it is the global variable |
 | `VAR_GLOBAL` | no | no | no | yes | yes |
 
-- **R-3.1.2** `CONSTANT` may follow `VAR`, `VAR_GLOBAL` and `VAR_EXTERNAL`. `RETAIN` may follow `VAR_GLOBAL`, and `VAR` in a PROGRAM or FUNCTION_BLOCK. Both together, or elsewhere, is refused (E0309).
+- **R-3.1.2** `CONSTANT` may follow `VAR`, `VAR_GLOBAL` and `VAR_EXTERNAL`. `RETAIN` may follow `VAR_GLOBAL`, and `VAR` in a PROGRAM or FUNCTION_BLOCK. Both together, the same word twice, or elsewhere, is refused (E0309).
 - **R-3.1.3** Sections may come in any order and more than once, but all before the first statement (E0201).
 - **R-3.1.4** `a, b : INT := 5;` declares two variables, each with start value 5.
 - **R-3.1.5** A name occurs once in a POU, over all its sections (E0302). The name of the POU itself also counts.
@@ -268,7 +268,7 @@ A path is the full name of a variable for the API, scenario files, retained valu
 - **R-4.3.3** A value is written `Mode#Auto` or, as in TwinCAT, `Mode.Auto`. The name alone is refused (E0301). There are no blanks around the `#`. In `Mode.Auto`, a variable called `Mode` goes first. `T#` and `TIME#` always start a time (R-1.5.1), so a value of an enumeration called `T` is written `T.Auto`.
 - **R-4.3.4** The start value of the type is its first value, or the one after the list: `TYPE Mode : (Off, Auto) := Auto; END_TYPE`. Inside the type the name stands alone.
 - **R-4.3.5** Two values of the same enumeration can be compared with `=` and `<>`, and assigned. Other operators, numbers and other enumerations are refused (E0401).
-- **R-4.3.6** `Mode_TO_INT(m)`, with the name of the type, gives the number. There is no conversion from a number to an enumeration, so a variable always holds a value of its list.
+- **R-4.3.6** `Mode_TO_INT(m)`, with the name of the type, gives the number. Another name of the type does the same: with `M2 : Mode;` in TYPE, `M2_TO_INT(m)` works too. There is no conversion from a number to an enumeration, so a variable always holds a value of its list.
 - **R-4.3.7** An enumeration is always declared in `TYPE` with a name. In a variable section, or with another base type such as `(A, B) DINT`, it is refused (E0204).
 
 ### 4.4 Structures
@@ -856,7 +856,7 @@ F0005 is an internal error: the PLC found something that its own checks should h
 | Rule | What | Limit | Error |
 |---|---|---|---|
 | **R-12.1.1** | statements, brackets, one-operand operators, calls and indexes inside each other, counted together | 64 levels | E0203 |
-| **R-12.1.2** | structures, arrays, blocks and other names for types inside each other, and constants that need other constants, counted together where they need each other | 32 levels | E0203 |
+| **R-12.1.2** | structures, arrays and other names for types inside each other, and constants that need other constants, counted together where they need each other; and also blocks inside blocks, with the structures and arrays in them, where other names for a type don't count | 32 levels | E0203 |
 | **R-12.1.3** | values that one expression holds at the same time; the place of an element while its index is calculated counts as one | 64 | E0602 |
 | **R-12.1.4** | POUs that call each other, with the PROGRAM as the first; reported once | 32 levels | E0604 |
 | **R-12.1.5** | instructions of the compiled program | 1,000,000 | E0601 |
@@ -865,6 +865,7 @@ F0005 is an internal error: the PLC found something that its own checks should h
 
 - **R-12.1.8** A POU that the PROGRAM doesn't call, directly or through others, isn't in the compiled program. It has to be right, but it doesn't count for R-12.1.3, R-12.1.5 and R-12.2.1. Only a single variable that is larger than the highest limit of R-12.2.1 is refused everywhere (E0603).
 - **R-12.1.9** The variables that have a path (R-3.6.4) can have 65,536 types, and 250,000 names together: of types, variables, members and values of enumerations. More is refused (E0601).
+- **R-12.1.10** A compiled program has at most 65,536 of each of these (E0601): POUs, CASE statements, `VAR_IN_OUT`, and kinds of index, where two indexes are of the same kind when their bounds and the size of what they choose are the same. A place with an index that the compiler has to remember, such as in `a[i](...)`, counts as a `VAR_IN_OUT`.
 
 Other fixed limits are in their own rules: names (R-1.3.3), strings (R-1.6.4, R-4.2.1), dimensions (R-4.5.2), number of inputs (R-9.5.9).
 

@@ -56,9 +56,20 @@ impl Parser<'_> {
         // `CONSTANT : INT;` is a declaration with a wrong name.
         while !self.starts_declaration() {
             let token = self.cur();
+            let word = match token.keyword {
+                Some(Keyword::Constant) => Some(&mut section.constant),
+                Some(Keyword::Retain) => Some(&mut section.retain),
+                _ => None,
+            };
+            if let Some(word) = word {
+                if word.replace(token.span).is_some() {
+                    let message = "this word is there twice";
+                    self.report(codes::BAD_SECTION, token.span, message);
+                }
+                self.advance();
+                continue;
+            }
             match token.keyword {
-                Some(Keyword::Constant) => section.constant = Some(token.span),
-                Some(Keyword::Retain) => section.retain = Some(token.span),
                 Some(Keyword::Unsupported(feature)) => {
                     self.unsupported(feature, token.span);
                 }

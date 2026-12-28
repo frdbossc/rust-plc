@@ -54,11 +54,19 @@ impl<'a> Checker<'a, '_> {
             Some(var) => var,
             None => return Err(self.undeclared(variable)),
         };
-        let mut found = self.base(var, name)?;
+        let mut found = self.base(var, name).inspect_err(|_| {
+            // What is in the brackets has nothing to do with it.
+            let indexes = variable.steps.iter().filter_map(|step| match &step.value {
+                Step::Index(indexes) => Some(indexes),
+                Step::Member(_) | Step::Bit(_) => None,
+            });
+            indexes.flatten().for_each(|index| self.check_only(index));
+        })?;
         for step in &variable.steps {
+            // A member or element can have an error in its type.
+            found.place.ty.known()?;
             self.step(&mut found, step, name)?;
         }
-        // A member or element can have an error in its type.
         found.place.ty.known()?;
         Ok(found)
     }
@@ -202,11 +210,11 @@ impl<'a> Checker<'a, '_> {
             }
             Type::Block(pou, _) => {
                 let pou = pou.0 as usize;
-                let Some(Local::Variable(position)) = self.pous[pou].names.get(&NoCase(&name.text))
-                else {
-                    return Err(self.no_member(name, ty));
+                let position = match self.pous[pou].names.get(&NoCase(&name.text)) {
+                    Some(Local::Variable(position)) => *position,
+                    Some(Local::Wrong(reported, _)) => return Err(*reported),
+                    _ => return Err(self.no_member(name, ty)),
                 };
-                let position = *position;
                 let class = self.pous[pou].variables[position].class;
                 if class == Class::Output {
                     found.read_only.get_or_insert(Reason::BlockOutput);

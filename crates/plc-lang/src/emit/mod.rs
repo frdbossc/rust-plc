@@ -462,7 +462,7 @@ impl<'a> Emitter<'a> {
         let mut has_zeros = false;
         for (variable, home) in variables.filter(|(v, _)| is_new(v)) {
             let Home::Memory(at) = *home else {
-                continue;
+                return self.broken();
             };
             let end = at + self.layouts.size(variable.ty);
             // They stand one after the other.

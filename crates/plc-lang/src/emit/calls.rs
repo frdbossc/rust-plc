@@ -249,19 +249,20 @@ impl<'a> Emitter<'a> {
             .collect();
         for position in inputs.iter().copied().filter(|i| !given.contains(i)) {
             let variable = &variables[position];
-            if let Home::Memory(at) = self.homes.pous[pou][position] {
-                let key = (pou, position);
-                let source = match self.inputs.get(&key) {
-                    Some(source) => *source,
-                    None => {
-                        let bytes = self.starts.bytes(variable.ty, &variable.start);
-                        let source = self.start_source(variable, bytes);
-                        self.inputs.insert(key, source);
-                        source
-                    }
-                };
-                self.start_value(Spot::at(at), variable, source);
-            }
+            let Home::Memory(at) = self.homes.pous[pou][position] else {
+                return self.broken();
+            };
+            let key = (pou, position);
+            let source = match self.inputs.get(&key) {
+                Some(source) => *source,
+                None => {
+                    let bytes = self.starts.bytes(variable.ty, &variable.start);
+                    let source = self.start_source(variable, bytes);
+                    self.inputs.insert(key, source);
+                    source
+                }
+            };
+            self.start_value(Spot::at(at), variable, source);
         }
     }
 

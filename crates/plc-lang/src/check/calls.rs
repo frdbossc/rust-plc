@@ -168,8 +168,7 @@ impl<'a> Checker<'a, '_> {
             }
             return Err(reported);
         }
-        if let Some(Item::Pou(pou)) = self.names.get(&NoCase(&name.text)) {
-            let pou = *pou;
+        if let Some(Item::Pou(pou)) = self.item(&name.text)? {
             let (message, help) = match self.pous[pou].ast.kind {
                 PouKind::Function => return Ok(Callee::Function(pou)),
                 PouKind::Program => (
@@ -204,8 +203,8 @@ impl<'a> Checker<'a, '_> {
             return Err(reported);
         }
         if let Some((from, to)) = split_conversion(&name.text) {
-            if let Some(Item::Type(ty)) = self.names.get(&NoCase(from)) {
-                let ty = self.type_by_index(*ty, name.span)?;
+            if let Some(Item::Type(ty)) = self.item(from)? {
+                let ty = self.type_by_index(ty, name.span)?;
                 let is_enumeration = matches!(self.types.get(ty), Type::Enumeration(_));
                 if is_enumeration && to.eq_ignore_ascii_case("INT") {
                     return Ok(Callee::Enumeration(ty));
@@ -383,13 +382,12 @@ impl<'a> Checker<'a, '_> {
         pou: Option<usize>,
         block: Option<Block>,
         name: &ast::Name,
-    ) -> Option<Parameter> {
+    ) -> Outcome<Option<Parameter>> {
         if let Some(block) = block {
-            let mut members = block.members().iter();
-            let position =
-                members.position(|m| !m.flags.hidden && m.name.eq_ignore_ascii_case(&name.text))?;
-            let member = &block.members()[position];
-            return Some(Parameter {
+            let members = block.members().iter().enumerate();
+            let mut seen = members.filter(|(_, m)| !m.flags.hidden);
+            let found = seen.find(|(_, m)| m.name.eq_ignore_ascii_case(&name.text));
+            return Ok(found.map(|(position, member)| Parameter {
                 position,
                 ty: TypeId::of(member.ty),
                 class: if member.flags.output {
@@ -397,15 +395,19 @@ impl<'a> Checker<'a, '_> {
                 } else {
                     Class::Input
                 },
-            });
+            }));
         }
-        let pou = pou?;
-        let Local::Variable(position) = *self.pous[pou].names.get(&NoCase(&name.text))? else {
-            return None;
+        let Some(pou) = pou else {
+            return Ok(None);
+        };
+        let position = match self.pous[pou].names.get(&NoCase(&name.text)) {
+            Some(Local::Variable(position)) => *position,
+            Some(Local::Wrong(reported, _)) => return Err(*reported),
+            Some(Local::External(_)) | None => return Ok(None),
         };
         let class = self.pous[pou].variables[position].class;
         let is_parameter = matches!(class, Class::Input | Class::Output | Class::InOut);
-        is_parameter.then(|| self.parameter_at(pou, position, name.span))
+        Ok(is_parameter.then(|| self.parameter_at(pou, position, name.span)))
     }
 
     /// An error in its type makes that unknown.
@@ -480,7 +482,7 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// Looks for errors in an argument that has no parameter.
-    fn check_only(&mut self, node: &'a Node<Expr>) {
+    pub(super) fn check_only(&mut self, node: &'a Node<Expr>) {
         match &node.value {
             Expr::Variable(_) => {
                 self.target(node);
@@ -529,16 +531,24 @@ impl<'a> Checker<'a, '_> {
         let mut outputs = Vec::new();
         let mut seen = HashSet::new();
         let mut complete = Ok(());
+        // A name that isn't there can be meant as one that is missing.
+        let mut unknown = pou.and_then(|pou| self.pous[pou].wrong_parameters);
         if named {
             for argument in &call.arguments {
                 let Some(name) = &argument.name else {
                     complete = Err(self.bug(argument.span, "a parameter without its name"));
                     continue;
                 };
-                let Some(parameter) = self.parameter(pou, block, name) else {
-                    complete = Err(self.unknown_parameter(callee, name, pou, block));
-                    self.check_only(&argument.value);
-                    continue;
+                let parameter = self.parameter(pou, block, name).and_then(|found| {
+                    found.ok_or_else(|| self.unknown_parameter(callee, name, pou, block))
+                });
+                let parameter = match parameter {
+                    Ok(parameter) => parameter,
+                    Err(reported) => {
+                        (complete, unknown) = (Err(reported), Some(reported));
+                        self.check_only(&argument.value);
+                        continue;
+                    }
                 };
                 if !seen.insert(parameter.position) {
                     let message = format!("'{}' is given twice", name.text);
@@ -570,6 +580,9 @@ impl<'a> Checker<'a, '_> {
         } else if let Some(pou) = pou {
             self.positional(call, pou, &mut arguments, &mut seen)?;
         }
+        if let Some(reported) = unknown {
+            return Err(reported);
+        }
         self.missing_in_outs(call, pou, &seen)?;
         complete.map(|()| (arguments, outputs))
     }
@@ -586,6 +599,12 @@ impl<'a> Checker<'a, '_> {
         // `F()` gives nothing by name (R-8.1.3).
         if given == 0 {
             return Ok(());
+        }
+        if let Some(reported) = self.pous[pou].wrong_parameters {
+            for argument in &call.arguments {
+                self.check_only(&argument.value);
+            }
+            return Err(reported);
         }
         let mut complete = Ok(());
         for (i, argument) in call.arguments.iter().take(needed).enumerate() {

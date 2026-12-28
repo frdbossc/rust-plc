@@ -25,7 +25,10 @@ impl<'a> Checker<'a, '_> {
             }
             Lazy::Busy => {
                 let message = format!("the value of the constant '{}' needs itself", name.text);
-                return Err(self.report(codes::NEEDS_ITSELF, span, message));
+                let reported = self.report(codes::NEEDS_ITSELF, span, message);
+                // One circle is one mistake, also when it needs itself in two places.
+                self.variable_mut(var).value = Lazy::Done(Err(reported));
+                return Err(reported);
             }
             Lazy::NotYet if self.depth >= MAX_TYPE_DEPTH => return Err(self.too_deep(span)),
             Lazy::NotYet => {}
@@ -83,7 +86,9 @@ impl<'a> Checker<'a, '_> {
             }
             Lazy::Busy => {
                 let message = format!("the type of '{}' needs itself", info.name.text);
-                Err(self.report(codes::NEEDS_ITSELF, span, message))
+                let reported = self.report(codes::NEEDS_ITSELF, span, message);
+                self.variable_mut(var).ty = Lazy::Done(TypeId::unknown(reported));
+                Err(reported)
             }
             // Together with its value, which counts how many constants need each other.
             Lazy::NotYet if info.class == Class::Constant && matches!(info.value, Lazy::NotYet) => {
@@ -315,6 +320,7 @@ impl<'a> Checker<'a, '_> {
                 let pou = pou.0 as usize;
                 let position = match self.pous[pou].names.get(&NoCase(&name.text)) {
                     Some(Local::Variable(i)) => Some(*i),
+                    Some(Local::Wrong(reported, _)) => return Err(*reported),
                     _ => None,
                 };
                 let input = position.filter(|i| self.pous[pou].variables[*i].class == Class::Input);

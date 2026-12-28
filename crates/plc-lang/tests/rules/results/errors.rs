@@ -221,6 +221,90 @@ fn too_many_names() {
     assert_eq!(found(&files(50, 4_998, "F();")), [""; 0]);
 }
 
+/// Files with 10,000 of `count` lines each, between a head and an end.
+fn in_files(count: usize, head: &str, line: &dyn Fn(usize) -> String, end: &str) -> Vec<String> {
+    let starts = (0..count).step_by(10_000);
+    let files = starts.map(|start| {
+        let lines = (start..count.min(start + 10_000)).map(line);
+        let head = head.replace("{n}", &start.to_string());
+        format!("{head}{}{end}", lines.collect::<String>())
+    });
+    files.collect()
+}
+
+/// The same with a FUNCTION for each file, and a PROGRAM that calls them.
+fn in_functions(count: usize, variables: &str, line: &dyn Fn(usize) -> String) -> Vec<String> {
+    let head = format!("FUNCTION Part{{n}} VAR {variables} END_VAR\n");
+    let mut files = in_files(count, &head, line, "END_FUNCTION");
+    let calls = (0..count).step_by(10_000).map(|n| format!("Part{n}();"));
+    files.push(format!(
+        "PROGRAM Main {} END_PROGRAM",
+        calls.collect::<String>()
+    ));
+    files
+}
+
+// R-12.1.10
+#[test]
+fn too_many_of_one_kind() {
+    let pous = |count: usize| {
+        // With the PROGRAM.
+        let function = |i: usize| format!("FUNCTION F{i} END_FUNCTION\n");
+        let mut files = in_files(count - 1, "", &function, "");
+        let calls: String = (0..count - 1).map(|i| format!("F{i}();\n")).collect();
+        files.push(format!("PROGRAM Main\n{calls}END_PROGRAM"));
+        files
+    };
+    let cases =
+        |count: usize| in_functions(count, "i : INT;", &|_| "CASE i OF 1: ; END_CASE\n".into());
+    let in_outs = |count: usize| {
+        // Two FUNCTIONs with half of them each.
+        let function = |name: &str, count: usize| {
+            let names: Vec<_> = (0..count).map(|i| format!("a{i}")).collect();
+            let given = vec!["x"; count].join(", ");
+            let names = names.join(", ");
+            let text = format!("FUNCTION {name} VAR_IN_OUT {names} : BOOL; END_VAR END_FUNCTION");
+            (text, format!("{name}({given});\n"))
+        };
+        let (first, call_first) = function("F", count / 2);
+        let (second, call_second) = function("G", count - count / 2);
+        let main = main_with("x : BOOL;", &(call_first + &call_second));
+        vec![first, second, main]
+    };
+    let indexes = |count: usize| {
+        // Two kinds in each array, because there are at most 65,536 types.
+        let is_single = |i: usize| 2 * i + 1 == count;
+        let array = |i: usize| match is_single(i) {
+            true => format!("a{i} : ARRAY[{i}..{i}] OF BOOL;\n"),
+            false => format!("a{i} : ARRAY[{i}..{i}, -{0}..-{0}] OF BOOL;\n", i + 1),
+        };
+        let one = |i: usize| match is_single(i) {
+            true => format!("a{i}[n] := TRUE;\n"),
+            false => format!("a{i}[n, n] := TRUE;\n"),
+        };
+        let mut files = in_files(count.div_ceil(2), "VAR_GLOBAL\n", &array, "END_VAR");
+        files.extend(in_functions(count.div_ceil(2), "n : DINT;", &one));
+        files
+    };
+    let kinds: [&(dyn Fn(usize) -> Vec<String> + Sync); 4] = [&pous, &cases, &in_outs, &indexes];
+    std::thread::scope(|scope| {
+        for (kind, texts) in kinds.into_iter().enumerate() {
+            scope.spawn(move || {
+                for (count, expected) in [(65_536, &[][..]), (65_537, &["E0601"])] {
+                    let texts = texts(count);
+                    let files = texts.iter().enumerate();
+                    let files: Vec<_> = files
+                        .map(|(i, text)| source(&format!("src/{i}.st"), text))
+                        .collect();
+                    let output = compile(&files, &Limits::default());
+                    let codes: Vec<_> = output.diagnostics.iter().map(|d| d.code).collect();
+                    assert_eq!(codes, expected, "kind {kind}, {count}");
+                }
+            });
+        }
+    });
+}
+
 // R-12.1.8
 #[test]
 fn what_is_not_called_is_not_in_the_program() {
