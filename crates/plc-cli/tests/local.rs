@@ -70,17 +70,6 @@ fn check_gives_help_and_warnings() {
 }
 
 #[test]
-fn a_project_with_its_program_in_the_old_place_is_told_so() {
-    let project = Folder::empty();
-    project.write("machine.toml", common::MACHINE);
-    project.write("main.st", "%QX0.0 := TRUE;");
-    let run = plcctl(&["check", project.arg()]);
-    assert_eq!(run.code, 1);
-    let text = "move this file to src/main.st";
-    assert!(run.stderr.contains(text), "{}", run.stderr);
-}
-
-#[test]
 fn check_reports_project_files_and_a_missing_folder() {
     let project = Folder::project();
     project.write("machine.toml", "[plc]\nname = \"a\"\nspeed = 1\n");
@@ -296,4 +285,127 @@ fn the_examples_pass_their_tests() {
         tested += 1;
     }
     assert!(tested >= 2);
+}
+
+// R-2.1.1
+#[test]
+fn all_files_in_src_are_one_program() {
+    let project = Folder::project();
+    let source = SOURCE.replace("Edge : R_TRIG;", "Edge : PartEdge;");
+    project.write("src/main.st", &source);
+    let run = plcctl(&["check", project.arg()]);
+    assert!(run.stderr.contains("PartEdge"), "{}", run.stderr);
+    // The type is in one more file, in a folder inside another one.
+    project.write(
+        "src/blocks/edges/part.ST",
+        "FUNCTION_BLOCK PartEdge VAR_INPUT CLK : BOOL; END_VAR VAR_OUTPUT Q : BOOL; END_VAR
+         VAR Inside : R_TRIG; END_VAR
+         Inside(CLK := CLK); Q := Inside.Q; END_FUNCTION_BLOCK",
+    );
+    // These don't belong to it.
+    for name in [
+        "src/notes.txt",
+        "src/old.st.bak",
+        "other/part.st",
+        "part.st",
+    ] {
+        project.write(name, "this is no program");
+    }
+    project.write("tests/a.toml", PASSING);
+    let run = plcctl(&["test", project.arg()]);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{}", run.stdout);
+}
+
+// R-2.1.4
+#[test]
+fn a_project_needs_a_program_in_src() {
+    let project = Folder::empty();
+    project.write("machine.toml", common::MACHINE);
+    project.write("src/notes.txt", "");
+    let run = plcctl(&["check", project.arg()]);
+    assert_eq!(run.code, 1);
+    let text = "src: [E0001] there is no .st file in this folder";
+    assert!(run.stderr.starts_with(text), "{}", run.stderr);
+    // As it was in phase 1.
+    project.write("main.st", "%QX0.0 := TRUE;");
+    let run = plcctl(&["check", project.arg()]);
+    assert_eq!(run.code, 1);
+    let text = "main.st: [E0001] the program belongs in the folder src now: move this file to \
+                src/main.st";
+    assert!(run.stderr.starts_with(text), "{}", run.stderr);
+}
+
+/// The code of the only problem, or nothing when all is well.
+fn code_of(project: &Folder) -> String {
+    let json = plcctl(&["check", project.arg(), "--json"]).json();
+    let problems = json["problems"].as_array().unwrap();
+    assert!(problems.len() < 2, "{json}");
+    problems.first().map_or(String::new(), |p| {
+        let line = p["line"].as_u64().unwrap();
+        format!("{} {line}", p["code"].as_str().unwrap())
+    })
+}
+
+// R-12.2.1
+#[test]
+fn the_memory_of_a_program_has_a_limit() {
+    let project = Folder::project();
+    let code = |limit: &str, kib: usize| {
+        project.write("machine.toml", &format!("{}{limit}", common::MACHINE));
+        // The other variables and the inputs and outputs stand in the last KiB.
+        let array = format!("Large : ARRAY[1..{}] OF BYTE;", kib * 1024 - 1024);
+        let source = SOURCE.replace("Edge : R_TRIG;", &format!("Edge : R_TRIG; {array}"));
+        project.write("src/main.st", &source);
+        code_of(&project)
+    };
+    for (limit, kib) in [("", 1_024), ("64", 64), ("16384", 16_384)] {
+        let line = match limit {
+            "" => String::new(),
+            limit => format!("[limits]\nmemory_kib = {limit}\n"),
+        };
+        assert_eq!(code(&line, kib), "", "{limit}");
+        assert!(code(&line, kib + 1).starts_with("E0603 "), "{limit}");
+    }
+    for limit in ["63", "16385"] {
+        let line = format!("[limits]\nmemory_kib = {limit}\n");
+        assert_eq!(code(&line, 64), "E0001 5", "{limit}");
+    }
+}
+
+// R-12.2.2
+#[test]
+fn a_scan_has_a_limit_of_steps() {
+    let project = Folder::project();
+    let run = |limit: &str, passes: u32| {
+        project.write("machine.toml", &format!("{}{limit}", common::MACHINE));
+        let source = "PROGRAM Main
+VAR i, Sum : DINT; END_VAR
+    FOR i := 1 TO PASSES DO Sum := Sum + i; END_FOR;
+END_PROGRAM";
+        project.write(
+            "src/main.st",
+            &source.replace("PASSES", &passes.to_string()),
+        );
+        let text = "name = \"one scan\"\n[[step]]\nexpect = { \"%QX0.0\" = false }\n";
+        project.write("tests/a.toml", text);
+        let run = plcctl(&["test", project.arg()]);
+        format!("{}{}", run.stdout, run.stderr)
+    };
+    let of = |steps: &str| format!("[limits]\nsteps_per_scan = {steps}\n");
+    let text = "F0004: the program took too many steps in one scan, at src/main.st:3 in Main";
+    // A pass takes some more steps than its 4 operations. How many isn't promised.
+    for (limit, few, many) in [
+        (String::new(), 50_000, 1_000_000),
+        (of("1000"), 50, 1_000),
+        (of("100000000"), 1_000_000, 100_000_000),
+    ] {
+        let good = run(&limit, few);
+        assert!(good.contains("1 passed, 0 failed"), "{limit}: {good}");
+        let bad = run(&limit, many);
+        assert!(bad.contains(text), "{limit}: {bad}");
+    }
+    for limit in ["999", "100000001"] {
+        let refused = run(&of(limit), 1);
+        assert!(refused.contains("machine.toml:5: [E0001] "), "{refused}");
+    }
 }
