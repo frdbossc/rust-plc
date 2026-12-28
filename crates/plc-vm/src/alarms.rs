@@ -30,6 +30,12 @@ impl AlarmClass {
     }
 }
 
+/// Whether a character can stand in the text of an alarm (R-9.10.3). The text goes to logs and
+/// screens, so it can't have a line end or another control character.
+pub fn is_text_char(c: char) -> bool {
+    u32::from(c) <= 0xFF && !c.is_control()
+}
+
 /// The declaration of an `ALARM`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlarmText {
@@ -38,7 +44,7 @@ pub struct AlarmText {
     /// Position in the members of the owner, or in [`Symbols::roots`].
     pub member: u32,
     pub class: AlarmClass,
-    /// 1 to 254 characters, each up to U+00FF.
+    /// 1 to 254 characters, each one that [`is_text_char`] accepts.
     pub text: Arc<str>,
 }
 
@@ -110,7 +116,7 @@ impl Alarms {
             .is_sorted_by(|a, b| (a.owner, a.member) < (b.owner, b.member));
         let is_right = |alarm: &AlarmText| {
             let is_text = (1..=usize::from(MAX_TEXT)).contains(&alarm.text.chars().count())
-                && alarm.text.chars().all(|c| u32::from(c) <= 0xFF);
+                && alarm.text.chars().all(is_text_char);
             let members = match alarm.owner {
                 None => Some(&symbols.roots),
                 Some(owner) => symbols.get(owner).and_then(members),

@@ -516,6 +516,8 @@ Measured in step J1 with `cargo bench -p plc-lang`, on the same laptop: a progra
 | reading and checking the text (9,000 lines, 280 KB) | 14 ms |
 | `compile`, all of it with the verifier | 17 ms |
 | writing the `.plcb` file and reading it back | 3 ms |
+| scan that calls 5,000 alarms, each with its condition | 123 microseconds |
+| `Alarms::list` of those, with the paths | 0.3 ms |
 
 | Choice | Effect |
 |---|---|

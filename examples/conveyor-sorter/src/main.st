@@ -37,12 +37,16 @@ VAR
     RunLamp       AT %QX0.3 : BOOL;    // the program runs
 END_VAR
 VAR
-    Alarm        : SorterAlarm;        // stays until somebody resets it
+    Alarm        : SorterAlarm;        // why the belt may not run; stays until the reset button
     FirstScan    : BOOL;               // after a START of the PLC
     Start, Reset : R_TRIG;
     StartPressed, ResetPressed : BOOL; // on for one scan
     Pusher       : Diverter;
     Blocked      : TON;
+    // These only tell people. Each one is in the list of alarms with its text.
+    LateAlarm    : ALARM := (Text := 'A part never came to the diverter: check belt and encoder');
+    EyeAlarm     : ALARM := (Text := 'The photoeye is blocked for 5 s: look for a jam');
+    SafetyAlarm  : ALARM := (Text := 'The safety relay is off', Class := AlarmClass#Info);
 END_VAR
 VAR RETAIN                             // also after a restart of the PLC
     PartsSeen   : UDINT;               // at the photoeye
@@ -96,4 +100,10 @@ END_VAR
         Alarm := SorterAlarm#None;
     END_IF;
     AlarmLamp := Alarm <> SorterAlarm#None;
+
+    // The reset button also acknowledges. Somebody can acknowledge on a screen too, but that
+    // changes nothing here: only the button takes away Alarm, which keeps the belt off.
+    LateAlarm(Signal := Alarm = SorterAlarm#PartLate, Ack := ResetPressed);
+    EyeAlarm(Signal := Alarm = SorterAlarm#EyeBlocked, Ack := ResetPressed);
+    SafetyAlarm(Signal := NOT SafetyOk);
 END_PROGRAM

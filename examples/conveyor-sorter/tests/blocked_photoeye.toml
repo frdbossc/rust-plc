@@ -9,15 +9,15 @@ set = { "%IX0.2" = true }
 [[step]]
 set = { "%IX0.1" = false, "%IX0.2" = false }
 run_ms = 5000
-expect = { "%QX0.0" = true, "%QX0.2" = false }
+expect = { "%QX0.0" = true, "%QX0.2" = false, "Main.EyeAlarm.Active" = false }
 
 [[step]]
 run_ms = 50
-expect = { "%QX0.0" = false, "%QX0.2" = true, "Main.Alarm" = "EyeBlocked" }
+expect = { "%QX0.0" = false, "%QX0.2" = true, "Main.Alarm" = "EyeBlocked", "Main.EyeAlarm.Active" = true, "Main.EyeAlarm.Waiting" = true }
 
 [[step]]
 set = { "%IX0.1" = true, "%IX0.4" = true }
-expect = { "%QX0.2" = false }
+expect = { "%QX0.2" = false, "Main.EyeAlarm.Active" = false, "Main.EyeAlarm.Waiting" = false }
 
 [[step]]
 set = { "%IX0.2" = true }

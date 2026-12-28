@@ -72,6 +72,7 @@ END_VAR
 VAR
     Timer : TON;
     Edge : R_TRIG;
+    Dry : ALARM := (Class := AlarmClass#Warning, Text := 'The pump runs dry', NeedsAck := TRUE);
 END_VAR
 VAR RETAIN
     Lifetime : UDINT;
@@ -82,6 +83,7 @@ END_VAR
     Now := Start AND NOT Stop;
     Timer(IN := Now, PT := Delay);
     Edge(CLK := Timer.Q);
+    Dry(Signal := Timer.Q AND NOT Now, Delay := T#3s, Ack := Stop);
     IF Edge.Q THEN
         Starts := Starts + 1;
         Lifetime := Lifetime + 1;

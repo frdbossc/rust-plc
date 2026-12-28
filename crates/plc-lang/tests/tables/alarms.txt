@@ -1,0 +1,134 @@
+# Chapter 9.10: alarms, worked out by hand.
+
+=== refused alarms
+@source E0313 VAR_GLOBAL a : ALARM; END_VAR
+@source E0313 VAR_GLOBAL a : ALARM := (Signal := TRUE); END_VAR
+@source E0313 VAR_GLOBAL a : ALARM := (Text := ''); END_VAR
+@source E0313 VAR_GLOBAL a : ALARM := (Text := 'a$Tb'); END_VAR
+@source E0313 TYPE A : ALARM := (Text := 'x'); END_TYPE
+@source E0305 TYPE A : ARRAY[0..0] OF ALARM; END_TYPE
+@source E0305 TYPE S : STRUCT a : ALARM; END_STRUCT; END_TYPE
+@source E0305 FUNCTION_BLOCK B VAR_IN_OUT a : ALARM; END_VAR a(Signal := TRUE); END_FUNCTION_BLOCK
+@source E0305 FUNCTION F VAR a : ALARM; END_VAR a(); END_FUNCTION
+@source E0305 FUNCTION F : ALARM END_FUNCTION
+@source E0305 PROGRAM Main VAR_TEMP a : ALARM := (Text := 5); END_VAR a(); END_PROGRAM
+@source E0305 VAR_GLOBAL CONSTANT a : ALARM := (Text := 'x'); END_VAR
+@source E0302 VAR_GLOBAL a : ALARM := (Text := 'x'); a : ALARM := (Text := 'y'); END_VAR PROGRAM Main a(Signal := TRUE); END_PROGRAM
+@source E0401 VAR_GLOBAL a : ALARM := (Text := 'x', Class := TRUE); END_VAR
+@source E0403 VAR_GLOBAL a : ALARM := (Text := b); b : STRING; END_VAR
+@source E0404 VAR_GLOBAL a : ALARM := (Text := 'x', NeedsAck := INT#32767 + INT#1 > 0); END_VAR
+@source E0405 VAR_GLOBAL CONSTANT T : STRING[0] := 'x'; END_VAR VAR_GLOBAL a : ALARM := (Text := T); END_VAR
+@source E0303 TYPE alarm : INT; END_TYPE
+@source E0303 TYPE ALARMCLASS : (A, B); END_TYPE
+@source E0303 FUNCTION_BLOCK Alarm END_FUNCTION_BLOCK
+@source E0309 VAR_GLOBAL a : ALARM := (Text := 'x'); END_VAR PROGRAM Main VAR_EXTERNAL a : ALARM := (Text := 'y'); END_VAR a(); END_PROGRAM
+@source E0311 VAR_GLOBAL a AT %QW0 : ALARM; END_VAR
+@source ok VAR_GLOBAL RETAIN Alarm, Alarm2 : ALARM := (Text := 'x'); END_VAR PROGRAM Main Alarm(); Alarm2(); END_PROGRAM
+
+=== statements about an alarm
+a : ALARM := (Text := 'x'); b : ALARM := (Text := 'y'); s : STRING; q : BOOL; t : TIME; c : AlarmClass; i : INT;
+@statement ok a(Signal := q, Delay := t, Ack := q, Active => q, Waiting => q);
+@statement ok a.Ack := a.Waiting; t := a.Delay;
+@statement ok c := AlarmClass#Warning; i := AlarmClass_TO_INT(c);
+@statement E0313 a(Text := 'z');
+@statement E0313 s := a.Text;
+@statement E0313 c := a.Class;
+@statement E0313 a.NeedsAck := FALSE;
+@statement E0402 a.Waiting := FALSE;
+@statement E0401 a := b;
+@statement E0401 q := a;
+@statement E0401 a(Delay := 5);
+# An alarm is no array.
+@statement E0411 a[1]();
+@statement E0505 a(IN := TRUE);
+@statement E0412 q := a.Q;
+@statement E0505 a(Active := TRUE);
+@statement E0508 a(TRUE);
+@statement E0301 c := Warning;
+@statement E0301 c := AlarmClass#Fault;
+
+=== the class is an enumeration
+c : AlarmClass; d : AlarmClass := AlarmClass.Info;
+@gives c ==> AlarmClass #0
+@gives d ==> AlarmClass #2
+@gives AlarmClass_TO_INT(d) + AlarmClass_TO_INT(AlarmClass#Warning) ==> INT 3
+@gives d = AlarmClass#Info ==> BOOL TRUE
+@gives c < d ==> E0401
+
+=== a delay and a button
+VAR_GLOBAL CONSTANT Say : STRING[20] := 'It isn$'t there'; Kind : AlarmClass := AlarmClass#Warning; END_VAR
+PROGRAM Main
+VAR n : INT; a : ALARM := (Delay := T#25ms, Text := Say); b : ALARM := (NeedsAck := TRUE, Class := Kind, Text := 'b'); h, k : DINT; END_VAR
+n := n + 1;
+a(Signal := n >= 2, Ack := n = 7);
+b(Signal := n = 2 OR n = 4, Ack := n = 4 OR n = 5);
+h := h * 10; IF a.Active THEN h := h + 1; END_IF; IF a.Waiting THEN h := h + 2; END_IF;
+k := k * 10; IF b.Active THEN k := k + 1; END_IF; IF b.Waiting THEN k := k + 2; END_IF;
+END_PROGRAM
+@scans 8
+# `a` starts in scan 2, so 25 ms have passed in scan 5. The button is in scan 7.
+@then Main.h = 3311
+# `b` comes in 2, is only waiting in 3, and comes again in 4 with a button in the same scan. In 5
+# the button is still down, which is no edge.
+@then Main.k = 3232222
+@alarm Main.a Error It isn't there
+@alarm Main.b Warning b
+@alarms 2
+
+=== an alarm in every place
+VAR_GLOBAL g, g2 : ALARM := (Text := 'global'); END_VAR
+TYPE Row : ARRAY[0..1] OF Outer; END_TYPE
+FUNCTION_BLOCK Outer VAR_INPUT x : BOOL; END_VAR VAR one : Inner; two : ARRAY[5..6] OF Inner; own : ALARM := (Text := 'outer', Class := AlarmClass#Info); END_VAR
+one(x := x); two[6](x := TRUE); own(Signal := x); END_FUNCTION_BLOCK
+FUNCTION_BLOCK Inner VAR_INPUT x : BOOL; END_VAR VAR a : ALARM := (Text := 'inner'); END_VAR a(Signal := x); END_FUNCTION_BLOCK
+PROGRAM Main VAR r : Row; END_VAR g(Signal := TRUE); r[1](x := TRUE); END_PROGRAM
+@alarms 10
+@alarm g Error global
+@alarm g2 Error global
+@alarm Main.r[0].one.a Error inner
+@alarm Main.r[1].two[5].a Error inner
+@alarm Main.r[1].own Info outer
+@then g.Active = TRUE
+@then g2.Active = FALSE
+@then Main.r[0].one.a.Active = FALSE
+@then Main.r[1].one.a.Waiting = TRUE
+@then Main.r[1].two[5].a.Active = FALSE
+@then Main.r[1].two[6].a.Active = TRUE
+@then Main.r[1].own.Active = TRUE
+@then Main.r[1].own.Waiting = FALSE
+
+=== an online change of the text
+PROGRAM Main VAR a : ALARM := (Text := 'old'); b : ALARM := (Text := 'gone'); END_VAR
+a(Signal := TRUE, Delay := T#30ms); b(Signal := TRUE); END_PROGRAM
+@scans 2
+@then Main.a.Active = FALSE
+@alarm Main.b Error gone
+@change
+PROGRAM Main VAR c : ALARM := (Text := 'new'); a : ALARM := (Text := 'better', Class := AlarmClass#Warning, NeedsAck := TRUE); END_VAR
+a(Signal := TRUE, Delay := T#30ms); c(Signal := FALSE); END_PROGRAM
+@scans 2
+# The delay went on: 30 ms after the first scan.
+@then Main.a.Active = TRUE
+@then Main.a.Waiting = TRUE
+@then Main.c.Waiting = FALSE
+@alarm Main.a Warning better
+@alarm Main.c Error new
+@alarms 2
+@change
+PROGRAM Main VAR a : ALARM := (Text := 'better', NeedsAck := FALSE); n : INT; END_VAR
+n := n + 1; a(Signal := FALSE, Ack := n = 2); END_PROGRAM
+@scans 1
+@then Main.a.Active = FALSE
+@then Main.a.Waiting = TRUE
+@change
+PROGRAM Main VAR a : ALARM := (Text := 'better', NeedsAck := FALSE); n : INT; END_VAR
+n := n + 1; a(Signal := FALSE, Ack := n = 2); END_PROGRAM
+@then Main.a.Waiting = FALSE
+
+=== an alarm that becomes a timer
+PROGRAM Main VAR a : ALARM := (Text := 'x'); END_VAR a(Signal := TRUE); END_PROGRAM
+@change
+PROGRAM Main VAR a : TON; b : ALARM := (Text := 'x'); END_VAR a(IN := FALSE); b(); END_PROGRAM
+@then Main.a.Q = FALSE
+@then Main.b.Waiting = FALSE
+@alarms 1

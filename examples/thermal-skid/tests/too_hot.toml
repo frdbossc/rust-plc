@@ -3,11 +3,12 @@ name = "Above 100 C the heater is off at once and the pump goes on, with an alar
 [[step]]
 set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 16383 }
 
-# Raw 19660 is 100 C. That is still allowed.
+# Raw 19660 is 100 C. That is still allowed, but above 95 C there is a warning after 1 s. Nobody
+# has to acknowledge that.
 [[step]]
 set = { "%IX0.1" = true, "%IX0.2" = true, "%IW64" = 19660 }
 run_ms = 2000
-expect = { "Main.Temperature" = 100.0, "%QX0.1" = false, "Main.Heater.IsRunning" = true }
+expect = { "Main.Temperature" = 100.0, "%QX0.1" = false, "Main.Heater.IsRunning" = true, "Main.WarmAlarm.Active" = true, "Main.WarmAlarm.Waiting" = false, "Main.HeatAlarm.Active" = false }
 
 # Raw 19673 is 100.1 C.
 [[step]]
@@ -18,7 +19,16 @@ expect = { "Main.Heater.IsRunning" = false, "%QW64" = 0, "%QX0.0" = true, "%QX0.
 [[step]]
 set = { "%IW64" = 32767 }
 run_ms = 1000
-expect = { "%QW64" = 0, "%QX0.0" = true, "%QX0.1" = true, "Main.Alarm" = "TooHot" }
+expect = { "%QW64" = 0, "%QX0.0" = true, "%QX0.1" = true, "Main.Alarm" = "TooHot", "Main.HeatAlarm.Active" = true, "Main.HeatAlarm.Waiting" = true }
+
+# Raw 18874 is 94 C, and 18743 is 93 C: the warning goes a little later than it came.
+[[step]]
+set = { "%IW64" = 18874 }
+expect = { "Main.WarmAlarm.Active" = true }
+
+[[step]]
+set = { "%IW64" = 18740 }
+expect = { "Main.WarmAlarm.Active" = false }
 
 # It cools down to 75 C, but nobody has pressed the reset.
 [[step]]

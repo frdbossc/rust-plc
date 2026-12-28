@@ -161,6 +161,11 @@ fn the_properties() {
         "a : ALARM := (Class := AlarmClass#Info);",
         "a : ALARM := (Delay := T#1s);",
         "a : ALARM := (Text := '');",
+        "a : ALARM := (Text := 'one$Ntwo');",
+        "a : ALARM := (Text := 'a$00');",
+        "a : ALARM := (Text := '$1B[2J');",
+        "a : ALARM := (Text := 'a$7F');",
+        "a : ALARM := (Text := 'a$85b');",
     ] {
         assert_eq!(declared(declaration), [("E0313", 3)], "{declaration}");
     }
@@ -180,6 +185,16 @@ fn the_properties() {
         assert_eq!(found, [(code, 3)], "{properties}");
     }
     assert_eq!(declared("a : ALARM := 'x';"), [("E0406", 3)]);
+    let found = check(&main_with("a : ALARM := (Text := 'one$Ntwo');", "a();"));
+    assert!(
+        found[0].message.ends_with("this has $0A"),
+        "{}",
+        found[0].message
+    );
+    // One declaration can have several names.
+    let plc = Plc::main("a, b : ALARM := (Text := 'x');", "a(); b();");
+    let both = ["Main.a", "Main.b"].map(|path| alarm(path, AlarmClass::Error, "x"));
+    assert_eq!(alarms(&plc.artifact), both);
     // Two mistakes.
     assert_eq!(declared("a : ALARM := (NeedsAck := 1);").len(), 2);
 }
@@ -333,6 +348,18 @@ fn the_table_of_scans() {
         assert_eq!(plc.show("Main.b.Active"), plc.show("Main.a.Active"));
         assert_eq!(plc.show("Main.b.Waiting"), "FALSE");
     }
+}
+
+// R-9.10.6
+#[test]
+fn two_calls_in_one_scan() {
+    let mut plc = Plc::main(
+        "a : ALARM := (Text := 'x'); on : BOOL := TRUE;",
+        "IF on THEN a(Signal := TRUE); a(Signal := FALSE); END_IF;",
+    );
+    // It came and went in the same scan, so only `Waiting` tells it afterwards.
+    let all = ["Main.a.Active", "Main.a.Waiting"];
+    assert_eq!(plc.scan().show_all(&all), "FALSE TRUE");
 }
 
 /// The delay counts as in a TON, also when it changes.
