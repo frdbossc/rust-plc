@@ -1,4 +1,5 @@
 use std::net::TcpListener;
+use std::time::Instant;
 
 use plc_project::Tag;
 
@@ -164,7 +165,14 @@ fn a_server_ends_with_its_program() {
             assert!(!server.is_finished());
             let other = compile("VAR a : INT; b : INT; END_VAR");
             service.change_program(&other.encode()).unwrap();
-            assert!(server.join().unwrap().is_ok());
+            let start = Instant::now();
+            while !server.is_finished() && start.elapsed() < Duration::from_secs(30) {
+                thread::sleep(UPDATE_INTERVAL);
+            }
+            let has_ended = server.is_finished();
+            stop.store(true, Ordering::Release); // or this test would never end
+            assert!(server.join().unwrap().is_ok() && has_ended);
+            stop.store(false, Ordering::Release);
             // The next one gets the same port.
             let server = scope.spawn(|| serve(port, service, &stop));
             thread::sleep(UPDATE_INTERVAL * 4);
