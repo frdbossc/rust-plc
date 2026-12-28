@@ -134,6 +134,34 @@ fn every_change_is_seen_also_one_of_a_single_scan() {
     assert_eq!(news(&desk, last), ["acknowledged Main.a_", "gone Main.a_"]);
 }
 
+/// `Active` is the same before and after the scan, but only an alarm that comes begins to wait.
+// A-2.1
+#[test]
+fn an_alarm_that_two_calls_hide_is_seen_when_it_waits() {
+    let source = "PROGRAM Main VAR S1, S2 : BOOL;
+        e : ALARM := (Text := 'e'); i : ALARM := (Text := 'i', Class := AlarmClass#Info); END_VAR
+        e(Signal := S1); e(Signal := S2); i(Signal := S1); i(Signal := S2);
+        S1 := S2; END_PROGRAM";
+    let (desk, bench) = Bench::new(&compile(source), State::Run);
+    let last = &mut 0;
+    set(&desk, &bench, "Main.S1", true);
+    let cycle = bench.lock().cycle - 1;
+    assert_eq!(news(&desk, last), ["came Main.e", "gone Main.e"]);
+    let seen = view(&desk, &bench, "Main.e");
+    assert!(seen.waiting && !seen.active && seen.gone_ms == seen.came_ms);
+    assert_eq!(seen.came_cycle, Some(cycle));
+    assert_eq!(view(&desk, &bench, "Main.i").came_ms, None);
+
+    // Active, then gone and back in one scan.
+    set(&desk, &bench, "Main.S2", true);
+    desk.acknowledge(&bench, None).unwrap();
+    news(&desk, last);
+    set(&desk, &bench, "Main.S1", false);
+    assert_eq!(news(&desk, last), ["gone Main.e", "came Main.e"]);
+    let seen = view(&desk, &bench, "Main.e");
+    assert!(seen.waiting && seen.active && seen.gone_ms.is_none());
+}
+
 /// The program stops with an error after the call.
 // A-2.1
 #[test]
@@ -375,6 +403,26 @@ fn without_the_program_no_alarm_comes_or_goes() {
     assert_eq!(news(&desk, last), [""; 0]);
     bench.command(Command::Start);
     assert_eq!(news(&desk, last), ["gone Main.a_", "came Main.w_"]);
+}
+
+/// Also in STOP.
+// A-2.1, A-2.5
+#[test]
+fn somebody_who_writes_the_bits_changes_the_alarm() {
+    let (desk, bench) = Bench::new(&compile(TWO), State::Run);
+    set(&desk, &bench, "Main.A", true);
+    bench.command(Command::Stop);
+    let last = &mut 0;
+    news(&desk, last);
+    set(&desk, &bench, "Main.a_.Active", false);
+    assert_eq!(news(&desk, last), ["gone Main.a_"]);
+    set(&desk, &bench, "Main.a_.Waiting", false);
+    assert_eq!(news(&desk, last), ["acknowledged Main.a_"]);
+    let frame = bench.lock().program_frame();
+    assert_eq!((frame.alarms_active, frame.alarms_waiting), (0, 0));
+    set(&desk, &bench, "Main.w_.Active", true);
+    assert_eq!(list(&desk, &bench), ["Main.w_ A-"]);
+    assert_eq!(news(&desk, last), ["came Main.w_"]);
 }
 
 // A-2.6

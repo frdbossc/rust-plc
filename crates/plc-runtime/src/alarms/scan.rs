@@ -100,23 +100,30 @@ impl Watch {
             count(&mut self.waiting, was & WAITING != 0, is & WAITING != 0);
             let alarm = number as u16;
             let mut push = |event| reporter.push(Report { event, ..report });
-            // In the order in which a call does it.
+            let (was_active, is_active) = (was & ACTIVE != 0, is & ACTIVE != 0);
+            // Only an alarm that comes begins to wait. So it came, also when another call in the
+            // same scan made it go again.
+            let comes = is & !was != 0;
+            // In the order in which it happened.
             if was & !is & WAITING != 0 {
-                let is_active = is & ACTIVE != 0;
                 push(Event::Acknowledged { alarm, is_active });
             }
             let moment = &mut self.moments[number];
-            if was & !is & ACTIVE != 0 {
+            if was_active && (comes || !is_active) {
                 moment.gone_ms = now;
                 push(Event::Gone(alarm));
             }
-            if is & !was & ACTIVE != 0 {
+            if comes {
                 *moment = Moment {
                     came_ms: now,
                     came_cycle: report.cycle,
                     gone_ms: 0,
                 };
                 push(Event::Came(alarm));
+                if !is_active {
+                    moment.gone_ms = now;
+                    push(Event::Gone(alarm));
+                }
             }
         }
     }

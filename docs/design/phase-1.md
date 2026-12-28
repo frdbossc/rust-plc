@@ -225,7 +225,7 @@ To read variables, the scan makes a copy of all of them. All readers share it. W
 
 | Request | Result |
 |---|---|
-| `GET /api/status` | `{name, state, fault: null or {code, message}, outputs_off, recovery: null or {then, in_s}, cycle, period_us, fieldbus, lost_frames, active_forces, program: {crc, ops, layout_symbols}, timing: {avg_exec_us, max_exec_us, p99_jitter_us, max_jitter_us, overruns}, uptime_s}` |
+| `GET /api/status` | `{name, state, fault: null or {code, message}, outputs_off, recovery: null or {then, in_s}, cycle, period_us, fieldbus, lost_frames, active_forces, alarms: {active, waiting}, program: {crc, ops, layout_symbols}, timing: {avg_exec_us, max_exec_us, p99_jitter_us, max_jitter_us, overruns}, uptime_s}` |
 | `GET /api/variables?prefix=&offset=0&limit=1000` | `{total, variables: [{name, type, value, retain}]}`, all of one scan. `prefix` is a path and gives that variable and what is inside it; 404 when it doesn't exist. `total` counts everything under `prefix`. `limit` is at most 10000, otherwise 400. An answer has at most about 2 MiB of names and values, so with very long names it can have fewer variables than `limit`: go on at `offset` plus the number of variables in the answer. The form of each value is in [language.md](language.md), section 10 |
 | `GET /api/variables/{path}` | one `{name, type, value, retain}`. The path ignores case. 404 when it doesn't exist, 400 when it is a structure, an array or an instance |
 | `PUT /api/variables/{path}` | body `{"value": ...}` and nothing else. 400 for a value that the type doesn't take, 409 for a variable with an address (`AT`), 404 and 400 as above |
@@ -239,6 +239,7 @@ To read variables, the scan makes a copy of all of them. All readers share it. W
 | `POST /api/command` | body `{"command": "start" / "stop" / "reset"}`; 409 when the state doesn't allow it |
 | `PUT /api/program` | body: the raw `.plcb` file. Online change. The answer is the report: `{crc, kept, new: [path], lost: [path], retyped: [{name, old, new}], left_out}`. `kept` counts values. The lists name whole structures and instances, and ranges of elements; `left_out` counts names that didn't fit in the lists. 422 when it doesn't pass `decode`. 409 when there is too much to rearrange in one scan, when the scan has not taken an earlier change yet, or when the program needs more memory than `memory_kib`. 503 at once while the PLC takes another program |
 | `POST /api/program/plan` | the same body and answer, but nothing changes: what `PUT` would do now |
+| `GET /api/alarms?all=false&offset=0&limit=1000`, `POST /api/alarms/{path}/ack`, `POST /api/alarms/ack`, `GET /api/alarms/history?limit=100` | the alarms of the program, see section 4 of [alarms.md](alarms.md). The history compares the ends of two scans: an acknowledgement in the scan in which the alarm comes again is not in it, only `came` |
 | `GET /api/trace` | `{frozen, trigger_cycle, samples: [...]}`: the last 256 scans. When a fault appears it records 64 scans more and freezes, or freezes at once when the scan has ended |
 | `GET /api/trace.csv` | the same as CSV, with a column for each byte and channel |
 | `POST /api/trace/rearm` | starts an empty trace that waits for the next fault |
@@ -266,7 +267,7 @@ Shapes the web page and its mock (`tests/web/mock.mjs`) rely on:
 Limits:
 
 - Body 16 KiB, otherwise 413. It must arrive within 5 s, otherwise 408. For `/mcp` 1 MiB, and at most 4 bodies above 16 KiB at the same time, otherwise 503.
-- A program, for `PUT /api/program` and `POST /api/program/plan`: the `memory_kib` of the project plus 24 MiB, and 30 s. There is one at a time, from before its body is read until it is answered; for another one, also over MCP, the answer is 503 at once.
+- A program, for `PUT /api/program` and `POST /api/program/plan`: the `memory_kib` of the project plus 27 MiB, and 30 s. There is one at a time, from before its body is read until it is answered; for another one, also over MCP, the answer is 503 at once.
 - The line and the headers of a request: 32 KiB.
 - 16 answers of more than 64 KiB on their way at the same time, otherwise 503.
 - 64 connections. A new one always gets in: the PLC closes the one that has kept it waiting for the longest time. A connection without a request that is being worked on closes after 10 s.
@@ -279,16 +280,16 @@ Limits:
 | heads and bodies of 64 connections, 4 long MCP messages, and all of them as JSON | 50 |
 | answers that are being made: 8 requests and 4 MCP messages | 120 |
 | 16 large answers and 48 short ones on their way | 100 |
-| the running program: 6 times `memory_kib`, and its instructions, lines and names | 6 × M + 35 |
-| a new one: the same, the file, and the file taken apart | 9 × M + 75 |
+| the running program: 6 times `memory_kib`, its instructions, lines and names, and 5,000 alarms with the longest paths and their history | 6 × M + 60 |
+| a new one: the same, the file, and the file taken apart | 9 × M + 100 |
 
-Together that is about 400 MiB with the default `memory_kib` of 1024, and 620 MiB with the highest of 16384. Measured with clients that do all of this at the same time: 89 and 381 MiB. `--opcua-port` adds up to 200 MiB for 16 clients on this computer. A PLC that nobody asks for anything takes 10 MiB, and 86 with 16 MiB of variables.
+Together that is about 450 MiB with the default `memory_kib` of 1024, and 670 MiB with the highest of 16384. Measured with clients that do all of this at the same time: 89 and 381 MiB without alarms, and 256 MiB with a `memory_kib` of 2048 and 5,000 alarms with paths of almost 4,000 characters. `--opcua-port` adds up to 200 MiB for 16 clients on this computer. A PLC that nobody asks for anything takes 10 MiB, and 86 with 16 MiB of variables.
 
 A request with an `Origin` header that isn't this server is refused with 403, and so is a `Host` header that isn't an IP address, `localhost` or the host of `--http`. This counts for every path. No `Access-Control-Allow-*` headers.
 
 ### MCP
 
-`POST /mcp`, or `--mcp-stdio` with one message per line; the PLC stops when stdin closes. Tools: `plc_status`, `plc_variables` (with `prefix`, `offset` and `limit`), `plc_write_variable`, `plc_io`, `plc_set_inputs`, `plc_tags`, `plc_hardware`, `plc_forces`, `plc_force`, `plc_unforce`, `plc_command`, `plc_change_program` (the `.plcb` file in base64, and `only_plan` to change nothing), `plc_trace` (the newest 50 samples unless `samples` says otherwise), `plc_rearm_trace` and `plc_events`. A batch has 50 messages at most, otherwise nothing of it is done. When the answers in it have more than 2 MiB together, the rest gets an error and isn't done. A message has 1 MiB and 10,000 values at most. So `plc_change_program` takes a file of about 750 KB; a larger one goes through `PUT /api/program` or `plcctl deploy`. It ends early when the client closes the connection. A tool gives the JSON of the HTTP API as text. A request that the PLC refuses is a result with `isError`.
+`POST /mcp`, or `--mcp-stdio` with one message per line; the PLC stops when stdin closes. Tools: `plc_status`, `plc_variables` (with `prefix`, `offset` and `limit`), `plc_write_variable`, `plc_alarms` (with `all`, `history`, `offset` and `limit`), `plc_acknowledge` (with `name`, or `all` as true), `plc_io`, `plc_set_inputs`, `plc_tags`, `plc_hardware`, `plc_forces`, `plc_force`, `plc_unforce`, `plc_command`, `plc_change_program` (the `.plcb` file in base64, and `only_plan` to change nothing), `plc_trace` (the newest 50 samples unless `samples` says otherwise), `plc_rearm_trace` and `plc_events`. A batch has 50 messages at most, otherwise nothing of it is done. When the answers in it have more than 2 MiB together, the rest gets an error and isn't done. A message has 1 MiB and 10,000 values at most. So `plc_change_program` takes a file of about 750 KB; a larger one goes through `PUT /api/program` or `plcctl deploy`. It ends early when the client closes the connection. A tool gives the JSON of the HTTP API as text. A request that the PLC refuses is a result with `isError`.
 
 ### OPC UA
 
@@ -334,6 +335,7 @@ For clients of before phase 3. Everything that isn't here is as it was.
 10. A list of variables can have fewer than `limit` before the end, see `total`. A client that compares `offset` plus the number it got with `total` is right.
 11. Bodies have 16 KiB at most, and may only have the fields that are listed here. `PUT /api/variables/{path}` with `{"value": 1, "x": 2}` gives 400.
 12. While somebody else sends a program, `PUT /api/program` gives 503 at once. Try it again.
+13. New: alarms. `GET /api/status` has `alarms: {active, waiting}`, and the list, the history and acknowledging have requests of their own, see section 4 of [alarms.md](alarms.md). They are not in `/api/events`. Show `waiting` until somebody acknowledges it, also when the alarm isn't active any more.
 
 ## Test files
 
@@ -372,7 +374,7 @@ A step restarts the PLC when it says so, sets inputs, runs, then checks. Keys ar
 | `plcctl build DIR` | check, then writes `build/program.plcb` | same |
 | `plcctl test DIR` | runs the scenario files | 0 all passed, 1 failure or no tests |
 | `plcctl deploy DIR` | test, send the program to the PLC, write `build/program.plcb`, and look whether it runs. See [Deploy](#deploy) | 1 when the PLC is another machine, refuses the program or goes to FAULT with it |
-| `plcctl status`, `vars [PREFIX]`, `set NAME VALUE`, `io`, `start`, `stop`, `reset`, `force`, `unforce`, `events`, `trace` | the HTTP API | 1 on an error from the PLC |
+| `plcctl status`, `vars [PREFIX]`, `set NAME VALUE`, `io`, `start`, `stop`, `reset`, `force`, `unforce`, `alarms`, `ack`, `events`, `trace` | the HTTP API | 1 on an error from the PLC |
 
 All take `--json`. Commands that talk to a PLC, and `deploy`, take `--url` (default `http://127.0.0.1:8080`; `http://` may be left out; there is no TLS and no proxy). Exit code 2 is wrong usage.
 
@@ -384,11 +386,13 @@ plcctl vars [PREFIX]                 such as `vars Main.Pump`; at most 10000
 plcctl set NAME VALUE                asks the PLC for the type, refuses a wrong value without sending it
 plcctl force ADDRESS VALUE           such as `force IX0.0 1`; the `%` is optional
 plcctl unforce ADDRESS | --all
+plcctl alarms [--all | --history]    those that are active or waiting, all, or the last 1000 changes; times in UTC
+plcctl ack NAME | --all              such as `ack Main.Pump.Overload`; says when an alarm is still active
 plcctl trace [--csv | --rearm]
 ```
 
 - A value that is wrong without asking the PLC (a bad address, or `force IW64 true`) is exit code 2. A value that doesn't fit the type the PLC reports, or an unknown variable, is exit code 1.
-- Before every change (`set`, `start`, `stop`, `reset`, `force`, `unforce`, `trace --rearm`, `deploy`) `plcctl` reads `/api/status`. A 2xx answer without a text `name`, a `state` of `STARTING`, `STOP`, `RUN` or `FAULT` and a number `program.crc` fails with "this is not a PLC", and nothing is sent.
+- Before every change (`set`, `start`, `stop`, `reset`, `force`, `unforce`, `ack`, `trace --rearm`, `deploy`) `plcctl` reads `/api/status`. A 2xx answer without a text `name`, a `state` of `STARTING`, `STOP`, `RUN` or `FAULT` and a number `program.crc` fails with "this is not a PLC", and nothing is sent.
 - The PLC only says that it took a command. `plcctl` then looks what comes of it, and shows the state:
   - `start`: exit code 1 when the PLC isn't in RUN after 50 scans, or after as many as fit in 2 s.
   - `reset`: waits up to 30 s for the fieldbus, then the same. Exit code 1 when the PLC is in FAULT again.

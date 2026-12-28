@@ -25,6 +25,7 @@ Then open <http://127.0.0.1:8080>, or use another terminal:
 plcctl status
 plcctl vars
 plcctl vars Main.Pusher                   # one block of the program
+plcctl alarms                             # what is wrong, and what nobody has seen yet
 plcctl deploy examples/conveyor-sorter    # test, then change the running program
 ```
 

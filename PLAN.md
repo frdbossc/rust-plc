@@ -42,7 +42,7 @@ Until those are done, the API stays on `127.0.0.1` by default. Reach it remotely
 flowchart TB
   subgraph repo["Machine repository (text)"]
     ST["src/*.st"]
-    CFG["plc.toml, hardware.toml, tags.toml, alarms.toml"]
+    CFG["plc.toml, hardware.toml, tags.toml"]
     T["tests/, sim/"]
   end
   repo --> BUILD["plcctl build: check, compile, test, package"]
@@ -83,7 +83,6 @@ my-machine/
 ├── plc.toml          # name, stack version, tasks and scan times
 ├── hardware.toml     # buses, terminals, drives, expected identity
 ├── tags.toml         # I/O, HMI and retain tags
-├── alarms.toml       # alarm texts, class, reset behaviour
 ├── src/*.st          # logic
 ├── tests/*.toml      # test scenarios
 ├── sim/plant.toml    # how the simulated machine reacts
@@ -278,7 +277,7 @@ flowchart LR
 - [ ] 4.3 Generate the ST globals from `tags.toml`. Move the examples to names. Names and addresses share the same memory.
 - [ ] 4.4 Give the process image a size set by the project at load time, instead of 8/8/8/8 and 2 axes. Allocate once, before RUN.
 - [ ] 4.5 Retain any tag marked `retain`, stored by name with a checksum, written safely, with two copies.
-- [ ] 4.6 Generic alarms from `alarms.toml`: raise, acknowledge, reset, history, timestamps.
+- [x] 4.6 Alarms: a block `ALARM` in the program instead of an `alarms.toml`, with one list, acknowledging, times and a history in the PLC. See [alarms.md](docs/design/alarms.md).
 - [ ] 4.7 Feed telemetry, trace and diagnostics from the tag table. No input has a fixed meaning any more; a project marks its own power-fail tag, for example.
 - [ ] 4.8 Reject mistakes at `plcctl check`: unknown tag, wrong type, value out of range, overlapping terminals, an address without hardware, an output written by two programs (also when one uses the name and the other the address). Unused hardware is a warning.
 
