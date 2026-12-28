@@ -20,6 +20,31 @@ pub(super) struct Caller {
     this: u32,
 }
 
+/// Receives each instruction address that executes during a scan.
+pub(super) trait Hook {
+    fn on_pc(&mut self, pc: usize);
+}
+
+/// Default hook for normal scans. Compiles away completely.
+pub(super) struct NoHook;
+
+impl Hook for NoHook {
+    #[inline(always)]
+    fn on_pc(&mut self, _: usize) {}
+}
+
+/// Marks each executed instruction address in a caller-provided slice.
+pub(super) struct PcRecorder<'a>(pub &'a mut [bool]);
+
+impl Hook for PcRecorder<'_> {
+    #[inline(always)]
+    fn on_pc(&mut self, pc: usize) {
+        if let Some(slot) = self.0.get_mut(pc) {
+            *slot = true;
+        }
+    }
+}
+
 /// Everything that a scan changes, except the program time.
 pub(super) struct Parts<'a> {
     pub memory: &'a mut [u8],
@@ -258,6 +283,16 @@ fn text_op(
 
 /// Runs the PROGRAM once.
 pub(super) fn run(program: &Program, parts: Parts<'_>, now_ns: i64) -> Result<(), VmFault> {
+    run_with_hook(program, parts, now_ns, &mut NoHook)
+}
+
+/// Runs the PROGRAM once, notifying `hook` of every executed instruction.
+pub(super) fn run_with_hook<H: Hook>(
+    program: &Program,
+    parts: Parts<'_>,
+    now_ns: i64,
+    hook: &mut H,
+) -> Result<(), VmFault> {
     let Parts {
         memory,
         refs,
@@ -304,6 +339,7 @@ pub(super) fn run(program: &Program, parts: Parts<'_>, now_ns: i64) -> Result<()
         next = pc + 1;
         // One for each instruction. Those that cost more take the rest themselves.
         take_steps!(1);
+        hook.on_pc(pc);
 
         match op {
             Op::Ret => {

@@ -28,7 +28,12 @@ pub enum Command {
     /// Check, then write build/program.plcb
     Build { dir: PathBuf },
     /// Run the .toml files under tests/ in simulated time
-    Test { dir: PathBuf },
+    Test {
+        dir: PathBuf,
+        /// Write test results as JUnit XML to this file
+        #[arg(long)]
+        junit: Option<PathBuf>,
+    },
     /// Explain an error, warning or fault code, such as E0401
     Explain { code: String },
     /// Format the .st files under src/ into the canonical layout
