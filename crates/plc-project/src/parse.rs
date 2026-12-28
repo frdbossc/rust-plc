@@ -3,7 +3,7 @@
 //! The private `...File` types have the layout of the files. They keep the byte
 //! position of values that are checked here, so that errors can name a line.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::RangeInclusive;
 
 use serde::de::DeserializeOwned;
@@ -12,7 +12,7 @@ use toml::Spanned;
 
 use crate::{
     rack, Address, AfterBusFault, Limits, MachineConfig, PlcConfig, Problem, ProjectError,
-    RackSlot, Tag, MACHINE_FILE, TAGS_FILE,
+    RackSlot, SafeOutput, SafeValue, Tag, MACHINE_FILE, TAGS_FILE,
 };
 
 const DEFAULT_SCAN_PERIOD_US: u64 = 1000;
@@ -32,6 +32,8 @@ struct MachineFile {
     limits: LimitsFile,
     #[serde(default)]
     rack: RackFile,
+    #[serde(default)]
+    safe_outputs: BTreeMap<Spanned<String>, Spanned<toml::Value>>,
 }
 
 #[derive(Deserialize)]
@@ -257,6 +259,67 @@ pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
         checks.add_at(position, problem.message);
     }
 
+    let mut seen_safe = HashSet::new();
+    let mut safe_outputs = Vec::new();
+    for (raw_key, raw_val) in file.safe_outputs {
+        let key_text = raw_key.get_ref();
+        let address = match key_text.parse::<Address>() {
+            Ok(address) => address,
+            Err(e) => {
+                checks.add(&raw_key, format!("safe_outputs: {e}"));
+                continue;
+            }
+        };
+        if address.is_input() {
+            checks.add(
+                &raw_key,
+                format!("safe_outputs: {address} is an input, expected %QX or %QW"),
+            );
+            continue;
+        }
+        if !seen_safe.insert(address) {
+            checks.add(
+                &raw_key,
+                format!("safe_outputs: {address} is configured more than once"),
+            );
+            continue;
+        }
+        let value = match (address, raw_val.get_ref()) {
+            (Address::Dq { .. }, toml::Value::Boolean(b)) => SafeValue::Bool(*b),
+            (Address::Dq { .. }, _) => {
+                checks.add(
+                    &raw_val,
+                    format!("safe_outputs: {address} needs a boolean (true or false)"),
+                );
+                continue;
+            }
+            (Address::Aq(_), toml::Value::Integer(n)) => match i16::try_from(*n) {
+                Ok(v) => SafeValue::Int(v),
+                Err(_) => {
+                    checks.add(
+                        &raw_val,
+                        format!(
+                            "safe_outputs: {address} value {n} is outside {}..={}",
+                            i16::MIN,
+                            i16::MAX
+                        ),
+                    );
+                    continue;
+                }
+            },
+            (Address::Aq(_), _) => {
+                checks.add(
+                    &raw_val,
+                    format!("safe_outputs: {address} needs an integer (-32768 to 32767)"),
+                );
+                continue;
+            }
+            _ => unreachable!("inputs were already rejected"),
+        };
+        safe_outputs.push(SafeOutput { address, value });
+    }
+    safe_outputs.sort_by_key(|entry| entry.address);
+
     let config = MachineConfig {
         plc: PlcConfig {
             name: plc.name.into_inner(),
@@ -273,6 +336,7 @@ pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
         },
         limits,
         slots,
+        safe_outputs,
     };
     checks.finish(config)
 }

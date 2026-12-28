@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use plc_core::{PlcError, PlcProgram, ScanContext};
+use plc_core::{PlcError, PlcProgram, SafeOutputs, ScanContext};
 use plc_rt::{JitterSnapshot, SpscConsumer};
 
 use crate::fault::{Cause, Fault};
@@ -83,10 +83,20 @@ pub struct ProgramHost {
     cycle: u64,
     encoder_errors: [bool; ENCODERS],
     encoder_error_changes: [u32; ENCODERS],
+    safe_outputs: SafeOutputs<DQ_BYTES, AQ_CHANNELS>,
 }
 
 impl ProgramHost {
     pub fn new(program: ScanProgram, requests: Requests, machine: Machine) -> Self {
+        Self::with_safe_outputs(program, requests, machine, SafeOutputs::new())
+    }
+
+    pub fn with_safe_outputs(
+        program: ScanProgram,
+        requests: Requests,
+        machine: Machine,
+        safe_outputs: SafeOutputs<DQ_BYTES, AQ_CHANNELS>,
+    ) -> Self {
         Self {
             program,
             requests,
@@ -98,6 +108,7 @@ impl ProgramHost {
             cycle: 0,
             encoder_errors: [false; ENCODERS],
             encoder_error_changes: [0; ENCODERS],
+            safe_outputs,
         }
     }
 
@@ -221,7 +232,7 @@ impl PlcProgram<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> for ProgramH
         }
         let runs = self.machine.state() == State::Run;
         if !runs {
-            image.clear_outputs();
+            self.apply_safe_outputs(image);
         }
         // Nobody may be able to ask after the PLC has left RUN, and saving needs the last values.
         let moment = Moment {
@@ -236,6 +247,14 @@ impl PlcProgram<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> for ProgramH
 
     fn outputs_enabled(&self) -> bool {
         self.machine.state() == State::Run
+    }
+
+    fn apply_safe_outputs(&self, image: &mut Image) {
+        if self.machine.state() == State::Fault {
+            image.apply_safe_outputs(&self.safe_outputs);
+        } else {
+            image.clear_outputs();
+        }
     }
 
     fn fault_code(&self) -> u16 {
