@@ -1,0 +1,46 @@
+name = "The encoder stands still: belt off and alarm, until a reset and a start"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.1" = true, "%IX0.3" = true, "%ID80" = 700 }
+
+[[step]]
+set = { "%IX0.2" = true }
+
+[[step]]
+set = { "%IX0.1" = false, "%IX0.2" = false }
+run_ms = 25
+expect = { "Main.Pusher.Step" = "Tracking" }
+
+[[step]]
+set = { "%IX0.1" = true }
+run_ms = 9900
+expect = { "%QX0.0" = true, "%QX0.2" = false }
+
+[[step]]
+run_ms = 100
+expect = { "%QX0.0" = false, "%QX0.1" = false, "%QX0.2" = true, "Main.Alarm" = "PartLate", "Main.Pusher.Step" = "Idle" }
+
+# The start button doesn't help before the reset.
+[[step]]
+set = { "%IX0.2" = true }
+run_ms = 100
+expect = { "%QX0.0" = false, "%QX0.2" = true }
+
+[[step]]
+set = { "%IX0.2" = false, "%IX0.4" = true }
+run_ms = 100
+expect = { "%QX0.0" = false, "%QX0.2" = false, "Main.Alarm" = "None" }
+
+# The reset button sticks. The alarm still comes the next time, and stays.
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = true }
+
+[[step]]
+set = { "%IX0.1" = false }
+run_ms = 25
+
+[[step]]
+set = { "%IX0.1" = true }
+run_ms = 20000
+expect = { "%QX0.0" = false, "%QX0.2" = true, "Main.PartsSeen" = 2, "Main.PartsPushed" = 0 }

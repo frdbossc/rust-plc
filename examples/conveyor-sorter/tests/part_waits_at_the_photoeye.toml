@@ -1,0 +1,57 @@
+name = "A part that stands at the photoeye is counted once, however often the belt stops"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.1" = true, "%IX0.3" = true }
+
+[[step]]
+set = { "%IX0.2" = true }
+
+[[step]]
+set = { "%IX0.1" = false, "%IX0.2" = false }
+run_ms = 25
+expect = { "Main.PartsSeen" = 1 }
+
+# The safety relay goes off and comes back.
+[[step]]
+set = { "%IX0.0" = false }
+run_ms = 100
+
+[[step]]
+set = { "%IX0.0" = true }
+run_ms = 100
+
+[[step]]
+set = { "%IX0.2" = true }
+run_ms = 100
+expect = { "%QX0.0" = true, "Main.PartsSeen" = 1 }
+
+# The PLC has no power for a while.
+[[step]]
+restart = "power"
+set = { "%IX0.2" = false }
+run_ms = 100
+expect = { "%QX0.0" = false, "Main.PartsSeen" = 1 }
+
+[[step]]
+set = { "%IX0.2" = true }
+run_ms = 100
+expect = { "%QX0.0" = true, "Main.PartsSeen" = 1 }
+
+# The next one counts, also when somebody puts it there while the belt stands still.
+[[step]]
+set = { "%IX0.1" = true, "%IX0.2" = false }
+run_ms = 25
+
+[[step]]
+set = { "%IX0.3" = false }
+run_ms = 25
+
+[[step]]
+set = { "%IX0.1" = false, "%IX0.3" = true }
+run_ms = 100
+expect = { "Main.PartsSeen" = 1 }
+
+[[step]]
+set = { "%IX0.2" = true }
+run_ms = 25
+expect = { "Main.PartsSeen" = 2 }

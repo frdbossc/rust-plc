@@ -11,21 +11,26 @@ END_TYPE
 
 FUNCTION_BLOCK Diverter
 VAR_INPUT
-    Enable   : BOOL;               // off: valve off, and the part is forgotten
-    Part     : BOOL;               // on for one scan when a part arrives
-    Position : DINT;               // of the belt, in counts
-    Distance : DINT := 10000;      // from the photoeye to the diverter
-    PushTime : TIME := T#150ms;
+    Enable     : BOOL;             // off: valve off, and the part is forgotten
+    Part       : BOOL;             // on for one scan when a part arrives
+    Position   : DINT;             // of the belt, in counts
+    Distance   : DINT := 10000;    // from the photoeye to the diverter
+    TravelTime : TIME := T#10s;    // the longest that a part needs for it, with some margin
+    PushTime   : TIME := T#150ms;
 END_VAR
 VAR_OUTPUT
-    Valve : BOOL;
-    Step  : DiverterStep;
+    Valve  : BOOL;
+    Pushed : BOOL;                 // on for one scan after each push
+    Late   : BOOL;                 // the part isn't there after TravelTime
+    Step   : DiverterStep;
 END_VAR
 VAR
-    Start : DINT;                  // where the belt was when the part arrived
-    Push  : TON;
+    Start  : DINT;                 // where the belt was when the part arrived
+    Travel : TON;
+    Push   : TON;
 END_VAR
 
+    Pushed := FALSE;
     CASE Step OF
         DiverterStep#Idle:
             IF Part THEN
@@ -39,12 +44,17 @@ END_VAR
             END_IF;
         DiverterStep#Pushing:
             IF Push.Q THEN
+                Pushed := TRUE;
                 Step := DiverterStep#Idle;
             END_IF;
     END_CASE;
     IF NOT Enable THEN
         Step := DiverterStep#Idle;
     END_IF;
+
+    // An encoder that stands still or turns the wrong way never gives the distance.
+    Travel(IN := Step = DiverterStep#Tracking, PT := TravelTime);
+    Late := Travel.Q;
 
     Valve := Step = DiverterStep#Pushing;
     Push(IN := Valve, PT := PushTime);

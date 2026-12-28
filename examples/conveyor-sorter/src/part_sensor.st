@@ -1,4 +1,5 @@
-(* A photoeye that bounces. A part is there when the signal stays on for the filter time. *)
+(* A signal that bounces, such as that of a photoeye. A part is there when the signal stays on
+   for the filter time. *)
 
 FUNCTION_BLOCK PartSensor
 VAR_INPUT

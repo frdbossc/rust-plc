@@ -1,7 +1,13 @@
 name = "The distance is right when the encoder goes past its highest value"
 
 [[step]]
-set = { "%IX0.0" = true, "%IX0.1" = true, "%ID80" = 2147483000 }
+set = { "%IX0.0" = true, "%IX0.1" = true, "%IX0.3" = true, "%ID80" = 2147483000 }
+
+[[step]]
+set = { "%IX0.2" = true }
+
+[[step]]
+set = { "%IX0.1" = false }
 run_ms = 25
 expect = { "Main.Pusher.Step" = "Tracking" }
 

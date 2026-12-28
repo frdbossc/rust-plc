@@ -1,29 +1,35 @@
-name = "Safety relay off: belt and diverter off, nothing counted"
+name = "Safety relay off: belt and diverter off. When it comes back, nothing starts by itself"
 
 [[step]]
-set = { "%IX0.0" = true, "%IX0.1" = true }
+set = { "%IX0.0" = true, "%IX0.1" = true, "%IX0.3" = true }
+
+[[step]]
+set = { "%IX0.2" = true }
+
+[[step]]
+set = { "%IX0.1" = false }
 run_ms = 25
-expect = { "%QX0.0" = true, "Main.SortedParts" = 1 }
+expect = { "Main.Pusher.Step" = "Tracking" }
 
 [[step]]
-set = { "%ID80" = 12000 }
+set = { "%IX0.1" = true, "%ID80" = 10000 }
 expect = { "%QX0.0" = true, "%QX0.1" = true }
 
 [[step]]
 set = { "%IX0.0" = false }
 expect = { "%QX0.0" = false, "%QX0.1" = false, "Main.Pusher.Step" = "Idle" }
 
+# Somebody still holds the start button.
 [[step]]
-set = { "%IX0.1" = false }
-run_ms = 50
+set = { "%IX0.0" = true }
+run_ms = 1000
+expect = { "%QX0.0" = false, "%QX0.1" = false }
 
 [[step]]
-set = { "%IX0.1" = true }
+set = { "%IX0.2" = false }
+
+# After a new start, the part that was on its way isn't pushed.
+[[step]]
+set = { "%IX0.2" = true, "%ID80" = 50000 }
 run_ms = 100
-expect = { "%QX0.0" = false, "%QX0.1" = false, "Main.SortedParts" = 1 }
-
-# The part that was on its way is not pushed later.
-[[step]]
-set = { "%IX0.0" = true, "%IX0.1" = false, "%ID80" = 50000 }
-run_ms = 50
-expect = { "%QX0.0" = true, "%QX0.1" = false }
+expect = { "%QX0.0" = true, "%QX0.1" = false, "Main.PartsPushed" = 0 }

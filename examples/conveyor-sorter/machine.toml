@@ -1,4 +1,4 @@
-# Conveyor Sorter Example — Pure IEC 61131-3 ST + Beckhoff EL5101 Encoder
+# Conveyor sorter: Beckhoff digital terminals and an encoder on the belt
 
 [plc]
 name = "Conveyor_Sorter_1"
@@ -28,7 +28,7 @@ module = "EL1008"
 part_number = "8x DI 24VDC"
 role = "Digital Input"
 address_range = "%IX0.0 .. %IX0.7"
-description = "Safety relay healthy, start/stop buttons, part photoeye"
+description = "0 safety relay, 1 photoeye (on when free), 2 start, 3 stop (normally closed), 4 reset"
 
 [[rack.slots]]
 slot = 3
@@ -36,7 +36,7 @@ module = "EL2008"
 part_number = "8x DO 24VDC"
 role = "Digital Output"
 address_range = "%QX0.0 .. %QX0.7"
-description = "Conveyor motor contactor, pneumatic diverter valve, stack lights"
+description = "0 belt motor contactor, 1 diverter valve, 2 alarm lamp"
 
 [[rack.slots]]
 slot = 4
