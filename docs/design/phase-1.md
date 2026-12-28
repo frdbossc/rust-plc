@@ -342,7 +342,7 @@ A step restarts the PLC when it says so, sets inputs, runs, then checks. Keys ar
 | `plcctl check DIR` | loads the project and compiles. Shows all errors and warnings | 0 ok, 1 errors in the project |
 | `plcctl build DIR` | check, then writes `build/program.plcb` | same |
 | `plcctl test DIR` | runs the scenario files | 0 all passed, 1 failure or no tests |
-| `plcctl deploy DIR` | test, build, ask the PLC what becomes of its variables, then `PUT /api/program`. Shows the report before, and after it when that is another one | 1 when the PLC is another machine, refuses or doesn't run the program |
+| `plcctl deploy DIR` | test, send the program to the PLC, write `build/program.plcb`, and look whether it runs. See [Deploy](#deploy) | 1 when the PLC is another machine, refuses the program or goes to FAULT with it |
 | `plcctl status`, `vars [PREFIX]`, `set NAME VALUE`, `io`, `start`, `stop`, `reset`, `force`, `unforce`, `events`, `trace` | the HTTP API | 1 on an error from the PLC |
 
 All take `--json`. Commands that talk to a PLC, and `deploy`, take `--url` (default `http://127.0.0.1:8080`; `http://` may be left out; there is no TLS and no proxy). Exit code 2 is wrong usage.
@@ -360,11 +360,30 @@ plcctl trace [--csv | --rearm]
 
 - A value that is wrong without asking the PLC (a bad address, or `force IW64 true`) is exit code 2. A value that doesn't fit the type the PLC reports, or an unknown variable, is exit code 1.
 - Before every change (`set`, `start`, `stop`, `reset`, `force`, `unforce`, `trace --rearm`, `deploy`) `plcctl` reads `/api/status`. A 2xx answer without a text `name`, a `state` of `STARTING`, `STOP`, `RUN` or `FAULT` and a number `program.crc` fails with "this is not a PLC", and nothing is sent.
-- `deploy` sends nothing when the PLC's `name` or `period_us` differs from the project's `name` or `scan_period_us`; the error shows both. `--other-machine` sends the program anyway.
-- After sending, `deploy` reads the status until `program.crc` is the one of the file it sent, and fails after 5 s.
+- The PLC only says that it took a command. `plcctl` then looks what comes of it, and shows the state:
+  - `start`: exit code 1 when the PLC isn't in RUN after 50 scans, or after as many as fit in 2 s.
+  - `reset`: waits up to 30 s for the fieldbus, then the same. Exit code 1 when the PLC is in FAULT again.
+  - `stop`: waits up to 5 s until the PLC has left RUN and `outputs_off` is true, otherwise exit code 1.
+- `set` reads the variable again and shows the value that the PLC has then. When it isn't the one that was sent, because the program writes it too, that is a warning. A counter that goes on is no error.
+- `force` warns when an output is forced while the PLC isn't in RUN: the output stays off. `unforce` says when there was no force.
 - BOOL values are `true`, `false`, `1` or `0`. TIME is as in a program, `T#1m30s`. An enumeration takes the name of the value, and only the PLC knows if it exists.
 - `test` without a scenario file fails. So does `deploy`, unless `--skip-tests` is given.
-- `deploy` compiles once: the bytes it tests are the bytes it writes to `build/program.plcb` and sends.
+
+### Deploy
+
+`deploy` compiles once: the bytes that it tests are the bytes that it sends and writes. In this order:
+
+1. Compile and test.
+2. Read the status. Nothing is sent when the PLC's `name` or `period_us` differs from the project's `name` or `scan_period_us`; the error shows both. `--other-machine` goes on anyway.
+3. Ask the PLC what becomes of its variables, and show it.
+4. `PUT /api/program`. After a refusal `deploy` stops. After a 503 or a lost connection nobody knows whether the change still happens, so that is a warning and `deploy` goes on; the report of step 3 is then the only one.
+5. Read the status until `program.crc` is the one of the new program. After 5 s without it, `deploy` fails.
+6. Write `build/program.plcb`. Not earlier: `plc-runtime` loads this file at its next start, and a program that the PLC refused must not run then. When the file can't be written, `deploy` fails and says that the PLC runs a program that a restart doesn't load.
+7. When the PLC is in RUN, let it run 50 scans, or as many as fit in 2 s. Then show the state. A FAULT that wasn't there before step 4 is exit code 1 with the text of the fault. In another state the program doesn't run yet, and `deploy` says so with exit code 0.
+
+A program can pass its tests and still stop in the PLC, because the PLC keeps the values of the old one and a scenario starts without them. The error then says how to find and correct such a value. The file is written also in this case: it is what the PLC has.
+
+After a refusal `build/program.plcb` is still the old program, but the files in `src/` are the new ones. When that folder is also the one of `plc-runtime`, its next start stops with exit code 2 until somebody runs `plcctl build` or puts the old files back.
 
 ### Problems
 
@@ -375,9 +394,10 @@ plcctl trace [--csv | --rearm]
 | `E0001` | a project file (`machine.toml`, `tags.toml`), or no readable program under `src/` |
 | `E0002` | a scenario file |
 | `E0101` to `E0901`, `W0101` and up | the program, see chapter 13 of the language |
-| `W0001` | warning: a tag address that an earlier tag uses too. It has no line, because `plc-project` doesn't report where a tag is |
+| `W0001` | warning: a tag address that an earlier tag uses too |
+| `W0002` | warning: a tag without an address whose name is no variable of the program, or whose `type` is another one. The help names the variable that looks most like it |
 
-A warning is shown as `file: [W0001] warning: text` and leaves the exit code at 0.
+A warning is shown as `file:line: [W0001] warning: text` and leaves the exit code at 0. For a tag it is the line of its name.
 
 ### `--json`
 
@@ -390,12 +410,14 @@ A problem is `{"severity": "error"/"warning", "file", "line": number or null, "c
 | `check` | `problems` |
 | `build` | `problems`, `artifact` (path), `bytes`, `crc` |
 | `test` | `problems` (project warnings and scenario files that didn't load), `scenarios` |
-| `deploy` | those of `test` (only `problems` with `--skip-tests`), `skipped_tests`, `crc`, `url`, `change`: the report of the PLC |
+| `deploy` | those of `test` (only `problems` with `--skip-tests`), `skipped_tests`, `crc`, `url`, `change`: the report of the PLC (left out when it gave none), `state` and `fault`: as in the status, after the change |
 | `deploy --plan` | `problems`, `url`, `change` |
 | `status`, `vars`, `io`, `events`, `trace` | `data`: the body of the API answer |
 | `trace --csv` | `data`: `{"csv": text}` |
-| `set` | `data`: `{"name", "type", "value"}` |
-| `start`, `stop`, `reset`, `force`, `unforce`, `trace --rearm` | none |
+| `set` | `data`: `{"name", "type", "value", "sent"}`. `value` is what the PLC has afterwards |
+| `start`, `stop`, `reset` | `state` and `fault`: as in the status, afterwards |
+| `force` | `state` |
+| `unforce`, `trace --rearm` | none |
 | `--help`, `--version` | `help` (text) |
 
 One entry of `scenarios`: `{"file", "name", "passed", "simulated_ms", "failures": [{"step", "line", "target", "expected", "actual"}], "error": text or null}`. `step` counts from 1, `expected` and `actual` are in the forms of the API, and `error` is a run-time error of the program.

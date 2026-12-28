@@ -4,16 +4,58 @@ mod common;
 
 use std::fs;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 
 use common::{plcctl, Folder, Request, Run, Stub, FAILING};
-use serde_json::json;
+use serde_json::{json, Value};
 
+/// Of a PLC in RUN. A second goes by between two looks at it.
 fn status(name: &str, period_us: u64, crc: u32) -> (u16, String) {
+    static CYCLE: AtomicU32 = AtomicU32::new(0);
+    let cycle = CYCLE.fetch_add(1000, Ordering::Relaxed);
     let body = json!({
-        "name": name, "state": "FAULT", "fault": {"code": 3, "message": "too slow"},
-        "cycle": 12, "period_us": period_us, "program": {"crc": crc}
+        "name": name, "state": "RUN", "fault": null, "outputs_off": false,
+        "cycle": cycle, "period_us": period_us, "program": {"crc": crc}
     });
     (200, body.to_string())
+}
+
+/// The same in another state.
+fn status_in(state: &str, crc: u32) -> (u16, String) {
+    let fault = match state {
+        "FAULT" => json!({"code": 1, "message": "F0002: division by zero"}),
+        _ => Value::Null,
+    };
+    let body = json!({
+        "name": "Demo", "state": state, "fault": fault, "outputs_off": state != "RUN",
+        "cycle": 12, "period_us": 1000, "program": {"crc": crc}
+    });
+    (200, body.to_string())
+}
+
+/// A PLC with a new state after the first change. It also gets the program then.
+fn plc_that_goes(
+    from: &'static str,
+    to: &'static str,
+) -> impl Fn(&Request) -> (u16, String) + Send {
+    let crc = AtomicU32::new(0);
+    move |request| {
+        let is_plan = request.path == "/api/program/plan";
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/status") => {
+                let crc = crc.load(Ordering::Relaxed);
+                let state = if crc == 0 { from } else { to };
+                return match state {
+                    "RUN" => status("Demo", 1000, crc),
+                    _ => status_in(state, crc),
+                };
+            }
+            ("PUT", "/api/program") => crc.store(crc_of(&request.body), Ordering::Relaxed),
+            ("PUT" | "POST", _) if !is_plan => crc.store(1, Ordering::Relaxed),
+            _ => {}
+        }
+        answer(request)
+    }
 }
 
 /// The checksum of a program file: its last four bytes.
@@ -24,8 +66,19 @@ fn crc_of(file: &[u8]) -> u32 {
 /// A PLC that runs the program it was sent last.
 fn plc() -> impl Fn(&Request) -> (u16, String) + Send + 'static {
     let crc = AtomicU32::new(1);
+    let written = Mutex::new(Value::Null);
     move |request| {
+        let is_variable = request.path.starts_with("/api/variables/");
         match (request.method.as_str(), request.path.as_str()) {
+            ("PUT", _) if is_variable => {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                *written.lock().unwrap() = body["value"].clone();
+            }
+            ("GET", path) if is_variable => {
+                let written = written.lock().unwrap();
+                let (status, answer) = variable(path);
+                return (status, answer.replace("null", &written.to_string()));
+            }
             ("GET", "/api/status") => return status("Demo", 1000, crc.load(Ordering::Relaxed)),
             ("PUT", "/api/program") => crc.store(crc_of(&request.body), Ordering::Relaxed),
             _ => {}
@@ -56,6 +109,7 @@ fn answer(request: &Request) -> (u16, String) {
         ("GET", "/api/events") => json!([
             {"seq": 1, "cycle": 2, "severity": "INFO", "source": "CPU", "message": "up\u{1b}[2J"}
         ]),
+        ("GET", "/api/forces") => json!([{"address": "IX0.0", "value": true}]),
         ("GET", "/api/trace") => json!({
             "frozen": true, "trigger_cycle": 8,
             "samples": [{"cycle": 8, "di": [1], "dq": [2], "fault_code": 3, "exec_us": 4}]
@@ -114,7 +168,7 @@ fn call(stub: &Stub, args: &[&str]) -> Run {
 fn reading_commands_show_the_answer() {
     let stub = Stub::start(plc());
     let cases: [(&str, &str); 5] = [
-        ("status", "fault     3: too slow"),
+        ("status", "state     RUN"),
         ("vars", "Main.Count   INT   4  retain"),
         ("io", "inputs on    %IX0.0 %IX0.2"),
         ("events", "CPU: up [2J"),
@@ -157,10 +211,7 @@ fn trace_as_csv_and_rearm() {
 #[test]
 fn actions_send_the_request_of_the_api() {
     let stub = Stub::start(plc());
-    let cases: [(&[&str], &str); 9] = [
-        (&["start"], r#"POST /api/command {"command":"start"}"#),
-        (&["stop"], r#"POST /api/command {"command":"stop"}"#),
-        (&["reset"], r#"POST /api/command {"command":"reset"}"#),
+    let cases: [(&[&str], &str); 6] = [
         (
             &["force", "IX0.0", "1"],
             r#"PUT /api/forces/IX0.0 {"value":true}"#,
@@ -179,10 +230,161 @@ fn actions_send_the_request_of_the_api() {
     ];
     for (index, (args, request)) in cases.into_iter().enumerate() {
         let run = call(&stub, args);
-        assert_eq!(run.code, 0, "{args:?}: {}", run.stderr);
-        assert_eq!(stub.seen()[2 * index..], ["GET /api/status", request]);
+        assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{args:?}");
+        let mut expected = vec!["GET /api/status", request];
+        match args[0] {
+            "force" => expected.push("GET /api/status"),
+            _ => expected.insert(1, "GET /api/forces"),
+        }
+        assert_eq!(stub.seen()[3 * index..], expected);
     }
-    assert_eq!(call(&stub, &["stop", "--json"]).json(), json!({"ok": true}));
+}
+
+#[test]
+fn a_command_waits_for_what_becomes_of_it() {
+    for (command, from, to, code, text) in [
+        ("start", "STOP", "RUN", 0, "ok: start, the PLC is in RUN\n"),
+        (
+            "start",
+            "STOP",
+            "FAULT",
+            1,
+            "went to FAULT: F0002: division",
+        ),
+        (
+            "start",
+            "STOP",
+            "STOP",
+            1,
+            "after the start the PLC is in STOP",
+        ),
+        (
+            "reset",
+            "FAULT",
+            "STOP",
+            0,
+            "ok: reset, the PLC is in STOP\n",
+        ),
+        ("reset", "FAULT", "RUN", 0, "ok: reset, the PLC is in RUN\n"),
+        (
+            "reset",
+            "FAULT",
+            "FAULT",
+            1,
+            "after the reset the PLC went to FAULT",
+        ),
+        ("stop", "RUN", "STOP", 0, "ok: stop, the PLC is in STOP\n"),
+        (
+            "stop",
+            "FAULT",
+            "FAULT",
+            0,
+            "ok: stop, the PLC is in FAULT\n",
+        ),
+    ] {
+        let stub = Stub::start(plc_that_goes(from, to));
+        let run = call(&stub, &[command]);
+        let shown = run.stdout + &run.stderr;
+        assert_eq!(run.code, code, "{command} {to}: {shown}");
+        assert!(shown.contains(text), "{command} {to}: {shown}");
+        let body = format!(r#"POST /api/command {{"command":"{command}"}}"#);
+        assert_eq!(stub.seen()[..2], ["GET /api/status", body.as_str()]);
+
+        let stub = Stub::start(plc_that_goes(from, to));
+        let json = call(&stub, &[command, "--json"]).json();
+        assert_eq!(json["ok"], code == 0);
+        assert_eq!(json["state"], to);
+        assert_eq!(json["fault"].is_null(), to != "FAULT");
+    }
+}
+
+#[test]
+fn a_reset_waits_until_the_bus_has_started() {
+    let looks = AtomicU32::new(0);
+    let stub = Stub::start(move |request: &Request| match request.method.as_str() {
+        "GET" => match looks.fetch_add(1, Ordering::Relaxed) {
+            0 => status_in("FAULT", 1),
+            1..=3 => status_in("STARTING", 1),
+            _ => status_in("FAULT", 1),
+        },
+        _ => answer(request),
+    });
+    let run = call(&stub, &["reset"]);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    assert!(run.stderr.contains("went to FAULT"), "{}", run.stderr);
+}
+
+#[test]
+fn a_program_that_does_not_run_or_stops_later_is_no_success() {
+    // RUN, but the cycle counter stands still.
+    let stub = Stub::start(|request: &Request| match request.method.as_str() {
+        "GET" => status_in("RUN", 1),
+        _ => answer(request),
+    });
+    let run = call(&stub, &["start"]);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    assert!(run.stderr.contains("no scan has ended"), "{}", run.stderr);
+
+    // The program stops in its tenth scan.
+    let looks = AtomicU32::new(0);
+    let stub = Stub::start(move |request: &Request| {
+        let look = match request.method.as_str() {
+            "GET" => looks.fetch_add(1, Ordering::Relaxed),
+            _ => return answer(request),
+        };
+        let (status, answer) = match look {
+            0 => status_in("STOP", 1),
+            1..=9 => status_in("RUN", 1),
+            _ => status_in("FAULT", 1),
+        };
+        (
+            status,
+            answer.replace("\"cycle\":12", &format!("\"cycle\":{look}")),
+        )
+    });
+    let run = call(&stub, &["start"]);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    assert!(run.stderr.contains("went to FAULT"), "{}", run.stderr);
+}
+
+#[test]
+fn a_stop_without_a_confirmation_is_no_success() {
+    let good = plc_that_goes("RUN", "STOP");
+    let stub = Stub::start(move |request: &Request| {
+        let (status, answer) = good(request);
+        let answer = answer.replace("\"outputs_off\":true", "\"outputs_off\":false");
+        (status, answer)
+    });
+    let run = call(&stub, &["stop"]);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    let text = "the PLC is in STOP, but the device has not confirmed that its outputs are off";
+    assert!(run.stderr.contains(text), "{}", run.stderr);
+}
+
+#[test]
+fn a_force_without_effect_is_a_warning() {
+    let stub = Stub::start(|request: &Request| match request.path.as_str() {
+        "/api/status" => status_in("STOP", 1),
+        _ => answer(request),
+    });
+    let run = call(&stub, &["force", "QX0.0", "1"]);
+    assert_eq!(run.code, 0);
+    let text = "warning: the PLC is in STOP, so %QX0.0 stays off until it is in RUN\n";
+    assert_eq!(run.stderr, text);
+    // An input counts in every state.
+    assert_eq!(call(&stub, &["force", "IX0.0", "1"]).stderr, "");
+    let json = call(&stub, &["force", "IX0.0", "1", "--json"]).json();
+    assert_eq!(json, json!({"ok": true, "state": "STOP"}));
+
+    let run = call(&stub, &["unforce", "IX0.0"]);
+    assert_eq!(run.stdout, "force on %IX0.0 removed\n");
+    let run = call(&stub, &["unforce", "QX0.0"]);
+    assert_eq!(
+        (run.code, run.stdout.as_str()),
+        (0, "%QX0.0 was not forced\n")
+    );
+    let run = call(&stub, &["unforce", "--all"]);
+    assert_eq!(run.stdout, "all forces removed: 1\n");
 }
 
 #[test]
@@ -218,15 +420,43 @@ fn set_asks_for_the_type_first() {
                 "GET /api/status".to_string(),
                 format!("GET /api/variables/{path}"),
                 format!(r#"PUT /api/variables/{path} {{"value":{sent}}}"#),
+                format!("GET /api/variables/{path}"),
             ]
         );
+        assert_eq!(run.stderr, "", "{name}");
     }
     let run = call(&stub, &["set", "Main.Pause", "T#90s"]);
     assert_eq!(run.stdout, "Main.Pause = T#1m30s\n");
     let json = call(&stub, &["set", "main.count", "7", "--json"]).json();
     assert_eq!(
         json["data"],
-        json!({"name": "Main.Count", "type": "INT", "value": 7})
+        json!({"name": "Main.Count", "type": "INT", "value": 7, "sent": 7})
+    );
+}
+
+#[test]
+fn set_shows_the_value_that_the_plc_has_afterwards() {
+    // The program counts on, and the PLC gives the names of an enumeration as declared.
+    let stub = Stub::start(|request: &Request| {
+        let (status, answer) = plc()(request);
+        let now = if request.path.ends_with("Step") {
+            "\"Busy\""
+        } else {
+            "8"
+        };
+        (status, answer.replace("null}", &format!("{now}}}")))
+    });
+    let run = call(&stub, &["set", "Main.Count", "7"]);
+    assert_eq!((run.code, run.stdout.as_str()), (0, "Main.Count = 8\n"));
+    let text = "warning: the PLC took 7, but the program has written Main.Count since\n";
+    assert_eq!(run.stderr, text);
+    let json = call(&stub, &["set", "Main.Count", "7", "--json"]).json();
+    assert_eq!(json["data"]["value"], 8);
+    assert_eq!(json["data"]["sent"], 7);
+    let run = call(&stub, &["set", "Main.Step", "busy"]);
+    assert_eq!(
+        (run.stdout.as_str(), run.stderr.as_str()),
+        ("Main.Step = Busy\n", "")
     );
 }
 
@@ -325,7 +555,7 @@ fn deploy_sends_the_built_file() {
     for part in [
         "1 passed, 0 failed\n",
         &format!("this change keeps {report}"),
-        "\nthe PLC has done exactly this\ndeployed ",
+        "\nthe PLC has done exactly this\nthe PLC is in RUN\ndeployed ",
     ] {
         assert!(run.stdout.contains(part), "{part}: {}", run.stdout);
     }
@@ -336,6 +566,8 @@ fn deploy_sends_the_built_file() {
         "GET /api/status",
         "POST /api/program/plan ",
         "PUT /api/program ",
+        "GET /api/status",
+        "GET /api/status",
         "GET /api/status",
     ];
     assert_eq!(seen.len(), starts.len());
@@ -349,6 +581,129 @@ fn deploy_sends_the_built_file() {
     assert_eq!(json["url"], stub.url.as_str());
     assert_eq!(json["change"]["retyped"][0]["name"], "Main.z");
     assert_eq!(json["scenarios"][0]["passed"], true);
+    assert_eq!(json["state"], "RUN");
+    assert_eq!(json["fault"], Value::Null);
+}
+
+#[test]
+fn deploy_fails_when_the_new_program_stops() {
+    let project = Folder::tested();
+    let stub = Stub::start(plc_that_goes("RUN", "FAULT"));
+    let run = call(&stub, &["deploy", project.arg()]);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    for part in [
+        "went to FAULT: F0002: division by zero",
+        "A value that the PLC kept may be the reason (7 kept)",
+        "`plcctl set NAME VALUE`",
+    ] {
+        assert!(run.stderr.contains(part), "{part}: {}", run.stderr);
+    }
+    assert!(!run.stdout.contains("deployed "), "{}", run.stdout);
+    // The PLC has it, so the file has it too.
+    let built = fs::read(project.path().join("build/program.plcb")).unwrap();
+    assert_eq!(stub.program(), built);
+
+    let stub = Stub::start(plc_that_goes("RUN", "FAULT"));
+    let json = call(&stub, &["deploy", project.arg(), "--json"]).json();
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["state"], "FAULT");
+    assert_eq!(json["fault"]["code"], 1);
+    assert_eq!(json["change"]["kept"], 7);
+}
+
+#[test]
+fn deploy_says_when_the_program_does_not_run_yet() {
+    let project = Folder::tested();
+    for (state, text) in [
+        (
+            "STOP",
+            "in STOP, the new program runs after `plcctl start`\n",
+        ),
+        ("STARTING", "in STARTING, no program runs yet\n"),
+        ("FAULT", "in FAULT, as before: F0002: division by zero\n"),
+    ] {
+        let stub = Stub::start(plc_that_goes(state, state));
+        let run = call(&stub, &["deploy", project.arg()]);
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        assert!(run.stdout.contains(text), "{}", run.stdout);
+    }
+}
+
+#[test]
+fn deploy_waits_after_a_503() {
+    let project = Folder::tested();
+    let busy = |request: &Request| match (request.method.as_str(), request.path.as_str()) {
+        ("PUT", "/api/program") => {
+            let text = "the scan did not answer in time. The change may still happen later";
+            Some((503, json!({ "error": text }).to_string()))
+        }
+        _ => None,
+    };
+    let good = plc();
+    let stub = Stub::start(move |request: &Request| {
+        let done = good(request);
+        busy(request).unwrap_or(done)
+    });
+    let run = call(&stub, &["deploy", project.arg()]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stderr.contains("warning: ") && run.stderr.contains("answered 503"));
+    let text = "the PLC has the new program, but did not say what it kept\nthe PLC is in RUN\n";
+    assert!(run.stdout.contains(text), "{}", run.stdout);
+    assert!(project.path().join("build/program.plcb").exists());
+
+    // It never comes.
+    let project = Folder::tested();
+    let stub = Stub::start(move |request: &Request| match request.path.as_str() {
+        "/api/status" => status("Demo", 1000, 1),
+        _ => busy(request).unwrap_or_else(|| answer(request)),
+    });
+    let run = call(&stub, &["deploy", project.arg()]);
+    assert_eq!(run.code, 1);
+    for part in [
+        "answered 503",
+        "does not have the new program",
+        "deploy again",
+    ] {
+        assert!(run.stderr.contains(part), "{part}: {}", run.stderr);
+    }
+    assert!(!project.path().join("build").exists());
+}
+
+#[test]
+fn a_refused_program_is_not_written() {
+    let project = Folder::tested();
+    project.write("build/program.plcb", "the one that runs");
+    let refuses = |path: &'static str| {
+        let good = plc();
+        move |request: &Request| match request.path == path && request.method != "GET" {
+            true => (409, json!({"error": "too much has changed"}).to_string()),
+            false => good(request),
+        }
+    };
+    for path in ["/api/program/plan", "/api/program"] {
+        let stub = Stub::start(refuses(path));
+        let run = call(&stub, &["deploy", project.arg()]);
+        assert_eq!(run.code, 1, "{path}");
+        assert!(
+            run.stderr.contains("too much has changed"),
+            "{}",
+            run.stderr
+        );
+        let file = fs::read(project.path().join("build/program.plcb")).unwrap();
+        assert_eq!(file, b"the one that runs", "{path}");
+    }
+}
+
+#[test]
+fn deploy_says_when_the_file_can_not_be_written() {
+    let project = Folder::tested();
+    project.write("build", "a file, so it can't be a folder");
+    let stub = Stub::start(plc());
+    let run = call(&stub, &["deploy", project.arg()]);
+    assert_eq!(run.code, 1);
+    let text = "a restart loads the one before";
+    assert!(run.stderr.contains(text), "{}", run.stderr);
+    assert!(run.stdout.contains("the PLC is in RUN"), "{}", run.stdout);
 }
 
 #[test]
@@ -413,7 +768,7 @@ fn deploy_can_skip_the_tests_and_says_so() {
     assert_eq!(run.code, 0);
     assert!(run.stderr.contains("warning: the tests were skipped"));
     assert_eq!(run.json()["skipped_tests"], true);
-    assert_eq!(stub.seen().len(), 4);
+    assert_eq!(stub.seen().len(), 6);
 }
 
 #[test]
@@ -484,7 +839,7 @@ fn deploy_fails_when_the_plc_does_not_run_the_program() {
     let run = call(&stub, &["deploy", project.arg(), "--json"]);
     assert_eq!(run.code, 1);
     let error = run.json()["error"].as_str().unwrap().to_string();
-    assert!(error.contains("does not run the new program"), "{error}");
+    assert!(error.contains("does not have the new program"), "{error}");
     assert!(stub.seen().len() > 3, "the status is read again");
 }
 

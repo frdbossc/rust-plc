@@ -1,21 +1,18 @@
 //! `test` and `deploy`.
 
 use std::path::Path;
-use std::thread;
-use std::time::{Duration, Instant};
 
 use plc_project::Project;
 use plc_testing::report::ScenarioResult;
 use plc_testing::{runner, scenario};
+use serde_json::Value;
 
 use crate::client::{Plc, Status};
 use crate::diagnostic::{Diagnostic, SCENARIO_FILE};
 use crate::output::Outcome;
 use crate::project::{check, report, write_atomically, Checked};
 use crate::remote::show;
-
-/// Time for the PLC to report the program it was sent.
-const RUNS_WITHIN: Duration = Duration::from_secs(5);
+use crate::watch;
 
 pub fn test_command(dir: &Path) -> Outcome {
     match check(dir) {
@@ -124,39 +121,109 @@ pub fn deploy_command(dir: &Path, skip_tests: bool, other_machine: bool, url: &s
         outcome
     };
 
-    // The bytes that were tested are the bytes that are written and sent.
+    // The bytes that were tested are the bytes that are sent and written.
     let bytes = &checked.bytes;
     let crc = checked.artifact.program.id;
-    let path = checked.project.artifact_path();
-    if let Err(e) = write_atomically(&path, bytes) {
-        return outcome.fail(format!("cannot write {}: {e}", path.display()));
-    }
-    outcome = outcome.field("skipped_tests", skip_tests).field("crc", crc);
     let plc = Plc::new(url);
+    outcome = outcome
+        .field("skipped_tests", skip_tests)
+        .field("crc", crc)
+        .field("url", plc.url());
     // First what will happen, so that it is on the screen also when the change goes wrong.
-    let plan = match ready(&plc, &checked, other_machine).and_then(|()| plc.plan_program(bytes)) {
+    let before = match ready(&plc, &checked, other_machine) {
+        Ok(status) => status,
+        Err(e) => return outcome.fail(e),
+    };
+    let plan = match plc.plan_program(bytes) {
         Ok(plan) => plan,
         Err(e) => return outcome.fail(e),
     };
     outcome = outcome.text(show::change("this change keeps", &plan));
-    let sent = plc
-        .put_program(bytes)
-        .and_then(|change| wait_for_program(&plc, crc).map(|()| change));
-    let change = match sent {
-        Ok(change) => change,
-        Err(e) => return outcome.fail(e),
+
+    let change = match plc.put_program(bytes) {
+        Ok(change) => Some(change),
+        Err(failure) if failure.is_open => {
+            outcome.note(&format!("warning: {}", failure.text));
+            None
+        }
+        Err(failure) => return outcome.fail(failure.text),
     };
-    let done = match change == plan {
-        true => "the PLC has done exactly this".to_string(),
+    if let Err(e) = watch::for_program(&plc, crc) {
+        return outcome.fail(match change {
+            Some(_) => e,
+            None => format!("{e}. When it still comes later, deploy again to write it to disk too"),
+        });
+    }
+    let done = match &change {
+        None => "the PLC has the new program, but did not say what it kept".to_string(),
+        Some(change) if *change == plan => "the PLC has done exactly this".to_string(),
         // Somebody else changed the program in between.
-        false => show::change("the PLC has kept", &change),
+        Some(change) => show::change("the PLC has kept", change),
     };
-    let line = format!("deployed {} to {}", path.display(), plc.url());
-    outcome
-        .field("url", plc.url())
-        .text(done)
-        .field("change", change)
-        .text(line)
+    outcome = outcome.text(done);
+    let kept = change.as_ref().unwrap_or(&plan)["kept"].clone();
+    if let Some(change) = change {
+        outcome = outcome.field("change", change);
+    }
+
+    // Only now, because `plc-runtime` loads this file when it starts: a program that the PLC
+    // refused must not run then.
+    let path = checked.project.artifact_path();
+    let written = write_atomically(&path, bytes);
+    let mut problems = Vec::new();
+    match watch::some_scans(&plc) {
+        Err(e) => problems.push(e),
+        Ok(after) => {
+            outcome = outcome
+                .text(state_after(&before, &after))
+                .field("state", &after.state)
+                .field("fault", &after.fault);
+            if after.is_in("FAULT") && !before.is_in("FAULT") {
+                problems.push(why_it_stopped(&after, &kept));
+            }
+        }
+    }
+    if let Err(e) = written {
+        let path = path.display();
+        problems.push(format!(
+            "the PLC has the new program, but {path} can't be written, so a restart loads the \
+             one before: {e}"
+        ));
+    }
+    match problems.is_empty() {
+        true => outcome.text(format!("deployed {} to {}", path.display(), plc.url())),
+        false => outcome.fail(problems.join(". ")),
+    }
+}
+
+/// The state after a change, and what the program needs to run.
+fn state_after(before: &Status, after: &Status) -> String {
+    match after.state.as_str() {
+        "FAULT" if before.is_in("FAULT") => format!(
+            "the PLC is in FAULT, as before: {}\n\
+             the new program runs after `plcctl reset` and `plcctl start`",
+            after.fault_text()
+        ),
+        "STOP" => "the PLC is in STOP, the new program runs after `plcctl start`".to_string(),
+        "STARTING" => "the PLC is in STARTING, no program runs yet".to_string(),
+        state => format!("the PLC is in {state}"),
+    }
+}
+
+/// The program that was sent is in the PLC, and the PLC isn't in RUN any more.
+fn why_it_stopped(after: &Status, kept: &Value) -> String {
+    let fault = after.fault_text();
+    let mut text = format!("the PLC has the new program and went to FAULT: {fault}");
+    // Only a program error can come from a value.
+    if after.fault["code"] == 1 && *kept != 0 {
+        text += &format!(
+            ". A value that the PLC kept may be the reason ({kept} kept): the tests start \
+             without them. `plcctl vars` shows them. Correct it with `plcctl set NAME VALUE`, \
+             then `plcctl reset` and `plcctl start`. Or start plc-runtime again: then only \
+             RETAIN variables keep their value"
+        );
+    }
+    text
 }
 
 /// `deploy --plan`: what the change would do. The PLC works it out, because it knows its own
@@ -168,7 +235,7 @@ pub fn plan_command(dir: &Path, other_machine: bool, url: &str) -> Outcome {
     };
     let outcome = report(Outcome::ok(), &checked.warnings);
     let plc = Plc::new(url);
-    let plan = ready(&plc, &checked, other_machine).and_then(|()| plc.plan_program(&checked.bytes));
+    let plan = ready(&plc, &checked, other_machine).and_then(|_| plc.plan_program(&checked.bytes));
     match plan {
         Ok(plan) => outcome
             .text(show::change("this change would keep", &plan))
@@ -178,12 +245,13 @@ pub fn plan_command(dir: &Path, other_machine: bool, url: &str) -> Outcome {
     }
 }
 
-fn ready(plc: &Plc, checked: &Checked, other_machine: bool) -> Result<(), String> {
+/// The status before the change, of the right machine.
+fn ready(plc: &Plc, checked: &Checked, other_machine: bool) -> Result<Status, String> {
     let status = plc.status()?;
-    match other_machine {
-        true => Ok(()),
-        false => same_machine(plc, &status, &checked.project),
+    if !other_machine {
+        same_machine(plc, &status, &checked.project)?;
     }
+    Ok(status)
 }
 
 /// A program belongs to one machine: the PLC has to have the name and the scan period of the
@@ -204,26 +272,4 @@ fn same_machine(plc: &Plc, status: &Status, project: &Project) -> Result<(), Str
         ours.name,
         ours.scan_period_us
     ))
-}
-
-/// Reads the status until the PLC runs the program with this checksum.
-fn wait_for_program(plc: &Plc, crc: u32) -> Result<(), String> {
-    let deadline = Instant::now() + RUNS_WITHIN;
-    let mut seen = "no status was read".to_string();
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(format!(
-                "the PLC at {} does not run the new program {} s after it was sent: {seen}",
-                plc.url(),
-                RUNS_WITHIN.as_secs()
-            ));
-        }
-        match plc.status_within(left) {
-            Ok(status) if status.crc == u64::from(crc) => return Ok(()),
-            Ok(status) => seen = format!("it reports crc {}, not {crc}", status.crc),
-            Err(e) => seen = e,
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
 }

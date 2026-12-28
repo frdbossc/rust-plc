@@ -10,6 +10,7 @@ mod project;
 mod remote;
 mod tags;
 mod testing;
+mod watch;
 
 use std::process::ExitCode;
 

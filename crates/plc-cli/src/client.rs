@@ -13,9 +13,30 @@ pub struct Plc {
     agent: ureq::Agent,
 }
 
+/// Why the PLC didn't do something.
+pub struct Failure {
+    pub text: String,
+    /// The PLC took the request, but nobody knows whether it still does it: it answered 503, or
+    /// not at all.
+    pub is_open: bool,
+}
+
+impl From<Failure> for String {
+    fn from(failure: Failure) -> String {
+        failure.text
+    }
+}
+
 /// What `plcctl` needs of `GET /api/status`.
 pub struct Status {
     pub name: String,
+    /// `STARTING`, `STOP`, `RUN` or `FAULT`.
+    pub state: String,
+    /// As in the answer: `null`, or an object with `code` and `message`.
+    pub fault: Value,
+    pub cycle: u64,
+    /// False when the device has not confirmed it.
+    pub outputs_off: bool,
     pub period_us: Option<u64>,
     /// The checksum of the program that runs.
     pub crc: u64,
@@ -24,17 +45,32 @@ pub struct Status {
 impl Status {
     /// `None` when the answer is not the status of a PLC.
     fn read(answer: &Value) -> Option<Status> {
-        if !matches!(
-            answer["state"].as_str()?,
-            "STARTING" | "STOP" | "RUN" | "FAULT"
-        ) {
+        let state = answer["state"].as_str()?;
+        if !matches!(state, "STARTING" | "STOP" | "RUN" | "FAULT") {
             return None;
         }
         Some(Status {
             name: answer["name"].as_str()?.to_string(),
+            state: state.to_string(),
+            fault: answer["fault"].clone(),
+            cycle: answer["cycle"].as_u64().unwrap_or(0),
+            outputs_off: answer["outputs_off"] != false,
             period_us: answer["period_us"].as_u64(),
             crc: answer["program"]["crc"].as_u64()?,
         })
+    }
+
+    pub fn is_in(&self, state: &str) -> bool {
+        self.state == state
+    }
+
+    pub fn fault_text(&self) -> &str {
+        self.fault["message"].as_str().unwrap_or("no reason given")
+    }
+
+    /// The time of a few scans.
+    pub fn few_scans(&self) -> Duration {
+        3 * Duration::from_micros(self.period_us.unwrap_or(0))
     }
 }
 
@@ -70,7 +106,7 @@ impl Plc {
     }
 
     pub fn get_text(&self, path: &str) -> Result<String, String> {
-        self.answer(self.agent.get(self.full(path)).call())
+        Ok(self.answer(self.agent.get(self.full(path)).call())?)
     }
 
     /// Asks for the status and checks that it is one of a PLC. Every change starts with this.
@@ -98,12 +134,12 @@ impl Plc {
             .agent
             .put(self.full(path))
             .content_type("application/json");
-        self.answer(request.send(body.to_string().as_str()))
-            .map(drop)
+        self.answer(request.send(body.to_string().as_str()))?;
+        Ok(())
     }
 
     /// Sends a program. The answer tells what became of the variables.
-    pub fn put_program(&self, bytes: &[u8]) -> Result<Value, String> {
+    pub fn put_program(&self, bytes: &[u8]) -> Result<Value, Failure> {
         let request = self.agent.put(self.full("/api/program"));
         self.program(request, bytes)
     }
@@ -111,18 +147,20 @@ impl Plc {
     /// Asks what would become of the variables.
     pub fn plan_program(&self, bytes: &[u8]) -> Result<Value, String> {
         let request = self.agent.post(self.full("/api/program/plan"));
-        self.program(request, bytes)
+        Ok(self.program(request, bytes)?)
     }
 
     fn program(
         &self,
         request: ureq::RequestBuilder<ureq::typestate::WithBody>,
         bytes: &[u8],
-    ) -> Result<Value, String> {
+    ) -> Result<Value, Failure> {
         let request = request.content_type("application/octet-stream");
         let text = self.answer(request.send(bytes))?;
-        serde_json::from_str(&text)
-            .map_err(|e| format!("{} did not answer with JSON: {e}", self.base))
+        serde_json::from_str(&text).map_err(|e| Failure {
+            text: format!("{} did not answer with JSON: {e}", self.base),
+            is_open: true,
+        })
     }
 
     pub fn post_json(&self, path: &str, body: &Value) -> Result<(), String> {
@@ -130,18 +168,18 @@ impl Plc {
             .agent
             .post(self.full(path))
             .content_type("application/json");
-        self.answer(request.send(body.to_string().as_str()))
-            .map(drop)
+        self.answer(request.send(body.to_string().as_str()))?;
+        Ok(())
     }
 
     pub fn post_empty(&self, path: &str) -> Result<(), String> {
-        self.answer(self.agent.post(self.full(path)).send_empty())
-            .map(drop)
+        self.answer(self.agent.post(self.full(path)).send_empty())?;
+        Ok(())
     }
 
     pub fn delete(&self, path: &str) -> Result<(), String> {
-        self.answer(self.agent.delete(self.full(path)).call())
-            .map(drop)
+        self.answer(self.agent.delete(self.full(path)).call())?;
+        Ok(())
     }
 
     fn full(&self, path: &str) -> String {
@@ -152,8 +190,11 @@ impl Plc {
     fn answer(
         &self,
         response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
-    ) -> Result<String, String> {
-        let unreachable = |e: ureq::Error| format!("cannot reach the PLC at {}: {e}", self.base);
+    ) -> Result<String, Failure> {
+        let unreachable = |e: ureq::Error| Failure {
+            text: format!("cannot reach the PLC at {}: {e}", self.base),
+            is_open: true,
+        };
         let mut response = response.map_err(unreachable)?;
         let status = response.status();
         let body = response
@@ -169,11 +210,11 @@ impl Plc {
             .ok()
             .and_then(|v| v.get("error")?.as_str().map(str::to_string))
             .unwrap_or_else(|| body.trim().chars().take(200).collect());
-        Err(format!(
-            "the PLC at {} answered {}: {error}",
-            self.base,
-            status.as_u16()
-        ))
+        let status = status.as_u16();
+        Err(Failure {
+            text: format!("the PLC at {} answered {status}: {error}", self.base),
+            is_open: status == 503,
+        })
     }
 }
 

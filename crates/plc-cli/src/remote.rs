@@ -7,8 +7,9 @@ use plc_vm::{Elementary, Plain, TypeDef, Value as PlcValue};
 use serde_json::{json, Value};
 
 use crate::args::Remote;
-use crate::client::{segment, Plc};
+use crate::client::{segment, Plc, Status};
 use crate::output::Outcome;
+use crate::watch;
 
 /// Most variables in one answer of the PLC.
 const PAGE: usize = 10_000;
@@ -20,9 +21,9 @@ pub fn run(command: Remote) -> Outcome {
         Remote::Io(plc) => read(&Plc::new(&plc.url), "/api/io", show::io),
         Remote::Events(plc) => read(&Plc::new(&plc.url), "/api/events", show::events),
         Remote::Set { name, value, plc } => set(&Plc::new(&plc.url), &name, &value),
-        Remote::Start(plc) => mode(&Plc::new(&plc.url), "start"),
-        Remote::Stop(plc) => mode(&Plc::new(&plc.url), "stop"),
-        Remote::Reset(plc) => mode(&Plc::new(&plc.url), "reset"),
+        Remote::Start(plc) => mode(&Plc::new(&plc.url), "start", watch::some_scans),
+        Remote::Stop(plc) => mode(&Plc::new(&plc.url), "stop", watch::for_outputs_off),
+        Remote::Reset(plc) => mode(&Plc::new(&plc.url), "reset", watch::for_bus),
         Remote::Force {
             address,
             value,
@@ -40,17 +41,29 @@ fn read(plc: &Plc, path: &str, show: fn(&Value) -> String) -> Outcome {
     }
 }
 
-/// An action: sends it to a PLC, which accepts it or gives the reason why not.
-fn change(plc: &Plc, send: impl FnOnce() -> Result<(), String>, line: String) -> Outcome {
-    match plc.status().and_then(|_| send()) {
-        Ok(()) => Outcome::ok().text(line),
-        Err(e) => Outcome::failed(e),
+/// `result` waits for what the command leads to, because the PLC only says that it took it.
+fn mode(plc: &Plc, command: &str, result: fn(&Plc) -> Result<Status, String>) -> Outcome {
+    let send = |_| plc.post_json("/api/command", &json!({ "command": command }));
+    let after = match plc.status().and_then(send).and_then(|()| result(plc)) {
+        Ok(status) => status,
+        Err(e) => return Outcome::failed(e),
+    };
+    let outcome = Outcome::ok()
+        .field("state", &after.state)
+        .field("fault", &after.fault);
+    let state = &after.state;
+    match (command, state.as_str()) {
+        ("start" | "reset", "FAULT") => {
+            let fault = after.fault_text();
+            outcome.fail(format!(
+                "after the {command} the PLC went to FAULT: {fault}"
+            ))
+        }
+        ("start", "STOP" | "STARTING") => {
+            outcome.fail(format!("after the start the PLC is in {state}"))
+        }
+        _ => outcome.text(format!("ok: {command}, the PLC is in {state}")),
     }
-}
-
-fn mode(plc: &Plc, command: &str) -> Outcome {
-    let send = || plc.post_json("/api/command", &json!({ "command": command }));
-    change(plc, send, format!("ok: {command}"))
 }
 
 /// All of them, or as many as the PLC gives at once.
@@ -69,7 +82,9 @@ fn set(plc: &Plc, name: &str, text: &str) -> Outcome {
     let (Some(name), Some(ty)) = (variable["name"].as_str(), variable["type"].as_str()) else {
         return Outcome::failed("the PLC did not answer with a variable");
     };
-    let value = match type_of(ty) {
+    let known = type_of(ty);
+    let is_enumeration = known.is_none();
+    let value = match known {
         Some(known) => match value_of(&known, text) {
             Some(value) => value,
             None => {
@@ -81,12 +96,30 @@ fn set(plc: &Plc, name: &str, text: &str) -> Outcome {
         // An enumeration. The PLC knows its values.
         None => text.into(),
     };
-    match plc.put_json(&path, &json!({ "value": value })) {
-        Ok(()) => Outcome::ok()
-            .text(format!("{name} = {}", show::word(&value)))
-            .field("data", json!({ "name": name, "type": ty, "value": value })),
-        Err(e) => Outcome::failed(e),
+    let sent = plc.put_json(&path, &json!({ "value": value }));
+    let now = match sent.and_then(|()| plc.get(&path)) {
+        Ok(variable) => variable["value"].clone(),
+        Err(e) => return Outcome::failed(e),
+    };
+    let mut outcome = Outcome::ok()
+        .text(format!("{name} = {}", show::word(&now)))
+        .field(
+            "data",
+            json!({ "name": name, "type": ty, "value": now, "sent": value }),
+        );
+    // Not an error: a counter goes on, and a program takes a command back when it has seen it.
+    let is_same = match (value.as_str(), now.as_str()) {
+        // The PLC gives the name of the value as it is declared.
+        (Some(value), Some(now)) if is_enumeration => value.eq_ignore_ascii_case(now),
+        _ => value == now,
+    };
+    if !is_same {
+        let value = show::word(&value);
+        outcome.note(&format!(
+            "warning: the PLC took {value}, but the program has written {name} since"
+        ));
     }
+    outcome
 }
 
 /// The type with this name in the API. `None` for an enumeration.
@@ -145,30 +178,61 @@ fn force(plc: &Plc, address: Address, text: &str) -> Outcome {
         let wanted = ty.wanted();
         return Outcome::usage(format!("{address} takes {wanted}, not \"{text}\""));
     };
-    let send = || plc.put_json(&force_path(address), &json!({ "value": value }));
-    change(plc, send, format!("{address} forced to {value}"))
+    let send = |_| plc.put_json(&force_path(address), &json!({ "value": value }));
+    let status = match plc.status().and_then(send).and_then(|()| plc.status()) {
+        Ok(status) => status,
+        Err(e) => return Outcome::failed(e),
+    };
+    let state = &status.state;
+    let mut outcome = Outcome::ok()
+        .text(format!("{address} forced to {value}"))
+        .field("state", state);
+    if !address.is_input() && !status.is_in("RUN") {
+        outcome.note(&format!(
+            "warning: the PLC is in {state}, so {address} stays off until it is in RUN"
+        ));
+    }
+    outcome
 }
 
 /// Without an address: all forces.
 fn unforce(plc: &Plc, address: Option<Address>) -> Outcome {
-    match address {
-        Some(address) => change(
-            plc,
-            || plc.delete(&force_path(address)),
-            format!("force on {address} removed"),
-        ),
-        None => change(
-            plc,
-            || plc.delete("/api/forces"),
-            "all forces removed".to_string(),
-        ),
+    let forces = match plc.status().and_then(|_| plc.get("/api/forces")) {
+        Ok(forces) => forces,
+        Err(e) => return Outcome::failed(e),
+    };
+    let forces = forces.as_array().map_or(&[][..], Vec::as_slice);
+    let (path, count, text) = match address {
+        Some(address) => {
+            let is_it = |force: &&Value| {
+                let text = force["address"].as_str();
+                text.and_then(|text| text.parse().ok()) == Some(address)
+            };
+            let count = forces.iter().filter(is_it).count();
+            let text = format!("force on {address} removed");
+            (force_path(address), count, text)
+        }
+        None => {
+            let text = format!("all forces removed: {}", forces.len());
+            ("/api/forces".to_string(), forces.len(), text)
+        }
+    };
+    match (plc.delete(&path), count, address) {
+        (Err(e), ..) => Outcome::failed(e),
+        (Ok(()), 0, Some(address)) => Outcome::ok().text(format!("{address} was not forced")),
+        (Ok(()), ..) => Outcome::ok().text(text),
     }
 }
 
 fn trace(plc: &Plc, csv: bool, rearm: bool) -> Outcome {
     if rearm {
-        let send = || plc.post_empty("/api/trace/rearm");
-        return change(plc, send, "trace is recording again".to_string());
+        let sent = plc
+            .status()
+            .and_then(|_| plc.post_empty("/api/trace/rearm"));
+        return match sent {
+            Ok(()) => Outcome::ok().text("trace is recording again"),
+            Err(e) => Outcome::failed(e),
+        };
     }
     if !csv {
         return read(plc, "/api/trace", show::trace);
