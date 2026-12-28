@@ -251,3 +251,34 @@ fn a_file_that_can_not_be_written_is_told_and_the_end_is_not_a_normal_one() {
     assert_eq!(failures(&plc), 0);
     assert!(plc.runtime.shutdown());
 }
+
+#[test]
+fn only_what_is_gone_has_its_name_in_the_warning() {
+    let source = |global: &str, inside: &str| {
+        format!(
+            "VAR_GLOBAL RETAIN {global} END_VAR PROGRAM Main VAR RETAIN {inside} END_VAR \
+             VAR n : INT; END_VAR END_PROGRAM"
+        )
+    };
+    let all = "x : INT; y : INT; List : ARRAY[1..3] OF TON;";
+    let project = Project::new(&source("g : INT; h : INT;", all));
+    let plc = project.start();
+    for (global, inside, gone) in [
+        ("h : INT;", all, "1 variable (g)"),
+        (
+            "h : INT;",
+            "y : INT; List : ARRAY[1..3] OF TON;",
+            "1 variable (Main.x)",
+        ),
+        ("h : DINT;", "", "3 variables (Main.y, Main.List, h)"),
+    ] {
+        let new = common::compile(&source(global, inside));
+        plc.call("PUT", "/api/program", &new.encode()).ok();
+        let text = format!("of another type: {gone}");
+        assert!(
+            plc.has_event("WARN", &text),
+            "{gone}: {}",
+            plc.get("/api/events")
+        );
+    }
+}

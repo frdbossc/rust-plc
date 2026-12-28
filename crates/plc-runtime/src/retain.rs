@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use plc_vm::memory::MAX_MEMORY_LEN;
-use plc_vm::{crc32, plan, Artifact, ChangeReport, Filter, Machine, Symbols};
+use plc_vm::{crc32, plan, Artifact, ChangeReport, Filter, Kind, Machine, Symbols, TypeDef};
 
 use crate::desk::Values;
 use crate::events::Severity;
@@ -233,13 +233,26 @@ fn named<'a>(count: usize, what: &str, names: impl Iterator<Item = &'a String>) 
     }
 }
 
-/// The variables that are retained or have something retained inside: `Main.pump`, and not each
-/// of its members.
-fn retained_names(symbols: &Symbols) -> Vec<String> {
-    let leaves = symbols.leaves("").filter(|(_, leaf)| leaf.flags.retain);
-    let mut names: Vec<_> = leaves
-        .map(|(path, _)| path.splitn(3, '.').take(2).collect::<Vec<_>>().join("."))
-        .collect();
+/// When a program has no retained variable any more, a report only has the name of the PROGRAM.
+/// This gives what was retained in it: `Main.pump`, and not each of its members.
+fn with_names(symbols: &Symbols, path: String) -> Vec<String> {
+    let ty = symbols.find(&path).and_then(|leaf| symbols.get(leaf.ty));
+    let is_program = matches!(
+        ty,
+        Some(TypeDef::Structure {
+            kind: Kind::Program,
+            ..
+        })
+    );
+    if !is_program {
+        return vec![path];
+    }
+    let inside = symbols.leaves(&path).filter(|(_, leaf)| leaf.flags.retain);
+    let short = |path: String| {
+        let end = path.match_indices(['.', '[']).nth(1);
+        end.map_or(path.as_str(), |(at, _)| &path[..at]).to_string()
+    };
+    let mut names: Vec<_> = inside.map(|(path, _)| short(path)).collect();
     names.dedup();
     names
 }
@@ -397,12 +410,8 @@ impl RetainFile {
             return;
         };
         let retyped = report.retyped.into_iter().map(|variable| variable.path);
-        let gone: Vec<_> = report.lost.into_iter().chain(retyped).collect();
-        // Without any retained variable the report only has the name of the PROGRAM.
-        let gone = match gone.iter().all(|path| path.contains('.')) {
-            true => gone,
-            false => retained_names(in_file),
-        };
+        let gone = report.lost.into_iter().chain(retyped);
+        let gone: Vec<_> = gone.flat_map(|path| with_names(in_file, path)).collect();
         if !gone.is_empty() {
             self.must_keep = true;
             let kept = self.keep_now();

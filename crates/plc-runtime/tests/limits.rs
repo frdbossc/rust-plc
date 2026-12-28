@@ -236,3 +236,32 @@ fn status_of_a_refused_upload_can_be_read() {
     let stream = begin(plc.address, "PUT", "/api/sim/inputs", 4 * MIB, 4 * MIB);
     assert_eq!(status(stream), 413);
 }
+
+#[test]
+fn only_a_few_long_mcp_messages_at_a_time() {
+    let project = Project::new("VAR a : INT; END_VAR");
+    let plc = project.start();
+    let ping = |len: usize| {
+        let ping = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+        format!("{ping}{}", " ".repeat(len - ping.len()))
+    };
+    let send = |len: usize| plc.call("POST", "/mcp", ping(len).as_bytes());
+    let long = 16 * 1024 + 1;
+    let held: Vec<_> = (0..4)
+        .map(|_| begin(plc.address, "POST", "/mcp", long, long - 1))
+        .collect();
+    let start = std::time::Instant::now();
+    while send(long).status != 503 {
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "they give up after 5 s"
+        );
+    }
+    // Short ones don't wait for them.
+    send(long - 1).ok();
+    drop(held);
+    let start = std::time::Instant::now();
+    while send(long).status != 200 {
+        assert!(start.elapsed() < common::DEADLINE);
+    }
+}

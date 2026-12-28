@@ -158,6 +158,7 @@ fn an_older_value_is_never_saved_after_a_newer_one() {
             let wrong = (1..=100).find(|n| {
                 service.write_variable("Main.n", &json!(n)).unwrap();
                 assert!(service.save_retained(Occasion::Last));
+                thread::sleep(Duration::from_millis(2)); // for the other one to be the last
                 in_file() != plc_vm::Value::Int(*n)
             });
             stop.store(true, Ordering::Release);

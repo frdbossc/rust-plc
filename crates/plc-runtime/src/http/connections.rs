@@ -198,3 +198,35 @@ pub async fn begin_work(lane: Lane) -> Option<Work> {
         _permit: permit,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_large_answer_counts_until_it_is_dropped() {
+        let semaphore = |permits| Arc::new(Semaphore::new(permits));
+        let lanes = Lanes {
+            requests: semaphore(1),
+            mcp: semaphore(1),
+            long_messages: semaphore(LONG_MESSAGES),
+            large_answers: semaphore(LARGE_ANSWERS),
+        };
+        let connection = Arc::new(Connection {
+            waits_since: Mutex::new(None),
+            lanes: Arc::new(lanes),
+        });
+        CONNECTION.sync_scope(connection, || {
+            let answer = || large_answer("text".to_string());
+            let mut answers: Vec<_> = (0..LARGE_ANSWERS).map(|_| answer().unwrap()).collect();
+            assert_eq!(answers[0], "text");
+            assert!(answer().is_none());
+            // A copy of the same bytes, as hyper has it while it sends them.
+            let copy = answers[0].clone();
+            answers.remove(0);
+            assert!(answer().is_none());
+            drop(copy);
+            assert!(answer().is_some());
+        });
+    }
+}
