@@ -150,3 +150,34 @@ fn without_the_device_the_state_is_fault_until_the_process_ends() {
     );
     assert!(start.elapsed() < Duration::from_secs(20));
 }
+
+#[test]
+fn an_online_change_does_not_hide_a_hang() {
+    let device = Device::start();
+    let plc = Plc::start(&device);
+    let host = format!("Host: {}", plc.address);
+    let change = |number: u16| {
+        let program = common::compile(&format!("%QX0.0 := TRUE; %QW64 := {number};"));
+        send(
+            plc.address,
+            "PUT",
+            "/api/program",
+            &[&host],
+            &program.encode(),
+        )
+    };
+    for number in 10..30 {
+        change(number).ok();
+    }
+    device.wait(|o| (o.coils, o.register) == (1, 29));
+    plc.hang();
+    let start = Instant::now();
+    // The scan can't take this one, and nobody says that it did.
+    while change(50).status == 200 {
+        assert!(start.elapsed() < common::DEADLINE);
+    }
+    device.wait(|o| o.are_off());
+    let (code, stderr) = plc.end();
+    assert_eq!(code, Some(EXIT_HANG), "{stderr}");
+    assert!(stderr.contains("FAULT 8: The scan hangs"), "{stderr}");
+}

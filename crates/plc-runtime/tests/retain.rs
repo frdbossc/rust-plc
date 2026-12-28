@@ -95,3 +95,22 @@ fn a_file_of_phase_1_gives_start_values_and_a_clear_warning() {
     assert!(plc.has_event("WARN", "before the paths of variables"));
     assert!(plc.has_event("WARN", "have their start value"));
 }
+
+#[test]
+fn numbers_come_back_bit_for_bit_also_those_that_are_none() {
+    let project = Project::new(
+        "VAR Zero : REAL; END_VAR
+         VAR RETAIN a : REAL; b : LREAL := 0.1; c : LREAL; Runs : INT; END_VAR
+         IF Runs = 0 THEN a := Zero / Zero; c := b / 3.0; Runs := 1; END_IF;",
+    );
+    let plc = project.start();
+    let first = plc.variable("Main.c");
+    assert!(plc.variable("Main.a").is_null());
+    assert!(plc.runtime.shutdown());
+    let plc = project.start();
+    assert!(plc.variable("Main.a").is_null(), "still not a number");
+    assert_eq!(
+        (plc.variable("Main.c"), plc.variable("Main.Runs")),
+        (first, 1.into())
+    );
+}
