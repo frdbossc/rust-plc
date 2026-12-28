@@ -86,7 +86,8 @@ fn plc_that_says(answer: &'static str) -> (String, Receiver<(String, Vec<u8>)>) 
             let mut body = vec![0; length.unwrap_or(0)];
             reader.read_exact(&mut body).unwrap();
             let _ = send.send((head, body));
-            reader.into_inner().write_all(answer.as_bytes()).unwrap();
+            // The service may have enough before the end.
+            let _ = reader.into_inner().write_all(answer.as_bytes());
         }
     });
     (url, seen)
@@ -304,6 +305,24 @@ fn an_answer_that_leads_elsewhere_is_not_followed() {
     assert!(!reply.head.contains("location"), "{}", reply.head);
     assert!(seen.try_recv().is_ok());
     assert!(seen.try_recv().is_err());
+}
+
+// S-1.3
+#[test]
+fn an_answer_of_the_plc_has_a_limit() {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let folder = Folder::project();
+    for (length, status) in [(LIMIT, 200), (LIMIT + 1, 502)] {
+        let body = "x".repeat(length);
+        let answer = format!(
+            "HTTP/1.1 200 X\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+        );
+        let (url, _seen) = plc_that_says(answer.leak());
+        let service = Service::start(folder.path(), &url);
+        let reply = service.get("/api/variables");
+        assert_eq!(reply.status, status);
+        assert_eq!(reply.body.len() == length, status == 200);
+    }
 }
 
 // S-1.3
