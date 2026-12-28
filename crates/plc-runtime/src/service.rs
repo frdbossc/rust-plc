@@ -28,7 +28,7 @@ use crate::events::{Event, EventLog, Severity};
 use crate::fault::{Cause, Fault};
 use crate::host::{Answer, Command, Frame, ProgramHost, Request, Requests, REQUEST_QUEUE};
 use crate::program::Outcome;
-use crate::retain::RetainFile;
+use crate::retain::{Occasion, RetainFile};
 use crate::state::{Machine, State};
 use crate::{lock, Forces, Image, Trace, ENCODERS};
 
@@ -162,25 +162,10 @@ impl Service {
     /// Makes the service and the scan's side of it, and restores the retained variables.
     pub fn new(setup: Setup) -> (Service, ScanSide) {
         let events = EventLog::default();
-        let retain = RetainFile::new(setup.retain_path);
+        let mut retain = RetainFile::new(setup.retain_path, setup.config.plc.name.clone());
         let mut vm = Vm::new(Arc::clone(&setup.artifact.program));
-        match retain.restore(&setup.artifact, &mut vm) {
-            Ok(None) => {}
-            Ok(Some(report)) => {
-                let is_complete = report.lost.is_empty() && report.retyped.is_empty();
-                let severity = match is_complete {
-                    true => Severity::Info,
-                    false => Severity::Warn,
-                };
-                let text = format!("Retained variables: {}", program::summary(&report));
-                events.push(0, severity, "Retain", text);
-            }
-            Err(e) => events.push(
-                0,
-                Severity::Warn,
-                "Retain",
-                format!("{e}. Retained variables have their start value"),
-            ),
+        for (severity, text) in retain.restore(&setup.artifact, &mut vm).1.events {
+            events.push(0, severity, "Retain", text);
         }
 
         let retries = setup.config.plc.after_bus_fault == AfterBusFault::Restart;
@@ -247,6 +232,7 @@ impl Service {
             scan_is_over: AtomicBool::new(false),
             owes_confirmation: AtomicBool::new(false),
         };
+        service.check_tags();
         (service, scan)
     }
 
@@ -301,7 +287,7 @@ impl Service {
         if let Some(fault) = new_fault {
             let text = format!("FAULT {}: {}", fault.cause.code(), self.describe(fault));
             let mut logged = lock(&self.logged_fault);
-            let is_new = *logged != (frame.bus_starts, text.clone());
+            let is_new = !fault.cause.is_bus_fault() || *logged != (frame.bus_starts, text.clone());
             *logged = (frame.bus_starts, text.clone());
             drop(logged);
             if is_new {
@@ -354,6 +340,8 @@ impl Service {
 
     /// Looks at what nobody may have asked for, so it gets into the events.
     pub fn watch(&self) {
+        self.desk.collect();
+        self.log_changes();
         let off = self.outputs_off(); // reads a frame too
         if off && self.owes_confirmation.swap(false, Ordering::AcqRel) {
             let text = "The device has confirmed that its outputs are off";
@@ -388,7 +376,7 @@ impl Service {
         }
         self.log(Severity::Info, "PLC", format!("{name}: accepted"));
         if command == Command::Stop {
-            self.save_retained();
+            self.save_retained(Occasion::Last);
         }
         Ok(())
     }

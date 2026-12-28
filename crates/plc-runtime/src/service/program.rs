@@ -2,9 +2,11 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
+use plc_project::Tag;
 use plc_vm::memory::DATA_START;
-use plc_vm::{Artifact, ArtifactError, ChangeReport};
+use plc_vm::{Artifact, ArtifactError, TypeDef};
 use serde_json::Value as Json;
 
 use crate::desk::{Page, Scan, Values, VariableView};
@@ -12,14 +14,13 @@ use crate::events::Severity;
 use crate::host::Command;
 use crate::lock;
 use crate::program::{Outcome, ProgramFrame, Write};
+use crate::retain::{summary, Occasion, Told};
 
 use super::{ChangeView, Result, Service, ServiceError, LARGEST_PAGE};
 
 /// What a `.plcb` file has besides the start values of the variables: at most 1,000,000
 /// instructions, their lines, and the names.
 const REST_OF_PROGRAM: usize = 24 * 1024 * 1024;
-/// Names of variables in one line of the log. The answer to the request has all of them.
-const NAMES_IN_LOG: usize = 5;
 
 impl Scan for Service {
     fn now(&self) -> ProgramFrame {
@@ -99,14 +100,51 @@ impl Service {
     pub fn change_program(&self, _: &Upload, plcb: &[u8]) -> Result<ChangeView> {
         let new = self.decode(plcb)?;
         self.check_scan()?;
+        // The new program may not have all of them.
+        self.save_retained(Occasion::Last);
         let report = self.desk.change(self, &new)?;
-        let text = format!(
-            "Online change to program 0x{:08X}: {}. A restart loads the one in the project folder",
-            new.program.id,
-            summary(&report)
-        );
-        self.log(Severity::Info, "Program", text);
+        self.log_changes();
+        self.save_retained(Occasion::Often);
         Ok(ChangeView::new(&new, report))
+    }
+
+    /// Puts each exchange of programs into the events, when it has happened. That can be long
+    /// after the request, which got no answer then.
+    pub(super) fn log_changes(&self) {
+        for (program, report) in self.desk.take_changes() {
+            let text = format!(
+                "Online change to program 0x{program:08X}: {}. A restart loads the one in the \
+                 project folder",
+                summary(&report)
+            );
+            self.log(Severity::Info, "Program", text);
+            self.check_tags();
+        }
+    }
+
+    /// A tag without an address needs a variable with its name. Without one it has no value, and
+    /// with another type it is not what `tags.toml` says.
+    pub(super) fn check_tags(&self) {
+        let symbols = self.artifact().symbols;
+        let wrong = |tag: &Tag| {
+            let is_right = symbols.find(&tag.name).is_some_and(|leaf| {
+                symbols.get(leaf.ty).is_some_and(|ty| match ty {
+                    TypeDef::Elementary(ty) => tag.data_type == ty.name(),
+                    TypeDef::Text { .. } | TypeDef::Enumeration { .. } => tag.data_type == "STRING",
+                    TypeDef::Structure { .. } | TypeDef::Array { .. } => false,
+                })
+            });
+            (tag.address.is_empty() && !is_right)
+                .then(|| format!("{} ({})", tag.name, tag.data_type))
+        };
+        let wrong: Vec<_> = self.tags.iter().filter_map(wrong).collect();
+        if !wrong.is_empty() {
+            let text = format!(
+                "The program has no variable with the name and type of these tags: {}",
+                wrong.join(", ")
+            );
+            self.log(Severity::Warn, "Tags", text);
+        }
     }
 
     /// What [`Service::change_program`] would do with the variables. Nothing changes.
@@ -132,52 +170,28 @@ impl Service {
         Ok(new)
     }
 
-    /// Runs every few seconds. Asking for the program also frees the old one of an online change
-    /// that took too long for its client.
-    pub fn save_retained(&self) {
-        if self.artifact().symbols.retained().is_empty() {
-            return;
-        }
-        let values = self.values();
+    /// Saves the retained variables. False when that is not possible.
+    pub fn save_retained(&self, occasion: Occasion) -> bool {
+        // Before the values are read. Otherwise somebody with older ones could be the last.
         let mut file = lock(&self.retain);
-        let result = match values {
-            Ok(values) => file.save(&values),
+        let told = match self.values() {
+            Ok(values) => file.save(&values, occasion, Instant::now()),
             // The scan is busy or hangs. The next time is soon, or never.
-            Err(ServiceError::NoAnswer(_)) => return,
-            Err(e) => file.fail(format!(
-                "the retained variables are not saved: {}",
-                e.text()
-            )),
+            Err(ServiceError::NoAnswer(_)) if occasion == Occasion::Often => return true,
+            Err(e) => {
+                let mut told = Told::default();
+                if !self.artifact().symbols.retained().is_empty() {
+                    file.fail(e.text(), occasion, &mut told);
+                }
+                told
+            }
         };
         drop(file);
-        if let Err(e) = result {
-            self.log(Severity::Warn, "Retain", e);
+        for (severity, text) in told.events {
+            self.log(severity, "Retain", text);
         }
+        !told.is_failed
     }
-}
-
-/// For the log: `12 values kept, 1 new (Main.Speed), 0 lost, 0 with another type`.
-pub(super) fn summary(report: &ChangeReport) -> String {
-    let named = |count: usize, what: &str, names: &mut dyn Iterator<Item = &String>| {
-        let mut shown: Vec<_> = names.take(NAMES_IN_LOG).cloned().collect();
-        if count > shown.len() {
-            shown.push("...".to_string());
-        }
-        let shown = shown.join(", ");
-        match count {
-            0 => format!("0 {what}"),
-            _ => format!("{count} {what} ({shown})"),
-        }
-    };
-    let retyped = &mut report.retyped.iter().map(|variable| &variable.path);
-    let values = if report.kept == 1 { "value" } else { "values" };
-    format!(
-        "{} {values} kept, {}, {}, {}",
-        report.kept,
-        named(report.new.len(), "new", &mut report.new.iter()),
-        named(report.lost.len(), "lost", &mut report.lost.iter()),
-        named(report.retyped.len(), "with another type", retyped),
-    )
 }
 
 #[cfg(test)]

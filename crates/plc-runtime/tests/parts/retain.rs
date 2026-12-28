@@ -4,11 +4,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use plc_runtime::desk::{Desk, Scan};
-use plc_runtime::retain::RetainFile;
+use plc_runtime::desk::{Desk, Scan, Values};
+use plc_runtime::events::Severity;
+use plc_runtime::retain::{Occasion, RetainFile, Told};
 use plc_runtime::state::State;
-use plc_vm::{crc32, Artifact, ChangeReport, Elementary, Kind, Op, TypeDef, Value};
+use plc_vm::{crc32, Artifact, ChangeReport, Elementary, Kind, Machine, Op, TypeDef, Value};
 use serde_json::{json, Value as Json};
 
 use crate::bench::{artifact, counting, machine, Bench, PERIOD_NS};
@@ -31,17 +33,37 @@ impl Folder {
     }
 
     fn file(&self) -> RetainFile {
-        RetainFile::new(self.path())
+        RetainFile::new(self.path(), "Test".to_string())
     }
 
     fn save(&self, desk: &Desk, scan: &dyn Scan) {
-        self.file().save(&desk.values(scan).unwrap()).unwrap();
+        save(&mut self.file(), &desk.values(scan).unwrap());
+    }
+
+    /// The names of the files.
+    fn list(&self) -> Vec<String> {
+        let files = fs::read_dir(&self.0).unwrap();
+        let mut names: Vec<_> = files
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// What `restore` says about a file that can't be used.
+    fn refusal(&self, program: &Artifact, machine: &mut Machine) -> String {
+        let (report, told) = self.file().restore(program, machine);
+        assert_eq!(report, None);
+        let [(Severity::Warn, text)] = &told.events[..] else {
+            panic!("{told:?}")
+        };
+        text.clone()
     }
 
     /// A PLC that starts with this file, before its first scan.
     fn start(&self, artifact: &Artifact) -> (Desk, Bench, Option<ChangeReport>) {
         let mut machine = machine(artifact);
-        let report = self.file().restore(artifact, &mut machine).unwrap();
+        let report = self.file().restore(artifact, &mut machine).0;
         let (desk, bench) = Bench::starting(artifact, machine, State::Run);
         (desk, bench, report)
     }
@@ -51,6 +73,12 @@ impl Drop for Folder {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[track_caller]
+fn save(file: &mut RetainFile, values: &Values) {
+    let told = file.save(values, Occasion::Often, Instant::now());
+    assert_eq!(told, Told::default());
 }
 
 fn value(desk: &Desk, bench: &Bench, path: &str) -> Json {
@@ -158,7 +186,7 @@ fn a_running_timer_goes_on_with_the_time_it_had() {
         bench.turn();
     }
     let values = desk.values(&bench).unwrap();
-    folder.file().save(&values).unwrap();
+    save(&mut folder.file(), &values);
     let count = (values.cycle + 1) as i64;
     let period = PERIOD_NS as i64;
     assert_eq!(values.now_ns, (count - 1) * period);
@@ -194,27 +222,29 @@ fn nothing_is_written_without_a_change() {
     let mut file = folder.file();
     let program = counting(1, 0);
     let (desk, bench) = Bench::new(&program, State::Stop);
-    let mut save = |desk: &Desk, bench: &Bench| {
+    let is_written = |file: &mut RetainFile, desk: &Desk, bench: &Bench| {
         let _ = fs::remove_file(folder.path());
-        file.save(&desk.values(bench).unwrap()).unwrap();
+        save(file, &desk.values(bench).unwrap());
         folder.path().exists()
     };
-    assert!(save(&desk, &bench));
-    assert!(!save(&desk, &bench));
+    assert!(is_written(&mut file, &desk, &bench));
+    assert!(!is_written(&mut file, &desk, &bench));
     desk.write(&bench, "Main.Kept", &json!(1)).unwrap();
-    assert!(save(&desk, &bench));
-    assert!(!save(&desk, &bench));
+    assert!(is_written(&mut file, &desk, &bench));
+    assert!(!is_written(&mut file, &desk, &bench));
     // Other variables in the table are a change too.
     desk.change(&bench, &counting(1, 1)).unwrap();
-    assert!(save(&desk, &bench));
-    assert!(!save(&desk, &bench));
+    assert!(is_written(&mut file, &desk, &bench));
+    assert!(!is_written(&mut file, &desk, &bench));
 
     // Only the program time moves here.
+    let mut file = folder.file();
     let resting = motors(&[], true);
     let (desk, bench) = Bench::new(&resting, State::Run);
-    assert!(save(&desk, &bench));
-    assert!(!save(&desk, &bench));
+    assert!(is_written(&mut file, &desk, &bench));
+    assert!(!is_written(&mut file, &desk, &bench));
 
+    let mut file = folder.file();
     let mut n = Names::new();
     let int = n.elementary(Elementary::Int);
     n.var("a", int, NONE);
@@ -222,7 +252,10 @@ fn nothing_is_written_without_a_change() {
         b.op(Op::Ret);
     });
     let (desk, bench) = Bench::new(&without, State::Run);
-    assert!(!save(&desk, &bench), "no retained variables");
+    assert!(
+        !is_written(&mut file, &desk, &bench),
+        "no retained variables"
+    );
 }
 
 #[test]
@@ -243,7 +276,7 @@ fn any_damage_is_found_and_nothing_is_restored() {
     let error = |bytes: &[u8]| {
         fs::write(folder.path(), bytes).unwrap();
         let mut machine = machine(&program);
-        let error = folder.file().restore(&program, &mut machine).unwrap_err();
+        let error = folder.refusal(&program, &mut machine);
         assert_eq!((machine.data(), machine.now_ns()), (&start[..], 0));
         assert!(
             error.starts_with(&folder.path().display().to_string()),
@@ -251,7 +284,10 @@ fn any_damage_is_found_and_nothing_is_restored() {
         );
         error
     };
-    let is_damaged = |bytes: &[u8]| assert!(error(bytes).ends_with(" is damaged"));
+    let is_damaged = |bytes: &[u8]| {
+        let error = error(bytes);
+        assert!(error.contains("retain.bin is damaged. Retained"), "{error}");
+    };
     for at in 0..good.len() {
         if !(4..6).contains(&at) {
             let mut bad = good.clone();
@@ -295,39 +331,203 @@ fn symbols_that_are_not_valid_are_refused() {
         unreachable!()
     };
     members[1].place = members[0].place;
-    folder.file().save(&values).unwrap();
-    let result = folder.file().restore(&program, &mut machine(&program));
-    assert!(result.unwrap_err().ends_with("is damaged"));
+    save(&mut folder.file(), &values);
+    let error = folder.refusal(&program, &mut machine(&program));
+    assert!(error.contains("is damaged"), "{error}");
 }
 
 #[test]
-fn a_file_of_version_1_gets_its_own_message() {
+fn a_file_of_another_version_gets_its_own_message() {
     let folder = Folder::new();
     let program = counting(1, 0);
     // One INT with the name Count, as phase 1 wrote it.
     let mut old = b"PLCR\x01\x00\x01\x00\x00\x00\x01\x05Count".to_vec();
     old.extend_from_slice(&7u64.to_le_bytes());
     old.extend_from_slice(&crc32(&old).to_le_bytes());
-    fs::write(folder.path(), &old).unwrap();
     let mut machine = machine(&program);
-    let error = folder.file().restore(&program, &mut machine).unwrap_err();
-    assert!(error.contains("before the paths of variables"), "{error}");
-    old[4] = 3;
-    fs::write(folder.path(), &old).unwrap();
-    let error = folder.file().restore(&program, &mut machine).unwrap_err();
-    assert!(error.contains("has version 3"), "{error}");
+    for (version, expected) in [
+        (1, "older version"),
+        (2, "older version"),
+        (4, "has version 4"),
+    ] {
+        old[4] = version;
+        fs::write(folder.path(), &old).unwrap();
+        let error = folder.refusal(&program, &mut machine);
+        assert!(error.contains(expected), "{error}");
+    }
 }
 
 #[test]
-fn a_failing_disk_is_reported_once() {
+fn a_file_that_can_not_be_used_is_kept_before_it_is_overwritten() {
+    let folder = Folder::new();
+    let program = counting(1, 0);
+    let (desk, bench) = Bench::new(&program, State::Run);
+    let values = desk.values(&bench).unwrap();
+    for (count, content) in (1..8).zip(["a", "bb", "ccc", "dddd", "eeeee", "ffffff", "ggggggg"]) {
+        fs::write(folder.path(), content).unwrap();
+        let mut file = folder.file();
+        let (_, told) = file.restore(&program, &mut machine(&program));
+        let names = folder.list();
+        // Both names are there, and the text has the new one.
+        assert_eq!(names.len(), 1 + count.min(5), "{names:?}");
+        let kept = folder.0.join(names.last().unwrap());
+        assert!(
+            told.events[0].1.contains(&kept.display().to_string()),
+            "{told:?}"
+        );
+        assert_eq!(fs::read_to_string(&kept).unwrap(), content);
+        // A start that ends before anything is saved doesn't push out the others.
+        folder.file().restore(&program, &mut machine(&program));
+        assert_eq!(folder.list(), names);
+
+        save(&mut file, &values);
+        assert_eq!(fs::read_to_string(&kept).unwrap(), content);
+        assert!(fs::read(folder.path()).unwrap().starts_with(b"PLCR"));
+        assert_eq!(folder.list(), names);
+    }
+}
+
+/// A folder with the name of the file can't be linked, copied or replaced.
+#[test]
+fn nothing_is_overwritten_when_the_old_file_can_not_be_kept() {
+    let folder = Folder::new();
+    let program = counting(1, 0);
+    let (desk, bench) = Bench::new(&program, State::Run);
+    let values = desk.values(&bench).unwrap();
+    // The folder is there, but no file with another name can be made in it.
+    let long = folder.0.join("x".repeat(250));
+    fs::write(&long, "important").unwrap();
+    let mut file = RetainFile::new(long.clone(), "Test".to_string());
+    let (_, told) = file.restore(&program, &mut machine(&program));
+    assert!(
+        told.events[0]
+            .1
+            .contains("Nothing is saved before that works"),
+        "{told:?}"
+    );
+    let told = file.save(&values, Occasion::Often, Instant::now());
+    assert!(told.is_failed);
+    assert!(
+        told.events[0]
+            .1
+            .contains("not saved: The file can't be kept"),
+        "{told:?}"
+    );
+    assert_eq!(fs::read_to_string(&long).unwrap(), "important");
+}
+
+#[test]
+fn values_that_the_program_does_not_have_any_more_are_kept() {
+    let folder = Folder::new();
+    let (first, second) = (counting(1, 0), motors(&[], true));
+    let mut n = Names::new();
+    let int = n.elementary(Elementary::Int);
+    n.var("a", int, NONE);
+    let without = artifact(n, "src/a.st", |b, _| {
+        b.op(Op::Ret);
+    });
+    for third in [second, without] {
+        let (desk, bench) = Bench::new(&first, State::Run);
+        desk.write(&bench, "Main.Kept", &json!(4711)).unwrap();
+        let mut file = folder.file();
+        save(&mut file, &desk.values(&bench).unwrap());
+        let good = fs::read(folder.path()).unwrap();
+        desk.change(&bench, &third).unwrap();
+        let values = desk.values(&bench).unwrap();
+        let told = file.save(&values, Occasion::Often, Instant::now());
+        let [(Severity::Warn, text)] = &told.events[..] else {
+            panic!("{told:?}")
+        };
+        assert!(
+            text.contains("3 variables (Main.Count, Main.Kept, Main.t)"),
+            "{text}"
+        );
+        let kept = folder.0.join(folder.list().last().unwrap());
+        assert!(text.contains(&kept.display().to_string()), "{text}");
+        assert_eq!(fs::read(&kept).unwrap(), good);
+        // Told once, and the way back doesn't lose them either.
+        save(&mut file, &desk.values(&bench).unwrap());
+        desk.change(&bench, &first).unwrap();
+        file.save(
+            &desk.values(&bench).unwrap(),
+            Occasion::Often,
+            Instant::now(),
+        );
+        assert_eq!(fs::read(&kept).unwrap(), good);
+        fs::remove_file(kept).unwrap();
+    }
+}
+
+#[test]
+fn a_file_of_another_project_is_used_and_kept_and_told() {
+    let folder = Folder::new();
+    let program = counting(1, 0);
+    let (desk, bench) = Bench::new(&program, State::Run);
+    desk.write(&bench, "Main.Kept", &json!(5)).unwrap();
+    let mut other = RetainFile::new(folder.path(), "Press \"2\"".to_string());
+    save(&mut other, &desk.values(&bench).unwrap());
+    let (report, told) = folder.file().restore(&program, &mut machine(&program));
+    assert_eq!(report.unwrap().kept, 6);
+    let [(Severity::Warn, text)] = &told.events[..] else {
+        panic!("{told:?}")
+    };
+    let expected = "is from the project \"Press \\\"2\\\"\", and this is \"Test\". Retained";
+    assert!(text.contains(expected), "{text}");
+    assert!(text.contains("The file is kept as "), "{text}");
+}
+
+/// The program time and the times in timers change in every scan.
+#[test]
+fn a_time_alone_is_saved_once_a_minute_and_on_the_last_occasion() {
+    let folder = Folder::new();
+    let mut file = folder.file();
+    let (desk, bench) = Bench::new(&motors(&[], true), State::Run);
+    let start = Instant::now();
+    let mut time_in_file = |occasion, seconds: u64| {
+        bench.turn();
+        let values = desk.values(&bench).unwrap();
+        let told = file.save(&values, occasion, start + Duration::from_secs(seconds));
+        assert_eq!(told, Told::default());
+        let mut machine = machine(&values.artifact);
+        folder
+            .file()
+            .restore(&values.artifact, &mut machine)
+            .0
+            .unwrap();
+        (machine.now_ns(), values.now_ns)
+    };
+    let (first, now) = time_in_file(Occasion::Often, 0);
+    assert_eq!(first, now);
+    assert_eq!(time_in_file(Occasion::Often, 59).0, first);
+    let (second, now) = time_in_file(Occasion::Often, 60);
+    assert_eq!(second, now);
+    assert_eq!(time_in_file(Occasion::Often, 119).0, second);
+    let (last, now) = time_in_file(Occasion::Last, 119);
+    assert_eq!(last, now);
+}
+
+#[test]
+fn a_failing_disk_is_told_at_first_and_at_the_end_and_when_it_works_again() {
     let folder = Folder::new();
     let missing = folder.0.join("missing");
-    let mut file = RetainFile::new(missing.join("retain.bin"));
+    let mut file = RetainFile::new(missing.join("retain.bin"), "Test".to_string());
     let (desk, bench) = Bench::new(&counting(1, 0), State::Stop);
     let values = desk.values(&bench).unwrap();
-    assert!(file.save(&values).is_err());
-    assert!(file.save(&values).is_ok());
+    let mut told = |occasion| {
+        let told = file.save(&values, occasion, Instant::now());
+        let texts: Vec<_> = told.events.into_iter().map(|(_, text)| text).collect();
+        (told.is_failed, texts.join("; "))
+    };
+    let (is_failed, text) = told(Occasion::Often);
+    assert!(
+        is_failed && text.contains("are not saved: cannot write"),
+        "{text}"
+    );
+    assert_eq!(told(Occasion::Often), (true, String::new()));
+    assert_eq!(told(Occasion::Last), (true, text));
     fs::create_dir(&missing).unwrap();
-    assert!(file.save(&values).is_ok());
+    let (is_failed, text) = told(Occasion::Often);
+    assert!(!is_failed && text.contains("saved again in"), "{text}");
     assert!(missing.join("retain.bin").exists());
+    assert_eq!(told(Occasion::Last), (false, String::new()));
 }

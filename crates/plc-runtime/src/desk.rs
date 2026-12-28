@@ -87,8 +87,11 @@ struct Version {
 struct State {
     lines: ProgramLines,
     active: Version,
-    /// On its way to the scan.
-    sent: Option<Version>,
+    /// On its way to the scan, with what it does to the variables.
+    sent: Option<(Version, ChangeReport)>,
+    /// What the scan has taken and nobody has told about yet: the numbers of the programs, and
+    /// what became of the variables.
+    changes: Vec<(u32, ChangeReport)>,
     last_generation: u32,
 }
 
@@ -130,6 +133,7 @@ impl Desk {
                     copies,
                 },
                 sent: None,
+                changes: Vec::new(),
                 last_generation: FIRST_GENERATION,
             }),
             changing: Mutex::new(()),
@@ -145,7 +149,8 @@ impl Desk {
         while let Some(returned) = state.lines.returned.try_pop() {
             // There is one change at a time, so this is the one that was sent.
             let sent = state.sent.take();
-            if let Some(version) = sent.filter(|_| returned.accepted) {
+            if let Some((version, report)) = sent.filter(|_| returned.accepted) {
+                state.changes.push((version.artifact.program.id, report));
                 let old = std::mem::replace(&mut state.active, version);
                 done.push((returned, old));
             }
@@ -153,6 +158,11 @@ impl Desk {
         drop(state);
         // Freeing a large program takes time, so it happens without the lock.
         drop(done);
+    }
+
+    /// The exchanges since the last call.
+    pub fn take_changes(&self) -> Vec<(u32, ChangeReport)> {
+        std::mem::take(&mut lock(&self.state).changes)
     }
 
     /// The program that the scan runs now.
@@ -173,7 +183,7 @@ impl Desk {
             if active.generation == generation || is_last {
                 return read(active);
             }
-            if let Some(sent) = sent.as_mut().filter(|sent| sent.generation == generation) {
+            if let Some((sent, _)) = sent.as_mut().filter(|(v, _)| v.generation == generation) {
                 return read(sent);
             }
             // The program was exchanged since the frame, so there will be a newer one.
@@ -348,11 +358,12 @@ impl Desk {
         });
 
         let mut state = lock(&self.state);
-        state.sent = Some(Version {
+        let version = Version {
             generation,
             artifact: artifact.clone(),
             copies,
-        });
+        };
+        state.sent = Some((version, report.clone()));
         let full = state.lines.changes.try_push(change).is_err();
         if full {
             // Can't happen with one at a time. Better a refusal than a change that waits forever.
