@@ -31,6 +31,13 @@ pub enum Command {
     Test { dir: PathBuf },
     /// Explain an error, warning or fault code, such as E0401
     Explain { code: String },
+    /// Format the .st files under src/ into the canonical layout
+    Fmt {
+        dir: PathBuf,
+        /// Check whether files are formatted without writing them
+        #[arg(long)]
+        check: bool,
+    },
     /// Build, test, then send the program to the PLC
     Deploy {
         dir: PathBuf,
