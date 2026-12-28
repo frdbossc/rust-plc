@@ -1,160 +1,107 @@
 # Alarms
 
-The PLC watches the alarms of a project itself. Every screen, `plcctl` and every agent see the same list, and one acknowledgement counts for all of them.
+An alarm is a block in the program, like a timer. The PLC keeps one list of them. Every screen, `plcctl` and every agent see the same list, and one acknowledgement counts for all of them.
 
-An alarm informs people. It never stops anything: what must stop a machine belongs in the program, and what protects people belongs in hardware.
+An alarm informs people. It stops nothing by itself: what must stop a machine is a statement in the program, and what protects people belongs in hardware.
 
-Each rule has a number, and a test names it.
+Each rule has a number, and a test names it. The rules of section 1 move to `docs/language.md` (chapters 9, 12 and 13) with numbers of their own.
 
-## 1. The file `alarms.toml`
+## 1. The block `ALARM`
 
-It stands next to `machine.toml`. A project without it has no alarms.
-
-```toml
-[[classes]]
-id = "error"
-name = "Errors"
-severity = "FAULT"
-ack_required = true
-
-[[classes]]
-id = "warning"
-name = "Warnings"
-severity = "WARN"
-ack_required = false
-
-# A BOOL
-[[alarms]]
-id = 1001
-class = "error"
-trigger = "%IX0.0"
-when = false
-area = "Safety"
-text = "The safety relay is off. Release the emergency stop and reset the relay"
-
-# A value of an enumeration
-[[alarms]]
-id = 1002
-class = "error"
-trigger = "Main.Alarm"
-when = "PartLate"
-area = "Diverter"
-text = "A part never came to the diverter. Check the belt and its encoder"
-
-# A number
-[[alarms]]
-id = 2001
-class = "warning"
-trigger = "Main.Temperature"
-operator = ">"
-limit = 90.0
-deadband = 2.0
-delay_ms = 1000
-area = "Heater"
-text = "The water is almost too hot"
+```iecst
+FUNCTION_BLOCK Valve
+VAR_INPUT
+    Open : BOOL;
+END_VAR
+VAR
+    IsOpen  : BOOL;
+    Timeout : ALARM := (Class := AlarmClass#Error, Text := 'The valve did not open in time');
+END_VAR
+    Timeout(Signal := Open AND NOT IsOpen, Delay := T#2s);
+END_FUNCTION_BLOCK
 ```
 
-| Key | Meaning |
-|---|---|
-| `classes.id` | 1 to 50 characters, unique |
-| `classes.name` | for people; `id` when it is left out |
-| `classes.severity` | `INFO`, `WARN` or `FAULT`, as in the event log |
-| `classes.ack_required` | whether somebody has to acknowledge it; `true` when it is left out |
-| `alarms.id` | 1 to 4294967295, unique. People and other systems know the alarm by it, so keep it |
-| `alarms.class` | the `id` of a class |
-| `alarms.trigger` | an address, or the full path of a variable, such as `Main.pumps[2].Fault` |
-| `alarms.when` | for a BOOL `true` or `false`, `true` when it is left out; for an enumeration the name of a value |
-| `alarms.operator`, `limit` | for a number: `>`, `>=`, `<` or `<=`, and the limit |
-| `alarms.deadband` | for a number: how far it must come back before the alarm goes; 0 when it is left out |
-| `alarms.delay_ms` | how long the condition must be there before the alarm comes; 0 when it is left out, 86400000 at most |
-| `alarms.area` | a part of the machine, up to 100 characters; may be left out |
-| `alarms.text` | 1 to 500 characters |
+With `Valves : ARRAY[1..50] OF Valve;` in `Main` there are 50 alarms: `Main.Valves[1].Timeout` to `Main.Valves[50].Timeout`. The path is the name of an alarm everywhere.
 
-- **A-1.1** An unknown key, a missing one, a wrong value, a double `id`, and a class that isn't there are errors with file and line. So are more than 100 classes or 5,000 alarms.
-- **A-1.2** `plcctl check` also refuses a trigger that isn't in the program, with the nearest name, and an address that can't exist. File and line are those of `alarms.toml`.
-- **A-1.3** The type of the trigger decides which keys are allowed. `when` with a number, or `limit` with a BOOL, is an error that says what to write.
-- **A-1.4** BYTE to LWORD, TIME, STRING, structures and arrays can't be a trigger. The error says to compare them in the program, and to use a BOOL.
-- **A-1.5** The limit must fit the type of the trigger, and be a whole number for an integer. `limit` plus or minus `deadband` must fit too: otherwise the alarm could never go. For REAL and LREAL both must be finite. `deadband` is never negative.
+| | Name | Type | |
+|---|---|---|---|
+| in | `Signal` | BOOL | something is wrong |
+| in | `Delay` | TIME | how long it must be wrong before the alarm comes; 0 when it is never given |
+| in | `Ack` | BOOL | a rising edge acknowledges, such as a reset button |
+| out | `Active` | BOOL | it is wrong now, and has been for `Delay` |
+| out | `Waiting` | BOOL | it came, and nobody has acknowledged it yet |
 
-## 2. When an alarm comes and goes
+Three properties stand in the declaration, and only there:
 
-- **A-2.1** The PLC looks at all alarms at the end of each scan in which the program ran to its end. So an alarm sees the variables and outputs as the program left them, and the inputs that the program saw, with forces. A condition of one scan is enough when `delay_ms` is 0.
-- **A-2.2** An alarm **comes** when its condition is there, and has been there without a break for `delay_ms` of program time. It **goes** in the first scan in which the condition isn't there any more. There is no delay for going.
-- **A-2.3** A number with a deadband goes when it is beyond `limit` minus `deadband` (for `>` and `>=`) or `limit` plus `deadband` (for `<` and `<=`). With `> 90` and a deadband of 2 it comes above 90, and goes at 88 or below. With `>= 90` it comes at 90, and goes below 88. Integers don't overflow in this.
-- **A-2.4** A REAL or LREAL that is not a number (NaN) counts as a condition that is there. A broken calculation must not hide an alarm.
-- **A-2.5** In STOP, STARTING and FAULT no alarm comes or goes, because the program doesn't run. What was there stays, and can be acknowledged. The next scan looks again.
-- **A-2.6** The delay counts program time, so it stands still outside RUN.
+| Name | Value | Without it |
+|---|---|---|
+| `Text` | a string literal of 1 to 254 characters | an error |
+| `Class` | `AlarmClass#Error`, `#Warning` or `#Info` | `Error` |
+| `NeedsAck` | `TRUE` or `FALSE` | `TRUE` for `Error`, `FALSE` for the others |
 
-## 3. Acknowledging
+- **A-1.1 Properties are no variables.** They are constant expressions, they can't be read or written in a statement or a call, and they have no path. So they belong to the program and not to its values: after an online change the new text counts at once. A start value wouldn't be used then (R-14.2.1).
+- **A-1.2** `Text` is required. A property can only be given where the `ALARM` itself is declared, not in the start value of a block or structure around it. `Signal`, `Delay` and `Ack` may stand there too, as for each block.
+- **A-1.3** An `ALARM` is declared in a PROGRAM, a FUNCTION_BLOCK or VAR_GLOBAL. `ARRAY OF ALARM` is refused, because all of them would have the same text; an array of blocks with an `ALARM` inside is the way. As `VAR_IN_OUT` it is refused, because the block would not know its properties.
+- **A-1.4** Each call works in this order, with the program time of the scan:
+  1. A rising edge of `Ack` makes `Waiting` FALSE.
+  2. When `Signal` is TRUE, and has been in each call since `Delay` ago, `Active` is TRUE. Otherwise it is FALSE. The time counts as in `TON` (R-9.2.1, R-9.2.2, R-9.2.6, R-9.2.7).
+  3. When `Active` goes from FALSE to TRUE and `NeedsAck` is TRUE, `Waiting` becomes TRUE.
 
-- **A-3.1** An alarm of a class with `ack_required` is **waiting** from the moment that it comes until somebody acknowledges it.
-- **A-3.2** The list has every alarm that is active, waiting, or both. So an alarm that came and went is still there until somebody has seen it.
-- **A-3.3** When an alarm comes again, it is waiting again, and its times are those of the last time.
-- **A-3.4** Acknowledging never makes an alarm go, and changes nothing in the program.
-- **A-3.5** Acknowledging what isn't waiting changes nothing and is no error, because two people may press at the same time. An `id` that the program doesn't have is an error.
-- **A-3.6** Acknowledging works in every state of the PLC.
+  So a button that is held down acknowledges nothing that comes later, and an edge in the scan in which the alarm comes doesn't either.
+- **A-1.5** An alarm goes as soon as `Signal` is FALSE. For a number that wavers around a limit, write the hysteresis in the condition.
+- **A-1.6** Without a call nothing changes, as with a timer. An `ALARM` that no statement calls gives a warning: it can never come.
+- **A-1.7** An online change keeps `Active`, `Waiting` and the delay, like the state of each block (R-14.2.4). In a RETAIN variable they are also kept over a new start of the process.
+- **A-1.8** A program has at most 5,000 alarms, counted with all elements of arrays.
+- **A-1.9** `ALARM` and `AlarmClass` are names of the language, so nothing in a project can have them.
 
-## 4. Online change and restart
+## 2. What the PLC does with them
 
-- **A-4.1** Alarms are a part of the compiled program: `plcctl build` puts them into `program.plcb`. So a deploy changes the program and its alarms in the same scan. A change of `alarms.toml` needs a build, like a change of the program.
-- **A-4.2** In an online change an alarm with the same `id` stays as it is: active, waiting, its times and its delay. Then the new condition counts.
-- **A-4.3** An alarm whose `id` is gone leaves the list. The history tells it.
-- **A-4.4** Nothing is kept over a new start of the process. What is still wrong comes again in the first scan.
+- **A-2.1** The PLC looks at all alarms after each scan. An alarm **comes** when `Active` becomes TRUE, **goes** when it becomes FALSE, and is **acknowledged** when `Waiting` becomes FALSE, no matter who did it. So an alarm of one scan is never missed.
+- **A-2.2** The list has each alarm that is active or waiting. One that came and went is still there until somebody has seen it.
+- **A-2.3** Each alarm has the time of day and the scan in which it came the last time, and when it went. After an online change an alarm with the same path keeps them.
+- **A-2.4** Acknowledging from outside makes `Waiting` FALSE between two scans. It works in every state of the PLC. When the alarm isn't waiting, nothing changes and it is no error, because two people may press at the same time.
+- **A-2.5** In STOP, STARTING and FAULT the program doesn't run, so no alarm comes or goes. What was there stays in the list.
+- **A-2.6** An alarm that an online change removes leaves the list, and the history tells it.
+- **A-2.7** After a new start of the process the list is empty, except for alarms in RETAIN variables. Those have the time of the start.
 
-## 5. History
+## 3. History
 
-- **A-5.1** The PLC keeps the last 1,000 changes in memory: `came`, `gone`, `acknowledged` and `removed`, in the order in which they happened, each with the scan and the time of day.
-- **A-5.2** Each change is also a line in the log of the process, at most 50 in a second. When there are more, one line has their number.
-- **A-5.3** When changes come faster than the PLC can store them, the list of alarms is still right, and an entry of the history tells how many are missing.
-- **A-5.4** Alarms are not in `/api/events`. A nervous alarm would push everything else out.
+- **A-3.1** The PLC keeps the last 1,000 changes in memory: `came`, `gone`, `acknowledged` and `removed`, in the order in which they happened, each with the scan and the time of day.
+- **A-3.2** Each change is also a line in the log of the process, at most 50 in a second. When there are more, one line has their number.
+- **A-3.3** When changes come faster than the PLC can store them, the list is still right, and an entry of the history tells how many are missing.
+- **A-3.4** Alarms are not in `/api/events`. A nervous alarm would push everything else out.
 
-## 6. API
+## 4. API
 
 | Request | Answer |
 |---|---|
 | `GET /api/alarms` | `{total, alarms: [...]}`: those that are active or waiting, the newest first, 1,000 at most |
-| `POST /api/alarms/{id}/ack` | acknowledges one; 404 when the program has no such alarm |
-| `POST /api/alarms/ack` | acknowledges all |
-| `GET /api/alarms/history?limit=100` | `[{seq, id, change, severity, class, area, text, cycle, unix_ms}]`, the newest first |
-| `GET /api/alarms/config?offset=0&limit=1000` | `{total, classes, alarms}` as they are in the running program, with the keys of `alarms.toml` |
+| `GET /api/alarms?all=true&offset=0&limit=1000` | all alarms of the program, in the order of the variables |
+| `POST /api/alarms/{path}/ack` | acknowledges one; 404 when there is no such alarm |
+| `POST /api/alarms/ack` | acknowledges all that are waiting |
+| `GET /api/alarms/history?limit=100` | `[{seq, name, change, class, text, cycle, unix_ms}]`, the newest first |
 | `GET /api/status` | also `alarms: {active, waiting}` with two numbers |
 
 ```json
-{"id": 1002, "active": true, "waiting": true, "severity": "FAULT", "class": "error",
- "class_name": "Errors", "area": "Diverter", "trigger": "Main.Alarm",
- "text": "A part never came to the diverter. Check the belt and its encoder",
+{"name": "Main.Valves[12].Timeout", "active": true, "waiting": true, "class": "Error",
+ "text": "The valve did not open in time",
  "came_ms": 1798478000000, "came_cycle": 48210, "gone_ms": null}
 ```
 
 The limits for bodies, answers and memory, and the 503 when the scan doesn't answer, are those of [phase-1.md](phase-1.md).
 
-- MCP: `plc_alarms` (with `history`) and `plc_acknowledge` (with `id`, or everything).
-- `plcctl alarms`, `plcctl alarms --history`, `plcctl ack 1002` and `plcctl ack --all`, all with `--json`.
+- MCP: `plc_alarms` (with `history` and `all`) and `plc_acknowledge` (with `name`, or everything).
+- `plcctl alarms`, `plcctl alarms --all`, `plcctl alarms --history`, `plcctl ack Main.Valves[12].Timeout` and `plcctl ack --all`, all with `--json`.
+- Tests of a project need nothing new: `expect = { "Main.Valves[12].Timeout.Active" = true }`.
 
-## 7. Tests of a project
+## 5. How it is built
 
-A step of a file in `tests/` can have:
+- **Compiler:** `ALARM` is one more standard block with hidden members. `NeedsAck` goes with each call as a constant. The text and the class of each declaration are in the `.plcb` file, next to the symbols, and the symbols say which variables are alarms.
+- **Decode** checks all of it, as for the rest of the file. So a damaged or made-up file can't make the PLC read somewhere else.
+- **Scan:** the places of `Active` and `Waiting` of all alarms are worked out before the program goes to the scan. After each scan the PLC compares them with those of the scan before. Changes go through a queue of fixed size. Nothing is allocated, locked or logged. 5,000 alarms take less than 50 microseconds, calls not counted.
+- **Readers:** the times are part of the copy of the variables that all readers share. So `/api/alarms` and `/api/variables` tell about the same scan.
+- **Acknowledging** is the write of a variable that is there already, with its check of the generation. For all alarms there is one request, so that they are acknowledged in the same scan.
 
-```toml
-[[step]]
-set = { "%IX0.0" = false }
-run_ms = 10
-alarms_active = [1001]      # exactly these are active
-alarms_waiting = [1001]     # exactly these wait for somebody
+## 6. Not in the first version
 
-[[step]]
-acknowledge = [1001]        # before the inputs are set; or "all"
-alarms_waiting = []
-```
-
-Both lists count as a check. An `id` that the program doesn't have is an error in the file.
-
-## 8. In the scan
-
-- Nothing is allocated, locked or logged in the scan. 5,000 alarms take less than 50 microseconds.
-- The conditions are checked when the file is loaded, as the program is: each place lies in the memory of the program and has the type of its condition. So a damaged or made-up `.plcb` can't make the PLC read somewhere else.
-- The states belong to the copy of the variables that readers share. So `/api/alarms` and `/api/variables` tell about the same scan.
-
-## 9. Not in the first version
-
-Values in texts, texts in several languages, acknowledging with a button through the program, history on disk, OPC UA alarms and conditions, shelving.
+One lamp or button for all alarms of the program, values in texts, texts in several languages, an own text for one instance, history on disk, OPC UA alarms and conditions, shelving.
