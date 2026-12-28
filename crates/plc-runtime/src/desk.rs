@@ -20,7 +20,7 @@ use serde_json::Value as Json;
 use crate::lock;
 use crate::service::ServiceError;
 
-use crate::alarms::{self, AcknowledgedView, AlarmPage, Book, Follow, HistoryView, Which};
+use crate::alarms::{self, Acknowledged, AlarmPage, Book, Entry, Follow, List, Which};
 use crate::json::{from_json, to_json};
 use crate::program::{
     Acknowledge, Change, Loaded, Outcome, ProgramFrame, ProgramLines, ScanProgram, Snapshot, Write,
@@ -88,7 +88,7 @@ pub struct Values {
 struct Version {
     generation: u32,
     artifact: Artifact,
-    alarms: Arc<[Alarm]>,
+    alarms: List,
     copies: TripleBufferReader<Snapshot>,
 }
 
@@ -96,7 +96,7 @@ struct Version {
 pub struct Seen<'a> {
     pub generation: u32,
     pub artifact: &'a Artifact,
-    pub alarms: &'a [Alarm],
+    pub alarms: &'a [Arc<Alarm>],
     pub copy: &'a Snapshot,
 }
 
@@ -166,17 +166,26 @@ impl Desk {
     /// and then: a change that nobody waits for any more would otherwise block the next one.
     pub fn collect(&self) {
         let mut done = Vec::new();
+        let mut refused = Vec::new();
         let mut state = lock(&self.state);
         while let Some(returned) = state.lines.returned.try_pop() {
             // There is one change at a time, so this is the one that was sent.
-            let sent = state.sent.take();
-            if let Some((version, report)) = sent.filter(|_| returned.accepted) {
+            let Some((version, report)) = state.sent.take() else {
+                continue;
+            };
+            let old = if returned.accepted {
                 state.changes.push((version.artifact.program.id, report));
-                let old = std::mem::replace(&mut state.active, version);
-                done.push((returned, old));
-            }
+                std::mem::replace(&mut state.active, version)
+            } else {
+                refused.push(version.generation);
+                version
+            };
+            done.push((returned, old));
         }
         drop(state);
+        for generation in refused {
+            self.book.remove_program(generation);
+        }
         // Freeing a large program takes time, so it happens without the lock.
         drop(done);
     }
@@ -415,6 +424,7 @@ impl Desk {
         if full {
             // Can't happen with one at a time. Better a refusal than a change that waits forever.
             state.sent = None;
+            self.book.remove_program(generation);
             let text = "too many changes are on their way".to_string();
             return Err(ServiceError::Conflict(text));
         }
@@ -451,7 +461,7 @@ impl Desk {
         &self,
         scan: &dyn Scan,
         path: Option<&str>,
-    ) -> Result<(usize, Vec<AcknowledgedView>)> {
+    ) -> Result<(usize, Vec<Acknowledged>)> {
         for _ in 0..MAX_ATTEMPTS {
             let alarm = path.map(|path| self.alarm(scan, path)).transpose()?;
             let token = self.book.ask();
@@ -481,7 +491,7 @@ impl Desk {
     }
 
     /// The newest first.
-    pub fn alarm_history(&self, limit: usize) -> Vec<HistoryView> {
+    pub fn alarm_history(&self, limit: usize) -> Vec<Entry> {
         self.update_alarms();
         self.book.history(limit)
     }
@@ -518,8 +528,9 @@ const FRAME_LIMIT: Duration = Duration::from_secs(1);
 const MAX_ATTEMPTS: usize = 3;
 
 /// In the order of the variables.
-fn list_alarms(artifact: &Artifact) -> Arc<[Alarm]> {
-    artifact.alarms.list(&artifact.symbols).into()
+fn list_alarms(artifact: &Artifact) -> List {
+    let alarms = artifact.alarms.list(&artifact.symbols);
+    alarms.into_iter().map(Arc::new).collect()
 }
 
 fn exchanged() -> ServiceError {

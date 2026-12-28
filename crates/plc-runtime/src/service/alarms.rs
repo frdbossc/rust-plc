@@ -14,7 +14,8 @@ pub const DEFAULT_HISTORY: usize = 100;
 pub struct AcknowledgeView {
     /// How many alarms were waiting and aren't any more.
     pub count: usize,
-    /// These. Fewer than `count` when their names are very long.
+    /// These. Fewer than `count` when their names are very long, or when so many alarms change
+    /// that the PLC could not store all of it.
     pub acknowledged: Vec<AcknowledgedView>,
 }
 
@@ -31,16 +32,17 @@ impl Service {
     pub fn alarm_history(&self, limit: usize) -> Result<Vec<HistoryView>> {
         check_limit(limit, HISTORY)?;
         let history = self.desk.alarm_history(limit);
-        Ok(fitting(history.into_iter(), PAGE_BYTES))
+        Ok(fitting(history.iter().map(HistoryView::from), PAGE_BYTES))
     }
 
     /// One alarm, or all that are waiting.
     pub fn acknowledge(&self, name: Option<&str>) -> Result<AcknowledgeView> {
         self.check_scan()?;
         let (count, acknowledged) = self.desk.acknowledge(self, name)?;
+        let views = acknowledged.iter().map(AcknowledgedView::from);
         Ok(AcknowledgeView {
             count,
-            acknowledged: fitting(acknowledged.into_iter(), PAGE_BYTES),
+            acknowledged: fitting(views, PAGE_BYTES),
         })
     }
 }

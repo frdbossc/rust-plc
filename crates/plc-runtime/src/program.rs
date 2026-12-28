@@ -75,7 +75,7 @@ impl Loaded {
     /// never waits for a page of memory, and there is always something to read.
     pub fn new(
         machine: Machine,
-        alarms: &[Alarm],
+        alarms: &[Arc<Alarm>],
         generation: u32,
     ) -> (Self, TripleBufferReader<Snapshot>) {
         let alarms = Watch::new(alarms, machine.data());
@@ -274,7 +274,7 @@ impl ScanProgram {
         if self.is_written {
             self.look_at_alarms(cycle);
         }
-        self.reporter.tell_missing(&self.report(cycle, 0));
+        self.reporter.tell_missing(self.report(cycle, 0));
         if self.held.is_some() {
             return;
         }

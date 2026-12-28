@@ -21,7 +21,8 @@ use crate::retain::{summary, Occasion, Told};
 use super::{ChangeView, Result, Service, ServiceError, LARGEST_PAGE};
 
 /// What a `.plcb` file has besides the start values of the variables: at most 1,000,000
-/// instructions, their lines, and the names; and 5,000 texts of alarms.
+/// instructions, their lines, and the names, in 24 MiB; and 5,000 texts of alarms, which have 254
+/// characters of two bytes.
 const REST_OF_PROGRAM: usize = 27 * 1024 * 1024;
 
 impl Scan for Service {

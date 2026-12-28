@@ -1,17 +1,20 @@
-use plc_vm::{AlarmClass, CopyRange};
+use plc_vm::{AlarmClass, CopyPlan, CopyRange};
 
-use super::super::{queue, Follow, Reporter, QUEUE};
+use super::super::{queue, Follow, HistoryView, Moment, Reporter, Watch, QUEUE};
 use super::*;
-use plc_vm::CopyPlan;
 
-fn alarm(path: &str, at: u32) -> Alarm {
-    Alarm {
+fn alarm(path: &str, at: u32) -> Arc<Alarm> {
+    Arc::new(Alarm {
         path: path.to_string(),
         active: at,
         waiting: at + 1,
         class: AlarmClass::Error,
         text: format!("text of {path}").into(),
-    }
+    })
+}
+
+fn history(book: &Book, limit: usize) -> Vec<HistoryView> {
+    book.history(limit).iter().map(HistoryView::from).collect()
 }
 
 fn report(event: Event, cycle: u64) -> Report {
@@ -26,11 +29,11 @@ fn report(event: Event, cycle: u64) -> Report {
 
 fn book(alarms: &[&str]) -> (Reporter, Book) {
     let (reporter, reports) = queue();
-    let alarms: Vec<_> = (0..)
+    let alarms: List = (0..)
         .zip(alarms)
         .map(|(n, path)| alarm(path, 200 + 10 * n))
         .collect();
-    (reporter, Book::new(reports, 1, alarms.into()))
+    (reporter, Book::new(reports, 1, alarms))
 }
 
 // A-3.1
@@ -42,7 +45,7 @@ fn the_history_has_the_last_1000_changes_in_their_order() {
     }
     reporter.push(report(Event::Gone(1), 1_500));
     book.update(1);
-    let all = book.history(HISTORY);
+    let all = history(&book, HISTORY);
     assert_eq!(all.len(), 1_000);
     assert!(all.windows(2).all(|two| two[0].seq == two[1].seq + 1));
     assert!(all.windows(2).all(|two| two[0].cycle == two[1].cycle + 1));
@@ -56,7 +59,7 @@ fn the_history_has_the_last_1000_changes_in_their_order() {
         unix_ms: 2_500,
     };
     assert_eq!(all[0], expected);
-    assert_eq!(book.history(3), all[..3]);
+    assert_eq!(history(&book, 3), all[..3]);
 }
 
 // A-3.3
@@ -67,11 +70,11 @@ fn an_entry_tells_how_many_changes_are_missing() {
         reporter.push(report(Event::Came(0), cycle));
     }
     book.update(1);
-    assert_eq!(book.history(1)[0].cycle, QUEUE as u64 - 1);
+    assert_eq!(history(&book, 1)[0].cycle, QUEUE as u64 - 1);
     // Before the next one. When there is none, the start of the next turn asks for it.
     reporter.push(report(Event::Gone(0), 50_000));
     book.update(1);
-    let last: Vec<_> = book.history(3);
+    let last: Vec<_> = history(&book, 3);
     let found: Vec<_> = last
         .iter()
         .map(|e| (e.change, e.seq, e.name.is_some()))
@@ -107,7 +110,7 @@ fn the_log_has_at_most_50_lines_in_a_second_and_one_with_the_number_of_the_rest(
 #[test]
 fn a_name_is_the_one_of_the_program_that_reported_it() {
     let (mut reporter, book) = book(&["Main.a", "Main.old"]);
-    let new: Arc<[_]> = vec![alarm("Main.new", 200)].into();
+    let new: List = vec![alarm("Main.new", 200)].into();
     book.add_program(2, new);
     reporter.push(report(Event::Came(1), 1));
     let of_new = |event| Report {
@@ -119,8 +122,7 @@ fn a_name_is_the_one_of_the_program_that_reported_it() {
     book.update(1);
     reporter.push(report(Event::Removed(1), 3));
     book.update(2);
-    let names: Vec<_> = book
-        .history(9)
+    let names: Vec<_> = history(&book, 9)
         .into_iter()
         .map(|e| e.name.unwrap())
         .collect();
@@ -145,12 +147,13 @@ fn each_request_gets_what_it_has_acknowledged_itself() {
     reporter.push(by(second, 2, false));
     let names = |token| -> Vec<_> {
         let list = book.acknowledged_by(token).into_iter();
-        list.map(|alarm| (alarm.name, alarm.active)).collect()
+        list.map(|done| (done.alarm.path.clone(), done.is_active))
+            .collect()
     };
     assert_eq!(names(second), [("Main.c".to_string(), false)]);
     assert_eq!(names(first), [("Main.a".to_string(), true)]);
     assert_eq!(names(first), []);
-    assert_eq!(book.history(9).len(), 3);
+    assert_eq!(history(&book, 9).len(), 3);
 }
 
 #[test]
@@ -175,4 +178,37 @@ fn an_alarm_is_followed_only_when_its_values_are_copied() {
     assert_eq!(*follow.from, [None, Some(2), Some(0), None]);
     assert_eq!(*follow.removed, [1]);
     assert_eq!(Follow::new(&[], &[], &plan), Follow::default());
+}
+
+/// Only a file that somebody made by hand has alarms that start as active.
+#[test]
+fn the_counts_are_right_when_start_values_are_active() {
+    let old = [alarm("Main.a", 0), alarm("Main.b", 2)];
+    let new = [alarm("Main.a", 0), alarm("Main.c", 2)];
+    let (mut reporter, _reports) = queue();
+    let mut before = Watch::new(&old, &[0; 4]);
+    before.look(&[1, 0, 0, 0], &mut reporter, report(Event::Missing(0), 7));
+    assert_eq!(before.counts(), (1, 0));
+    let mut after = Watch::new(&new, &[1; 4]);
+    assert_eq!(after.counts(), (2, 2));
+    let plan = CopyPlan {
+        ranges: [CopyRange {
+            from: 0,
+            to: 0,
+            len: 2,
+        }]
+        .into(),
+    };
+    let follow = Follow::new(&old, &new, &plan);
+    after.take_over(
+        &before,
+        &follow,
+        &mut reporter,
+        report(Event::Missing(0), 8),
+    );
+    assert_eq!(after.counts(), (2, 1));
+    assert_eq!(after.moments()[0].came_cycle, 7);
+    after.look(&[0; 4], &mut reporter, report(Event::Missing(0), 9));
+    assert_eq!(after.counts(), (0, 0));
+    assert_ne!(after.moments()[1], Moment::default());
 }

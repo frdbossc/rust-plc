@@ -5,9 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use plc_vm::Alarm;
-use serde::Serialize;
 
-use super::{Event, Report, Reports};
+use super::{Event, List, Report, Reports};
 use crate::{lock, log};
 
 /// Changes that the PLC remembers.
@@ -17,32 +16,34 @@ const LINES: u32 = 50;
 const SECOND: Duration = Duration::from_secs(1);
 
 /// One entry of the history.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct HistoryView {
-    /// Goes up by one for each entry since the start of the process.
+#[derive(Clone, Debug)]
+pub struct Entry {
     pub seq: u64,
-    /// `null` when changes are missing here.
-    pub name: Option<String>,
-    /// `came`, `gone`, `acknowledged`, `removed` or `missing`.
+    /// `None` when changes are missing here.
+    pub alarm: Option<Arc<Alarm>>,
     pub change: &'static str,
-    pub class: Option<&'static str>,
-    pub text: String,
+    /// How many are missing.
+    pub missing: u32,
     pub cycle: u64,
     pub unix_ms: u64,
 }
 
-/// An alarm that a request has acknowledged, as it was at that moment.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct AcknowledgedView {
-    pub name: String,
-    pub class: &'static str,
-    pub text: String,
-    /// It is still wrong, so it stays in the list.
-    pub active: bool,
+impl Entry {
+    pub fn missing_text(&self) -> String {
+        let count = self.missing;
+        format!("{count} changes came too fast and are missing here")
+    }
+}
+
+/// An alarm that a request has acknowledged.
+#[derive(Clone, Debug)]
+pub struct Acknowledged {
+    pub alarm: Arc<Alarm>,
+    pub is_active: bool,
 }
 
 /// The alarms of the programs whose changes can still be on their way.
-struct Lists(Vec<(u32, Arc<[Alarm]>)>);
+struct Lists(Vec<(u32, List)>);
 
 struct LineLimit {
     /// Of the present second.
@@ -76,25 +77,25 @@ impl LineLimit {
 struct Inner {
     reports: Reports,
     lists: Lists,
-    history: VecDeque<HistoryView>,
+    history: VecDeque<Entry>,
     last_seq: u64,
     limit: LineLimit,
     last_token: u32,
     /// Requests that wait for the names of what they acknowledged.
-    asked: Vec<(u32, Vec<AcknowledgedView>)>,
+    asked: Vec<(u32, Vec<Acknowledged>)>,
 }
 
 pub struct Book(Mutex<Inner>);
 
 impl Lists {
-    fn find(&self, generation: u32, number: u16) -> Option<&Alarm> {
+    fn find(&self, generation: u32, number: u16) -> Option<&Arc<Alarm>> {
         let (_, list) = self.0.iter().find(|(known, _)| *known == generation)?;
         list.get(usize::from(number))
     }
 }
 
 impl Book {
-    pub fn new(reports: Reports, generation: u32, alarms: Arc<[Alarm]>) -> Self {
+    pub fn new(reports: Reports, generation: u32, alarms: List) -> Self {
         Self(Mutex::new(Inner {
             reports,
             lists: Lists(vec![(generation, alarms)]),
@@ -107,8 +108,14 @@ impl Book {
     }
 
     /// Before a program goes to the scan.
-    pub fn add_program(&self, generation: u32, alarms: Arc<[Alarm]>) {
+    pub fn add_program(&self, generation: u32, alarms: List) {
         lock(&self.0).lists.0.push((generation, alarms));
+    }
+
+    /// The scan has refused this program, or never got it.
+    pub fn remove_program(&self, generation: u32) {
+        let lists = &mut lock(&self.0).lists.0;
+        lists.retain(|(known, _)| *known != generation);
     }
 
     /// Takes what the scan has reported. `active` is the program that the scan has taken for sure
@@ -123,7 +130,7 @@ impl Book {
     }
 
     /// The newest first.
-    pub fn history(&self, limit: usize) -> Vec<HistoryView> {
+    pub fn history(&self, limit: usize) -> Vec<Entry> {
         let inner = lock(&self.0);
         inner.history.iter().rev().take(limit).cloned().collect()
     }
@@ -139,7 +146,7 @@ impl Book {
     }
 
     /// The answer to [`Book::ask`]. Also to be called when the request failed.
-    pub fn acknowledged_by(&self, token: u32) -> Vec<AcknowledgedView> {
+    pub fn acknowledged_by(&self, token: u32) -> Vec<Acknowledged> {
         let mut inner = lock(&self.0);
         inner.take(Instant::now());
         let at = inner.asked.iter().position(|(asked, _)| *asked == token);
@@ -166,62 +173,53 @@ impl Inner {
             Event::Gone(number) => ("gone", number),
             Event::Acknowledged { alarm, .. } => ("acknowledged", alarm),
             Event::Removed(number) => ("removed", number),
-            Event::Missing(count) => return self.enter_missing(report, count),
+            Event::Missing(count) => return self.remember("missing", None, count, report),
         };
         // The list of each program is there before the program is.
         let Some(alarm) = self.lists.find(report.generation, number) else {
-            return self.enter_missing(report, 1);
+            return self.remember("missing", None, 1, report);
         };
+        let alarm = Arc::clone(alarm);
         if let Event::Acknowledged { is_active, .. } = report.event {
             let mut asked = self.asked.iter_mut();
             if let Some((_, list)) = asked.find(|(token, _)| *token == report.token) {
-                list.push(AcknowledgedView {
-                    name: alarm.path.clone(),
-                    class: alarm.class.name(),
-                    text: alarm.text.to_string(),
-                    active: is_active,
-                });
+                let alarm = Arc::clone(&alarm);
+                list.push(Acknowledged { alarm, is_active });
             }
         }
-        let entry = HistoryView {
-            seq: 0,
-            name: Some(alarm.path.clone()),
+        self.remember(change, Some(alarm), 0, report);
+    }
+
+    /// In the history and the log.
+    fn remember(
+        &mut self,
+        change: &'static str,
+        alarm: Option<Arc<Alarm>>,
+        missing: u32,
+        report: &Report,
+    ) {
+        self.last_seq += 1;
+        let entry = Entry {
+            seq: self.last_seq,
+            alarm,
             change,
-            class: Some(alarm.class.name()),
-            text: alarm.text.to_string(),
+            missing,
             cycle: report.cycle,
             unix_ms: report.unix_ms,
         };
         if self.limit.is_allowed() {
-            let (path, class) = (&alarm.path, alarm.class.name());
-            log::line(format!("ALARM {change}: {path}, {class}: {}", alarm.text));
+            log::line(match &entry.alarm {
+                Some(alarm) => {
+                    let (path, class) = (&alarm.path, alarm.class.name());
+                    format!("ALARM {change}: {path}, {class}: {}", alarm.text)
+                }
+                None => format!("ALARM {}", entry.missing_text()),
+            });
         }
-        self.remember(entry);
-    }
-
-    fn enter_missing(&mut self, report: &Report, count: u32) {
-        let text = format!("{count} changes came too fast and are missing here");
-        log::line(format!("ALARM {text}"));
-        self.remember(HistoryView {
-            seq: 0,
-            name: None,
-            change: "missing",
-            class: None,
-            text,
-            cycle: report.cycle,
-            unix_ms: report.unix_ms,
-        });
-    }
-
-    fn remember(&mut self, entry: HistoryView) {
-        self.last_seq += 1;
         if self.history.len() >= HISTORY {
             self.history.pop_front();
         }
-        self.history.push_back(HistoryView {
-            seq: self.last_seq,
-            ..entry
-        });
+        self.history.push_back(entry);
     }
 }
 

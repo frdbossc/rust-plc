@@ -41,8 +41,11 @@ pub fn acknowledge(plc: &Plc, name: Option<&str>) -> Outcome {
         outcome = outcome.text(format!("acknowledged {name}{still}: {text}"));
     }
     let count = answer["count"].as_u64().unwrap_or(0) as usize;
-    if count > done.len() {
-        outcome = outcome.text(format!("and {} more", count - done.len()));
+    match (name, count - done.len().min(count)) {
+        (_, 0) => {}
+        // The PLC could not store what happened, but it did.
+        (Some(name), _) => outcome = outcome.text(format!("acknowledged {name}")),
+        (None, more) => outcome = outcome.text(format!("acknowledged {more} more")),
     }
     if count == 0 {
         // Not an error: somebody else may have been faster.

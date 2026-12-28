@@ -1,5 +1,6 @@
 //! The part in the scan. Nothing here allocates, locks or waits.
 
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use plc_vm::{Alarm, Machine};
@@ -48,7 +49,7 @@ fn count(number: &mut u16, was: bool, is: bool) {
 impl Watch {
     /// For a program that has not run yet. An alarm that is there already was retained. Nobody
     /// knows any more when it came, so it gets the time of now.
-    pub fn new(alarms: &[Alarm], data: &[u8]) -> Self {
+    pub fn new(alarms: &[Arc<Alarm>], data: &[u8]) -> Self {
         let places: Box<[_]> = alarms.iter().map(|a| (a.active, a.waiting)).collect();
         let seen: Box<[_]> = places.iter().map(|place| bits(data, *place)).collect();
         let now = unix_ms();
@@ -161,10 +162,10 @@ impl Watch {
             else {
                 continue;
             };
-            *seen = old.seen.get(from).copied().unwrap_or(0);
+            let was = std::mem::replace(seen, old.seen.get(from).copied().unwrap_or(0));
             *moment = old.moments.get(from).copied().unwrap_or_default();
-            count(&mut self.active, false, *seen & ACTIVE != 0);
-            count(&mut self.waiting, false, *seen & WAITING != 0);
+            count(&mut self.active, was & ACTIVE != 0, *seen & ACTIVE != 0);
+            count(&mut self.waiting, was & WAITING != 0, *seen & WAITING != 0);
         }
         let mut now = 0;
         for alarm in &follow.removed {

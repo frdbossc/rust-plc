@@ -30,6 +30,7 @@ fn read_routes_have_the_fields_of_the_contract() {
         keys(&status),
         [
             "active_forces",
+            "alarms",
             "cycle",
             "fault",
             "fieldbus",

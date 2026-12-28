@@ -12,12 +12,18 @@ mod book;
 mod list;
 mod scan;
 
+use std::sync::Arc;
+
 use plc_rt::{spsc_channel, SpscConsumer, SpscProducer};
 use plc_vm::{Alarm, CopyPlan};
 
-pub use book::{AcknowledgedView, Book, HistoryView, HISTORY};
-pub use list::{fitting, page, AlarmPage, AlarmView, Which};
+pub use book::{Acknowledged, Book, Entry, HISTORY};
+pub use list::{fitting, page, AcknowledgedView, AlarmPage, AlarmView, HistoryView, Which};
 pub use scan::{Moment, Watch};
+
+/// All alarms of a program, in the order of the variables. Paths can be long, so everybody shares
+/// them.
+pub type List = Arc<[Arc<Alarm>]>;
 
 /// Room for changes that nobody has taken yet. In one scan each of 5,000 alarms can be
 /// acknowledged, go and come again.
@@ -59,32 +65,41 @@ pub struct Reporter {
 }
 
 pub fn queue() -> (Reporter, Reports) {
-    let (queue, reports) = spsc_channel();
+    let (mut queue, mut reports) = spsc_channel();
+    // Uses each place once, so the scan never waits for a page of memory.
+    let nothing = Report {
+        event: Event::Missing(0),
+        cycle: 0,
+        unix_ms: 0,
+        generation: 0,
+        token: 0,
+    };
+    while queue.try_push(nothing).is_ok() {}
+    while reports.try_pop().is_some() {}
     (Reporter { queue, missing: 0 }, reports)
 }
 
 impl Reporter {
     fn push(&mut self, report: Report) {
-        self.tell_missing(&report);
+        self.push_missing(&report);
         if self.missing > 0 || self.queue.try_push(report).is_err() {
             self.missing = self.missing.saturating_add(1);
         }
     }
 
     /// Says how many are missing as soon as there is room, and before what comes after them.
-    pub fn tell_missing(&mut self, at: &Report) {
-        if self.missing == 0 {
-            return;
-        }
+    fn push_missing(&mut self, at: &Report) {
         let event = Event::Missing(self.missing);
-        let unix_ms = scan::unix_ms();
-        let report = Report {
-            event,
-            unix_ms,
-            ..*at
-        };
-        if self.queue.try_push(report).is_ok() {
+        if self.missing > 0 && self.queue.try_push(Report { event, ..*at }).is_ok() {
             self.missing = 0;
+        }
+    }
+
+    /// The same when nothing comes after them. To be called once in a turn.
+    pub fn tell_missing(&mut self, mut at: Report) {
+        if self.missing > 0 {
+            at.unix_ms = scan::unix_ms();
+            self.push_missing(&at);
         }
     }
 }
@@ -102,7 +117,7 @@ impl Follow {
     /// An alarm is the same one when the variable is: then the plan copies its values. That needs
     /// the same path, and the same types on the way to it (R-14.1.1). An alarm with the same path
     /// in a block of another type starts again, so its times would be wrong.
-    pub fn new(old: &[Alarm], new: &[Alarm], plan: &CopyPlan) -> Self {
+    pub fn new(old: &[Arc<Alarm>], new: &[Arc<Alarm>], plan: &CopyPlan) -> Self {
         let mut ranges = plan.ranges.to_vec();
         ranges.sort_unstable_by_key(|range| range.to);
         let origin = |to: u32| {
@@ -116,7 +131,7 @@ impl Follow {
             .map(|(number, alarm)| ((alarm.active, alarm.waiting), number))
             .collect();
         places.sort_unstable();
-        let number_of = |alarm: &Alarm| {
+        let number_of = |alarm: &Arc<Alarm>| {
             let place = (origin(alarm.active)?, origin(alarm.waiting)?);
             let found = places.binary_search_by_key(&place, |(place, _)| *place);
             Some(places[found.ok()?].1)

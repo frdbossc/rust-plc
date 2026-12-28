@@ -272,6 +272,11 @@ fn many_sides_at_the_same_time() {
                         0 => plc.call("POST", "/api/alarms/ack", b""),
                         n => plc.call("POST", &format!("/api/alarms/Main.b[{n}].t/ack"), b""),
                     };
+                    if answer.status == 409 {
+                        // A program came between each of its attempts. It did nothing.
+                        assert!(answer.text.contains("exchanged"), "{}", answer.text);
+                        continue;
+                    }
                     answer.ok();
                     let answer = answer.json();
                     let list = answer["acknowledged"].as_array().unwrap();
@@ -306,6 +311,7 @@ fn many_sides_at_the_same_time() {
         done.store(true, Ordering::Relaxed);
         people.into_iter().map(|p| p.join().unwrap()).sum()
     });
+    assert!(acknowledged > 100, "{acknowledged}");
     // Nothing got lost and nothing was counted twice: each time that it came was seen once.
     plc.command("stop").ok();
     let history = plc.get("/api/alarms/history?limit=1000");
@@ -331,4 +337,32 @@ fn many_sides_at_the_same_time() {
             "{name}: {changes:?}"
         );
     }
+}
+
+// A-2.4, A-2.5
+#[test]
+fn acknowledging_over_http_works_in_stop_and_fault() {
+    let source = "PROGRAM Main VAR z : INT := 1; n : INT; a, b : ALARM := (Text := 'x'); END_VAR
+        a(Signal := TRUE); b(Signal := TRUE); n := 1 / z; END_PROGRAM";
+    let project = Project::new(source);
+    let plc = project.start();
+    let state = |state: &str| plc.wait_for("/api/status", |s| s["state"] == state);
+    plc.command("stop").ok();
+    state("STOP");
+    assert_eq!(acknowledge(&plc, "Main.a")["count"], 1);
+    assert_eq!(plc.get("/api/alarms")["alarms"][0]["waiting"], false);
+    plc.command("start").ok();
+    state("RUN");
+    plc.put("/api/variables/Main.z", json!({ "value": 0 })).ok();
+    state("FAULT");
+    let answer = plc.call("POST", "/api/alarms/ack", b"");
+    answer.ok();
+    assert_eq!(answer.json()["acknowledged"][0]["name"], "Main.b");
+    let status = plc.get("/api/status");
+    assert_eq!(status["state"], "FAULT");
+    assert_eq!(status["alarms"], json!({ "active": 2, "waiting": 0 }));
+    assert_eq!(
+        plc.get("/api/alarms/history?limit=1")[0]["change"],
+        "acknowledged"
+    );
 }

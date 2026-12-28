@@ -1,11 +1,12 @@
 //! The list of the alarms that are there now, out of one copy of the variables.
 
 use std::cmp::Reverse;
+use std::sync::Arc;
 
 use plc_vm::Alarm;
 use serde::Serialize;
 
-use super::{AcknowledgedView, HistoryView, Moment};
+use super::{Acknowledged, Entry, Moment};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AlarmView {
@@ -28,6 +29,60 @@ pub struct AlarmPage {
     /// How many there are, also outside this part.
     pub total: usize,
     pub alarms: Vec<AlarmView>,
+}
+
+/// One entry of the history.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HistoryView {
+    /// Goes up by one for each entry since the start of the process.
+    pub seq: u64,
+    /// `null` when changes are missing here.
+    pub name: Option<String>,
+    /// `came`, `gone`, `acknowledged`, `removed` or `missing`.
+    pub change: &'static str,
+    pub class: Option<&'static str>,
+    pub text: String,
+    pub cycle: u64,
+    pub unix_ms: u64,
+}
+
+impl From<&Entry> for HistoryView {
+    fn from(entry: &Entry) -> Self {
+        let alarm = entry.alarm.as_ref();
+        Self {
+            seq: entry.seq,
+            name: alarm.map(|alarm| alarm.path.clone()),
+            change: entry.change,
+            class: alarm.map(|alarm| alarm.class.name()),
+            text: match alarm {
+                Some(alarm) => alarm.text.to_string(),
+                None => entry.missing_text(),
+            },
+            cycle: entry.cycle,
+            unix_ms: entry.unix_ms,
+        }
+    }
+}
+
+/// An alarm that a request has acknowledged, as it was at that moment.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AcknowledgedView {
+    pub name: String,
+    pub class: &'static str,
+    pub text: String,
+    /// It is still wrong, so it stays in the list.
+    pub active: bool,
+}
+
+impl From<&Acknowledged> for AcknowledgedView {
+    fn from(done: &Acknowledged) -> Self {
+        Self {
+            name: done.alarm.path.clone(),
+            class: done.alarm.class.name(),
+            text: done.alarm.text.to_string(),
+            active: done.is_active,
+        }
+    }
 }
 
 /// About as many bytes as an alarm has in JSON, besides its name and text.
@@ -80,7 +135,7 @@ pub enum Which {
 
 /// `data` and `moments` are from the same copy.
 pub fn page(
-    alarms: &[Alarm],
+    alarms: &[Arc<Alarm>],
     data: &[u8],
     moments: &[Moment],
     which: Which,
@@ -96,7 +151,7 @@ pub fn page(
         // By the scan, because the clock of the PC can go back. Those of one scan stay in order.
         found.sort_by_key(|(_, moment)| Reverse(moment.came_cycle));
     }
-    let view = |(alarm, moment): &(&Alarm, &Moment)| {
+    let view = |(alarm, moment): &(&Arc<Alarm>, &Moment)| {
         let has_come = moment.came_ms != 0;
         AlarmView {
             name: alarm.path.clone(),

@@ -940,7 +940,7 @@ fn ack_says_what_it_has_acknowledged() {
         (&["ack", "Main.w"], "Main.w was not waiting for anybody\n"),
         (
             &["ack", "--all"],
-            "acknowledged Main.v[2].t: wrong\nand 2 more\n",
+            "acknowledged Main.v[2].t: wrong\nacknowledged 2 more\n",
         ),
     ] {
         let before = stub.seen().len();

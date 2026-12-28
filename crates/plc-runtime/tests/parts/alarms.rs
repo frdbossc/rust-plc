@@ -5,10 +5,12 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use plc_lang::{Limits, SourceFile};
-use plc_runtime::alarms::{AlarmView, Which, HISTORY};
+use plc_runtime::alarms::{
+    Acknowledged, AlarmView, Book, Follow, HistoryView, List, Which, HISTORY,
+};
 use plc_runtime::desk::Desk;
 use plc_runtime::host::Command;
-use plc_runtime::program::Outcome;
+use plc_runtime::program::{Change, Loaded, Outcome, ScanProgram};
 use plc_runtime::service::ServiceError;
 use plc_runtime::state::State;
 use plc_vm::{Artifact, Machine};
@@ -58,10 +60,15 @@ fn view(desk: &Desk, bench: &Bench, name: &str) -> AlarmView {
     page.alarms.into_iter().find(|a| a.name == name).unwrap()
 }
 
+fn history(desk: &Desk, limit: usize) -> Vec<HistoryView> {
+    let entries = desk.alarm_history(limit);
+    entries.iter().map(HistoryView::from).collect()
+}
+
 /// The changes since the last call, in their order.
 fn news(desk: &Desk, last: &mut u64) -> Vec<String> {
-    let history = desk.alarm_history(HISTORY).into_iter();
-    let mut new: Vec<_> = history.filter(|entry| entry.seq > *last).collect();
+    let mut new = history(desk, HISTORY);
+    new.retain(|entry| entry.seq > *last);
     new.reverse();
     *last = new.last().map_or(*last, |entry| entry.seq);
     new.into_iter()
@@ -73,11 +80,17 @@ fn set(desk: &Desk, bench: &Bench, path: &str, on: bool) {
     desk.write(bench, path, &json!(on)).unwrap();
 }
 
-fn names(result: (usize, Vec<plc_runtime::alarms::AcknowledgedView>)) -> Vec<String> {
+fn names(result: (usize, Vec<Acknowledged>)) -> Vec<String> {
     let (count, list) = result;
     assert_eq!(count, list.len());
     list.into_iter()
-        .map(|a| format!("{}{}", a.name, if a.active { " still active" } else { "" }))
+        .map(|a| {
+            format!(
+                "{}{}",
+                a.alarm.path,
+                if a.is_active { " still active" } else { "" }
+            )
+        })
         .collect()
 }
 
@@ -91,7 +104,7 @@ fn every_change_is_seen_also_one_of_a_single_scan() {
     let cycle = bench.lock().cycle - 1;
     bench.turn();
     assert_eq!(news(&desk, last), ["came Main.a_", "gone Main.a_"]);
-    let entries = desk.alarm_history(2);
+    let entries = history(&desk, 2);
     assert_eq!((entries[1].cycle, entries[0].cycle), (cycle, cycle + 1));
 
     // By the program.
@@ -390,10 +403,9 @@ fn a_removed_alarm_leaves_the_list_and_the_history_tells_it() {
         news(&desk, last),
         ["removed Main.b", "removed Main.d", "came Main.a"]
     );
-    assert_eq!(desk.alarm_history(3)[2].text, "text of b");
+    assert_eq!(history(&desk, 3)[2].text, "text of b");
     assert_eq!(list(&desk, &bench), ["Main.a AW", "Main.c AW"]);
 
-    // A change that is refused leaves everything as it is.
     let frame = bench.turn().program;
     assert_eq!((frame.alarms_active, frame.alarms_waiting), (2, 2));
 }
@@ -449,11 +461,11 @@ fn the_list_is_right_when_changes_are_missing() {
         .alarms
         .iter()
         .all(|a| a.active && a.waiting && a.gone_ms.is_none()));
-    let last = desk.alarm_history(1);
+    let last = history(&desk, 1);
     assert_eq!((last[0].seq, last[0].change), (16_384, "gone"));
     // Told as soon as there is room, also when nothing comes after it. There were 11 scans.
     assert_eq!(bench.command(Command::Stop), Outcome::Accepted);
-    let entries = desk.alarm_history(2);
+    let entries = history(&desk, 2);
     assert_eq!((entries[0].change, &entries[1]), ("missing", &last[0]));
     let text = format!("{} changes came too fast", 11 * 5_000 - 16_384);
     assert!(entries[0].text.starts_with(&text), "{entries:?}");
@@ -673,4 +685,104 @@ fn a_second_model_sees_the_same() {
     }
     let least = counts.values().min().unwrap();
     assert!(counts.len() == 4 && *least > 50, "{counts:?}");
+}
+
+/// The person who sent it got an error, but the scan takes it later.
+// A-2.3, A-2.6
+#[test]
+fn a_change_that_the_scan_takes_late_is_like_every_other() {
+    let less = TWO
+        .replace(
+            "    w_ : ALARM := (Text := 'it may be wrong', Class := AlarmClass#Warning);",
+            "",
+        )
+        .replace("    w_(Signal := W);", "")
+        .replace("it is wrong", "new text");
+    let (desk, bench) = Bench::new(&compile(TWO), State::Run);
+    set(&desk, &bench, "Main.A", true);
+    set(&desk, &bench, "Main.W", true);
+    let (a, last) = (view(&desk, &bench, "Main.a_"), &mut 0);
+    news(&desk, last);
+    bench.lock().has_ended = true;
+    assert!(desk.change(&bench, &compile(&less)).is_err());
+    assert_eq!(news(&desk, last), [""; 0], "the scan has not taken it");
+    bench.lock().has_ended = false;
+    let expected = AlarmView {
+        text: "new text".to_string(),
+        ..a
+    };
+    assert_eq!(view(&desk, &bench, "Main.a_"), expected);
+    assert_eq!(list(&desk, &bench), ["Main.a_ AW"]);
+    assert_eq!(news(&desk, last), ["removed Main.w_"]);
+}
+
+/// Straight on the lines, because the desk never sends a change that the scan refuses.
+// A-2.3, A-2.6
+#[test]
+fn a_change_that_is_refused_does_nothing_to_the_alarms() {
+    let alarms_of = |artifact: &Artifact| -> List {
+        let alarms = artifact.alarms.list(&artifact.symbols);
+        alarms.into_iter().map(Arc::new).collect()
+    };
+    let program = |name: &str| {
+        compile(&format!(
+            "PROGRAM Main VAR n : INT; {name} : ALARM := (Text := '{name}'); END_VAR
+             n := n + 1; {name}(Signal := n > 1); END_PROGRAM"
+        ))
+    };
+    let (old, new) = (program("Old"), program("New"));
+    let (old_alarms, new_alarms) = (alarms_of(&old), alarms_of(&new));
+    let (loaded, _reader) = Loaded::new(machine(&old), &old_alarms, 1);
+    let (mut scan, mut lines, reports) = ScanProgram::new(loaded);
+    let book = Book::new(reports, 1, Arc::clone(&old_alarms));
+    let mut image = plc_runtime::Image::default();
+    let mut turn = |scan: &mut ScanProgram, cycle| {
+        let ctx = plc_core::ScanContext {
+            cycle,
+            period_ns: 1_000_000,
+            ..Default::default()
+        };
+        scan.begin(cycle);
+        scan.run(&ctx, &mut image).unwrap();
+        let frame = scan.frame();
+        (frame.generation, frame.alarms_active, frame.alarms_waiting)
+    };
+    let mut readers = Vec::new();
+    let mut send = |from, generation| {
+        let (plan, _) = plc_vm::plan(&old.symbols, &new.symbols, plc_vm::Filter::All).unwrap();
+        let (program, reader) = Loaded::new(machine(&new), &new_alarms, generation);
+        readers.push(reader);
+        let alarms = Follow::new(&old_alarms, &new_alarms, &plan);
+        book.add_program(generation, Arc::clone(&new_alarms));
+        let change = Change {
+            program,
+            plan,
+            alarms,
+            from,
+        };
+        assert!(lines.changes.try_push(Box::new(change)).is_ok());
+    };
+    let told = || -> Vec<_> {
+        book.update(1);
+        let entries = book.history(9);
+        let show = |e: &HistoryView| format!("{} {}", e.change, e.name.as_ref().unwrap());
+        entries
+            .iter()
+            .rev()
+            .map(|e| show(&HistoryView::from(e)))
+            .collect()
+    };
+    assert_eq!(turn(&mut scan, 0), (1, 0, 0));
+    assert_eq!(turn(&mut scan, 1), (1, 1, 1));
+    send(7, 2);
+    assert_eq!(turn(&mut scan, 2), (1, 1, 1));
+    assert_eq!(told(), ["came Main.Old"]);
+    book.remove_program(2);
+    // The one after it has the right names.
+    send(1, 3);
+    assert_eq!(turn(&mut scan, 3), (3, 1, 1));
+    assert_eq!(
+        told(),
+        ["came Main.Old", "removed Main.Old", "came Main.New"]
+    );
 }
