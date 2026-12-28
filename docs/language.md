@@ -942,7 +942,7 @@ Codes never change their meaning. A retired code isn't used again.
 | E0604 | calls are nested too deep |
 | E0605 | too much source text |
 | E0901 | a bug in the compiler |
-| W0001 | see `docs/design/phase-1.md` |
+| W0001, W0002 | see `docs/design/phase-1.md` |
 | W0101 | a local name hides a global variable |
 | W0102 | an instance that is never called |
 

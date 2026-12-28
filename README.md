@@ -43,12 +43,16 @@ my-machine/
 A test sets inputs, lets time pass and checks the result:
 
 ```toml
-name = "A part is counted once"
+name = "The belt needs the start button"
 
 [[step]]
-set = { "%IX0.0" = true, "%IX0.1" = true }
-run_ms = 25
-expect = { "%QX0.0" = true, "Main.SortedParts" = 1 }
+set = { "%IX0.0" = true, "%IX0.3" = true }
+expect = { "%QX0.0" = false }
+
+[[step]]
+set = { "%IX0.2" = true }
+run_ms = 100
+expect = { "%QX0.0" = true, "Main.Alarm" = "None" }
 ```
 
 It runs in simulated time against your own compiled program. When a check fails, `plcctl` names the file, line, step and value, and exits with code 1, so CI can use it directly.

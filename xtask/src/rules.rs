@@ -14,7 +14,7 @@ const DIAGNOSTICS: &str = "crates/plc-lang/src/diag.rs";
 /// The chapter with the table of all codes.
 const CODES_CHAPTER: &str = "## 13.";
 /// Codes of the project files. The compiler doesn't use them.
-const PROJECT_CODES: [&str; 3] = ["E0001", "E0002", "W0001"];
+const PROJECT_CODES: [&str; 4] = ["E0001", "E0002", "W0001", "W0002"];
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Rule([u32; 3]);
