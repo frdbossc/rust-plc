@@ -289,7 +289,11 @@ const VALID: [&str; 2] = [
 /// and do things that nobody would write.
 #[test]
 fn programs_with_exchanged_words_do_the_same_in_both() {
-    VALID.iter().for_each(|valid| exchange_words(valid));
+    std::thread::scope(|scope| {
+        for valid in VALID {
+            scope.spawn(|| exchange_words(valid));
+        }
+    });
 }
 
 fn exchange_words(valid: &str) {

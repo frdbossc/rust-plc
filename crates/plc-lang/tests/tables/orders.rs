@@ -197,7 +197,7 @@ fn the_order_of_parts_and_declarations_does_not_matter() {
         }
     }
     println!("{count} other orders");
-    assert!(count > 1_000);
+    assert!(count > 1_000 || std::env::var("TABLE").is_ok());
     different.truncate(3);
     assert!(different.is_empty(), "{}", different.join("\n\n"));
 }

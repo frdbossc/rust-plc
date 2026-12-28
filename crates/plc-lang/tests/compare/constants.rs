@@ -311,12 +311,9 @@ impl Gen<'_> {
                 let is_first = start.is_none_or(|start| start == values[0].1);
                 let (r, v) = (self.result(i64::from(is_first)), self.variable(&name));
                 text = format!("IF {v} = {name}#A THEN {r} := 1; ELSE {r} := 0; END_IF; ");
-                // Another name of an enumeration has no conversion of its own.
-                if self.all[i].text.contains("(A") {
-                    for (letter, number) in values {
-                        let r = self.result(number);
-                        write!(text, "{r} := {name}_TO_INT({name}#{letter}); ").expect("text");
-                    }
+                for (letter, number) in values {
+                    let r = self.result(number);
+                    write!(text, "{r} := {name}_TO_INT({name}#{letter}); ").expect("text");
                 }
             }
             Item::Value(ty, _) => {

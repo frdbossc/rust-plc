@@ -1,6 +1,11 @@
 //! Random and damaged text: the compiler never panics, always comes to an end, and loses
 //! nothing of the text. What it accepts passes the verifier.
 
+#[path = "shared/attributes.rs"]
+mod attributes;
+#[path = "shared/printer.rs"]
+mod printer;
+
 use std::time::Instant;
 
 use plc_lang::lexer::{tokenize, TokenKind};
@@ -177,6 +182,9 @@ fn check_parser(text: &str) {
     let parsed = parse(FileId(0), text);
     let starts = parsed.problems.iter().map(|p| p.span.start);
     assert!(starts.max().unwrap_or(0) as usize <= text.len(), "{text:?}");
+    if let Some(different) = printer::difference(text) {
+        panic!("{different}\n{text}");
+    }
     // Text that isn't read has an error.
     let words = parsed.tokens.iter().filter(|t| !t.kind.is_blank()).count();
     if parsed.parts.is_empty() && words > 1 {
@@ -214,6 +222,9 @@ fn check_all(text: &str) {
     // The type of something with an error.
     assert!(!shown.contains("TypeId(0)"), "{text}");
     assert_eq!(analysis.checked.order.len(), analysis.checked.pous.len());
+    if let Some(different) = attributes::difference(&files) {
+        panic!("{different}\n{text}");
+    }
     compiles(&files);
 }
 
@@ -244,7 +255,11 @@ const VALID: [&str; 2] = [
 
 #[test]
 fn damaged_programs_are_read_to_the_end() {
-    VALID.iter().for_each(|valid| damage(valid));
+    std::thread::scope(|scope| {
+        for valid in VALID {
+            scope.spawn(|| damage(valid));
+        }
+    });
 }
 
 fn damage(valid: &str) {
@@ -413,7 +428,11 @@ fn long_text_of_any_kind_is_read_in_bounded_time() {
 /// be read, so this reaches the checker.
 #[test]
 fn programs_with_exchanged_words_are_checked_to_the_end() {
-    VALID.iter().for_each(|valid| exchange_words(valid));
+    std::thread::scope(|scope| {
+        for valid in VALID {
+            scope.spawn(|| exchange_words(valid));
+        }
+    });
 }
 
 fn exchange_words(valid: &str) {

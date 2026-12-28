@@ -31,6 +31,7 @@
 //! | `@output 0 255` | `%QB0` at the end |
 //! | `@stops F0002: division by zero` | the start of the message of the error that stops it |
 //! | `@errors E0401 E0404` | the compiler refuses it |
+//! | `@one_error E0401` | the compiler refuses it with only this error; warnings don't count |
 //! | `@accepted` | it compiles and runs |
 //! | `@change` | an online change: what follows is the new program, which takes over the values |
 //!
@@ -38,9 +39,29 @@
 //! out, because hardly any case calls all its instances.
 //!
 //! `TABLE=calls cargo test -p plc-lang --test tables` runs one table.
+//!
+//! The tables in `generated` are made by the programs in `generators`, which work out every
+//! result themselves in Python. Nothing in there knows the compiler. The build doesn't need
+//! Python: a few hundred programs of each kind are in the repository. They were made like this,
+//! in the folder `generators`:
+//!
+//! ```text
+//! python values.py good 1 201 ../generated/values.txt
+//! python values.py mistake 1 351 ../generated/mistakes.txt
+//! python flow.py 1 401 ../generated/flow.txt 3000
+//! python calls.py 1 221 ../generated/calls.txt 3000
+//! ```
+//!
+//! The first two numbers are seeds, and programs with more characters than the last one are left
+//! out. To test many more, write them to a folder outside the repository, and name it:
+//! `GENERATED=/tmp/more cargo test -p plc-lang --test tables generated`.
 
+#[path = "../shared/attributes.rs"]
+mod attributes;
 mod constants;
 mod orders;
+#[path = "../shared/printer.rs"]
+mod printer;
 
 use std::fmt::Write;
 
@@ -201,6 +222,12 @@ fn split(rest: &str) -> (&str, &str) {
     rest.split_once(' ').unwrap_or((rest, ""))
 }
 
+/// `\n` in a table stands for the end of a line.
+fn unescaped(source: &str) -> String {
+    let lines = source.replace("\\n", "\n");
+    lines.replace("\\r", "\r").replace("\\t", "\t")
+}
+
 fn run_case(text: &str, report: &mut Report) {
     let (mut parts, mut before) = (String::new(), String::new());
     let mut stages: Vec<Stage> = vec![Stage::default()];
@@ -215,7 +242,7 @@ fn run_case(text: &str, report: &mut Report) {
             "@scans" => stage.scans = rest.trim().parse().expect("a number of scans"),
             "@file" => stage.files.push(file(rest.trim(), "")),
             "@change" => stages.push(Stage::default()),
-            "@then" | "@input" | "@output" | "@stops" | "@errors" | "@accepted" => {
+            "@then" | "@input" | "@output" | "@stops" | "@errors" | "@one_error" | "@accepted" => {
                 stage.checks.push((word, rest.trim()));
             }
             "#" => {}
@@ -239,10 +266,7 @@ fn run_case(text: &str, report: &mut Report) {
             continue;
         }
         let (expected, source) = split(rest);
-        let source = source
-            .replace("\\n", "\n")
-            .replace("\\r", "\r")
-            .replace("\\t", "\t");
+        let source = unescaped(source);
         let files = match word {
             "@statement" => main_with(&parts, &variables, &source),
             _ if source.to_uppercase().contains("PROGRAM ") => [file("src/a.st", &source)],
@@ -263,6 +287,12 @@ fn run_program(stages: &[Stage], report: &mut Report) {
     for (number, stage) in stages.iter().enumerate() {
         let has_text = |file: &&SourceFile| file.text.iter().any(|b| !b.is_ascii_whitespace());
         let files: Vec<_> = stage.files.iter().filter(has_text).cloned().collect();
+        let mut checks = stage.checks.iter();
+        if let Some((_, code)) = checks.find(|(word, _)| *word == "@one_error") {
+            let mut found = compile(&files, &Limits::default()).diagnostics;
+            found.retain(|d| d.severity() == Severity::Error);
+            return report.compare("the program", code, &codes(&found), &shown(&found));
+        }
         let refused = stage.checks.iter().find(|(word, _)| *word == "@errors");
         let artifact = match (compiled(&files), refused) {
             (Ok(artifact), None) => artifact,
@@ -274,6 +304,12 @@ fn run_program(stages: &[Stage], report: &mut Report) {
                 return report.compare("the program", &wanted, &codes(&found), &shown(&found));
             }
         };
+        report.compare(
+            "the declarations",
+            "",
+            &attributes::difference(&files).unwrap_or_default(),
+            "",
+        );
         let mut machine = Machine::new(artifact.program.clone());
         if let Some((old, before)) = &old {
             let (plan, _) = plan(&old.symbols, &artifact.symbols, Filter::All).expect("a plan");
@@ -327,21 +363,27 @@ fn run_program(stages: &[Stage], report: &mut Report) {
     }
 }
 
-/// Name and text of all tables, or of the one in `TABLE`.
+/// Name and text of the tables that people made, or of the one in `TABLE`.
 fn tables() -> Vec<(String, String)> {
+    tables_in(&format!("{}/tests/tables", env!("CARGO_MANIFEST_DIR")))
+}
+
+/// The ones that the generators made.
+fn generated() -> Vec<(String, String)> {
+    let folder = format!("{}/tests/tables/generated", env!("CARGO_MANIFEST_DIR"));
+    tables_in(&std::env::var("GENERATED").unwrap_or(folder))
+}
+
+fn tables_in(folder: &str) -> Vec<(String, String)> {
     let wanted = std::env::var("TABLE").unwrap_or_default();
-    let folder = format!("{}/tests/tables", env!("CARGO_MANIFEST_DIR"));
     let files = std::fs::read_dir(folder).expect("the folder");
     let paths = files.map(|file| file.expect("a file").path());
     let mut tables: Vec<_> = paths
         .filter(|path| path.extension().is_some_and(|e| e == "txt"))
         .map(|path| {
-            let name = path
-                .file_stem()
-                .expect("a name")
-                .to_string_lossy()
-                .into_owned();
-            (name, std::fs::read_to_string(&path).expect("text"))
+            let name = path.file_stem().expect("a name").to_string_lossy();
+            let text = std::fs::read_to_string(&path).expect("text");
+            (name.into_owned(), text)
         })
         .filter(|(name, _)| name.contains(&wanted))
         .collect();
@@ -355,23 +397,68 @@ fn cases(table: &str) -> impl Iterator<Item = (&str, &str)> {
     cases.map(|case| case.split_once('\n').unwrap_or((case, "")))
 }
 
-#[test]
-fn everything_worked_out_by_hand_is_right() {
-    let (mut right, mut wrong) = (0, String::new());
-    for (name, table) in tables() {
-        for (case, text) in cases(&table) {
+/// Runs all cases, a table on each thread. Gives the number of right results.
+fn run(tables: &[(String, String)]) -> usize {
+    let run_table = |(name, table): &(String, String)| {
+        let (mut right, mut wrong) = (0, String::new());
+        for (case, text) in cases(table) {
             let mut report = Report::default();
             run_case(text, &mut report);
-            assert!(
-                report.right > 0 || !report.wrong.is_empty(),
-                "{name}: '{case}' checks nothing"
-            );
+            let checks = report.right > 0 || !report.wrong.is_empty();
+            assert!(checks, "{name}: '{case}' checks nothing");
             right += report.right;
-            if !report.wrong.is_empty() {
+            if !report.wrong.is_empty() && wrong.len() < 20_000 {
                 let _ = writeln!(wrong, "{name}, {case}:\n{}", report.wrong);
             }
         }
-    }
-    println!("{right} results are right");
+        (right, wrong)
+    };
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let threads: Vec<_> = tables
+            .iter()
+            .map(|table| scope.spawn(|| run_table(table)))
+            .collect();
+        let results = threads.into_iter().map(|t| t.join().expect("no panic"));
+        results.collect()
+    });
+    let wrong: String = results.iter().map(|(_, wrong)| wrong.as_str()).collect();
     assert!(wrong.is_empty(), "\n{wrong}");
+    results.iter().map(|(right, _)| right).sum()
+}
+
+#[test]
+fn everything_worked_out_by_hand_is_right() {
+    println!("{} results are right", run(&tables()));
+}
+
+#[test]
+fn generated_programs_do_what_their_generator_says() {
+    println!("{} results are right", run(&generated()));
+}
+
+/// Nothing gets lost or changes its place between the source and the syntax tree.
+#[test]
+fn the_syntax_tree_has_every_token_of_the_source() {
+    let mut count = 0;
+    for (name, table) in tables().into_iter().chain(generated()) {
+        for (case, text) in cases(&table) {
+            let is_directive = |line: &&str| line.starts_with(['@', '#']);
+            let sources = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("@source "));
+            let sources: Vec<_> = match sources.map(|line| unescaped(split(line).1)).collect() {
+                empty if Vec::is_empty(&empty) => {
+                    let lines = text.lines().filter(|line| !is_directive(line));
+                    vec![lines.collect::<Vec<_>>().join("\n")]
+                }
+                sources => sources,
+            };
+            for source in sources {
+                let different = printer::difference(&source).unwrap_or_default();
+                assert!(different.is_empty(), "{name}, {case}:\n{different}");
+                count += 1;
+            }
+        }
+    }
+    println!("{count} sources");
 }
