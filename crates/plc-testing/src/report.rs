@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use plc_vm::v2::Plain;
+use plc_vm::Plain;
 use serde::{Serialize, Serializer};
 
 #[derive(Debug, PartialEq, Serialize)]

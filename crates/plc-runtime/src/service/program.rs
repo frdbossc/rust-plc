@@ -1,6 +1,6 @@
 //! Variables, retained variables and the online change. The [`Desk`] does the work.
 
-use plc_vm::v2::{Artifact, ArtifactError, ChangeReport};
+use plc_vm::{Artifact, ArtifactError, ChangeReport};
 use serde_json::Value as Json;
 
 use crate::desk::{Page, Scan, Values, VariableView};
@@ -111,7 +111,7 @@ fn decode(plcb: &[u8]) -> Result<Artifact> {
     Artifact::decode(plcb).map_err(|e: ArtifactError| ServiceError::BadProgram(e.to_string()))
 }
 
-/// For the log: `12 values kept, 1 new (Main.Speed), 0 lost`.
+/// For the log: `12 values kept, 1 new (Main.Speed), 0 lost, 0 with another type`.
 pub(super) fn summary(report: &ChangeReport) -> String {
     let named = |count: usize, what: &str, names: &mut dyn Iterator<Item = &String>| {
         let mut shown: Vec<_> = names.take(NAMES_IN_LOG).cloned().collect();
@@ -125,8 +125,9 @@ pub(super) fn summary(report: &ChangeReport) -> String {
         }
     };
     let retyped = &mut report.retyped.iter().map(|variable| &variable.path);
+    let values = if report.kept == 1 { "value" } else { "values" };
     format!(
-        "{} values kept, {}, {}, {}",
+        "{} {values} kept, {}, {}, {}",
         report.kept,
         named(report.new.len(), "new", &mut report.new.iter()),
         named(report.lost.len(), "lost", &mut report.lost.iter()),

@@ -1,6 +1,6 @@
 //! Chapters 11 and 12.
 
-use plc_lang::v2::{compile, Limits};
+use plc_lang::{compile, Limits};
 
 use crate::run::*;
 use crate::support::{main_with, short, source};
@@ -227,8 +227,8 @@ fn the_steps_of_a_scan() {
         let artifact = compile(&[source("src/a.st", &text)], &limits)
             .artifact
             .expect("a program");
-        let mut machine = plc_vm::v2::Machine::new(artifact.program);
-        let result = machine.scan(0, &mut plc_vm::v2::IoBytes::default());
+        let mut machine = plc_vm::Machine::new(artifact.program);
+        let result = machine.scan(0, &mut plc_vm::IoBytes::default());
         // Four for the statement, one for the end.
         assert_eq!(result.is_ok(), fits, "{steps}");
     }

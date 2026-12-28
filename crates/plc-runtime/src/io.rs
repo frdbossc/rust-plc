@@ -1,10 +1,8 @@
 //! The map of R-10.4.2 between the process image and the bytes of `%I` and `%Q`. Provisional
 //! until phase 4.
 
-use plc_vm::v2::memory::{
-    ANALOG_INPUTS, ANALOG_OUTPUTS, DIGITAL_INPUTS, DIGITAL_OUTPUTS, ENCODERS,
-};
-use plc_vm::v2::IoBytes;
+use plc_vm::memory::{ANALOG_INPUTS, ANALOG_OUTPUTS, DIGITAL_INPUTS, DIGITAL_OUTPUTS, ENCODERS};
+use plc_vm::IoBytes;
 
 use crate::Image;
 
@@ -63,7 +61,7 @@ pub fn outputs_to_image(io: &IoBytes, image: &mut Image) {
 #[cfg(test)]
 mod tests {
     use plc_project::Address;
-    use plc_vm::v2::memory::{Area, IO_MAP};
+    use plc_vm::memory::{Area, IO_MAP};
 
     use super::*;
 

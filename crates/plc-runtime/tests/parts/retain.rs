@@ -8,7 +8,7 @@ use std::sync::Arc;
 use plc_runtime::desk::{Desk, Scan};
 use plc_runtime::retain::RetainFile;
 use plc_runtime::state::State;
-use plc_vm::v2::{crc32, Artifact, ChangeReport, Elementary, Kind, Op, TypeDef, Value};
+use plc_vm::{crc32, Artifact, ChangeReport, Elementary, Kind, Op, TypeDef, Value};
 use serde_json::{json, Value as Json};
 
 use crate::bench::{artifact, counting, machine, Bench, PERIOD_NS};

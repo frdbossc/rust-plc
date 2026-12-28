@@ -3,7 +3,7 @@
 pub mod show;
 
 use plc_project::Address;
-use plc_vm::v2::{Elementary, Plain, TypeDef, Value as PlcValue};
+use plc_vm::{Elementary, Plain, TypeDef, Value as PlcValue};
 use serde_json::{json, Value};
 
 use crate::args::Remote;
@@ -83,7 +83,7 @@ fn set(plc: &Plc, name: &str, text: &str) -> Outcome {
     };
     match plc.put_json(&path, &json!({ "value": value })) {
         Ok(()) => Outcome::ok()
-            .text(format!("{name} = {value}"))
+            .text(format!("{name} = {}", show::word(&value)))
             .field("data", json!({ "name": name, "type": ty, "value": value })),
         Err(e) => Outcome::failed(e),
     }

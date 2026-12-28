@@ -20,7 +20,7 @@ use plc_rt::{
     TripleBufferWriter,
 };
 use plc_sim::SimInputs;
-use plc_vm::v2::{Artifact, Machine as Vm};
+use plc_vm::{Artifact, Machine as Vm};
 
 use crate::bus::BusKind;
 use crate::desk::Desk;

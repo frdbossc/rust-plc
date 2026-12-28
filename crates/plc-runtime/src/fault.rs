@@ -3,7 +3,7 @@
 use std::fmt;
 
 use plc_core::PlcError;
-use plc_vm::v2::VmFault;
+use plc_vm::VmFault;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Cause {

@@ -221,6 +221,8 @@ fn set_asks_for_the_type_first() {
             ]
         );
     }
+    let run = call(&stub, &["set", "Main.Pause", "T#90s"]);
+    assert_eq!(run.stdout, "Main.Pause = T#1m30s\n");
     let json = call(&stub, &["set", "main.count", "7", "--json"]).json();
     assert_eq!(
         json["data"],
@@ -323,7 +325,7 @@ fn deploy_sends_the_built_file() {
     for part in [
         "1 passed, 0 failed\n",
         &format!("this change keeps {report}"),
-        &format!("the PLC has kept {report}deployed "),
+        "\nthe PLC has done exactly this\ndeployed ",
     ] {
         assert!(run.stdout.contains(part), "{part}: {}", run.stdout);
     }
@@ -347,6 +349,24 @@ fn deploy_sends_the_built_file() {
     assert_eq!(json["url"], stub.url.as_str());
     assert_eq!(json["change"]["retyped"][0]["name"], "Main.z");
     assert_eq!(json["scenarios"][0]["passed"], true);
+}
+
+#[test]
+fn deploy_shows_it_when_the_change_was_another_one_than_the_plan() {
+    let project = Folder::tested();
+    let good = plc();
+    let stub = Stub::start(move |request: &Request| {
+        let (status, answer) = good(request);
+        match request.method.as_str() {
+            "PUT" => (status, answer.replace("\"kept\":7", "\"kept\":1")),
+            _ => (status, answer),
+        }
+    });
+    let run = call(&stub, &["deploy", project.arg()]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    for part in ["this change keeps 7 values\n", "the PLC has kept 1 value\n"] {
+        assert!(run.stdout.contains(part), "{part}: {}", run.stdout);
+    }
 }
 
 #[test]

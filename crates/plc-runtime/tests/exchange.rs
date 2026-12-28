@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use common::{compile, has_event, Plc, Project};
 use device::Device;
-use plc_vm::v2::Artifact;
+use plc_vm::Artifact;
 use serde_json::{json, Value as Json};
 
 /// Writes `number` to the register of the device. `Late` turns on for ever when the counter and
@@ -215,7 +215,8 @@ fn a_program_that_stops_with_an_error_is_repaired_online() {
         "{text}"
     );
     device.wait(|o| o.are_off());
-    plc.wait_for("/api/status", |s| s["outputs_off"] == true);
+    let status = plc.wait_for("/api/status", |s| s["outputs_off"] == true);
+    let text = status["fault"]["message"].as_str().unwrap();
 
     change(&plc, 4);
     let status = plc.get("/api/status");

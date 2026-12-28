@@ -1,7 +1,7 @@
 //! The standard blocks of chapters 9.2 to 9.4. The members are those of an instance, in the
 //! order in which a program sees them, with the hidden ones at the end.
 
-use plc_vm::v2::Block;
+use plc_vm::Block;
 
 use crate::interpreter::V;
 

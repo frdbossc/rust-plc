@@ -1,6 +1,6 @@
 //! Chapter 10.
 
-use plc_vm::v2::memory::{ANALOG_INPUTS, ANALOG_OUTPUTS, ENCODERS};
+use plc_vm::memory::{ANALOG_INPUTS, ANALOG_OUTPUTS, ENCODERS};
 
 use crate::run::*;
 

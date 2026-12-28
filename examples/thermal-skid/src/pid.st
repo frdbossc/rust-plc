@@ -37,6 +37,12 @@ END_VAR
     END_IF;
 
     Error := Setpoint - Actual;
+    // Infinity, or no number at all (NaN): everything stays, as if there was no call. Otherwise
+    // the integral would never be a number again.
+    IF NOT (Error - Error = 0.0) THEN
+        RETURN;
+    END_IF;
+
     IF IsRunning THEN
         Seconds := TIME_TO_REAL(TIME() - LastCall) / 1000.0;
     END_IF;

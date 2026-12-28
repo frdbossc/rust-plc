@@ -11,12 +11,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use plc_core::{Fieldbus, PlcError};
-use plc_lang::v2::{Limits, SourceFile};
+use plc_lang::{Limits, SourceFile};
 use plc_rt::RtConfig;
 use plc_runtime::bus::{BusKind, BusOptions};
 use plc_runtime::state::State;
 use plc_runtime::{Image, Options, Runtime};
-use plc_vm::v2::{source_hash, Artifact};
+use plc_vm::{source_hash, Artifact};
 use serde_json::{json, Value as Json};
 
 /// Long enough for any PC. A test only waits this long when it fails.
@@ -192,7 +192,7 @@ pub fn compile(source: &str) -> Artifact {
     let path = "src/main.st".to_string();
     let text = main_with(source).into_bytes();
     let hash = source_hash(&[(path.clone(), text.clone())]);
-    let output = plc_lang::v2::compile(&[SourceFile { path, text }], &Limits::default());
+    let output = plc_lang::compile(&[SourceFile { path, text }], &Limits::default());
     let artifact = output.artifact;
     let artifact = artifact.unwrap_or_else(|| panic!("{source}\n{:#?}", output.diagnostics));
     assert_eq!(artifact.source_hash, hash);

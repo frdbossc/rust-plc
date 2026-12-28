@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use plc_rt::TripleBufferReader;
-use plc_vm::v2::{
+use plc_vm::{
     plan, Artifact, ChangeReport, Filter, Leaf, Machine, Place, Symbols, TypeDef, Value, VmFault,
 };
 use serde::Serialize;
@@ -264,7 +264,7 @@ impl Desk {
                 let value = Value::from_plain(ty, &plain).ok_or_else(refused)?;
                 let bytes = value.to_bytes(ty).ok_or_else(refused)?;
                 let at = match leaf.place {
-                    Place::Byte(at) if at >= plc_vm::v2::memory::DATA_START => at,
+                    Place::Byte(at) if at >= plc_vm::memory::DATA_START => at,
                     _ => {
                         return Err(ServiceError::Conflict(format!(
                             "{path} has an address. Use a force or a simulated input"

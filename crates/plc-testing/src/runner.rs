@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use plc_project::Address;
-use plc_vm::v2::{Artifact, IoBytes, Machine, Value, VmFault};
+use plc_vm::{Artifact, IoBytes, Machine, Value, VmFault};
 
 use super::report::{Failure, Reading, ScenarioResult};
 use super::scenario::{address_type, Expect, Scenario, Step, Target};

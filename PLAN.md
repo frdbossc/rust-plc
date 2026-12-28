@@ -234,32 +234,32 @@ flowchart LR
 **Result:** standard Structured Text that is complete enough for real machines, fast, and proven correct.
 
 *Specification*
-- [ ] 3.1 Write `docs/language.md`: what 1.0 supports, and exact behaviour where the standard leaves room (overflow, division by zero, REAL to INT rounding, evaluation order, string length, addresses and byte order). Every rule gets a number, and CI fails if a rule has no test.
+- [x] 3.1 Write `docs/language.md`: what 1.0 supports, and exact behaviour where the standard leaves room (overflow, division by zero, REAL to INT rounding, evaluation order, string length, addresses and byte order). Every rule gets a number, and CI fails if a rule has no test.
 
 *Compiler*
-- [ ] 3.2 New front end with a real syntax tree that keeps positions in the source. Today bytecode is written while reading, so there is nothing to check, format or show.
-- [ ] 3.3 Type checker without silent conversions that lose data. It reports all errors at once, with code, file, line and a suggested fix. `plcctl explain E0123` gives the full explanation.
-- [ ] 3.4 Data types: all integer sizes, `BYTE` to `LWORD`, `REAL`, `LREAL`, `TIME`, `STRING`, enumerations, structures, arrays.
-- [ ] 3.5 `PROGRAM`, `FUNCTION` and `FUNCTION_BLOCK` with named instances, all `VAR` kinds, constants, start values, global variables, several files. Addresses for bit, byte, word and double word (`%IX`, `%IB`, `%IW`, `%ID` and the same for `%Q`), used directly or with `AT`. Outputs can be read back.
-- [ ] 3.6 `CASE`, `FOR`, `WHILE`, `REPEAT`, `EXIT`, `RETURN`, `T#` times, `(* *)` comments.
-- [ ] 3.7 Standard blocks and functions: `TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `SR`, `RS`, counters, math, conversion, selection, strings.
+- [x] 3.2 New front end with a real syntax tree that keeps positions in the source. Today bytecode is written while reading, so there is nothing to check, format or show.
+- [ ] 3.3 Type checker without silent conversions that lose data. It reports all errors at once, with code, file, line and a suggested fix. `plcctl explain E0123` gives the full explanation. Built, except `explain`.
+- [x] 3.4 Data types: all integer sizes, `BYTE` to `LWORD`, `REAL`, `LREAL`, `TIME`, `STRING`, enumerations, structures, arrays.
+- [x] 3.5 `PROGRAM`, `FUNCTION` and `FUNCTION_BLOCK` with named instances, all `VAR` kinds, constants, start values, global variables, several files. Addresses for bit, byte, word and double word (`%IX`, `%IB`, `%IW`, `%ID` and the same for `%Q`), used directly or with `AT`. Outputs can be read back.
+- [x] 3.6 `CASE`, `FOR`, `WHILE`, `REPEAT`, `EXIT`, `RETURN`, `T#` times, `(* *)` comments.
+- [x] 3.7 Standard blocks and functions: `TON`, `TOF`, `TP`, `R_TRIG`, `F_TRIG`, `SR`, `RS`, counters, math, conversion, selection, strings.
 
 *VM*
-- [ ] 3.8 Bytecode version 2: typed instructions and a fixed memory layout set by the compiler. Memory is allocated once at load, so the 512-instruction limit goes away. The project sets its own limits.
-- [ ] 3.9 Check the bytecode fully at load: stack depth, types, memory ranges, jumps. Refuse it if anything is wrong.
-- [ ] 3.10 Every run-time error (array bounds, division, too many instructions) stops with file and line.
-- [ ] 3.11 A symbol table with name, type and place of every variable, including those inside function blocks. Monitoring, trace, retain and online change all use it.
-- [ ] 3.12 Copy all state by name into a changed program, including the elapsed time of a running timer. Report what was kept, new or lost.
+- [x] 3.8 Bytecode version 2: typed instructions and a fixed memory layout set by the compiler. Memory is allocated once at load, so the 512-instruction limit goes away. The project sets its own limits.
+- [x] 3.9 Check the bytecode fully at load: stack depth, types, memory ranges, jumps. Refuse it if anything is wrong.
+- [x] 3.10 Every run-time error (array bounds, division, too many instructions) stops with file and line.
+- [x] 3.11 A symbol table with name, type and place of every variable, including those inside function blocks. Monitoring, trace, retain and online change all use it.
+- [x] 3.12 Copy all state by name into a changed program, including the elapsed time of a running timer. Report what was kept, new or lost.
 
 *Proof*
 - [ ] 3.13 Run the same test programs through our compiler, IronPLC and RuSTy, and compare every variable. Use them as separate tools in CI only, never as part of the product.
-- [ ] 3.14 Fuzz the compiler and VM with random text and random valid programs. No input may crash either.
+- [x] 3.14 Fuzz the compiler and VM with random text and random valid programs. No input may crash either.
 - [ ] 3.15 Benchmark in CI, and fail on a clear slowdown.
 
 *Tools*
 - [ ] 3.16 `plcctl fmt`: one fixed layout, so git shows only real changes.
 - [ ] 3.17 Language server and a VS Code extension: errors while typing, completion, go to definition, rename.
-- [ ] 3.18 Rewrite both examples in standard ST, then remove the old dialect. That includes `%ENC0`, and `%IW2` meaning channel 2 instead of byte 2.
+- [x] 3.18 Rewrite both examples in standard ST, then remove the old dialect. That includes `%ENC0`, and `%IW2` meaning channel 2 instead of byte 2.
 
 *After 1.0:* methods and interfaces, import of TIA SCL and TwinCAT files, translation to native code if the VM turns out too slow.
 

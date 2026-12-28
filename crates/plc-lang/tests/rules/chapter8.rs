@@ -1,6 +1,6 @@
 //! Calls.
 
-use plc_lang::v2::tree::{Argument, StatementKind, Target};
+use plc_lang::tree::{Argument, StatementKind, Target};
 
 use crate::support::*;
 
@@ -103,7 +103,7 @@ fn arguments_with_names() {
 
 /// Which parameter each argument goes to.
 fn parameters(statement: &str) -> Vec<String> {
-    let analysis = plc_lang::v2::analyze(&[source("src/a.st", &text(statement))]);
+    let analysis = plc_lang::analyze(&[source("src/a.st", &text(statement))]);
     assert_eq!(analysis.diagnostics, [], "{statement}");
     let main = analysis.checked.pous.last().expect("Main");
     let StatementKind::Call(call) = &main.body[0].kind else {

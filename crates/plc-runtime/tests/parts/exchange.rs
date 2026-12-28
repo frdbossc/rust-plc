@@ -17,7 +17,7 @@ use plc_runtime::program::{Outcome, ProgramFrame, Write};
 use plc_runtime::service::ServiceError;
 use plc_runtime::state::{Machine as States, State};
 use plc_runtime::{Forces, Image, Trace};
-use plc_vm::v2::{Artifact, Value};
+use plc_vm::{Artifact, Value};
 use serde_json::json;
 
 use crate::bench::{counting, machine};

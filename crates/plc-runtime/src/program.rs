@@ -10,8 +10,8 @@ use plc_rt::{
     spsc_channel, triple_buffer_of, SpscConsumer, SpscProducer, TripleBufferReader,
     TripleBufferWriter,
 };
-use plc_vm::v2::memory::{INPUTS_START, OUTPUTS_START};
-use plc_vm::v2::{CopyPlan, IoBytes, Machine, VmFault};
+use plc_vm::memory::{INPUTS_START, OUTPUTS_START};
+use plc_vm::{CopyPlan, IoBytes, Machine, VmFault};
 
 use crate::{io, Image};
 

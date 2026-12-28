@@ -24,6 +24,7 @@ Then open <http://127.0.0.1:8080>, or use another terminal:
 ```bash
 plcctl status
 plcctl vars
+plcctl vars Main.Pusher                   # one block of the program
 plcctl deploy examples/conveyor-sorter    # test, then change the running program
 ```
 
@@ -34,7 +35,7 @@ plcctl deploy examples/conveyor-sorter    # test, then change the running progra
 ```text
 my-machine/
 ├── machine.toml      # name, scan time, fieldbus and terminals
-├── main.st           # the program, in Structured Text
+├── src/*.st          # the program, in Structured Text
 ├── tags.toml         # names for inputs and outputs
 └── tests/*.toml      # what the program must do
 ```
@@ -47,17 +48,18 @@ name = "A part is counted once"
 [[step]]
 set = { "%IX0.0" = true, "%IX0.1" = true }
 run_ms = 25
-expect = { "%QX0.0" = true, "SortedParts" = 1 }
+expect = { "%QX0.0" = true, "Main.SortedParts" = 1 }
 ```
 
 It runs in simulated time against your own compiled program. When a check fails, `plcctl` names the file, line, step and value, and exits with code 1, so CI can use it directly.
 
 ## What you get
 
-- **Checked programs.** The compiler reports mistakes with file and line. The runtime checks the compiled program completely before it runs it.
+- **Standard Structured Text.** All integer types, REAL, LREAL, TIME, STRING, structures, enumerations and arrays; functions and function blocks; the standard timers, counters and functions of IEC 61131-3. [docs/language.md](docs/language.md) says exactly what each part does, and a test proves each rule.
+- **Checked programs.** The compiler reports all mistakes at once, with file, line, column and advice. The runtime checks the compiled program completely before it runs it. An error while running, such as an index outside an array, stops the PLC with file and line.
 - **Clear states.** `STARTING`, `STOP`, `RUN` and `FAULT`. Outside RUN the PLC turns all outputs off, also when they are forced. The status tells whether the device has confirmed it.
 - **Recovery.** After a bus fault a reset starts the fieldbus again, or the PLC does that by itself with `after_bus_fault = "restart"` in `machine.toml`. Values are kept.
-- **Online change.** A new program takes over between two scans and keeps all values. If the list of variables changed, the PLC refuses it.
+- **Online change.** A new program takes over between two scans. Every variable with the same name and type keeps its value, also a running timer. `plcctl deploy` shows which ones are new or lost, and `--plan` shows it without changing anything.
 - **A web page for any project:** variables, inputs and outputs with forcing, tags, hardware, trace and events.
 - **The same functions everywhere:** `plcctl` with `--json`, an HTTP API, and MCP for AI agents. OPC UA shows values, read-only.
 - **Real-time scan** that doesn't allocate memory or wait for locks, with SCHED_FIFO, a fixed CPU core and locked memory on Linux.
@@ -68,7 +70,8 @@ After a crash, SIGKILL or a power failure, nothing here can turn an output off a
 
 ## Not there yet
 
-- The language is a small part of Structured Text: `IF`, expressions, and built-in timers, edges and PID.
+- No methods, interfaces or pointers in the language, and one PROGRAM in each project.
+- The web page does not show the variables of the new language yet. Use `plcctl vars`.
 - Programs can't move servo axes.
 - The API has no login. It listens on this computer only, unless you change that. Don't open it to a network.
 
@@ -84,7 +87,7 @@ After a crash, SIGKILL or a power failure, nothing here can turn an output off a
 | `crates/plc-cli` | `plcctl` |
 | `crates/plc-runtime` | The PLC process: scan, web page, API |
 | `crates/plc-rt` | Real-time scan loop and buffers between threads |
-| `crates/plc-core` | Inputs and outputs, function blocks, motion |
+| `crates/plc-core` | Inputs and outputs, timers, motion |
 | `crates/plc-fieldbus`, `crates/plc-sim` | EtherCAT and Modbus TCP; simulated I/O |
 | `deploy/` | systemd service and kernel settings |
 

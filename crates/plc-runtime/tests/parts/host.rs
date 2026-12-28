@@ -7,7 +7,7 @@ use plc_runtime::fault::{Cause, Fault};
 use plc_runtime::host::{Answer, Command, REQUEST_QUEUE};
 use plc_runtime::program::{Outcome, Write};
 use plc_runtime::state::State;
-use plc_vm::v2::VmError;
+use plc_vm::VmError;
 
 use crate::bench::{change_program, counting, dividing, Bench};
 

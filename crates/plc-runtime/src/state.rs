@@ -248,8 +248,8 @@ mod tests {
     /// Every situation the PLC can be in, with a name.
     fn situations() -> Vec<(&'static str, Machine)> {
         let program = Cause::Program {
-            fault: plc_vm::v2::VmFault {
-                error: plc_vm::v2::VmError::TooManySteps,
+            fault: plc_vm::VmFault {
+                error: plc_vm::VmError::TooManySteps,
                 pc: 0,
                 this: 0,
                 value: 0,

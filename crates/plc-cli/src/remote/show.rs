@@ -6,7 +6,7 @@ use serde_json::Value;
 const TRACE_LINES: usize = 20;
 
 /// A value as one short text. Control characters from the PLC are not passed to the terminal.
-fn word(value: &Value) -> String {
+pub fn word(value: &Value) -> String {
     let text = match value {
         Value::Null => "-".to_string(),
         Value::String(text) => text.clone(),

@@ -1,8 +1,8 @@
 //! The conversions of chapter 5.3 and the functions of chapters 9.5 to 9.9.
 
-use plc_lang::v2::stdlib::Function;
-use plc_lang::v2::types::{is_bits, is_real};
-use plc_vm::v2::Elementary;
+use plc_lang::stdlib::Function;
+use plc_lang::types::{is_bits, is_real};
+use plc_vm::Elementary;
 
 use crate::interpreter::V;
 use crate::numbers::*;

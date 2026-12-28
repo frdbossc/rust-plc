@@ -1,7 +1,7 @@
 //! Variables.
 
-use plc_lang::v2::literal::Value;
-use plc_lang::v2::types::Start;
+use plc_lang::literal::Value;
+use plc_lang::types::Start;
 
 use crate::support::*;
 
@@ -103,7 +103,7 @@ fn constant_and_retain() {
 #[test]
 fn several_names_in_one_declaration() {
     let text = format!("VAR_GLOBAL a, b : INT := 5; END_VAR {PROGRAM}");
-    let checked = plc_lang::v2::analyze(&[source("src/a.st", &text)]).checked;
+    let checked = plc_lang::analyze(&[source("src/a.st", &text)]).checked;
     let found: Vec<_> = checked
         .globals
         .iter()

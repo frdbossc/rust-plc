@@ -1,10 +1,10 @@
 //! What the tests of all chapters use.
 
-use plc_lang::v2::lexer::{tokenize, TokenKind};
-use plc_lang::v2::literal::Value;
-use plc_lang::v2::tree::{ExpressionKind, StatementKind};
-use plc_lang::v2::types::Start;
-use plc_lang::v2::{analyze, consts, Diagnostic, FileId, LineIndex, Problem, SourceFile, Sources};
+use plc_lang::lexer::{tokenize, TokenKind};
+use plc_lang::literal::Value;
+use plc_lang::tree::{ExpressionKind, StatementKind};
+use plc_lang::types::Start;
+use plc_lang::{analyze, consts, Diagnostic, FileId, LineIndex, Problem, SourceFile, Sources};
 
 /// The problems of the lexer.
 pub fn lexer_problems(text: &str) -> Vec<Problem> {

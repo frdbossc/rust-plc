@@ -5,7 +5,7 @@ mod common;
 use std::fs;
 
 use common::{compile, Plc, Project, ENDLESS, OFF, SOURCE};
-use plc_vm::v2::Artifact;
+use plc_vm::Artifact;
 use serde_json::{json, Value as Json};
 
 fn put_program(plc: &Plc, artifact: &Artifact) -> common::Answer {

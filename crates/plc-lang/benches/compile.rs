@@ -5,8 +5,8 @@
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
-use plc_lang::v2::{analyze, compile, Limits, SourceFile, Sources};
-use plc_vm::v2::{Artifact, IoBytes, Machine};
+use plc_lang::{analyze, compile, Limits, SourceFile, Sources};
+use plc_vm::{Artifact, IoBytes, Machine};
 
 const BLOCK: &str = "FUNCTION_BLOCK Drive
 VAR_INPUT on : BOOL; speed : REAL; END_VAR

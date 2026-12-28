@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use plc_project::{Address, Problem};
-use plc_vm::v2::{Artifact, Elementary, Leaf, Plain, TypeDef, Value};
+use plc_vm::{Artifact, Elementary, Leaf, Plain, TypeDef, Value};
 use serde::Deserialize;
 use toml::Spanned;
 

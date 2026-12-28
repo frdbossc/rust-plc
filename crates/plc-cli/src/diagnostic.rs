@@ -32,12 +32,12 @@ pub struct Diagnostic {
     pub help: Option<String>,
 }
 
-impl From<plc_lang::v2::Diagnostic> for Diagnostic {
-    fn from(found: plc_lang::v2::Diagnostic) -> Diagnostic {
+impl From<plc_lang::Diagnostic> for Diagnostic {
+    fn from(found: plc_lang::Diagnostic) -> Diagnostic {
         Diagnostic {
             severity: match found.severity() {
-                plc_lang::v2::Severity::Error => Severity::Error,
-                plc_lang::v2::Severity::Warning => Severity::Warning,
+                plc_lang::Severity::Error => Severity::Error,
+                plc_lang::Severity::Warning => Severity::Warning,
             },
             file: found.file,
             line: Some(found.line as usize),

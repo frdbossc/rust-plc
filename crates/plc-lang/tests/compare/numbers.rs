@@ -2,9 +2,9 @@
 
 use std::cmp::Ordering;
 
-use plc_lang::v2::literal::range;
-use plc_lang::v2::tree::Operation;
-use plc_vm::v2::Elementary;
+use plc_lang::literal::range;
+use plc_lang::tree::Operation;
+use plc_vm::Elementary;
 
 /// The value modulo 2 to the power of the bits (R-5.3.1).
 pub fn wrap(value: i128, ty: Elementary) -> i128 {

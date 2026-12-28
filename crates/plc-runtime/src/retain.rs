@@ -8,8 +8,8 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use plc_vm::v2::memory::MAX_MEMORY_LEN;
-use plc_vm::v2::{crc32, plan, Artifact, ChangeReport, Filter, Machine, Symbols};
+use plc_vm::memory::MAX_MEMORY_LEN;
+use plc_vm::{crc32, plan, Artifact, ChangeReport, Filter, Machine, Symbols};
 
 use crate::desk::Values;
 

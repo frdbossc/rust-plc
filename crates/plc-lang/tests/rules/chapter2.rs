@@ -1,7 +1,7 @@
 //! Program parts, and which names can be used.
 
-use plc_lang::v2::analyze;
-use plc_lang::v2::tree::Class;
+use plc_lang::analyze;
+use plc_lang::tree::Class;
 
 use crate::support::*;
 
@@ -495,5 +495,5 @@ fn an_error_has_a_code_a_place_and_a_text() {
     // A warning is no error.
     let text = "PROGRAM P VAR t : TON; END_VAR END_PROGRAM";
     let found = check(text);
-    assert_eq!(found[0].severity(), plc_lang::v2::Severity::Warning);
+    assert_eq!(found[0].severity(), plc_lang::Severity::Warning);
 }

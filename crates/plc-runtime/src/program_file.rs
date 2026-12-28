@@ -4,7 +4,7 @@ use std::fs;
 use std::io::ErrorKind;
 
 use plc_project::Project;
-use plc_vm::v2::{source_hash, Artifact};
+use plc_vm::{source_hash, Artifact};
 
 /// The error is for the user: what is wrong and what to do about it.
 pub fn load(project: &Project) -> Result<Artifact, String> {

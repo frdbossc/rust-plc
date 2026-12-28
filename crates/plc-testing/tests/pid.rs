@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use plc_lang::v2::{compile, Limits, SourceFile};
+use plc_lang::{compile, Limits, SourceFile};
 use plc_testing::{runner, scenario};
 
 /// Its inputs come from analog inputs, so a scenario can set them.
@@ -17,10 +17,14 @@ VAR
     Ki AT %IW68 : INT;
     Kd AT %IW70 : INT;
     Setpoint AT %IW72 : INT;
+    Broken AT %IX0.2 : BOOL;
+    Zero, Value : REAL;
     p : PID := (Low := -50.0, High := 50.0);
 END_VAR
+    Value := Actual;
+    IF Broken THEN Value := Zero / Zero; END_IF;
     IF NOT Skip THEN
-        p(Enable := Enable, Setpoint := Setpoint, Actual := Actual, Kp := Kp, Ki := Ki, Kd := Kd);
+        p(Enable := Enable, Setpoint := Setpoint, Actual := Value, Kp := Kp, Ki := Ki, Kd := Kd);
     END_IF;
 END_PROGRAM
 ";
@@ -133,6 +137,26 @@ expect = { "Main.p.Output" = 0.0 }
 [[step]]
 run_ms = 1000
 expect = { "Main.p.Output" = 1.0 }
+"#,
+    );
+}
+
+#[test]
+fn a_value_that_is_no_number_leaves_no_trace() {
+    check(
+        "no number",
+        r#"
+[[step]]
+set = { "%IX0.0" = true, "%IW72" = 10, "%IW68" = 1 }
+run_ms = 1100
+expect = { "Main.p.Output" = 10.0 }
+[[step]]
+set = { "%IX0.2" = true }
+run_ms = 500
+expect = { "Main.p.Output" = 10.0, "Main.p.Integral" = 10.0 }
+[[step]]
+set = { "%IX0.2" = false, "%IW64" = 10 }
+expect = { "Main.p.Output" = 10.0 }
 "#,
     );
 }

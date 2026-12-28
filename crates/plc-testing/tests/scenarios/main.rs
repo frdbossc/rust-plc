@@ -2,11 +2,11 @@
 
 use std::fs;
 
-use plc_lang::v2::{compile, Limits, SourceFile};
+use plc_lang::{compile, Limits, SourceFile};
 use plc_testing::report::{Reading, ScenarioResult};
 use plc_testing::runner::{run, scans};
 use plc_testing::scenario::{files, load, parse, Scenario};
-use plc_vm::v2::{Artifact, Plain};
+use plc_vm::{Artifact, Plain};
 
 const SOURCE: &str = "TYPE Step : (Off, Auto); END_TYPE
 PROGRAM Main

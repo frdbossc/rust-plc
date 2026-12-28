@@ -2,9 +2,9 @@
 //! and type. Few variables of each type and functions that change global ones, so that what
 //! happens too early or too late shows.
 
-use plc_lang::v2::stdlib::{conversion_exists, Side, Signature};
-use plc_lang::v2::types::{as_real, converts, is_bits, is_integer, is_number, is_real};
-use plc_vm::v2::{Block, Elementary as E};
+use plc_lang::stdlib::{conversion_exists, Side, Signature};
+use plc_lang::types::{as_real, converts, is_bits, is_integer, is_number, is_real};
+use plc_vm::{Block, Elementary as E};
 
 /// SplitMix64. The same seed gives the same sequence.
 pub struct Rng(pub u64);
@@ -349,7 +349,7 @@ impl Gen<'_> {
                 format!("{}#{}", e.name(), self.rng.pick(&all))
             }
             Ty::El(e) => {
-                let (low, high) = plc_lang::v2::literal::range(*e).expect("a range");
+                let (low, high) = plc_lang::literal::range(*e).expect("a range");
                 let value = match self.rng.below(8) {
                     0 => high,
                     1 => low,
@@ -1039,7 +1039,7 @@ impl Gen<'_> {
                 });
                 next = last + 1 + self.rng.below(3);
             }
-            let (_, high) = plc_lang::v2::literal::range(e).expect("a range");
+            let (_, high) = plc_lang::literal::range(e).expect("a range");
             labels.push(high.to_string());
         } else {
             labels.extend(COLORS.iter().take(3).map(|c| format!("Color#{c}")));
@@ -1063,7 +1063,7 @@ impl Gen<'_> {
         let choice = self.rng.below(LOOP_TYPES.len());
         let ty = LOOP_TYPES[choice];
         let variable = format!("i{level}_{}", ty.name());
-        let (low, high) = plc_lang::v2::literal::range(ty).expect("a range");
+        let (low, high) = plc_lang::literal::range(ty).expect("a range");
         let limited = |g: &mut Self| format!("LIMIT(0, {}, 4)", g.converting(&Ty::El(ty), 1));
         let head = match self.rng.below(8) {
             0 => format!("{} TO {high}", high - self.rng.below(3) as i128),

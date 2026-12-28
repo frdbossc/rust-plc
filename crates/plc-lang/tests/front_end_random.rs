@@ -3,8 +3,8 @@
 
 use std::time::Instant;
 
-use plc_lang::v2::lexer::{tokenize, TokenKind};
-use plc_lang::v2::{analyze, compile, parse, FileId, Limits, Severity, SourceFile, MAX_FILE_BYTES};
+use plc_lang::lexer::{tokenize, TokenKind};
+use plc_lang::{analyze, compile, parse, FileId, Limits, Severity, SourceFile, MAX_FILE_BYTES};
 
 /// SplitMix64. The same seed gives the same sequence.
 struct Rng(u64);

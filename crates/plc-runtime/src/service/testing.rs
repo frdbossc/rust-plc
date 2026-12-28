@@ -9,7 +9,7 @@ use plc_core::{PlcProgram, ScanContext};
 use plc_project::{AfterBusFault, Limits, MachineConfig, PlcConfig};
 use plc_rt::JitterSnapshot;
 use plc_sim::SimulatedFieldbus;
-use plc_vm::v2::Artifact;
+use plc_vm::Artifact;
 
 use super::{ScanSide, Service, Setup};
 use crate::bus::BusKind;
@@ -24,11 +24,11 @@ pub fn compile(source: &str) -> Artifact {
         true => source.to_string(),
         false => format!("PROGRAM Main\n{source}\nEND_PROGRAM"),
     };
-    let file = plc_lang::v2::SourceFile {
+    let file = plc_lang::SourceFile {
         path: "src/main.st".to_string(),
         text: text.into_bytes(),
     };
-    let output = plc_lang::v2::compile(&[file], &plc_lang::v2::Limits::default());
+    let output = plc_lang::compile(&[file], &plc_lang::Limits::default());
     let artifact = output.artifact;
     let artifact = artifact.unwrap_or_else(|| panic!("{:?}", output.diagnostics));
     Artifact::decode(&artifact.encode()).unwrap()

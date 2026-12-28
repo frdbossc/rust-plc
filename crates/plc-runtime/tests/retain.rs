@@ -22,7 +22,7 @@ fn retained_variables_survive_a_restart_and_others_do_not() {
     let plc = project.start();
     assert_eq!(plc.variable("Main.Count"), 1234);
     assert_eq!(plc.variable("Main.Enable"), false);
-    assert!(plc.has_event("INFO", "Retained variables: 1 values kept, 0 new, 0 lost"));
+    assert!(plc.has_event("INFO", "Retained variables: 1 value kept, 0 new, 0 lost"));
     plc.set_inputs(json!({ "%IX0.1": true }));
     assert_eq!(plc.variable("Main.Count"), 1334);
 }

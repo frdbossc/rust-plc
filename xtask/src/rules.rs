@@ -10,7 +10,7 @@ use std::path::Path;
 
 const LANGUAGE: &str = "docs/language.md";
 const PENDING: &str = "docs/rules-pending.txt";
-const DIAGNOSTICS: &str = "crates/plc-lang/src/v2/diag.rs";
+const DIAGNOSTICS: &str = "crates/plc-lang/src/diag.rs";
 /// The chapter with the table of all codes.
 const CODES_CHAPTER: &str = "## 13.";
 /// Codes of the project files. The compiler doesn't use them.
@@ -377,7 +377,7 @@ mod tests {
         );
         assert_eq!(problems, [""; 0]);
         codes(language, r#""E0101" "E0104" "E0500""#, &mut problems);
-        let file = "crates/plc-lang/src/v2/diag.rs";
+        let file = "crates/plc-lang/src/diag.rs";
         assert_eq!(
             problems,
             [

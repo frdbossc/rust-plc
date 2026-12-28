@@ -2,10 +2,10 @@
 //! something. The lists follow from the tables of the language, not from what the generator
 //! happens to make.
 
-use plc_lang::v2::stdlib::{conversion_exists, Allowed, Function, Side, FUNCTIONS};
-use plc_lang::v2::types::{as_real, converts, is_bits, is_integer, is_number, is_real};
-use plc_vm::v2::op::OPS;
-use plc_vm::v2::{Block, Elementary};
+use plc_lang::stdlib::{conversion_exists, Allowed, Function, Side, FUNCTIONS};
+use plc_lang::types::{as_real, converts, is_bits, is_integer, is_number, is_real};
+use plc_vm::op::OPS;
+use plc_vm::{Block, Elementary};
 
 use crate::Seen;
 

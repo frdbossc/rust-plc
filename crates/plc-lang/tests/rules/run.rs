@@ -1,7 +1,7 @@
 //! Compiles a text, runs it, and reads variables by their path.
 
-use plc_lang::v2::{compile, listing, Limits, SourceFile};
-use plc_vm::v2::{Artifact, IoBytes, Machine, Value, VmFault};
+use plc_lang::{compile, listing, Limits, SourceFile};
+use plc_vm::{Artifact, IoBytes, Machine, Value, VmFault};
 
 use crate::support::{main_with, source, typed_with};
 
@@ -121,7 +121,7 @@ impl Plc {
         let bytes = value
             .to_bytes(ty)
             .unwrap_or_else(|| panic!("{path}: {value:?}"));
-        let plc_vm::v2::Place::Byte(at) = leaf.place else {
+        let plc_vm::Place::Byte(at) = leaf.place else {
             panic!("{path} is a bit");
         };
         assert!(self.machine.write(at, &bytes), "{path}");

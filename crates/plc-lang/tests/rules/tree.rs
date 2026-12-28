@@ -1,7 +1,7 @@
 //! Expressions as text with every bracket, to see what binds first.
 
-use plc_lang::v2::ast::{Expr, Literal, Node, Part, Start, Step, Stmt, Variable};
-use plc_lang::v2::{parse, FileId};
+use plc_lang::ast::{Expr, Literal, Node, Part, Start, Step, Stmt, Variable};
+use plc_lang::{parse, FileId};
 
 /// The tree of an expression. It must have no errors.
 pub fn tree(expression: &str) -> String {

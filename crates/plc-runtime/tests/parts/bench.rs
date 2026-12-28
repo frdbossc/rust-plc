@@ -11,8 +11,8 @@ use plc_runtime::program::{Outcome, ProgramFrame, ScanProgram, Write};
 use plc_runtime::service::ServiceError;
 use plc_runtime::state::{Machine as States, State};
 use plc_runtime::Image;
-use plc_vm::v2::memory::DATA_START;
-use plc_vm::v2::{
+use plc_vm::memory::DATA_START;
+use plc_vm::{
     Artifact, Block, Elementary, IntType, LineEntry, Lines, Machine, MemType, Op, Place, Program,
     Symbols,
 };

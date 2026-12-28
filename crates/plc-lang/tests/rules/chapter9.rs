@@ -1,6 +1,6 @@
 //! The standard library: names, parameters and types.
 
-use plc_lang::v2::stdlib::FUNCTIONS;
+use plc_lang::stdlib::FUNCTIONS;
 
 use crate::support::*;
 

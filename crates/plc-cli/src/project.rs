@@ -6,9 +6,9 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process;
 
-use plc_lang::v2::{codes, compile, Limits, SourceFile};
+use plc_lang::{codes, compile, Limits, SourceFile};
 use plc_project::{Address, Problem, Project, SourceError, Tag};
-use plc_vm::v2::Artifact;
+use plc_vm::Artifact;
 
 use crate::diagnostic::{Diagnostic, Severity, PROJECT_FILE, SHARED_ADDRESS};
 use crate::output::Outcome;

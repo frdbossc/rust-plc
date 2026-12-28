@@ -1,6 +1,6 @@
 //! Values of variables as JSON.
 
-use plc_vm::v2::Plain;
+use plc_vm::Plain;
 use serde_json::{Number, Value as Json};
 
 pub fn to_json(plain: Plain) -> Json {

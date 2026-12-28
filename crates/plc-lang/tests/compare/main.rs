@@ -17,9 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use generator::{program, Rng};
 use interpreter::{Interpreter, Stop, V};
-use plc_lang::v2::lexer::tokenize;
-use plc_lang::v2::{analyze, compile, listing, FileId, Limits, SourceFile};
-use plc_vm::v2::{Artifact, IoBytes, Leaf, Machine, Place, Value};
+use plc_lang::lexer::tokenize;
+use plc_lang::{analyze, compile, listing, FileId, Limits, SourceFile};
+use plc_vm::{Artifact, IoBytes, Leaf, Machine, Place, Value};
 
 /// A scan time that isn't a whole number of milliseconds.
 const SCAN_NS: u64 = 3_700_001;

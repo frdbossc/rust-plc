@@ -1,7 +1,7 @@
 //! Types.
 
-use plc_lang::v2::literal::Value;
-use plc_lang::v2::types::{Start, Type};
+use plc_lang::literal::Value;
+use plc_lang::types::{Start, Type};
 
 use crate::support::*;
 
@@ -15,7 +15,7 @@ fn declared(ty: &str) -> String {
 #[test]
 fn ranges_of_the_elementary_types() {
     let size = |ty: &str| {
-        let ty = plc_lang::v2::literal::elementary(ty).unwrap();
+        let ty = plc_lang::literal::elementary(ty).unwrap();
         ty.size() * 8
     };
     for (ty, bits, low, high) in [
@@ -95,10 +95,10 @@ fn a_string_has_no_index() {
 
 fn values(list: &str) -> Vec<(String, i16)> {
     let text = format!("TYPE Mode : ({list}); END_TYPE {PROGRAM}");
-    let checked = plc_lang::v2::analyze(&[source("src/a.st", &text)]);
+    let checked = plc_lang::analyze(&[source("src/a.st", &text)]);
     assert_eq!(checked.diagnostics, [], "{list}");
     let text = main_with("x : Mode;", ";") + &text.replace(PROGRAM, "");
-    let checked = plc_lang::v2::analyze(&[source("src/a.st", &text)]).checked;
+    let checked = plc_lang::analyze(&[source("src/a.st", &text)]).checked;
     let Type::Enumeration(enumeration) = checked.types.get(checked.pous[0].variables[0].ty) else {
         panic!("an enumeration");
     };
@@ -187,7 +187,7 @@ fn the_start_value_of_an_enumeration() {
     let start = |list: &str| {
         let text =
             format!("TYPE Mode : {list}; END_TYPE PROGRAM P VAR x : Mode; END_VAR END_PROGRAM");
-        let checked = plc_lang::v2::analyze(&[source("src/a.st", &text)]).checked;
+        let checked = plc_lang::analyze(&[source("src/a.st", &text)]).checked;
         match checked.types.get(checked.pous[0].variables[0].ty) {
             Type::Enumeration(enumeration) => enumeration.start,
             _ => panic!("an enumeration"),
@@ -300,7 +300,7 @@ fn bounds_of_an_array() {
             "ARRAY[2147483647..2147483647] OF INT",
         ),
     ] {
-        let checked = plc_lang::v2::analyze(&[source("src/a.st", &declared(ty))]);
+        let checked = plc_lang::analyze(&[source("src/a.st", &declared(ty))]);
         assert_eq!(checked.diagnostics, [], "{ty}");
         let checked = checked.checked;
         assert_eq!(checked.types.name(checked.pous[0].variables[0].ty), name);

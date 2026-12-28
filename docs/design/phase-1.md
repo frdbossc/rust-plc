@@ -16,7 +16,7 @@ The compiler never runs inside `plc-runtime`. The runtime loads only a `.plcb` f
 | Crate | Depends on | `std` |
 |---|---|---|
 | `plc-core` | nothing | no |
-| `plc-vm` | nothing of ours | no, but `alloc` |
+| `plc-vm` | `plc-core` | no, but `alloc` |
 | `plc-lang` | `plc-vm` | yes |
 | `plc-project` | nothing of ours | yes |
 | `plc-rt`, `plc-fieldbus`, `plc-sim` | `plc-core` (fieldbus and sim also `plc-rt`) | yes |
@@ -340,7 +340,7 @@ A step sets inputs, runs, then checks. Keys are addresses or full paths of varia
 | `plcctl check DIR` | loads the project and compiles. Shows all errors and warnings | 0 ok, 1 errors in the project |
 | `plcctl build DIR` | check, then writes `build/program.plcb` | same |
 | `plcctl test DIR` | runs the scenario files | 0 all passed, 1 failure or no tests |
-| `plcctl deploy DIR` | test, build, ask the PLC what becomes of its variables, then `PUT /api/program`. Shows the report before and after | 1 when the PLC is another machine, refuses or doesn't run the program |
+| `plcctl deploy DIR` | test, build, ask the PLC what becomes of its variables, then `PUT /api/program`. Shows the report before, and after it when that is another one | 1 when the PLC is another machine, refuses or doesn't run the program |
 | `plcctl status`, `vars [PREFIX]`, `set NAME VALUE`, `io`, `start`, `stop`, `reset`, `force`, `unforce`, `events`, `trace` | the HTTP API | 1 on an error from the PLC |
 
 All take `--json`. Commands that talk to a PLC, and `deploy`, take `--url` (default `http://127.0.0.1:8080`; `http://` may be left out; there is no TLS and no proxy). Exit code 2 is wrong usage.

@@ -44,7 +44,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use plc_core::{ForceTable, ProcessImage};
 use plc_rt::TraceCapture;
-use plc_vm::v2::memory;
+use plc_vm::memory;
 
 pub use runtime::{Options, Runtime};
 

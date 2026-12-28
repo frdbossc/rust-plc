@@ -4,16 +4,16 @@
 
 use std::collections::BTreeMap;
 
-use plc_lang::v2::ast::PouKind;
-use plc_lang::v2::consts::integer_value;
-use plc_lang::v2::literal::{Address, AddressSize, Value};
-use plc_lang::v2::source::Span;
-use plc_lang::v2::stdlib::{Allowed, Function, FUNCTIONS};
-use plc_lang::v2::tree::*;
-use plc_lang::v2::types::{Start, Type, TypeId};
-use plc_lang::v2::LineIndex;
-use plc_vm::v2::memory::Area;
-use plc_vm::v2::Elementary;
+use plc_lang::ast::PouKind;
+use plc_lang::consts::integer_value;
+use plc_lang::literal::{Address, AddressSize, Value};
+use plc_lang::source::Span;
+use plc_lang::stdlib::{Allowed, Function, FUNCTIONS};
+use plc_lang::tree::*;
+use plc_lang::types::{Start, Type, TypeId};
+use plc_lang::LineIndex;
+use plc_vm::memory::Area;
+use plc_vm::Elementary;
 
 use crate::blocks;
 use crate::numbers::*;

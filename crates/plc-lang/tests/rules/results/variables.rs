@@ -1,6 +1,6 @@
 //! Chapters 3 and 4.
 
-use plc_vm::v2::Value;
+use plc_vm::Value;
 
 use crate::run::*;
 

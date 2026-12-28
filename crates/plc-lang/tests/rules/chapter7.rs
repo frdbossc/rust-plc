@@ -24,7 +24,7 @@ fn all_errors_come_in_the_order_of_the_text() {
         source("src/b.st", "PROGRAM P\nx := 1;\nEND_PROGRAM"),
         source("src/a.st", "FUNCTION F\ny := 1;\nz := 1;\nEND_FUNCTION"),
     ];
-    let found = plc_lang::v2::analyze(&files).diagnostics;
+    let found = plc_lang::analyze(&files).diagnostics;
     let places: Vec<_> = found.iter().map(|d| (d.file.as_str(), d.line)).collect();
     assert_eq!(places, [("src/a.st", 2), ("src/a.st", 3), ("src/b.st", 2)]);
 }

@@ -134,10 +134,11 @@ pub fn deploy_command(dir: &Path, skip_tests: bool, other_machine: bool, url: &s
     outcome = outcome.field("skipped_tests", skip_tests).field("crc", crc);
     let plc = Plc::new(url);
     // First what will happen, so that it is on the screen also when the change goes wrong.
-    match ready(&plc, &checked, other_machine).and_then(|()| plc.plan_program(bytes)) {
-        Ok(plan) => outcome = outcome.text(show::change("this change keeps", &plan)),
+    let plan = match ready(&plc, &checked, other_machine).and_then(|()| plc.plan_program(bytes)) {
+        Ok(plan) => plan,
         Err(e) => return outcome.fail(e),
-    }
+    };
+    outcome = outcome.text(show::change("this change keeps", &plan));
     let sent = plc
         .put_program(bytes)
         .and_then(|change| wait_for_program(&plc, crc).map(|()| change));
@@ -145,10 +146,15 @@ pub fn deploy_command(dir: &Path, skip_tests: bool, other_machine: bool, url: &s
         Ok(change) => change,
         Err(e) => return outcome.fail(e),
     };
+    let done = match change == plan {
+        true => "the PLC has done exactly this".to_string(),
+        // Somebody else changed the program in between.
+        false => show::change("the PLC has kept", &change),
+    };
     let line = format!("deployed {} to {}", path.display(), plc.url());
     outcome
         .field("url", plc.url())
-        .text(show::change("the PLC has kept", &change))
+        .text(done)
         .field("change", change)
         .text(line)
 }

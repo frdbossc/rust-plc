@@ -1,6 +1,6 @@
 //! The answers of the service, in the shapes of `docs/design/phase-1.md`.
 
-use plc_vm::v2::{Artifact, ChangeReport};
+use plc_vm::{Artifact, ChangeReport};
 use serde::Serialize;
 use serde_json::Value as Json;
 

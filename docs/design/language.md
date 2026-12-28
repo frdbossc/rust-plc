@@ -42,7 +42,7 @@ Main choices:
 | `tree` | the checked tree |
 | `layout` | sizes, addresses, and start values as bytes |
 | `emit` | checked tree to instructions, line table and symbols (code, places, values, texts, calls, symbols) |
-| `diag` | `Diagnostic`, the codes, and the long text for `plcctl explain` |
+| `diag` | `Diagnostic` and the codes, each with one line of meaning |
 
 ```rust
 pub struct SourceFile { pub path: String, pub text: Vec<u8> }      // path relative to the project, with '/'
@@ -510,7 +510,7 @@ Measured in step J1 with `cargo bench -p plc-lang`, on the same laptop: a progra
 
 ### Handing over a program
 
-Today the program is `Copy` and stays in a triple buffer, where the scan uses it in place. The new program has any size, and needs memory that the scan can write. So a `Box` goes in and a `Box` comes back. The property stays: in the scan nothing is allocated, freed or copied, except the values of the variables.
+A program has any size, and needs memory that the scan can write. So a `Box` goes in and a `Box` comes back. In the scan nothing is allocated, freed or copied, except the values of the variables.
 
 ```rust
 pub struct Change {
@@ -525,7 +525,7 @@ to_scan: Box<Change>      from_scan: (Box<Change>, bool)   // false: refused
 
 Every program that is loaded gets the next `generation`. The CRC isn't enough, because the same file can be loaded twice.
 
-Outside the scan, in `Service::change_program`, one at a time:
+Outside the scan, in `Desk::change`, one at a time:
 
 1. `decode`, which verifies.
 2. `Machine::new`. It writes every page of its memory, so the scan never waits for a page.
@@ -543,6 +543,8 @@ In the scan, at its start, after the requests and before the program:
 Outside again:
 
 10. Take the old `Box` and free it. Replace the active symbols. Log what was kept, new and lost.
+
+`Desk::plan` does step 3 only: `POST /api/program/plan` and `plcctl deploy --plan` show the report without a change. The PLC makes this plan, and not `plcctl`, because it has the symbols of the program that really runs. So nothing has to be sent back, and the plan is the one that the change would use.
 
 **No value gets lost**, because the copy is made in the scan thread, between the last instruction of the old program and the first of the new one. Nobody else writes that memory: writes from the API are requests that the scan itself carries out.
 
@@ -637,9 +639,11 @@ The scan makes a copy at the end of a turn when
 - the program is new in this turn, because its buffers still have the start values,
 - the state leaves RUN, or a run of the engine ends (`PlcProgram::on_engine_end`). So the last values are always there, also for saving.
 
+**What a copy costs.** Each copy is of all variables, also when somebody asks for one of them, or when only a few are retained. Saving asks for one every 5 s, when the program has retained variables, and OPC UA for 20 in each second. It is one copy of memory at the end of a scan. Measured in the release build on the laptop of section 8, as the time of a whole scan: 0.12 ms with 1 MB of variables, which is the default limit, and 1.3 ms with 16 MB, at most 2.5 ms. That is fine for now. When it becomes too long for a scan, copy only the retained ranges for saving, or a part in each scan.
+
 The inputs and outputs in the copy come from the process image, because the `Machine` only gets them in a scan. So a variable with `AT` is right in every state.
 
-A reader looks at the turn of the newest frame, sets the flag, waits for a frame with a higher `data_turn`, and reads the buffer. So a value that was written before the question is always in it. When the process stops or the scan thread is gone, it reads the last copy without waiting. When the scan thread broke off in the turn of an online change, before the first copy of the new program, the values are gone: reading gives 409, and nothing is saved over the last file. Only one thread at a time reads the buffers; `Desk` keeps them behind a lock, and never holds it while it waits.
+A reader looks at the turn of the newest frame, sets the flag, waits for a frame with a higher `data_turn`, and reads the buffer. So a value that was written before the question is always in it. When the process stops or the scan thread is gone, it reads the last copy without waiting. When the scan thread broke off in the turn of an online change, before the first copy of the new program, the values are gone: reading gives 409, and nothing is saved over the last file. When the scan doesn't answer, reading gives 503: an old value must never look like a new one. Only one thread at a time reads the buffers; `Desk` keeps them behind a lock, and never holds it while it waits.
 
 ### `/api/variables`
 
@@ -707,7 +711,7 @@ fn a_product_wraps_in_the_type_of_its_operands() {
 
 ## 12. Differences from the phase 1 contract
 
-[phase-1.md](phase-1.md) changes in the step "switch" (section 13), not before.
+The switch (section 13) has made these changes, and [phase-1.md](phase-1.md) has them.
 
 | Phase 1 | Phase 3 |
 |---|---|
@@ -728,11 +732,11 @@ fn a_product_wraps_in_the_type_of_its_operands() {
 | request body up to 1 MiB | up to 64 MiB for `PUT /api/program`; the rest stays |
 | `.plcb` and retain file version 1 | version 2; version 1 is refused with a clear message |
 
-`plc_core::Hysteresis` and `Pid` have no user any more after the switch and are deleted then.
+`Hysteresis`, `Pid`, `RTrig` and `FTrig` of `plc-core` had no user any more and are deleted. The edges are in `plc_vm::blocks`.
 
 ## 13. Order of building
 
-Each step leaves `cargo xtask ci` green. Until the switch, the new code stands in `plc_lang::v2` and `plc_vm::v2`, next to the old, and only tests use it. A is the agent for `plc-lang`, B the one for `plc-vm`.
+All of this is built, except what the table says about J3. Each step left `cargo xtask ci` green. Until the switch, the new code stood in `plc_lang::v2` and `plc_vm::v2`, next to the old, and only tests used it. A is the agent for `plc-lang`, B the one for `plc-vm`.
 
 | Step | Who | PLAN | Content | Ready when |
 |---|---|---|---|---|
@@ -748,7 +752,7 @@ Each step leaves `cargo xtask ci` green. Until the switch, the new code stands i
 | B5 | B | 3.15 | benchmark | the target of section 8 on hand-made programs |
 | J1 | A, B | 3.4 to 3.7 | `layout`, `emit`: elementary types and statements first, then functions and blocks, then strings, structures and arrays. B tests, reviews, and prepares the runtime parts of J2 that can stand alone: `write_with`, `Change` | the rules of chapters 2 to 9 run |
 | J2 | one | 3.18 in part | **the switch**, below | both examples and all tools use the new compiler |
-| J3 | A, B | 3.12 | `plcctl deploy` shows the report; the remaining rules; more random tests | `rules-pending.txt` is empty |
+| J3 | A, B | 3.12 | `plcctl deploy` shows the report and the remaining rules, both done in J2; more random tests | `rules-pending.txt` is empty |
 
 A1 to A4 and B1 to B5 run at the same time.
 
@@ -756,8 +760,8 @@ A1 to A4 and B1 to B5 run at the same time.
 
 - `plc-project`: reads `src/`, `[limits]`, and addresses by the new map. `Address` is one of the points of R-10.4.2 and tells its byte, bit and size.
 - `plc-testing`: `Machine`, paths and values of all types.
-- `plc-runtime`: `IoBytes`, `Change`, reading values, requests with a generation, retain file version 2, forces, simulated inputs and tags with the new addresses, fault texts, the API of section 10, MCP and OPC UA (a name for each variable of the list, up to 10,000).
-- `plcctl` and the web page: paths, new values, the new answer of `/api/variables`.
+- `plc-runtime`: `IoBytes`, `Change`, reading values, requests with a generation, retain file version 2, forces, simulated inputs and tags with the new addresses, fault texts, the API of section 10, MCP and OPC UA (a name for each variable of the list, up to 10,000). The library for OPC UA can't take a name away, so the server starts again when an online change adds, removes or retypes a variable.
+- `plcctl`: paths, new values, the new answer of `/api/variables`. The web page follows in another change.
 - Both examples move to the new language, with their tests, tags and address texts. The PID of one of them becomes a block in ST.
 - The old compiler, VM, their tests and `v2` as a name go away. The files move one level up.
 - `phase-1.md`, `README.md` and `AGENTS.md` get the changes of section 12.

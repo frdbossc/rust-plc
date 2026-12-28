@@ -9,7 +9,7 @@ use plc_runtime::program::{
 };
 use plc_runtime::service::ServiceError;
 use plc_runtime::state::State;
-use plc_vm::v2::{Artifact, Block, CopyPlan, Elementary, Kind, Op, Place};
+use plc_vm::{Artifact, Block, CopyPlan, Elementary, Kind, Op, Place};
 use serde_json::{json, Value as Json};
 
 use crate::bench::{artifact, counting, dividing, machine, Bench, PERIOD_NS};

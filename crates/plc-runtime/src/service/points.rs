@@ -2,7 +2,7 @@
 
 use plc_project::{Address, Tag};
 use plc_sim::InputImage;
-use plc_vm::v2::{Elementary, TypeDef, Value};
+use plc_vm::{Elementary, TypeDef, Value};
 use serde_json::{Map, Value as Json};
 
 use crate::desk::Values;

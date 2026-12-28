@@ -5,13 +5,13 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
-use plc_vm::v2::plan::MAX_COPY_RANGES;
-use plc_vm::v2::{
+use plc_vm::plan::MAX_COPY_RANGES;
+use plc_vm::{
     verify, Artifact, Block, Cmp, CopyPlan, CopyRange, Flags, IntType, IoBytes, Kind, LineEntry,
     Lines, Machine, Math2, MemType, Op, Place, Program, Symbol, Symbols, TypeDef, TypeId, VmError,
 };
 
-#[path = "../tests/v2/builder.rs"]
+#[path = "../tests/vm/builder.rs"]
 mod builder;
 use builder::{load, store, Builder};
 

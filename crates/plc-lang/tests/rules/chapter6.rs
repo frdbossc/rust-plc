@@ -1,6 +1,6 @@
 //! Expressions.
 
-use plc_lang::v2::literal::Value;
+use plc_lang::literal::Value;
 
 use crate::support::*;
 
@@ -23,10 +23,10 @@ fn refused_all(code: &str, statements: &[&str]) {
 /// The value of an expression of only untyped numbers, in a type that holds it.
 fn value(ty: &str, expression: &str) -> Value {
     let text = format!("VAR_GLOBAL x : {ty} := {expression}; END_VAR PROGRAM P END_PROGRAM");
-    let analysis = plc_lang::v2::analyze(&[source("src/a.st", &text)]);
+    let analysis = plc_lang::analyze(&[source("src/a.st", &text)]);
     assert_eq!(analysis.diagnostics, [], "{expression}");
     match &analysis.checked.globals[0].start {
-        plc_lang::v2::types::Start::Value(value) => value.clone(),
+        plc_lang::types::Start::Value(value) => value.clone(),
         other => panic!("{expression}: {other:?}"),
     }
 }

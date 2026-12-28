@@ -18,7 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use opcua_kit::server::{Server, ServerError, Variable};
-use plc_vm::v2::{Elementary, Leaf, TypeDef, Value};
+use plc_vm::{Elementary, Leaf, TypeDef, Value};
 
 use crate::desk::Values;
 use crate::events::Severity;

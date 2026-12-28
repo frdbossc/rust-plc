@@ -1,9 +1,9 @@
 //! Source text.
 
-use plc_lang::v2::lexer::{Sym, TokenKind};
-use plc_lang::v2::literal::{self, Literal, Value};
-use plc_lang::v2::names::{Keyword, NoCase};
-use plc_vm::v2::Elementary;
+use plc_lang::lexer::{Sym, TokenKind};
+use plc_lang::literal::{self, Literal, Value};
+use plc_lang::names::{Keyword, NoCase};
+use plc_vm::Elementary;
 
 use crate::support::*;
 

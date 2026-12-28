@@ -1,8 +1,8 @@
 //! Addresses.
 
-use plc_lang::v2::lexer::TokenKind;
-use plc_lang::v2::literal::{self, Address, AddressSize};
-use plc_vm::v2::memory::Area;
+use plc_lang::lexer::TokenKind;
+use plc_lang::literal::{self, Address, AddressSize};
+use plc_vm::memory::Area;
 
 use crate::support::*;
 

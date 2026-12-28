@@ -1,7 +1,7 @@
 //! What the parser alone decides, from all chapters, and how it goes on after an error.
 
-use plc_lang::v2::ast::{Part, PouKind, SectionKind, Stmt};
-use plc_lang::v2::{parse, FileId, SourceFile, MAX_FILES, MAX_FILE_BYTES, MAX_SOURCE_BYTES};
+use plc_lang::ast::{Part, PouKind, SectionKind, Stmt};
+use plc_lang::{parse, FileId, SourceFile, MAX_FILES, MAX_FILE_BYTES, MAX_SOURCE_BYTES};
 
 use crate::support::*;
 use crate::tree::{show_start, tree};
