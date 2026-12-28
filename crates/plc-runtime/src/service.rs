@@ -342,10 +342,8 @@ impl Service {
         self.bus_status.as_ref().map_or(0, BusStatus::lost_frames)
     }
 
-    /// Looks at what nobody may have asked for, so it gets into the events. Also takes back the
-    /// old program of an online change that took too long for its client.
+    /// Looks at what nobody may have asked for, so it gets into the events.
     pub fn watch(&self) {
-        self.desk.collect();
         let off = self.outputs_off(); // reads a frame too
         if off && self.owes_confirmation.swap(false, Ordering::AcqRel) {
             let text = "The device has confirmed that its outputs are off";

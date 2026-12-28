@@ -285,16 +285,16 @@ For clients of before phase 3. Everything that isn't here is as it was.
 1. `GET /api/variables` gives an object, in parts of 1000 variables unless `limit` says otherwise. Show `total`, and use `prefix` and `offset` for the rest.
 
    ```json
-   {"total": 18, "variables": [
-     {"name": "Main.SortedParts", "type": "UDINT", "value": 12, "retain": true},
+   {"total": 28, "variables": [
+     {"name": "Main.Pusher.PushTime", "type": "TIME", "value": "T#150ms", "retain": false},
      {"name": "Main.Pusher.Step", "type": "DiverterStep", "value": "Tracking", "retain": false},
-     {"name": "Main.Pusher.PushTime", "type": "TIME", "value": "T#150ms", "retain": false}]}
+     {"name": "Main.SortedParts", "type": "UDINT", "value": 12, "retain": true}]}
    ```
 
 2. Names are full paths: `Main.SortedParts`, no longer `SortedParts`. A path can have `.`, `[`, `]` and `,`. In a URL the last three may be percent-encoded.
-3. `type` can be any type of the language: `BOOL`, `BYTE`, `WORD`, `DWORD`, `LWORD`, `SINT`, `USINT`, `INT`, `UINT`, `DINT`, `UDINT`, `LINT`, `ULINT`, `REAL`, `LREAL`, `TIME`, `STRING[80]`, and else it is the name of an enumeration.
+3. `type` can be any type of the language: `BOOL`, `BYTE`, `WORD`, `DWORD`, `LWORD`, `SINT`, `USINT`, `INT`, `UINT`, `DINT`, `UDINT`, `LINT`, `ULINT`, `REAL`, `LREAL`, `TIME`, `STRING[80]`, and else it is the name of an enumeration. The names of its values aren't in the API; writing another one gives 400 with all names in the text.
 4. A value is `true` or `false`, a number, a text, or `null` for a REAL that isn't a number. It is a text for STRING, TIME (`"T#1m30s"`), an enumeration (`"Auto"`) and the 64-bit types LINT, ULINT and LWORD (`"9007199254740993"`). `PUT` takes the same forms.
-5. New: `GET /api/variables/{path}` gives one variable, `{"name": "Main.SortedParts", "type": "UDINT", "value": 12, "retain": true}`. `PUT` on a variable with an address gives 409, `{"error": "Main.BeltRun has an address, so it can't be written here. ..."}`.
+5. New: `GET /api/variables/{path}` gives one variable, `{"name": "Main.SortedParts", "type": "UDINT", "value": 12, "retain": true}`. `PUT` on a variable with an address gives 409, `{"error": "Main.BeltRun has an address. Use a force or a simulated input"}`.
 6. `PUT /api/program` accepts other variables now. The answer has a body, and `POST /api/program/plan` gives the same body without doing it:
 
    ```json

@@ -85,6 +85,8 @@ impl Service {
         Ok(ChangeView::new(&new, report))
     }
 
+    /// Runs every few seconds. Asking for the program also frees the old one of an online change
+    /// that took too long for its client.
     pub fn save_retained(&self) {
         if self.artifact().symbols.retained().is_empty() {
             return;

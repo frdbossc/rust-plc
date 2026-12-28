@@ -82,7 +82,7 @@ impl Fieldbus<8, 8, 8, 8, 2> for TestBus {
     }
 }
 
-/// A desk with a scan thread, as the service and `scan.rs` will have it after the switch.
+/// A desk with a scan thread, as the service and `scan.rs` have it, with a bus that tests control.
 struct Plc {
     desk: Desk,
     wire: Arc<Wire>,

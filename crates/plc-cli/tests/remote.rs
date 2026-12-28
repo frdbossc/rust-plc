@@ -509,6 +509,11 @@ fn deploy_refuses_another_machine() {
             assert!(run.stderr.contains(part), "{part}: {}", run.stderr);
         }
         assert_eq!(stub.seen(), ["GET /api/status"]);
+        let run = call(&stub, &["deploy", project.arg(), "--plan"]);
+        assert_eq!(run.code, 1, "{name} {period_us}");
+        assert_eq!(stub.seen(), ["GET /api/status"; 2]);
+        let plan = ["deploy", project.arg(), "--plan", "--other-machine"];
+        assert_eq!(call(&stub, &plan).code, 0);
 
         let run = call(&stub, &["deploy", project.arg(), "--other-machine"]);
         assert_eq!(run.code, 0, "{}", run.stderr);

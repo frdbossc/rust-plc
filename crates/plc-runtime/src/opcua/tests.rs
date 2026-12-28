@@ -120,6 +120,34 @@ fn other_variables_need_another_server() {
     });
 }
 
+/// The same names and types, at other addresses.
+#[test]
+fn values_come_from_the_places_of_the_program_that_runs() {
+    let source = |at: &str, value: &str| {
+        compile(&format!(
+            "VAR a : INT; Lamp AT %QX0.{at} : BOOL; b : INT; END_VAR
+             %QX0.0 := {value}; %QX0.1 := NOT %QX0.0; b := 2;"
+        ))
+    };
+    scanning(setup(source("0", "TRUE")), |service| {
+        let (mut shown, _) = read(service).unwrap();
+        let mut lamp = || {
+            let values = service.values().unwrap();
+            assert!(shown.fits(&values));
+            let now = shown.scalars(service, &values).unwrap();
+            let get = |name: &str| now.iter().find(|(n, _)| n == name).unwrap().1.clone();
+            assert_eq!(get("Var.Main.b"), Scalar::Int16(2));
+            get("Var.Main.Lamp")
+        };
+        assert_eq!(lamp(), Scalar::Bool(true));
+        for (at, value, shown) in [("1", "TRUE", false), ("1", "FALSE", true)] {
+            let new = source(at, value);
+            service.change_program(&new.encode()).unwrap();
+            assert_eq!(lamp(), Scalar::Bool(shown), "{at} {value}");
+        }
+    });
+}
+
 #[test]
 fn a_server_ends_with_its_program() {
     let port = TcpListener::bind("127.0.0.1:0")
