@@ -139,12 +139,14 @@ fn wrong_requests_say_what_is_wrong() {
             "Main.Valves[2].Slow.Active",
             ", but there is Main.Valves[2].Slow",
         ),
-        ("Main.Pump", "there is no alarm \\\"Main.Pump\\\"\""),
     ] {
         let path = format!("/api/alarms/{path}/ack");
         let text = plc.call("POST", &path, b"").refused(404);
         assert!(text.contains(part), "{text}");
     }
+    // Nothing is like this one.
+    let text = plc.call("POST", "/api/alarms/Main.Pump/ack", b"").refused(404);
+    assert_eq!(text, "there is no alarm \"Main.Pump\"");
     for query in [
         "/api/alarms?limit=10001",
         "/api/alarms?al=true",
