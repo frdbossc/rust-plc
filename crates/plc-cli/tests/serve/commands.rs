@@ -13,7 +13,7 @@ use crate::common::{plcctl, Folder, Request, Stub, FAILING};
 use crate::{Reply, Service, DEADLINE, NO_PLC};
 
 /// A PLC in RUN that takes each program. It needs `pause` for each answer until it has one.
-fn slow_plc(pause: Duration) -> Stub {
+pub fn plc_that_needs(pause: Duration) -> Stub {
     let (crc, cycle) = (AtomicU32::new(1), AtomicU32::new(0));
     Stub::start(move |request: &Request| {
         if crc.load(Ordering::Relaxed) == 1 {
@@ -91,7 +91,7 @@ fn check_build_and_test_give_what_plcctl_gives() {
 #[test]
 fn a_wrong_request_runs_nothing() {
     let folder = Folder::tested();
-    let stub = slow_plc(Duration::ZERO);
+    let stub = plc_that_needs(Duration::ZERO);
     let service = Service::start(folder.path(), &stub.url);
     for (command, body) in [
         ("build", r#"{"dir": "/"}"#),
@@ -113,7 +113,7 @@ fn a_wrong_request_runs_nothing() {
 #[test]
 fn one_command_runs_at_a_time_and_as_long_as_it_needs() {
     let folder = Folder::tested();
-    let stub = slow_plc(Duration::from_millis(3500));
+    let stub = plc_that_needs(Duration::from_millis(3500));
     let service = Service::start(folder.path(), &stub.url);
     let start = Instant::now();
     let deploy = begin(&service, "/api/project/deploy");
@@ -143,7 +143,7 @@ fn one_command_runs_at_a_time_and_as_long_as_it_needs() {
 #[test]
 fn a_deploy_goes_on_without_its_client() {
     let folder = Folder::tested();
-    let stub = slow_plc(Duration::from_millis(300));
+    let stub = plc_that_needs(Duration::from_millis(300));
     let service = Service::start(folder.path(), &stub.url);
     let deploy = begin(&service, "/api/project/deploy");
     wait_for(&stub, "GET /api/status");

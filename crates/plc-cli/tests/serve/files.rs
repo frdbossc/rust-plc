@@ -1,10 +1,12 @@
 //! Section 2: which files, and how they are read and written.
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -12,15 +14,15 @@ use crate::common::{Folder, MACHINE, PASSING, SOURCE};
 use crate::{Service, NO_PLC};
 
 /// Of the text `abc`, by `sha256sum`.
-const HASH_OF_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+pub const HASH_OF_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
-fn paths(list: &Value) -> Vec<&str> {
+pub fn paths(list: &Value) -> Vec<&str> {
     let list = list.as_array().unwrap();
     list.iter().map(|f| f["path"].as_str().unwrap()).collect()
 }
 
 /// Everything in a folder with its contents, to see that nothing changed.
-fn all(folder: &Path) -> Vec<(String, Vec<u8>)> {
+pub fn all(folder: &Path) -> Vec<(String, Vec<u8>)> {
     let mut found = Vec::new();
     for entry in fs::read_dir(folder).unwrap() {
         let path = entry.unwrap().path();
@@ -407,6 +409,96 @@ fn a_reader_sees_the_old_file_or_the_new_one() {
     assert!(reader.join().unwrap() > 0);
     // And nothing else is left.
     assert_eq!(all(&folder.path().join("src")).len(), 1);
+}
+
+// S-2.3
+#[test]
+fn a_service_that_is_killed_leaves_whole_files() {
+    let folder = Folder::project();
+    let src = folder.path().join("src");
+    let versions = ["a".repeat(1_000_000), "b".repeat(1_000_000)];
+    folder.write("src/main.st", &versions[0]);
+    let mut hits = 0;
+    for round in 0..30 {
+        let mut service = Service::start(folder.path(), NO_PLC);
+        // What the one before may have left is gone.
+        assert_eq!(all(&src).len(), 1);
+        let text = fs::read_to_string(src.join("main.st")).unwrap();
+        assert!(versions.contains(&text), "{} bytes", text.len());
+        let new = &versions[usize::from(text == versions[0])];
+        let body = json!({"text": new, "hash": service.hash("src/main.st")}).to_string();
+        let request = format!(
+            "PUT /api/project/files/src/main.st HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut client = service.connect();
+        client.write_all(request.as_bytes()).unwrap();
+        // From the begin of the write to somewhere after its end.
+        let start = Instant::now();
+        while fs::read_dir(&src).unwrap().count() == 1 && start.elapsed().as_millis() < 100 {}
+        thread::sleep(Duration::from_micros(500 * round));
+        service.kill();
+        hits += usize::from(fs::read_dir(&src).unwrap().count() > 1);
+    }
+    assert!(hits > 0, "it was never killed in the middle of a write");
+    println!("{hits} of 30 in the middle of a write");
+}
+
+// S-2.3
+#[test]
+fn what_a_killed_service_left_is_removed_at_the_start() {
+    let folder = Folder::tested();
+    let left = [
+        ".program.1.tmp",
+        "src/.program.4000000000.tmp",
+        "src/lib/.program.22.tmp",
+        "tests/.program.333.tmp",
+    ];
+    let kept = [
+        ".program.x.tmp",
+        "src/.program..tmp",
+        "src/.program.1.tmp.st",
+        "src/program.1.tmp",
+        "build/.program.1.tmp",
+        "docs/.program.1.tmp",
+    ];
+    for file in left.iter().chain(&kept) {
+        folder.write(file, "x");
+    }
+    let _service = Service::start(folder.path(), NO_PLC);
+    for file in left {
+        assert!(!folder.path().join(file).exists(), "{file}");
+    }
+    for file in kept {
+        assert!(folder.path().join(file).exists(), "{file}");
+    }
+}
+
+// S-2.2
+#[test]
+fn a_read_only_file_is_not_changed() {
+    let folder = Folder::project();
+    let file = folder.path().join("src/main.st");
+    let writable = fs::metadata(&file).unwrap().permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&file, read_only).unwrap();
+    let service = Service::start(folder.path(), NO_PLC);
+    let before = all(folder.path());
+    let hash = service.hash("src/main.st");
+    let delete = format!("/api/project/files/src/main.st?hash={hash}");
+    let rename = json!({"from": "src/main.st", "to": "src/b.st", "hash": hash}).to_string();
+    for reply in [
+        service.put("src/main.st", "x", Some(&hash)),
+        service.send("DELETE", &delete, ""),
+        service.send("POST", "/api/project/rename", &rename),
+    ] {
+        assert_eq!(reply.status, 409, "{}", reply.body);
+        assert!(reply.error().contains("read-only"), "{}", reply.body);
+    }
+    assert!(before == all(folder.path()));
+    fs::set_permissions(&file, writable).unwrap(); // so that the folder can be removed
 }
 
 // S-2.3

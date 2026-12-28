@@ -88,8 +88,8 @@ pub fn run(dir: &Path, port: u16, url: &str, json: bool) -> ExitCode {
         Ok(started) => started,
         Err(e) => return Outcome::failed(format!("cannot serve on {HOST}:{port}: {e}")).emit(json),
     };
-    let plc = Plc::new(url);
-    let (page, plc_url) = (format!("http://{address}"), plc.url());
+    let service = Service::new(dir, Plc::new(url));
+    let (page, plc_url) = (format!("http://{address}"), service.plc.url());
     let name = name_of(dir).unwrap_or_else(|| dir.display().to_string());
     let code = Outcome::ok()
         .field("url", &page)
@@ -98,8 +98,7 @@ pub fn run(dir: &Path, port: u16, url: &str, json: bool) -> ExitCode {
             "the Workbench for {name} is on {page}, the PLC is {plc_url}"
         ))
         .emit(json);
-    let router = router(Service::new(dir, plc));
-    runtime.block_on(connections::serve(listener, router));
+    runtime.block_on(connections::serve(listener, router(service)));
     code
 }
 

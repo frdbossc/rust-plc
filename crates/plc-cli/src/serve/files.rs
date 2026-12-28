@@ -13,7 +13,7 @@ use std::sync::{Mutex, PoisonError};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::disk::Draft;
+use crate::disk::{is_draft, Draft};
 
 /// As for the compiler, R-12.1.6.
 pub const MAX_FILE: usize = 1024 * 1024;
@@ -208,14 +208,34 @@ fn text_of(bytes: Vec<u8>, path: &str) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| Refused::NotText(format!("{path} is not UTF-8 text")))
 }
 
-/// S-2.2: the file must still be the one that the client has seen.
+/// S-2.2: the file must still be the one that the client has seen, and may be changed.
 fn expect(file: &Path, path: &str, seen: &str) -> Result<()> {
     let now = hash_of(&read(file, path)?);
-    if now == seen {
-        return Ok(());
+    if now != seen {
+        let text = format!("{path} has changed since it was read");
+        return Err(Refused::Changed(text, Some(now)));
     }
-    let text = format!("{path} has changed since it was read");
-    Err(Refused::Changed(text, Some(now)))
+    // Replacing it would work on Linux, and removing it on every system.
+    let found = fs::metadata(file).map_err(failed("read", path))?;
+    if found.permissions().readonly() {
+        return Err(Refused::Exists(format!("{path} is read-only")));
+    }
+    Ok(())
+}
+
+/// Removes what a service that was killed left in this folder, and in those below it. Taking it
+/// from one that is just writing makes that request fail, and harms no file.
+fn remove_drafts(folder: &Path, and_below: bool) {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() && and_below {
+            remove_drafts(&entry.path(), true);
+        } else if kind.is_file() && entry.file_name().to_str().is_some_and(is_draft) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Takes the name for a new file. Only one can, also when others don't know this service.
@@ -233,6 +253,12 @@ fn in_the_way(path: &str) -> Refused {
 
 impl Files {
     pub fn new(root: &Path) -> Files {
+        remove_drafts(root, false);
+        for name in ["src", "tests"] {
+            if matches!(look(root, name), Ok(Some(found)) if found.is_dir()) {
+                remove_drafts(&root.join(name), true);
+            }
+        }
         Files {
             root: root.to_path_buf(),
             changing: Mutex::new(()),
@@ -384,6 +410,8 @@ impl Files {
             };
             let file = self.root.join(name);
             match look(&self.root, name).map_err(failed("read", "the project folder"))? {
+                // Only where the system ignores case, and then the compiler reads it.
+                None if file.exists() => list.close(name, "its name is in another case"),
                 None => {}
                 Some(found) if found.is_symlink() => list.close(name, LINK),
                 Some(found) => match extension {

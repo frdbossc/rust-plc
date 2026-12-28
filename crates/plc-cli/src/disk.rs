@@ -5,6 +5,16 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
+const START: &str = ".program.";
+const END: &str = ".tmp";
+
+/// Whether a [`Draft`] has a name like this. When nobody writes, it is left by a process that was
+/// killed.
+pub fn is_draft(name: &str) -> bool {
+    let number = name.strip_prefix(START).and_then(|n| n.strip_suffix(END));
+    number.is_some_and(|n| n.parse::<u32>().is_ok())
+}
+
 /// The new contents of a file. They are on the disk already, under another name in its folder.
 /// One at a time in each folder.
 pub struct Draft(PathBuf);
@@ -12,7 +22,7 @@ pub struct Draft(PathBuf);
 impl Draft {
     pub fn new(target: &Path, bytes: &[u8]) -> io::Result<Draft> {
         let folder = target.parent().unwrap_or(Path::new("."));
-        let path = folder.join(format!(".program.{}.tmp", process::id()));
+        let path = folder.join(format!("{START}{}{END}", process::id()));
         // Left by a process that had this number before. `create_new` doesn't follow a link.
         let _ = fs::remove_file(&path);
         let mut file = File::options().write(true).create_new(true).open(&path)?;

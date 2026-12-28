@@ -8,6 +8,10 @@ mod commands;
 mod files;
 mod guards;
 mod plc;
+#[cfg(unix)]
+mod real_plc;
+#[cfg(windows)]
+mod windows;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -125,10 +129,17 @@ impl Service {
     }
 }
 
-impl Drop for Service {
-    fn drop(&mut self) {
+impl Service {
+    /// At once, whatever it is doing.
+    pub fn kill(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
