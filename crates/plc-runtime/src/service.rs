@@ -105,6 +105,8 @@ struct Frames {
     logged: Option<Fault>,
     logged_bus_starts: u32,
     encoders: EncoderLog,
+    /// The turn of the newest frame, and when it was seen for the first time.
+    turn: (u64, Instant),
 }
 
 /// What the log says about the encoders.
@@ -206,6 +208,7 @@ impl Service {
                     changes: [0; ENCODERS],
                     next: Instant::now(),
                 },
+                turn: (0, Instant::now()),
             }),
             changes: Mutex::new(Line {
                 writer: change_writer,
@@ -232,7 +235,6 @@ impl Service {
             scan_is_over: AtomicBool::new(false),
             owes_confirmation: AtomicBool::new(false),
         };
-        service.check_tags();
         (service, scan)
     }
 
@@ -254,6 +256,9 @@ impl Service {
         let mut guard = lock(&self.frames);
         let frames = &mut *guard;
         let mut frame = *frames.reader.read();
+        if frame.program.turn != frames.turn.0 {
+            frames.turn = (frame.program.turn, Instant::now());
+        }
         if let Some(cause) = self.died.get() {
             // The last frame is from a scan that still ran.
             frame.state = State::Fault;
@@ -298,6 +303,23 @@ impl Service {
             self.events.push(frame.cycle, severity, "Encoder", text);
         }
         frame
+    }
+
+    /// An error when the newest frame is old and there should be a newer one. What it shows must
+    /// not look like the present.
+    fn check_frame(&self) -> Result<()> {
+        let age = lock(&self.frames).turn.1.elapsed();
+        let is_over = self.died.get().is_some() || self.scan_is_over.load(Ordering::Acquire);
+        if is_over || age <= self.patience() {
+            return Ok(());
+        }
+        let text = format!("the scan has not answered for {:.1} s", age.as_secs_f32());
+        Err(ServiceError::NoAnswer(text))
+    }
+
+    /// How long the scan may take to answer.
+    fn patience(&self) -> Duration {
+        3 * self.period + PATIENCE
     }
 
     /// The cause of a fault, with what the bus knows about it.
@@ -493,7 +515,7 @@ impl Service {
         done: impl Fn(&Frame) -> bool,
         is_vain: impl Fn() -> bool,
     ) -> Result<Frame> {
-        let deadline = Instant::now() + 3 * self.period + PATIENCE;
+        let deadline = Instant::now() + self.patience();
         let pause = (self.period / 4).clamp(Duration::from_micros(100), Duration::from_millis(5));
         loop {
             // Before the frame, so the last one is seen.

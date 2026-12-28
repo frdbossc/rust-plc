@@ -74,7 +74,7 @@ fn a_panic_in_the_scan_stops_the_bus_and_leaves_the_service_up() {
     let status = service.status();
     assert_eq!(status.state, "FAULT");
     assert_eq!(status.fault.unwrap().code, 7);
-    assert_eq!(service.io().dq, [0; 8]);
+    assert_eq!(service.io().unwrap().dq, [0; 8]);
     assert!(service.trace().frozen);
     // The values are those of the last scan, and retained ones would be saved.
     assert_eq!(service.variable("Main.Scans").unwrap().value, 4);
@@ -127,5 +127,5 @@ fn a_run_of_the_whole_engine_allocates_and_frees_nothing() {
     });
     assert_eq!((work.count_total, work.count_current), (0, 0));
     assert_eq!(service.frame().cycle, 300);
-    assert_eq!(service.io().dq[0], 0, "off at the end");
+    assert_eq!(service.io().unwrap().dq[0], 0, "off at the end");
 }

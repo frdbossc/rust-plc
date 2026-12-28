@@ -8,7 +8,7 @@ use plc_core::{PlcError, PlcProgram, ScanContext};
 use plc_rt::{JitterSnapshot, SpscConsumer};
 
 use crate::fault::{Cause, Fault};
-use crate::program::{Outcome, ProgramFrame, ScanProgram, Write};
+use crate::program::{Moment, Outcome, ProgramFrame, ScanProgram, Write};
 use crate::state::{Event, Machine, State};
 use crate::{Image, AI_CHANNELS, AQ_CHANNELS, AXES, DI_BYTES, DQ_BYTES, ENCODERS};
 
@@ -211,7 +211,14 @@ impl PlcProgram<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> for ProgramH
             image.clear_outputs();
         }
         // Nobody may be able to ask after the PLC has left RUN, and saving needs the last values.
-        self.program.end(ctx.cycle, image, ran && !runs);
+        let moment = Moment {
+            cycle: ctx.cycle,
+            clock_ns: ctx.monotonic_ns,
+            is_scan: self.machine.scan_runs(),
+            is_late: ctx.overrun,
+            runs,
+        };
+        self.program.end(&moment, image, ran && !runs);
     }
 
     fn outputs_enabled(&self) -> bool {

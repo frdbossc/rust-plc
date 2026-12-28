@@ -139,6 +139,11 @@ pub struct Turning {
     pub ends_in_next_wait: bool,
     /// The scan makes a turn just before the next write.
     pub turns_before_write: bool,
+    pub clock_ns: u64,
+    /// From one turn to the next. So long that no copy has to wait for its turn.
+    pub clock_step_ns: u64,
+    /// The scan before the next one ended too late.
+    pub is_late: bool,
 }
 
 /// Runs a turn whenever somebody waits for the scan.
@@ -179,6 +184,9 @@ impl Bench {
             has_ended: false,
             ends_in_next_wait: false,
             turns_before_write: false,
+            clock_ns: 0,
+            clock_step_ns: 1_000_000_000,
+            is_late: false,
         }))
     }
 
@@ -231,9 +239,12 @@ impl Turning {
     }
 
     pub fn turn(&mut self) -> Frame {
+        self.clock_ns += self.clock_step_ns;
         let ctx = ScanContext {
             cycle: self.cycle,
             period_ns: PERIOD_NS,
+            monotonic_ns: self.clock_ns,
+            overrun: self.is_late,
             ..ScanContext::default()
         };
         let mut frame = None;

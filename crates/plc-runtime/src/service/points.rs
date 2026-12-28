@@ -7,19 +7,21 @@ use serde_json::{Map, Value as Json};
 
 use crate::desk::Values;
 use crate::events::Severity;
-use crate::host::Frame;
 use crate::json::{from_json, to_json};
-use crate::{lock, Forces, Image};
+use crate::{io, lock, Forces};
 
 use super::{ForceView, IoView, Result, Service, ServiceError, TagView};
 
 impl Service {
-    pub fn io(&self) -> IoView {
-        IoView::from(&self.frame().image)
+    /// Of the newest scan. An error when that is too long ago.
+    pub fn io(&self) -> Result<IoView> {
+        let frame = self.frame();
+        self.check_frame()?;
+        Ok(IoView::from(&frame.image))
     }
 
     pub fn tags(&self) -> Result<Vec<TagView>> {
-        let values = self.tag_values(None)?;
+        let values = self.tag_values(&self.values()?);
         let tags = self.tags.iter().zip(values);
         let view = |(tag, value): (&Tag, Option<(TypeDef, Value)>)| TagView {
             name: tag.name.clone(),
@@ -36,32 +38,26 @@ impl Service {
         &self.tags
     }
 
-    /// For each tag the value at its address, or of the variable with its name. `values` are
-    /// those of the program, when somebody has them already.
-    pub(crate) fn tag_values(
-        &self,
-        values: Option<&Values>,
-    ) -> Result<Vec<Option<(TypeDef, Value)>>> {
-        let own;
-        let values = match values {
-            None if self.tags.iter().any(|tag| tag.address.is_empty()) => {
-                own = self.values()?;
-                Some(&own)
+    /// For each tag the value at its address, or of the variable with its name. All of them are
+    /// from one scan.
+    pub(crate) fn tag_values(&self, values: &Values) -> Vec<Option<(TypeDef, Value)>> {
+        let Values { artifact, data, .. } = values;
+        let forces = lock(&self.forces).0;
+        let read = |tag: &Tag| match tag.address.parse::<Address>() {
+            Ok(address) => {
+                // Forced inputs are in the data, because the program sees them.
+                let is_forced = values.runs && !address.is_input();
+                let forced = forced(&forces, address).filter(|_| is_forced);
+                let value = forced.or_else(|| io::read(address, data))?;
+                Some((address_type(address), value))
             }
-            values => values,
-        };
-        let frame = self.frame();
-        let tags = self.tags.iter();
-        let read = |tag: &Tag| match tag.address.parse() {
-            Ok(address) => Some((address_type(address), read(&frame, address))),
             Err(_) => {
-                let Values { artifact, data, .. } = values?;
                 let leaf = artifact.symbols.find(&tag.name)?;
                 let value = artifact.symbols.read(&leaf, data)?;
                 Some((artifact.symbols.get(leaf.ty)?.clone(), value))
             }
         };
-        Ok(tags.map(read).collect())
+        self.tags.iter().map(read).collect()
     }
 
     pub fn forces(&self) -> Vec<ForceView> {
@@ -168,17 +164,6 @@ fn typed(address: Address, json: &Json) -> Result<Value> {
 }
 
 // An `Address` is always inside the process image: `plc-project` checks the range.
-
-fn read(frame: &Frame, address: Address) -> Value {
-    let image: &Image = &frame.image;
-    match address {
-        Address::Di { byte, bit } => Value::Bool(image.di.get(byte.into(), bit)),
-        Address::Dq { byte, bit } => Value::Bool(image.dq.get(byte.into(), bit)),
-        Address::Ai(ch) => Value::Int(image.ai[usize::from(ch)].into()),
-        Address::Aq(ch) => Value::Int(image.aq[usize::from(ch)].into()),
-        Address::Enc(ch) => Value::Int(image.encoders_in[usize::from(ch)].position.into()),
-    }
-}
 
 fn forced(forces: &Forces, address: Address) -> Option<Value> {
     let int = |mask: &[bool], values: &[i32], ch: u8| {

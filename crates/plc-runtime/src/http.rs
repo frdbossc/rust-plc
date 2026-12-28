@@ -132,7 +132,10 @@ fn router(service: Arc<Service>, host: &str) -> Router {
         )
         .route("/api/variables", get(get_variables))
         .route("/api/variables/{path}", get(get_variable).put(put_variable))
-        .route("/api/io", get(|State(s): Shared| read(s, Service::io)))
+        .route(
+            "/api/io",
+            get(|State(s): Shared| read_or_fail(s, Service::io)),
+        )
         .route("/api/sim/inputs", put(put_inputs))
         .route(
             "/api/tags",

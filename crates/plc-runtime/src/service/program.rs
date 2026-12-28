@@ -124,7 +124,7 @@ impl Service {
 
     /// A tag without an address needs a variable with its name. Without one it has no value, and
     /// with another type it is not what `tags.toml` says.
-    pub(super) fn check_tags(&self) {
+    pub fn check_tags(&self) {
         let symbols = self.artifact().symbols;
         let wrong = |tag: &Tag| {
             let is_right = symbols.find(&tag.name).is_some_and(|leaf| {

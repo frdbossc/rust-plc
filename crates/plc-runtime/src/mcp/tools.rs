@@ -217,9 +217,9 @@ pub fn call(service: &Service, name: &str, arguments: &Json) -> Option<Result<Js
         "plc_write_variable" => change(arguments, |a: WriteVariable| {
             service.write_variable(&a.name, &a.value)
         }),
-        "plc_io" => read(arguments, || service.io()),
+        "plc_io" => read_or_fail(arguments, || service.io()),
         "plc_set_inputs" => change(arguments, |a: SetInputs| service.set_inputs(&a.inputs)),
-        "plc_tags" => tags(service, arguments),
+        "plc_tags" => read_or_fail(arguments, || service.tags()),
         "plc_hardware" => read(arguments, || service.hardware()),
         "plc_forces" => read(arguments, || service.forces()),
         "plc_force" => change(arguments, |a: Force| service.force(&a.address, &a.value)),
@@ -246,6 +246,14 @@ fn to_json(value: impl Serialize) -> Result<Json, String> {
 fn read<T: Serialize>(arguments: &Json, get: impl FnOnce() -> T) -> Result<Json, String> {
     let Nothing {} = parse(arguments)?;
     to_json(get())
+}
+
+fn read_or_fail<T: Serialize>(
+    arguments: &Json,
+    get: impl FnOnce() -> ServiceResult<T>,
+) -> Result<Json, String> {
+    let Nothing {} = parse(arguments)?;
+    allowed(get())
 }
 
 fn change<A: DeserializeOwned>(
@@ -278,11 +286,6 @@ fn variables(service: &Service, arguments: &Json) -> Result<Json, String> {
     let part: Part = parse(arguments)?;
     let limit = part.limit.unwrap_or(DEFAULT_PAGE);
     allowed(service.variables(&part.prefix, part.offset, limit))
-}
-
-fn tags(service: &Service, arguments: &Json) -> Result<Json, String> {
-    let Nothing {} = parse(arguments)?;
-    allowed(service.tags())
 }
 
 fn trace(service: &Service, arguments: &Json) -> Result<Json, String> {

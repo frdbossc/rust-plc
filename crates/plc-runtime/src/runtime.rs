@@ -130,6 +130,7 @@ impl Runtime {
         });
         let service = Arc::new(service);
         service.log(Severity::Info, "PLC", started);
+        service.check_tags();
 
         let stop = Arc::new(AtomicBool::new(false));
         let hang_timeout = hang::timeout(scan_settings.watchdog_timeout);

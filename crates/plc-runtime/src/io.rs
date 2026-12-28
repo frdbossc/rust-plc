@@ -1,8 +1,11 @@
 //! The map of R-10.4.2 between the process image and the bytes of `%I` and `%Q`. Provisional
 //! until phase 4.
 
-use plc_vm::memory::{ANALOG_INPUTS, ANALOG_OUTPUTS, DIGITAL_INPUTS, DIGITAL_OUTPUTS, ENCODERS};
-use plc_vm::IoBytes;
+use plc_project::Address;
+use plc_vm::memory::{
+    Area, ANALOG_INPUTS, ANALOG_OUTPUTS, DIGITAL_INPUTS, DIGITAL_OUTPUTS, ENCODERS,
+};
+use plc_vm::{IoBytes, Value};
 
 use crate::Image;
 
@@ -19,6 +22,20 @@ fn put<const N: usize>(bytes: &mut [u8], start: u32, values: impl Iterator<Item 
     for (channel, value) in channels.iter_mut().zip(values) {
         *channel = value;
     }
+}
+
+/// The value at an address, in the memory of a program from address 0. A number has a sign here.
+pub fn read(address: Address, data: &[u8]) -> Option<Value> {
+    let area = match address.is_input() {
+        true => Area::Input,
+        false => Area::Output,
+    };
+    let bytes = data.get(area.address(address.byte().into()) as usize..)?;
+    Some(match address.bit() {
+        Some(bit) => Value::Bool(bytes.first()? >> bit & 1 != 0),
+        None if address.size() == 2 => Value::Int(i16::from_le_bytes(*bytes.first_chunk()?).into()),
+        None => Value::Int(i32::from_le_bytes(*bytes.first_chunk()?).into()),
+    })
 }
 
 /// What the program sees: the inputs, and the outputs of its last scan.
@@ -60,7 +77,6 @@ pub fn outputs_to_image(io: &IoBytes, image: &mut Image) {
 
 #[cfg(test)]
 mod tests {
-    use plc_project::Address;
     use plc_vm::memory::{Area, IO_MAP};
 
     use super::*;

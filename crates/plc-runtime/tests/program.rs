@@ -267,3 +267,19 @@ fn a_change_that_happens_after_the_answer_is_an_event_too() {
     let count = events.filter(|e| e["message"].as_str().unwrap().contains("Online change"));
     assert_eq!(count.count(), 1);
 }
+
+#[test]
+fn a_tag_without_its_variable_is_a_warning_also_after_a_change() {
+    let project = Project::new(SOURCE);
+    let plc = project.start();
+    let text = "no variable with the name and type of these tags: ";
+    assert!(plc.has_event("WARN", &format!("{text}Unused (REAL)")));
+    let new = compile(&SOURCE.replace("Count : INT;", "Count : DINT;"));
+    put_program(&plc, &new).ok();
+    let expected = format!("{text}main.count (INT), Unused (REAL)");
+    assert!(
+        plc.has_event("WARN", &expected),
+        "{}",
+        plc.get("/api/events")
+    );
+}

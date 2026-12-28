@@ -3,13 +3,14 @@
 
 use allocation_counter::measure;
 use plc_core::{PlcError, PlcProgram};
+use plc_runtime::desk::Desk;
 use plc_runtime::fault::{Cause, Fault};
 use plc_runtime::host::{Answer, Command, REQUEST_QUEUE};
 use plc_runtime::program::{Outcome, Write};
 use plc_runtime::state::State;
 use plc_vm::VmError;
 
-use crate::bench::{change_program, counting, dividing, Bench};
+use crate::bench::{change_program, counting, dividing, machine, Bench};
 
 /// So that the check in the bench means something.
 #[test]
@@ -157,4 +158,55 @@ fn each_change_of_an_encoder_error_is_counted() {
         bench.lock().image.encoders_in[2].error = error;
         assert_eq!(bench.turn().encoder_error_changes, [0, 0, changes, 0]);
     }
+}
+
+/// How many copies there are in so many turns of 1 ms, when somebody asks for one all the time.
+fn copies(desk: &Desk, bench: &Bench, turns: usize) -> usize {
+    let mut last = bench.lock().turn().program.data_turn;
+    let mut count = 0;
+    for _ in 0..turns {
+        desk.ask_for_a_copy();
+        let copied = bench.turn().program.data_turn;
+        count += usize::from(copied != last);
+        last = copied;
+    }
+    count
+}
+
+#[test]
+fn readers_share_a_copy_and_do_not_hold_up_the_scans() {
+    let (desk, bench) = Bench::new(&counting(1, 0), State::Run);
+    bench.lock().clock_step_ns = 1_000_000;
+    let count = copies(&desk, &bench, 1_000);
+    // It is fewer when the PC was busy during a copy, and never more.
+    assert!((10..=100).contains(&count), "{count}");
+
+    // A scan after one that was too late makes none, until somebody has waited for long.
+    bench.lock().is_late = true;
+    let count = copies(&desk, &bench, 5_000);
+    assert!((5..=11).contains(&count), "{count}");
+    bench.lock().is_late = false;
+
+    // A wish stays until it can be done.
+    desk.ask_for_a_copy();
+    let asked = bench.lock().turn().program.turn;
+    let start = bench.lock().cycle;
+    while bench.turn().program.data_turn < asked {
+        assert!(bench.lock().cycle - start < 300);
+    }
+
+    // The stop makes its own, right after another one.
+    let before = bench.lock().turn().program.data_turn;
+    assert_eq!(bench.command(Command::Stop), Outcome::Accepted);
+    let frame = bench.turn();
+    assert!(frame.program.data_turn > before);
+    assert_eq!(frame.program.data_turn + 1, frame.program.turn);
+}
+
+#[test]
+fn without_a_bus_each_turn_can_make_a_copy() {
+    let program = counting(1, 0);
+    let (desk, bench) = Bench::starting(&program, machine(&program), State::Run);
+    bench.lock().clock_step_ns = 1_000_000;
+    assert_eq!(copies(&desk, &bench, 100), 100);
 }

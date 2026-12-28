@@ -83,7 +83,11 @@ pub fn scanning(setup: Setup, work: impl FnOnce(&Service)) {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                scan.host.step(&ScanContext::default(), &mut image);
+                let ctx = ScanContext {
+                    monotonic_ns: plc_rt::monotonic_now_ns(),
+                    ..ScanContext::default()
+                };
+                scan.host.step(&ctx, &mut image);
                 let frame = scan.host.frame(cycle, &image, &JitterSnapshot::default());
                 scan.channels.frames.publish(frame);
                 thread::sleep(PERIOD);

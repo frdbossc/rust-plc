@@ -71,6 +71,8 @@ pub struct Values {
     pub generation: u32,
     pub artifact: Artifact,
     pub cycle: u64,
+    /// See [`Snapshot::runs`].
+    pub runs: bool,
     /// The program time.
     pub now_ns: i64,
     /// The memory of the program from address 0.
@@ -192,6 +194,11 @@ impl Desk {
         }
     }
 
+    /// The scan makes one as soon as it has the time.
+    pub fn ask_for_a_copy(&self) {
+        self.wanted.store(true, Ordering::Release);
+    }
+
     /// Reads from a copy that is newer than the newest frame, so everything that was written
     /// before this call is in it. When nothing changes any more it is the last copy.
     fn read<R>(
@@ -201,7 +208,7 @@ impl Desk {
     ) -> Result<R> {
         if !scan.has_ended() {
             let seen = scan.now().turn;
-            self.wanted.store(true, Ordering::Release);
+            self.ask_for_a_copy();
             let waited = scan.wait(&|frame| frame.data_turn > seen);
             if !scan.has_ended() {
                 waited?;
@@ -225,6 +232,7 @@ impl Desk {
             generation,
             artifact: artifact.clone(),
             cycle: copy.cycle,
+            runs: copy.runs,
             now_ns: copy.now_ns,
             data: copy.data.to_vec(),
         })

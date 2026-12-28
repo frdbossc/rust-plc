@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{compile, send, Plc, Project, OFF, SOURCE};
 use plc_runtime::bus::BusKind;
 use serde_json::{json, Value as Json};
@@ -343,6 +345,82 @@ END_PROGRAM";
     refused("Name", json!("€"));
     refused("Flags", json!(65_536));
     refused("Exact", Json::Null);
+}
+
+/// The program writes both in the same scan.
+#[test]
+fn tags_are_from_one_scan_and_show_what_is_forced() {
+    let project = Project::new(
+        "VAR Level AT %QW64 : INT; Copy : INT; END_VAR Copy := Level + 1; Level := Copy;",
+    );
+    let tag = |name: &str, address: &str| {
+        format!("[[tags]]\nname = \"{name}\"\naddress = \"{address}\"\ntype = \"INT\"\n")
+    };
+    let tags = [
+        tag("Out", "%QW64"),
+        tag("Main.Copy", ""),
+        tag("In", "%IW66"),
+    ]
+    .concat();
+    project.write("tags.toml", tags.as_bytes());
+    let mut options = project.options();
+    options.period = Some(Duration::from_micros(250));
+    let plc = Plc::start(options);
+    let values = || {
+        let tags = plc.get("/api/tags");
+        [0, 1, 2].map(|n| tags[n]["value"].as_i64().unwrap())
+    };
+    for _ in 0..500 {
+        let [out, copy, _] = values();
+        assert_eq!(out, copy);
+    }
+    for (address, value) in [("QW64", -7), ("IW66", 9)] {
+        let path = format!("/api/forces/{address}");
+        plc.put(&path, json!({ "value": value })).ok();
+    }
+    let [out, copy, input] = values();
+    assert_eq!((out, input), (-7, 9));
+    assert_ne!(copy, -7);
+    // Outside RUN all outputs are off, also when they are forced.
+    plc.command("stop").ok();
+    assert_eq!((values()[0], values()[2]), (0, 9));
+}
+
+#[test]
+fn old_values_are_not_shown_as_new_ones() {
+    let project = Project::new(SOURCE);
+    let pause = project.path().join("pause");
+    let file = pause.clone();
+    let runtime = plc_runtime::Runtime::start_with(project.options(), |bus| {
+        Box::new(common::PausingBus::new(
+            bus,
+            file,
+            Duration::from_millis(2_500),
+        ))
+    })
+    .unwrap();
+    let address = runtime.http_address().unwrap();
+    let plc = Plc { runtime, address };
+    plc.wait_for("/api/status", |s| s["state"] == "RUN");
+    plc.get("/api/io");
+    project.write("pause", b"");
+    let start = std::time::Instant::now();
+    let refused = loop {
+        let answer = plc.call("GET", "/api/io", b"");
+        if answer.status != 200 {
+            break answer.refused(503);
+        }
+        assert!(start.elapsed() < common::DEADLINE);
+    };
+    assert!(
+        refused.contains("the scan has not answered for 1."),
+        "{refused}"
+    );
+    plc.wait_for("/api/status", |s| s["state"] == "RUN");
+    let start = std::time::Instant::now();
+    while plc.call("GET", "/api/io", b"").status != 200 {
+        assert!(start.elapsed() < common::DEADLINE);
+    }
 }
 
 #[test]
