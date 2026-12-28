@@ -1,0 +1,54 @@
+[package]
+name = "rust-plc-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+plc-lang = { path = "../crates/plc-lang" }
+plc-project = { path = "../crates/plc-project" }
+plc-runtime = { path = "../crates/plc-runtime" }
+plc-testing = { path = "../crates/plc-testing" }
+plc-vm = { path = "../crates/plc-vm" }
+
+[[bin]]
+name = "lang_compile"
+path = "fuzz_targets/lang_compile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vm_decode"
+path = "fuzz_targets/vm_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "project_parse"
+path = "fuzz_targets/project_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scenario_parse"
+path = "fuzz_targets/scenario_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "retain_decode"
+path = "fuzz_targets/retain_decode.rs"
+test = false
+doc = false
+bench = false

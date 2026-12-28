@@ -38,3 +38,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install --no-self-update
+      - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+      - name: Loom model check (plc-rt lock-free buffers)
+        run: cargo test --manifest-path verification/loom/Cargo.toml --release
+      - name: Miri UB check (plc-rt lock-free buffers)
+        run: cargo +nightly miri test -p plc-rt --lib -- spsc triple_buffer
+      - name: Fuzz targets compile check
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins
