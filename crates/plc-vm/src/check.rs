@@ -76,7 +76,10 @@ impl Symbols {
             _ => return Err(no_program()),
         };
         unique_names(&self.roots).map_err(|reason| error("", reason))?;
-        ensure(is_name(&program.name), NAME).map_err(|reason| error(&program.name, reason))?;
+        // It has a path, so it isn't hidden.
+        let is_shown = check_symbol(program)
+            .and_then(|()| ensure(!program.flags.hidden, "the PROGRAM can't be hidden"));
+        is_shown.map_err(|reason| error(&program.name, reason))?;
 
         let mut used = Vec::new();
         for symbol in globals.iter().chain(members) {

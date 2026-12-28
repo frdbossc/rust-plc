@@ -21,7 +21,9 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
-use plc_vm::memory::{DATA_START, MAX_MEMORY, MAX_STEPS_PER_SCAN, MAX_TABLE, OUTPUT_BYTES};
+use plc_vm::memory::{
+    DATA_START, MAX_ALARMS, MAX_MEMORY, MAX_STEPS_PER_SCAN, MAX_TABLE, OUTPUT_BYTES,
+};
 use plc_vm::{Artifact, Elementary, Function, Lines, Op, Program};
 
 use code::{Code, Label, Line};
@@ -277,7 +279,7 @@ pub fn emit(
     if let Some(problem) = needs(memory_len - u64::from(DATA_START)) {
         return Err(vec![problem]);
     }
-    let symbols = symbols::symbols(checked, &layouts, &homes);
+    let (symbols, alarms) = symbols::symbols(checked, &layouts, &homes);
     if symbols.is_too_large() {
         let message = "the program is too large: more than 65,536 types, or more than 250,000 \
                        names of types, variables, members and values";
@@ -287,6 +289,14 @@ pub fn emit(
             message.to_string(),
             Some(help.to_string()),
         )]);
+    }
+    let count = symbols.count_alarms();
+    if count > MAX_ALARMS {
+        let message = format!(
+            "the program has {count} alarms and {MAX_ALARMS} is the limit; each instance of a \
+             block counts with all alarms in it"
+        );
+        return Err(vec![at_main(codes::PROGRAM_TOO_LARGE, message, None)]);
     }
     let code = emitter.code;
     Ok(Artifact {
@@ -306,6 +316,7 @@ pub fn emit(
         }
         .into(),
         symbols: symbols.into(),
+        alarms: alarms.into(),
         lines: Lines {
             files: sources.paths().map(str::to_string).collect(),
             entries: code.lines,
@@ -739,5 +750,9 @@ enum LoopPart {
 /// program alone.
 pub fn check_symbols(artifact: &Artifact) -> Result<(), String> {
     let checked = artifact.symbols.check(artifact.program.data_end);
-    checked.map_err(|e| e.to_string())
+    checked.map_err(|e| e.to_string())?;
+    match artifact.alarms.check(&artifact.symbols) {
+        true => Ok(()),
+        false => Err("the table of alarms is wrong".to_string()),
+    }
 }

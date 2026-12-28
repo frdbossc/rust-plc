@@ -5,13 +5,16 @@
 //!
 //! - [`op`]: the instructions, with their codes, stack effect, control flow and steps
 //! - [`memory`]: the areas of the memory, the limits, and which addresses exist
-//! - [`Program`], [`Symbols`] and [`Lines`]: what the compiler makes, together an [`Artifact`]
+//! - [`Program`], [`Symbols`], [`Lines`] and [`Alarms`]: what the compiler makes, together an
+//!   [`Artifact`]
 //! - [`Block`]: the standard blocks and the layout of their instances
+//! - [`Alarms`]: the texts of the alarms, and the list of all alarms of a program
 //! - [`verify`]: refuses every program that could do something outside its own memory
 //! - [`Machine`]: the memory of a running program, and [`Machine::scan`]
 
 extern crate alloc;
 
+pub mod alarms;
 pub mod artifact;
 pub mod blocks;
 pub mod check;
@@ -34,6 +37,7 @@ pub mod time;
 pub mod value;
 pub mod verify;
 
+pub use alarms::{Alarm, AlarmClass, AlarmText, Alarms};
 pub use artifact::{crc32, source_hash, Artifact, ArtifactError};
 pub use blocks::{Block, BlockMember};
 pub use check::SymbolError;

@@ -135,6 +135,7 @@ fn the_bytes_of_some_instructions() {
             &[0x8F, 80, 7],
         ),
         (Op::RunBlock { block: Block::Ctud }, &[0xA0, 9]),
+        (Op::RunAlarm { needs_ack: true }, &[0xA2, 1]),
     ] {
         let mut out = Vec::new();
         op.encode(&mut out);
@@ -275,6 +276,7 @@ fn steps_grow_with_the_work() {
         (Op::Math1D { math: Math1::Sin }, 16),
         (Op::Math2D { math: Math2::Mul }, 1),
         (Op::RunBlock { block: Block::Ton }, 4),
+        (Op::RunAlarm { needs_ack: false }, 4),
     ] {
         assert_eq!(op.steps(), steps, "{op:?}");
     }
@@ -391,6 +393,10 @@ fn parameters_of_blocks() {
         (
             "CTUD",
             "CU BOOL, CD BOOL, R BOOL, LD BOOL, PV INT => QU BOOL, QD BOOL, CV INT",
+        ),
+        (
+            "ALARM",
+            "Signal BOOL, Delay TIME, Ack BOOL => Active BOOL, Waiting BOOL",
         ),
     ] {
         let block = Block::from_name(&name.to_lowercase()).unwrap();

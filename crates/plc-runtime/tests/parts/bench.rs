@@ -42,6 +42,7 @@ pub fn artifact(names: Names, file: &str, write: impl FnOnce(&mut Builder, &Symb
         }),
         program: Arc::new(program),
         symbols: Arc::new(symbols),
+        alarms: Arc::default(),
         source_hash: [0; 32],
     };
     // Through the file, so the program has its number and everything is checked.

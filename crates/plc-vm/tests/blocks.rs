@@ -2,7 +2,7 @@
 
 mod rng;
 
-use plc_vm::blocks::run;
+use plc_vm::blocks::{run, run_alarm};
 use plc_vm::Block;
 use rng::Rng;
 
@@ -612,6 +612,78 @@ fn r_9_4_4_ctud() {
     );
 }
 
+/// One call of an alarm. Gives `Active` and `Waiting`.
+fn alarm(
+    m: &mut Instance,
+    (signal, ack): (bool, bool),
+    delay: i64,
+    now: i64,
+    needs_ack: bool,
+) -> (bool, bool) {
+    m.set("Signal", i64::from(signal));
+    m.set("Ack", i64::from(ack));
+    m.set("Delay", delay);
+    run_alarm(&mut m.memory, now, needs_ack);
+    (m.q("Active"), m.q("Waiting"))
+}
+
+#[test]
+fn an_alarm_comes_goes_and_is_acknowledged() {
+    // The table of chapter 9.10: a call each 10 ms, with 20 ms.
+    let mut waits = Instance::new(Block::Alarm);
+    let mut informs = Instance::new(Block::Alarm);
+    for (scan, (signal, ack, active, waiting)) in [
+        (true, false, false, false),
+        (true, false, false, false),
+        (true, false, true, true),
+        (false, false, false, true),
+        (false, true, false, false),
+        (true, true, false, false),
+        (true, true, false, false),
+        (true, true, true, true),
+        (true, false, true, true),
+        (true, true, true, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let now = scan as i64 * 10 * MS;
+        let found = alarm(&mut waits, (signal, ack), 20 * MS, now, true);
+        assert_eq!(found, (active, waiting), "scan {}", scan + 1);
+        let found = alarm(&mut informs, (signal, ack), 20 * MS, now, false);
+        assert_eq!(found, (active, false), "scan {}", scan + 1);
+    }
+}
+
+/// Against a `TON` and a memory of what came, for random signals, times and delays.
+#[test]
+fn an_alarm_is_a_ton_that_somebody_acknowledges() {
+    let mut rng = Rng(21);
+    for _ in 0..2_000 {
+        let mut one = Instance::new(Block::Alarm);
+        let mut ton = Instance::new(Block::Ton);
+        let needs_ack = rng.below(4) > 0;
+        let (mut now, mut waiting, mut last_ack, mut last_q) = (0, false, false, false);
+        let (mut signal, mut ack, mut delay) = (false, false, 0);
+        for call in 0..40 {
+            signal ^= rng.below(4) == 0;
+            ack ^= rng.below(3) == 0;
+            if rng.below(8) == 0 {
+                delay = (rng.below(6) as i64 - 1) * 10;
+            }
+            let (active, _) = ton.timer(signal, delay, now);
+            if ack && !last_ack {
+                waiting = false;
+            }
+            waiting |= active && !last_q && needs_ack;
+            (last_ack, last_q) = (ack, active);
+            let found = alarm(&mut one, (signal, ack), delay * MS, now * MS, needs_ack);
+            assert_eq!(found, (active, waiting), "call {call}");
+            now += rng.below(3) as i64 * 10;
+        }
+    }
+}
+
 #[test]
 fn every_byte_that_is_not_0_is_true() {
     let mut ctu = Instance::new(Block::Ctu);
@@ -643,7 +715,10 @@ fn any_memory_is_accepted_and_inputs_stay() {
             _ => block.size() as usize,
         };
         let before = memory;
-        run(block, &mut memory[..len], rng.next() as i64);
+        match block {
+            Block::Alarm => run_alarm(&mut memory[..len], rng.next() as i64, rng.below(2) == 0),
+            _ => run(block, &mut memory[..len], rng.next() as i64),
+        }
         let size = block.size() as usize;
         if len < size {
             assert_eq!(memory, before, "{block:?} with {len} bytes");

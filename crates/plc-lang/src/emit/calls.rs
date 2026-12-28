@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use plc_vm::Op;
+use plc_vm::{Block, Op};
 
 use super::places::Spot;
 use super::values::{has_call, place_has_call, reads};
@@ -57,6 +57,22 @@ impl<'a> Emitter<'a> {
                 self.push(spot);
                 let function = self.numbers[pou.0 as usize];
                 self.code.op(Op::CallFb { function });
+            }
+            (Callee::Instance(spot, ..), Target::Standard(Block::Alarm, place)) => {
+                self.push(spot);
+                // An ALARM is never an element or a member, so the variable is its declaration.
+                let variable = match place.base {
+                    Base::Global(i) => self.checked.globals.get(i as usize),
+                    Base::Local(i) => self.current().variables.get(i as usize),
+                    Base::Io(_) => None,
+                };
+                match variable.and_then(|variable| variable.alarm.as_ref()) {
+                    Some(alarm) if place.steps.is_empty() => {
+                        let needs_ack = alarm.needs_ack;
+                        self.code.op(Op::RunAlarm { needs_ack });
+                    }
+                    _ => self.broken(),
+                }
             }
             (Callee::Instance(spot, ..), Target::Standard(block, _)) => {
                 self.push(spot);

@@ -8,6 +8,7 @@
 //! meets it stays silent, so one mistake gives one error. "Not worked out yet" is another thing,
 //! see [`Lazy`].
 
+mod alarms;
 mod calls;
 mod constants;
 mod declarations;
@@ -19,6 +20,8 @@ mod statements;
 use std::collections::{HashMap, HashSet};
 
 use plc_vm::memory::{MAX_CALLS, MAX_TYPE_DEPTH};
+
+use alarms::ALARM_CLASS_INDEX;
 
 use super::ast::{self, Node, PouKind, SectionKind};
 use super::codes;
@@ -106,6 +109,7 @@ struct VarInfo<'a> {
     class: Class,
     retain: bool,
     start: Start,
+    alarm: Option<tree::Alarm>,
     /// The value of a constant.
     value: Lazy<Outcome<Constant>>,
     /// Most constants and types that need each other in a row, with this constant.
@@ -432,6 +436,7 @@ impl<'a, 's> Checker<'a, 's> {
                     class: info.class,
                     retain: info.retain,
                     start: info.start,
+                    alarm: info.alarm,
                     at: info
                         .declaration
                         .and_then(|d| d.at.as_ref())
@@ -485,11 +490,14 @@ impl<'a, 's> Checker<'a, 's> {
                 let is_instance = matches!(v.ty, Lazy::Done(ty) if self.types.has_block(ty));
                 !v.used && v.class == Class::Var && is_instance
             })
-            .map(|v| (v.file, v.name.span, v.name.text.clone()))
+            .map(|v| (v.file, v.name.span, v.name.text.clone(), v.alarm.is_some()))
             .collect();
-        for (file, span, name) in unused {
+        for (file, span, name, is_alarm) in unused {
             self.file = file;
-            let message = format!("'{name}' is never called, so it does nothing");
+            let message = match is_alarm {
+                true => format!("the alarm '{name}' is never called, so it can never come"),
+                false => format!("'{name}' is never called, so it does nothing"),
+            };
             self.warn(codes::NEVER_CALLED, span, message);
         }
     }

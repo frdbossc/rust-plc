@@ -625,6 +625,11 @@ pub(super) fn run(program: &Program, parts: Parts<'_>, now_ns: i64) -> Result<()
                 let instance = memory.get_mut(stack.pop_address() as usize..);
                 blocks::run(block, sure!(instance), now_ns);
             }
+            Op::RunAlarm { needs_ack } => {
+                take_steps!(op.steps() - 1);
+                let instance = memory.get_mut(stack.pop_address() as usize..);
+                blocks::run_alarm(sure!(instance), now_ns, needs_ack);
+            }
 
             Op::StrCopy { .. }
             | Op::StrCmp { .. }

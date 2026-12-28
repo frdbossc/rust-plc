@@ -1158,7 +1158,8 @@ impl Gen<'_> {
 
     /// A start value, or nothing.
     fn start(&mut self, ty: &Ty) -> String {
-        if self.rng.chance(40) {
+        // An alarm needs its text.
+        if *ty != Ty::Std(Block::Alarm) && self.rng.chance(40) {
             return String::new();
         }
         match self.start_value(ty) {
@@ -1187,6 +1188,26 @@ impl Gen<'_> {
                 self.rng.pick(&list).clone()
             }
             Ty::Std(Block::Ton) => "(PT := T#7ms)".to_string(),
+            Ty::Std(Block::Alarm) => {
+                let all = [
+                    "Text := 'It is $'on$''",
+                    "Class := AlarmClass#Warning",
+                    "Class := AlarmClass.Error",
+                    "NeedsAck := TRUE",
+                    "NeedsAck := Cn3 > 5",
+                    "Delay := T#7ms",
+                    "Signal := TRUE",
+                ];
+                // One of each kind, and any order.
+                let class = self.rng.below(3);
+                let needs_ack = self.rng.below(3);
+                let mut parts = vec![all[0]];
+                parts.extend((class > 0).then(|| all[class]));
+                parts.extend((needs_ack > 0).then(|| all[2 + needs_ack]));
+                parts.extend(all[5..].iter().filter(|_| self.rng.chance(30)));
+                self.rng.shuffle(&mut parts);
+                format!("({})", parts.join(", "))
+            }
             _ => return None,
         })
     }

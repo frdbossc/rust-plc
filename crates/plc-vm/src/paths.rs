@@ -64,7 +64,7 @@ pub(super) fn count(bounds: &[(i32, i32)]) -> u32 {
 }
 
 /// The indexes of element `number`, such as `[-1,2]`. The last one changes fastest.
-fn index_text(bounds: &[(i32, i32)], mut number: u32) -> String {
+pub(super) fn index_text(bounds: &[(i32, i32)], mut number: u32) -> String {
     let mut text = String::new();
     for (low, high) in bounds.iter().rev() {
         let size = high.abs_diff(*low).wrapping_add(1).max(1);

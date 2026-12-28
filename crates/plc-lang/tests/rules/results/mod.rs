@@ -2,6 +2,7 @@
 //! this folder.
 
 mod addresses;
+mod alarms;
 mod calls;
 mod constants;
 mod conversions;

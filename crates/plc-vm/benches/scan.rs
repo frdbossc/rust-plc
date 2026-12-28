@@ -131,6 +131,7 @@ fn load_file() {
         flags: Flags::NONE,
     };
     let artifact = Artifact {
+        alarms: Arc::default(),
         program: Arc::new(b.build()),
         symbols: Arc::new(Symbols {
             types: vec![main],

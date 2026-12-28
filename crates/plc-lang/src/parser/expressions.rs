@@ -270,7 +270,8 @@ impl Parser<'_> {
                     }
                 }
             }
-            _ if self.is_name(token) => {
+            // `Class` is a word of the standard, and a property of an ALARM (R-1.3.7).
+            _ if self.is_name(token) || text.eq_ignore_ascii_case("CLASS") => {
                 self.advance();
                 Ok(Step::Member(self.name_of(token)))
             }

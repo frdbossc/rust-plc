@@ -190,6 +190,7 @@ const EFFECTS: &[(&str, &str)] = &[
     ("STR_TO_D", "A3>D"),
     ("BLOCK", "A32>"),
     ("NOW", ">I"),
+    ("ALARM", "A32>"),
 ];
 
 /// The instruction with this code. Entries of tables, places and types have number 1, and maximum

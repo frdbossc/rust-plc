@@ -4,7 +4,7 @@ An alarm is a block in the program, like a timer. The PLC keeps one list of them
 
 An alarm informs people. It stops nothing by itself: what must stop a machine is a statement in the program, and what protects people belongs in hardware.
 
-Each rule has a number, and a test names it. The rules of section 1 move to `docs/language.md` (chapters 9, 12 and 13) with numbers of their own.
+Each rule here has a number, and a test names it. The rules of the block itself are in `docs/language.md`.
 
 ## 1. The block `ALARM`
 
@@ -23,36 +23,11 @@ END_FUNCTION_BLOCK
 
 With `Valves : ARRAY[1..50] OF Valve;` in `Main` there are 50 alarms: `Main.Valves[1].Timeout` to `Main.Valves[50].Timeout`. The path is the name of an alarm everywhere.
 
-| | Name | Type | |
-|---|---|---|---|
-| in | `Signal` | BOOL | something is wrong |
-| in | `Delay` | TIME | how long it must be wrong before the alarm comes; 0 when it is never given |
-| in | `Ack` | BOOL | a rising edge acknowledges, such as a reset button |
-| out | `Active` | BOOL | it is wrong now, and has been for `Delay` |
-| out | `Waiting` | BOOL | it came, and nobody has acknowledged it yet |
+Chapter 9.10 of [language.md](../language.md) has the inputs, outputs and properties, what a call does (R-9.10.6), and where an `ALARM` can be declared. R-12.1.11 has the limit of 5,000 alarms. What the rest of this design needs:
 
-Three properties stand in the declaration, and only there:
-
-| Name | Value | Without it |
-|---|---|---|
-| `Text` | a string literal of 1 to 254 characters | an error |
-| `Class` | `AlarmClass#Error`, `#Warning` or `#Info` | `Error` |
-| `NeedsAck` | `TRUE` or `FALSE` | `TRUE` for `Error`, `FALSE` for the others |
-
-- **A-1.1 Properties are no variables.** They are constant expressions, they can't be read or written in a statement or a call, and they have no path. So they belong to the program and not to its values: after an online change the new text counts at once. A start value wouldn't be used then (R-14.2.1).
-- **A-1.2** `Text` is required. A property can only be given where the `ALARM` itself is declared, not in the start value of a block or structure around it. `Signal`, `Delay` and `Ack` may stand there too, as for each block.
-- **A-1.3** An `ALARM` is declared in a PROGRAM, a FUNCTION_BLOCK or VAR_GLOBAL. `ARRAY OF ALARM` is refused, because all of them would have the same text; an array of blocks with an `ALARM` inside is the way. As `VAR_IN_OUT` it is refused, because the block would not know its properties.
-- **A-1.4** Each call works in this order, with the program time of the scan:
-  1. A rising edge of `Ack` makes `Waiting` FALSE.
-  2. When `Signal` is TRUE, and has been in each call since `Delay` ago, `Active` is TRUE. Otherwise it is FALSE. The time counts as in `TON` (R-9.2.1, R-9.2.2, R-9.2.6, R-9.2.7).
-  3. When `Active` goes from FALSE to TRUE and `NeedsAck` is TRUE, `Waiting` becomes TRUE.
-
-  So a button that is held down acknowledges nothing that comes later, and an edge in the scan in which the alarm comes doesn't either.
-- **A-1.5** An alarm goes as soon as `Signal` is FALSE. For a number that wavers around a limit, write the hysteresis in the condition.
-- **A-1.6** Without a call nothing changes, as with a timer. An `ALARM` that no statement calls gives a warning: it can never come.
-- **A-1.7** An online change keeps `Active`, `Waiting` and the delay, like the state of each block (R-14.2.4). In a RETAIN variable they are also kept over a new start of the process.
-- **A-1.8** A program has at most 5,000 alarms, counted with all elements of arrays.
-- **A-1.9** `ALARM` and `AlarmClass` are names of the language, so nothing in a project can have them.
+- `Active` is TRUE while it is wrong. `Waiting` is TRUE from the moment it comes until somebody acknowledges it, when the alarm needs that.
+- The class, the text and `NeedsAck` are properties of the declaration and no values. After an online change the new ones count at once, and `Active`, `Waiting` and the delay go on.
+- In a RETAIN variable they are also kept over a new start of the process.
 
 ## 2. What the PLC does with them
 
@@ -96,8 +71,7 @@ The limits for bodies, answers and memory, and the 503 when the scan doesn't ans
 
 ## 5. How it is built
 
-- **Compiler:** `ALARM` is one more standard block with hidden members. `NeedsAck` goes with each call as a constant. The text and the class of each declaration are in the `.plcb` file, next to the symbols, and the symbols say which variables are alarms.
-- **Decode** checks all of it, as for the rest of the file. So a damaged or made-up file can't make the PLC read somewhere else.
+- **Compiler and `.plcb` file:** see "Alarms" in section 5 of [language.md](language.md). `Artifact::alarms` has the texts, and `Alarms::list` gives every alarm with its path, class, text and the places of `Active` and `Waiting`.
 - **Scan:** the places of `Active` and `Waiting` of all alarms are worked out before the program goes to the scan. After each scan the PLC compares them with those of the scan before. Changes go through a queue of fixed size. Nothing is allocated, locked or logged. 5,000 alarms take less than 50 microseconds, calls not counted.
 - **Readers:** the times are part of the copy of the variables that all readers share. So `/api/alarms` and `/api/variables` tell about the same scan.
 - **Acknowledging** is the write of a variable that is there already, with its check of the generation. For all alarms there is one request, so that they are acknowledged in the same scan.

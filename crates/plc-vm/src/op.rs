@@ -458,6 +458,7 @@ ops! {
 
     0xA0 "BLOCK" RunBlock { block: Block };
     0xA1 "NOW" Now;
+    0xA2 "ALARM" RunAlarm { needs_ack: bool };
 }
 
 const _: () = assert!(size_of::<Op>() == 8);
@@ -589,6 +590,7 @@ impl Op {
             Self::StrToD { src } => e(&[text(src)], D),
 
             Self::RunBlock { block } => e(&[bytes(block.size())], NONE),
+            Self::RunAlarm { .. } => e(&[bytes(Block::Alarm.size())], NONE),
         }
     }
 
@@ -619,13 +621,14 @@ impl Op {
     }
 
     /// Whether the numbers that need nothing else to be checked are in their range: bits,
-    /// lengths and the inputs of `MUX`.
+    /// lengths and the inputs of `MUX`. `ALARM` has an instruction of its own.
     pub fn operands_ok(&self) -> bool {
         let text = |max: u8| (1..=MAX_TEXT).contains(&max);
         match *self {
             Self::Copy { len } | Self::Zero { len } => len > 0,
             Self::BitGet { bit } | Self::BitSet { bit } => bit < 64,
             Self::Mux { inputs } => (1..=MAX_INPUTS).contains(&inputs),
+            Self::RunBlock { block } => block != Block::Alarm,
             Self::StrCopy { dst, src }
             | Self::StrLeft { dst, src }
             | Self::StrRight { dst, src }
@@ -655,7 +658,7 @@ impl Op {
         }
         match *self {
             Self::Copy { len } | Self::Zero { len } => 1 + len / 64,
-            Self::Case { .. } | Self::RunBlock { .. } => 4,
+            Self::Case { .. } | Self::RunBlock { .. } | Self::RunAlarm { .. } => 4,
             Self::Math1F { math } | Self::Math1D { math } => match math {
                 Math1::Neg | Math1::Abs => 1,
                 Math1::Sqrt => 2,

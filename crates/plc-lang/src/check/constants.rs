@@ -180,7 +180,12 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
-    fn single_start(&mut self, value: &'a Expr, span: Span, ty: TypeId) -> Outcome<Start> {
+    pub(super) fn single_start(
+        &mut self,
+        value: &'a Expr,
+        span: Span,
+        ty: TypeId,
+    ) -> Outcome<Start> {
         let operand = self.constant_operand(value, span);
         let value = self.assigned(operand, ty, span)?;
         match evaluate(&self.types, &value) {
@@ -277,7 +282,7 @@ impl<'a> Checker<'a, '_> {
         Ok(Start::Members(Arc::from(result)))
     }
 
-    fn start_member(
+    pub(super) fn start_member(
         &mut self,
         name: &'a ast::Name,
         value: &'a Node<ast::Start>,
@@ -302,7 +307,11 @@ impl<'a> Checker<'a, '_> {
                 let position =
                     members.position(|m| m.flags.input && m.name.eq_ignore_ascii_case(&name.text));
                 let Some(position) = position else {
-                    return Err(self.only_inputs(name, &owner));
+                    let block = *block;
+                    return Err(match self.misplaced_property(block, name) {
+                        Some(reported) => reported,
+                        None => self.only_inputs(name, &owner),
+                    });
                 };
                 let member = TypeId::of(block.members()[position].ty);
                 let expression = match &value.value {

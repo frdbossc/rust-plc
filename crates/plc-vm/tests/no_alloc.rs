@@ -1,7 +1,7 @@
 //! The functions that the scan of the new VM calls don't allocate.
 
 use allocation_counter::measure;
-use plc_vm::blocks::run;
+use plc_vm::blocks::{run, run_alarm};
 use plc_vm::num::*;
 use plc_vm::text::*;
 use plc_vm::{Block, Cmp, IntType, Math1, Math2, Math3};
@@ -88,6 +88,7 @@ fn no_function_allocates() {
         for &block in Block::ALL {
             for now in [0, 5, i64::MAX, i64::MIN] {
                 run(block, &mut memory, black_box(now));
+                run_alarm(&mut memory, black_box(now), true);
             }
         }
         black_box(&memory);

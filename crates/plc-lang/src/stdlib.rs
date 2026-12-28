@@ -231,11 +231,15 @@ pub fn conversion(name: &str) -> Option<(Side, Side)> {
     conversion_sides(name).filter(|(from, to)| conversion_exists(*from, *to))
 }
 
-/// Whether a function or block of the standard library has this name (R-1.3.6).
+/// The type of the property `Class` of an `ALARM` (R-9.10.7). Every project has it.
+pub const ALARM_CLASS: &str = "TYPE AlarmClass : (Error, Warning, Info); END_TYPE";
+
+/// Whether a function, block or type of the standard library has this name (R-1.3.6).
 pub fn is_standard(name: &str) -> bool {
     Signature::find(name).is_some()
         || Block::from_name(name).is_some()
         || conversion(name).is_some()
+        || name.eq_ignore_ascii_case("AlarmClass")
 }
 
 #[cfg(test)]

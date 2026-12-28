@@ -196,11 +196,13 @@ impl<'a> Checker<'a, '_> {
                 Err(self.no_member(name, ty))
             }
             Type::StandardBlock(block) => {
+                let block = *block;
                 let mut members = block.members().iter();
                 let position = members
                     .position(|m| !m.flags.hidden && m.name.eq_ignore_ascii_case(&name.text));
                 let Some(position) = position else {
-                    return Err(self.no_member(name, ty));
+                    let property = self.misplaced_property(block, name);
+                    return Err(property.unwrap_or_else(|| self.no_member(name, ty)));
                 };
                 let member = &block.members()[position];
                 if member.flags.output {

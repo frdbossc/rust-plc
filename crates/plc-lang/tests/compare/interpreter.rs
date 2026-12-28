@@ -13,7 +13,7 @@ use plc_lang::tree::*;
 use plc_lang::types::{Start, Type, TypeId};
 use plc_lang::LineIndex;
 use plc_vm::memory::Area;
-use plc_vm::Elementary;
+use plc_vm::{Block, Elementary};
 
 use crate::blocks;
 use crate::numbers::*;
@@ -647,6 +647,19 @@ impl<'a> Interpreter<'a> {
     }
 
     /// Runs a call, and gives the result of a FUNCTION.
+    /// What the declaration of an alarm says.
+    fn needs_ack(&self, place: &Place) -> bool {
+        assert!(place.steps.is_empty(), "an alarm is a variable of its own");
+        let variable = match place.base {
+            Base::Global(i) => &self.checked.globals[i as usize],
+            Base::Local(i) => {
+                &self.checked.pous[self.frames.last().expect("a frame").pou].variables[i as usize]
+            }
+            Base::Io(_) => panic!("an alarm with an address"),
+        };
+        variable.alarm.as_ref().expect("its properties").needs_ack
+    }
+
     fn call(&mut self, call: &'a Call) -> Result<Option<V>> {
         let instance = match &call.target {
             Target::Function(_) => None,
@@ -686,7 +699,13 @@ impl<'a> Interpreter<'a> {
                     let V::List(mut members) = self.get(&this, ty) else {
                         panic!("an instance");
                     };
-                    blocks::run(*block, &mut members, self.now);
+                    if let Target::Standard(Block::Alarm, place) = &call.target {
+                        let needs_ack = self.needs_ack(place);
+                        self.saw(&format!("an alarm with NeedsAck {needs_ack}"));
+                        blocks::alarm(&mut members, self.now, needs_ack);
+                    } else {
+                        blocks::run(*block, &mut members, self.now);
+                    }
                     self.set(&this, V::List(members));
                 }
                 let V::List(values) = self.get(&this, ty) else {

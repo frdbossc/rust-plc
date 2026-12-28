@@ -690,6 +690,9 @@ impl<'a> Checker<'a, '_> {
         pou: Option<usize>,
         block: Option<Block>,
     ) -> Reported {
+        if let Some(reported) = block.and_then(|block| self.misplaced_property(block, name)) {
+            return reported;
+        }
         let message = format!("{callee} has no parameter '{}'", name.text);
         let reported = self.report(codes::UNKNOWN_PARAMETER, name.span, message);
         if self.suggestions == 0 {

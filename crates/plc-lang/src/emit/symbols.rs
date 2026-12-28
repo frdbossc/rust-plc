@@ -1,40 +1,46 @@
-//! The table of variables with a path (section 10 of `docs/design/language.md`).
+//! The table of variables with a path (section 10 of `docs/design/language.md`), and the texts of
+//! the alarms among them.
 
 use std::collections::HashMap;
 
-use plc_vm::{Flags, Kind, Place, Symbol, Symbols, TypeDef};
+use plc_vm::{AlarmText, Alarms, Flags, Kind, Place, Symbol, Symbols, TypeDef};
 
 use crate::ast::PouKind;
 use crate::layout::{is_member, Home, Homes, Layouts};
 use crate::literal::AddressSize;
-use crate::tree::{Checked, Class, Variable};
+use crate::tree::{Alarm, Checked, Class, Variable};
 use crate::types::{Type, TypeId};
 
 struct Builder<'a> {
     checked: &'a Checked,
     layouts: &'a Layouts,
     symbols: Symbols,
+    alarms: Vec<AlarmText>,
     /// Only the types that a variable needs.
     ids: HashMap<TypeId, plc_vm::TypeId>,
 }
 
-pub fn symbols(checked: &Checked, layouts: &Layouts, homes: &Homes) -> Symbols {
+pub fn symbols(checked: &Checked, layouts: &Layouts, homes: &Homes) -> (Symbols, Alarms) {
     let mut builder = Builder {
         checked,
         layouts,
         symbols: Symbols::default(),
+        alarms: Vec::new(),
         ids: HashMap::new(),
     };
-    builder.symbols.roots = builder.variables(&checked.globals, &homes.globals);
+    let (roots, alarms) = builder.variables(&checked.globals, &homes.globals);
+    builder.symbols.roots = roots;
+    builder.add_alarms(None, alarms);
     for (pou, homes) in checked.pous.iter().zip(&homes.pous) {
         if pou.kind == PouKind::Program {
-            let members = builder.variables(&pou.variables, homes);
+            let (members, alarms) = builder.variables(&pou.variables, homes);
             let ty = builder.add(TypeDef::Structure {
                 name: pou.name.clone(),
                 kind: Kind::Program,
                 size: 0,
                 members,
             });
+            builder.add_alarms(Some(ty), alarms);
             builder.symbols.roots.push(Symbol {
                 name: pou.name.clone(),
                 ty,
@@ -43,18 +49,34 @@ pub fn symbols(checked: &Checked, layouts: &Layouts, homes: &Homes) -> Symbols {
             });
         }
     }
-    builder.symbols
+    let mut alarms = builder.alarms;
+    alarms.sort_by_key(|alarm| (alarm.owner, alarm.member));
+    (builder.symbols, Alarms(alarms))
 }
 
-impl Builder<'_> {
+/// Alarms, each with the position of its symbol.
+type Found<'a> = Vec<(usize, &'a Alarm)>;
+
+impl<'a> Builder<'a> {
     fn add(&mut self, ty: TypeDef) -> plc_vm::TypeId {
         self.symbols.types.push(ty);
         plc_vm::TypeId(self.symbols.types.len() as u32 - 1)
     }
 
+    fn add_alarms(&mut self, owner: Option<plc_vm::TypeId>, alarms: Found) {
+        let texts = alarms.into_iter().map(|(member, alarm)| AlarmText {
+            owner,
+            member: member as u32,
+            class: alarm.class,
+            text: alarm.text.as_str().into(),
+        });
+        self.alarms.extend(texts);
+    }
+
     /// The variables that keep their value (R-3.6.4).
-    fn variables(&mut self, variables: &[Variable], homes: &[Home]) -> Vec<Symbol> {
+    fn variables(&mut self, variables: &'a [Variable], homes: &[Home]) -> (Vec<Symbol>, Found<'a>) {
         let mut found = Vec::new();
+        let mut alarms = Vec::new();
         for (variable, home) in variables.iter().zip(homes) {
             let place = match *home {
                 _ if variable.class != Class::Var => continue,
@@ -68,6 +90,7 @@ impl Builder<'_> {
                 }
                 Home::This(_) | Home::Ref(_) | Home::Constant => continue,
             };
+            alarms.extend(variable.alarm.as_ref().map(|alarm| (found.len(), alarm)));
             found.push(Symbol {
                 name: variable.name.clone(),
                 ty: self.ty(variable.ty),
@@ -78,7 +101,7 @@ impl Builder<'_> {
                 },
             });
         }
-        found
+        (found, alarms)
     }
 
     /// Adds a type behind the types that it needs. Types are at most 32 deep.
@@ -99,6 +122,7 @@ impl Builder<'_> {
             size: self.layouts.size(ty),
             members,
         };
+        let mut alarms = Vec::new();
         let def = match checked.types.get(ty) {
             Type::Elementary(elementary) => TypeDef::Elementary(*elementary),
             Type::Text(max) => TypeDef::Text { max: *max },
@@ -120,7 +144,9 @@ impl Builder<'_> {
                 let variables = checked.pous[pou.0 as usize].variables.iter().enumerate();
                 let members = variables
                     .filter(|(_, v)| is_member(v))
-                    .map(|(position, v)| {
+                    .enumerate()
+                    .map(|(number, (position, v))| {
+                        alarms.extend(v.alarm.as_ref().map(|alarm| (number, alarm)));
                         let flags = Flags {
                             retain: v.retain,
                             input: v.class == Class::Input,
@@ -149,6 +175,7 @@ impl Builder<'_> {
             Type::Unknown => TypeDef::Text { max: 0 },
         };
         let id = self.add(def);
+        self.add_alarms(Some(id), alarms);
         self.ids.insert(ty, id);
         id
     }

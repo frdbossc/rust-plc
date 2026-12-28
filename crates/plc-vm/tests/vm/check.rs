@@ -211,6 +211,10 @@ fn symbols_that_are_refused() {
         (NO_PROGRAM, |s| s.roots.clear()),
         (NO_PROGRAM, |s| s.roots.swap(0, 1)),
         (NO_PROGRAM, |s| s.roots[1].place = Place::Byte(192)),
+        ("the PROGRAM can't be hidden", |s| {
+            s.roots[1].name = "$Main".to_string();
+            s.roots[1].flags = Flags::HIDDEN;
+        }),
         ("the PROGRAM has a size of 0", |s| {
             if let TypeDef::Structure { size, .. } = &mut s.types[5] {
                 *size = 8;
