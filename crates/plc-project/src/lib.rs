@@ -32,6 +32,13 @@ pub fn parse_tags(text: &str) -> Result<Vec<Tag>, ProjectError> {
 const MACHINE_FILE: &str = "machine.toml";
 const TAGS_FILE: &str = "tags.toml";
 
+/// Current format version supported for `machine.toml` and `tags.toml`.
+pub const FORMAT_VERSION: u32 = 1;
+
+fn default_format_version() -> u32 {
+    FORMAT_VERSION
+}
+
 /// A loaded and checked project folder.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +55,8 @@ pub struct Project {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachineConfig {
+    #[serde(default = "default_format_version")]
+    pub format_version: u32,
     pub plc: PlcConfig,
     #[serde(default)]
     pub limits: Limits,

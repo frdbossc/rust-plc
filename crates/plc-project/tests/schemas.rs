@@ -40,6 +40,13 @@ fn toml_as_json(path: &Path) -> Value {
 
 /// Validates a JSON value against the subset of JSON Schema 2020-12 used in `schemas/*.json`.
 fn validate(schema: &Value, instance: &Value, path: &str) -> Result<(), String> {
+    if let Some(expected) = schema.get("const") {
+        if instance != expected {
+            return Err(format!(
+                "{path}: expected constant {expected}, got {instance}"
+            ));
+        }
+    }
     if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
         if !allowed.contains(instance) {
             return Err(format!("{path}: {instance} is not in enum {allowed:?}"));
@@ -207,11 +214,23 @@ fn schemas_reject_invalid_documents() {
         "$"
     )
     .is_err());
+    assert!(validate(
+        &machine_schema,
+        &serde_json::json!({ "format_version": 2, "plc": { "name": "A" } }),
+        "$"
+    )
+    .is_err());
 
-    // Invalid tag type.
+    // Invalid tag type or unsupported format_version.
     assert!(validate(
         &tags_schema,
         &serde_json::json!({ "tags": [{ "name": "X", "type": "FLOAT64" }] }),
+        "$"
+    )
+    .is_err());
+    assert!(validate(
+        &tags_schema,
+        &serde_json::json!({ "format_version": 2, "tags": [] }),
         "$"
     )
     .is_err());

@@ -1,5 +1,7 @@
 # Names for the inputs and outputs, and for the variables that people want to see.
 
+format_version = 1
+
 [[tags]]
 name = "Safety.RelayOn"
 address = "%IX0.0"

@@ -7,6 +7,12 @@
   "required": ["plc"],
   "additionalProperties": false,
   "properties": {
+    "format_version": {
+      "type": "integer",
+      "const": 1,
+      "default": 1,
+      "description": "Project file format version (currently 1)."
+    },
     "plc": {
       "type": "object",
       "required": ["name"],
