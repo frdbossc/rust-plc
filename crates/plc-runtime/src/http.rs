@@ -363,9 +363,17 @@ fn parse<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T> {
 
 /// A body like `{"value": true}`.
 fn parse_value(body: &[u8]) -> Result<Json> {
-    parse::<Map<String, Json>>(body)?
+    let mut fields = parse::<Map<String, Json>>(body)?;
+    let value = fields
         .remove("value")
-        .ok_or_else(|| ServiceError::Invalid("the body has no \"value\"".to_string()))
+        .ok_or_else(|| ServiceError::Invalid("the body has no \"value\"".to_string()))?;
+    match fields.keys().next() {
+        None => Ok(value),
+        Some(other) => {
+            let text = format!("the body has {other:?}, and only \"value\" belongs in it");
+            Err(ServiceError::Invalid(text))
+        }
+    }
 }
 
 /// Which part of the list of variables.
@@ -413,6 +421,7 @@ async fn delete_force(State(s): Shared, Path(address): Path<String>) -> Response
 
 async fn post_command(State(s): Shared, body: Bytes) -> Response {
     #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Command {
         command: String,
     }

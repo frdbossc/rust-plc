@@ -243,6 +243,15 @@ fn a_variable_takes_a_value_of_its_type_only() {
     assert!(text.contains("but there is Main.Count"), "{text}");
     let text = plc.put("/api/variables/Main.Count", json!({})).refused(400);
     assert!(text.contains("\"value\""), "{text}");
+    // What the PLC doesn't know may be a mistake.
+    for path in ["/api/variables/Main.Count", "/api/forces/IX0.0"] {
+        let text = plc
+            .put(path, json!({ "value": 1, "force": true }))
+            .refused(400);
+        assert!(text.contains("has \"force\", and only"), "{text}");
+    }
+    let body = json!({ "command": "stop", "when": "later" });
+    plc.post("/api/command", body).refused(400);
 }
 
 #[test]

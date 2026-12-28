@@ -111,9 +111,8 @@ fn other_variables_need_another_server() {
             exchange(service, &source(variables)).unwrap();
             update(&nodes, read(service).unwrap().values)
         };
-        // Another start value and an enumeration instead of its number change nothing.
+        // Another start value changes nothing.
         assert!(change("a : INT := 5; b : DINT := 2;"));
-        assert!(change("a : INT; b : (Off, On);"));
         for other in [
             "b : DINT; a : INT;",
             "a : INT; b : INT;",

@@ -376,6 +376,11 @@ fn a_file_that_can_not_be_used_is_kept_before_it_is_overwritten() {
             "{told:?}"
         );
         assert_eq!(fs::read_to_string(&kept).unwrap(), content);
+        assert_eq!(
+            told.events[0].1.contains("is deleted"),
+            count > 5,
+            "{told:?}"
+        );
         // A start that ends before anything is saved doesn't push out the others.
         folder.file().restore(&program, &mut machine(&program));
         assert_eq!(folder.list(), names);

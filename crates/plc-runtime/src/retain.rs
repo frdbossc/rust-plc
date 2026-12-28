@@ -184,8 +184,9 @@ fn kept_files(path: &Path) -> Vec<(u64, PathBuf)> {
 }
 
 /// Gives the file a second name, so that it stays when the first one is overwritten. The number
-/// in it is the time in seconds since 1970. `None` when there is no file.
-fn keep(path: &Path) -> io::Result<Option<PathBuf>> {
+/// in it is the time in seconds since 1970. `None` when there is no file. The second part are the
+/// older files that had to go.
+fn keep(path: &Path) -> io::Result<Option<(PathBuf, Vec<PathBuf>)>> {
     let facts = |path: &Path| {
         let facts = fs::metadata(path)?;
         Ok::<_, io::Error>((facts.len(), facts.modified()?))
@@ -198,7 +199,7 @@ fn keep(path: &Path) -> io::Result<Option<PathBuf>> {
     // Such as after a start that ended before anything was saved.
     if let Some((_, newest)) = kept.last() {
         if facts(newest).is_ok_and(|facts| facts == file) {
-            return Ok(Some(newest.clone()));
+            return Ok(Some((newest.clone(), Vec::new())));
         }
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -212,10 +213,12 @@ fn keep(path: &Path) -> io::Result<Option<PathBuf>> {
         .or_else(|_| fs::copy(path, &name).map(drop))
         .or_else(|_| fs::rename(path, &name))?;
     kept.push((number, name.clone()));
-    for (_, old) in kept.iter().rev().skip(KEPT_FILES) {
-        let _ = fs::remove_file(old);
-    }
-    Ok(Some(name))
+    let old = kept.into_iter().rev().skip(KEPT_FILES);
+    let gone = old
+        .map(|(_, old)| old)
+        .filter(|old| fs::remove_file(old).is_ok())
+        .collect();
+    Ok(Some((name, gone)))
 }
 
 /// `3 variables (Main.a, Main.b, Main.c)`, with the first names only.
@@ -364,7 +367,13 @@ impl RetainFile {
             Ok(kept) => {
                 self.must_keep = false;
                 match kept {
-                    Some(name) => format!("The file is kept as {}", name.display()),
+                    Some((name, gone)) => {
+                        let mut text = format!("The file is kept as {}", name.display());
+                        for old in gone {
+                            text += &format!(", and {} is deleted", old.display());
+                        }
+                        text
+                    }
                     None => "There is no file to keep".to_string(),
                 }
             }

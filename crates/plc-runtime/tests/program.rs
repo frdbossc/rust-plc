@@ -44,6 +44,29 @@ fn a_program_that_is_missing_old_or_damaged_does_not_start() {
     project.write("src/main.st", format!("{SOURCE} ").as_bytes());
     assert!(error().contains(whole));
     project.write("src/main.st", SOURCE.as_bytes());
+    // So does a build for other limits.
+    let machine = fs::read_to_string(project.path().join("machine.toml")).unwrap();
+    for (limit, expected) in [
+        (
+            "steps_per_scan = 5000",
+            "is made for 1000000 steps in a scan, and machine.toml has 5000",
+        ),
+        (
+            "memory_kib = 64",
+            "needs 98 KiB of memory, and memory_kib of machine.toml is 64",
+        ),
+    ] {
+        if limit.starts_with("memory") {
+            project.build("VAR a : ARRAY[1..100000] OF BYTE; END_VAR a[1] := 1;");
+        }
+        project.write(
+            "machine.toml",
+            format!("{machine}\n[limits]\n{limit}\n").as_bytes(),
+        );
+        assert!(error().contains(expected), "{}", error());
+    }
+    project.write("machine.toml", machine.as_bytes());
+    project.build(SOURCE);
     // Another file is another program too.
     project.write("src/more.st", b"");
     assert!(error().contains(whole));

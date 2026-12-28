@@ -40,6 +40,8 @@ const PATIENCE: Duration = Duration::from_secs(1);
 /// A loose cable can change the error flag of an encoder in each scan. The log gets one event in
 /// this time.
 const ENCODER_EVENT_INTERVAL: Duration = Duration::from_secs(1);
+/// Late scans and lost frames can come one after the other. The log gets one event in this time.
+const LATE_EVENT_INTERVAL: Duration = Duration::from_secs(60);
 /// Variables in one answer when the client doesn't say how many, and at most.
 pub const DEFAULT_PAGE: usize = 1_000;
 pub const LARGEST_PAGE: usize = 10_000;
@@ -105,6 +107,7 @@ struct Frames {
     logged: Option<Fault>,
     logged_bus_starts: u32,
     encoders: EncoderLog,
+    late: LateLog,
     /// The turn of the newest frame, and when it was seen for the first time.
     turn: (u64, Instant),
 }
@@ -113,6 +116,15 @@ struct Frames {
 struct EncoderLog {
     changes: [u32; ENCODERS],
     next: Instant,
+}
+
+/// What the log says about scans that ended too late, and about exchanges with the bus that got no
+/// answer. One of them stops nothing, but it is no good sign.
+#[derive(Default)]
+struct LateLog {
+    overruns: u64,
+    lost_frames: u64,
+    next: Option<Instant>,
 }
 
 /// A line of requests to the scan.
@@ -208,6 +220,7 @@ impl Service {
                     changes: [0; ENCODERS],
                     next: Instant::now(),
                 },
+                late: LateLog::default(),
                 turn: (0, Instant::now()),
             }),
             changes: Mutex::new(Line {
@@ -275,6 +288,9 @@ impl Service {
         let has_started = frame.bus_starts != frames.logged_bus_starts;
         frames.logged_bus_starts = frame.bus_starts;
         let encoder_events = frames.encoders.events(&frame);
+        let late = frames
+            .late
+            .text(frame.jitter.overruns, self.lost_frames(), self.period);
         drop(guard); // the log must not hold up others
 
         if has_started {
@@ -298,6 +314,9 @@ impl Service {
             if is_new {
                 self.events.push(fault.cycle, Severity::Fault, "PLC", text);
             }
+        }
+        if let Some(text) = late {
+            self.events.push(frame.cycle, Severity::Warn, "Scan", text);
         }
         for (severity, text) in encoder_events {
             self.events.push(frame.cycle, severity, "Encoder", text);
@@ -533,6 +552,36 @@ impl Service {
             }
             thread::sleep(pause);
         }
+    }
+}
+
+impl LateLog {
+    fn text(&mut self, overruns: u64, lost_frames: u64, period: Duration) -> Option<String> {
+        let now = Instant::now();
+        let late = overruns.saturating_sub(self.overruns);
+        let lost = lost_frames.saturating_sub(self.lost_frames);
+        if late + lost == 0 || self.next.is_some_and(|next| now < next) {
+            return None;
+        }
+        *self = Self {
+            overruns,
+            lost_frames,
+            next: Some(now + LATE_EVENT_INTERVAL),
+        };
+        let mut texts = Vec::new();
+        if late > 0 {
+            let us = period.as_micros();
+            texts.push(format!(
+                "Scans that took longer than {us} us since the last such message: {late}. The time \
+                 in the program and its timers runs behind by that"
+            ));
+        }
+        if lost > 0 {
+            texts.push(format!(
+                "Exchanges with the fieldbus without an answer in time: {lost}"
+            ));
+        }
+        Some(texts.join(". "))
     }
 }
 
