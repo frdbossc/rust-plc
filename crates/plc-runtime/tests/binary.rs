@@ -1,16 +1,20 @@
 //! The program `plc-runtime` itself: exit codes, stdin and stdout, signals.
 
 mod common;
+#[cfg(unix)]
 #[path = "../../plc-fieldbus/tests/device/mod.rs"]
 mod device;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener};
+#[cfg(unix)]
+use std::net::SocketAddr;
+use std::net::TcpListener;
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{Project, SOURCE};
+#[cfg(unix)]
 use device::Device;
 use serde_json::{json, Value as Json};
 
@@ -175,6 +179,7 @@ fn signal(child: &Child, name: &str) {
 }
 
 /// Starts the program and waits for its first message. From then on signals are caught.
+#[cfg(unix)]
 fn started(command: &mut Command) -> (Child, BufReader<std::process::ChildStderr>) {
     let mut child = command.spawn().unwrap();
     let mut stderr = BufReader::new(child.stderr.take().unwrap());
@@ -185,8 +190,10 @@ fn started(command: &mut Command) -> (Child, BufReader<std::process::ChildStderr
 }
 
 /// A busy PC may be late a few times.
+#[cfg(unix)]
 const PATIENT: [&str; 2] = ["--max-bus-errors", "20"];
 
+#[cfg(unix)]
 const ON: &str = "VAR RETAIN A : INT; END_VAR A := 1; %QX0.0 := TRUE; %QW64 := 7;";
 
 #[cfg(unix)]
@@ -273,11 +280,13 @@ fn the_hardware_watchdog_is_kept_alive_and_turned_off() {
 }
 
 /// A free port. Another process can take it before it is used.
+#[cfg(unix)]
 fn free_port() -> SocketAddr {
     let probe = TcpListener::bind("127.0.0.1:0").unwrap();
     probe.local_addr().unwrap()
 }
 
+#[cfg(unix)]
 fn answers(address: SocketAddr) -> bool {
     let start = Instant::now();
     while start.elapsed() < common::DEADLINE {

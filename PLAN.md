@@ -172,7 +172,7 @@ flowchart LR
 - [x] 0.2 Pin the compiler in `rust-toolchain.toml`, so local and CI results match.
 - [x] 0.3 Add `cargo xtask ci`. It runs exactly what CI runs.
 - [x] 0.4 Split CI into parallel jobs: format, clippy, tests, EtherCAT build, smoke run. A format error then no longer hides the test results.
-- [ ] 0.5 Protect `main`: pull requests only, CI required. *You must set this on GitHub.*
+- [x] 0.5 Protect `main`: pull requests only, CI required. *Configured on GitHub (`main` branch protection: PR required, required status checks `fmt`/`names`/`rules`/`clippy`/`test`/`ethercat`/`web`/`smoke`/`deny`, `enforce_admins`, no force-pushes or deletions).*
 - [x] 0.6 Add `cargo deny` (licences, known vulnerabilities) and Dependabot. Update `actions/checkout`, which still targets the outdated Node 20.
 - [x] 0.7 Remove the EL1904 and other safety terminals from the hardware catalog. They are now read as ordinary inputs.
 - [x] 0.8 Correct the README: it describes a `project/` folder and 32 tests that no longer match.
