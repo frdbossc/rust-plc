@@ -7,6 +7,9 @@
    All inputs are off then, so the belt can't start. The files in tests/ show which inputs a
    start needs.
 
+   One thing gives no alarm: a photoeye that stays on. Parts then go past without being seen,
+   and only PartsSeen shows it, because it stands still.
+
    The emergency stop cuts the power of belt and valve in hardware. The program only follows. *)
 
 TYPE
