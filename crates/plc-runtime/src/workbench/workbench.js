@@ -578,105 +578,21 @@ function parseDbDeclarations(code) {
 function main() {
   const $ = (id) => document.getElementById(id);
 
-  const DEFAULT_FOLDERS = [
-    {
-      id: "f-safety",
-      name: "01_Safety",
-      open: true,
-      blocks: [
-        {
-          id: "b-fc1",
-          kind: "FC",
-          name: "Safety_Interlocks [FC1]",
-          code: [
-            "// External safety relay status check",
-            "SafetyOk := %IX0.0;",
-            "IF NOT SafetyOk THEN",
-            "    %QX0.0 := FALSE;",
-            "END_IF;",
-          ].join("\n"),
-        },
-        {
-          id: "b-db1",
-          kind: "DB",
-          name: "Safety_Data [DB1]",
-          code: [
-            "// Safety interlock data block",
-            "VAR",
-            "    SafetyOk : BOOL; // External safety relay OK",
-            "END_VAR",
-          ].join("\n"),
-        },
-      ],
-    },
-    {
-      id: "f-main",
-      name: "02_Main",
-      open: true,
-      blocks: [
-        {
-          id: "b-ob1",
-          kind: "OB",
-          name: "Main [OB1]",
-          code: [
-            "// Main cyclic program logic",
-            "IF SafetyOk THEN",
-            "    Running := TRUE;",
-            "    Counter := Counter + 1;",
-            "ELSE",
-            "    Running := FALSE;",
-            "END_IF;",
-          ].join("\n"),
-        },
-        {
-          id: "b-db2",
-          kind: "DB",
-          name: "Process_Data [DB2]",
-          code: [
-            "// Main process state data block",
-            "VAR",
-            "    Running : BOOL; // Cycle active",
-            "    Counter : INT;  // Scan cycle counter",
-            "END_VAR",
-          ].join("\n"),
-        },
-      ],
-    },
-    {
-      id: "f-out",
-      name: "03_Outputs",
-      open: true,
-      blocks: [
-        {
-          id: "b-fb1",
-          kind: "FB",
-          name: "Output_Control [FB1]",
-          code: [
-            "// Energize process outputs when Running",
-            "IF Running THEN",
-            "    %QX0.0 := TRUE;",
-            "END_IF;",
-          ].join("\n"),
-        },
-      ],
-    },
-  ];
-
   function loadProgramTree() {
     try {
-      const parsed = JSON.parse(stored("plc_program_tree_v2"));
-      if (Array.isArray(parsed) && parsed.length) {
+      const parsed = JSON.parse(stored("plc_program_tree_v3"));
+      if (Array.isArray(parsed)) {
         for (const f of parsed) {
           for (const b of f.blocks || []) b.kind = inferBlockKind(b);
         }
         return parsed;
       }
-    } catch { /* fallback to default */ }
-    return JSON.parse(JSON.stringify(DEFAULT_FOLDERS));
+    } catch { /* empty by default: never show a fake sample as the PLC's program */ }
+    return [];
   }
 
   function saveProgramTree() {
-    store("plc_program_tree_v2", JSON.stringify(state.programFolders));
+    store("plc_program_tree_v3", JSON.stringify(state.programFolders));
   }
 
   function findBlock(blockId) {
@@ -685,8 +601,10 @@ function main() {
         if (b.id === blockId) return { folder: f, block: b };
       }
     }
-    const f0 = state.programFolders[0];
-    return f0 && f0.blocks[0] ? { folder: f0, block: f0.blocks[0] } : null;
+    for (const f of state.programFolders) {
+      if (f.blocks && f.blocks.length) return { folder: f, block: f.blocks[0] };
+    }
+    return null;
   }
 
   const DEFAULT_HMI_SCREENS = [
@@ -834,8 +752,9 @@ function main() {
     onlineFoldersSnapshot: null,
     onlineBaselineSource: "",
     onlineBaselineCrc: null,
-    activeBlockId: "b-ob1",
-    stViewMode: "edit", // "edit" | "ladder" | "compare" | "db-data" | "linked"
+    activeBlockId: "",
+    sourceVerifiedOnline: false, // true only when a project service confirms GET /api/project/online === "same"
+    stViewMode: "compare", // "compare" | "edit" | "ladder" | "db-data"
     stLiveMonitor: false,
     stErrorLine: null,
     stStatus: { kind: "", text: "" },
@@ -878,29 +797,19 @@ function main() {
   captureOnlineBaseline(null);
 
   function updateSyncBadge() {
-    const linked = linkProgramBlocks(state.programFolders);
-    const curSource = linked.ok ? linked.source : "";
-    const localChanged = curSource !== state.onlineBaselineSource;
-    const plcCrc = state.status && state.status.program ? state.status.program.crc : null;
-    const remoteChanged = state.onlineBaselineCrc !== null && plcCrc !== null && plcCrc !== state.onlineBaselineCrc;
     const btn = $("btnSync");
     const treeDot = $("treeSyncDot");
     if (!btn) return;
-    if (remoteChanged) {
-      setClass(btn, "sync-link is-diff");
-      setText($("syncDot"), "\u25d0");
-      setText($("syncLabel"), "PLC changed \u2014 Compare");
-      if (treeDot) { setClass(treeDot, "tree-sync diff"); setText(treeDot, "\u25d0"); }
-    } else if (localChanged) {
-      setClass(btn, "sync-link is-diff");
-      setText($("syncDot"), "\u25d0");
-      setText($("syncLabel"), "Code differs \u2014 Compare");
-      if (treeDot) { setClass(treeDot, "tree-sync diff"); setText(treeDot, "\u25d0"); }
-    } else {
+    if (state.sourceVerifiedOnline) {
       setClass(btn, "sync-link");
       setText($("syncDot"), "\u25cf");
-      setText($("syncLabel"), "Code in sync");
+      setText($("syncLabel"), "Source verified");
       if (treeDot) { setClass(treeDot, "tree-sync ok"); setText(treeDot, "\u25cf"); }
+    } else {
+      setClass(btn, "sync-link");
+      setText($("syncDot"), "\u25cb");
+      setText($("syncLabel"), "Source unknown");
+      if (treeDot) { setClass(treeDot, "tree-sync"); setText(treeDot, "\u25cb"); }
     }
   }
 
@@ -1088,9 +997,11 @@ function main() {
         try {
           data[key] = await request("GET", path);
         } catch (err) {
-          if (err && err.status === 503 && (key === "variables" || key === "tags")) {
+          if (err && err.status === 503 && (key === "variables" || key === "tags" || key === "io")) {
             sawStale = true;
-            data[key] = key === "variables" ? { total: state.varsTotal, variables: state.lastVariables } : state.lastTags;
+            if (key === "variables") data[key] = { total: state.varsTotal, variables: state.lastVariables };
+            else if (key === "tags") data[key] = state.lastTags;
+            else data[key] = state.lastIo;
           } else if (err && err.status === 404 && key === "variables" && path.includes("prefix=")) {
             data[key] = { total: 0, variables: [] };
           } else {
@@ -1366,9 +1277,9 @@ function main() {
       build: overviewPage,
     },
     program: {
-      title: "Program blocks",
+      title: "Program & Online Change",
       short: "Program",
-      desc: "Edit Structured Text (ST), monitor live values, view Ladder networks, or compare online vs. offline.",
+      desc: "Plan and deploy compiled .plcb online changes, or draft local offline ST blocks.",
       build: programPage,
     },
     variables: {
@@ -1748,8 +1659,13 @@ function main() {
       addLog(`Created folder '${name}'`);
       return;
     }
-    const folder = state.programFolders.find((f) => f.id === $("newBlkFolder").value) || state.programFolders[0];
-    if (!folder) return;
+    const folder = state.programFolders.find((f) => f.id === $("newBlkFolder").value)
+      || state.programFolders[0]
+      || (() => {
+        const def = { id: "f-local", name: "01_LocalDrafts", open: true, blocks: [] };
+        state.programFolders.push(def);
+        return def;
+      })();
     const blk = {
       id: "b-" + Date.now(),
       kind,
@@ -1893,6 +1809,7 @@ function main() {
     "BOOL", "SINT", "USINT", "BYTE", "INT", "UINT", "WORD", "DINT", "UDINT", "DWORD",
     "LINT", "ULINT", "LWORD", "REAL", "LREAL", "TIME", "STRING",
     "TON", "TOF", "TP", "R_TRIG", "F_TRIG", "CTU", "CTD", "CTUD", "SR", "RS", "PID",
+    "ALARM", "AlarmClass",
   ]);
 
   function buildHighlightedLine(lineText) {
@@ -2102,18 +2019,18 @@ function main() {
       addLog(`Moved '${activeBlock.name}' -> '${dest.name}'`);
     });
 
-    const activeKind = inferBlockKind(activeBlock);
-    const isDb = activeKind === "DB";
-    if (isDb && !["db-data", "edit", "compare", "linked"].includes(state.stViewMode)) state.stViewMode = "db-data";
+    const activeKind = activeBlock ? inferBlockKind(activeBlock) : "FC";
+    const isDb = Boolean(activeBlock && activeKind === "DB");
+    if (!activeBlock) state.stViewMode = "compare";
+    if (isDb && !["db-data", "edit", "compare"].includes(state.stViewMode)) state.stViewMode = "db-data";
     if (!isDb && state.stViewMode === "db-data") state.stViewMode = "edit";
-    if (state.stViewMode === "monitor") {
-      state.stViewMode = "edit";
-      state.stLiveMonitor = true;
-    }
+    if (!state.sourceVerifiedOnline) state.stLiveMonitor = false;
 
-    const modeOptions = isDb
-      ? [["db-data", "Data table"], ["edit", "Declaration (ST)"], ["compare", "Compare"]]
-      : [["edit", "Code (ST)"], ["ladder", "Ladder (LAD)"], ["compare", "Compare"]];
+    const modeOptions = !activeBlock
+      ? [["compare", "Download & Plan (.plcb)"]]
+      : isDb
+        ? [["db-data", "Data table (Offline)"], ["edit", "Declaration (ST)"], ["compare", "Download & Plan (.plcb)"]]
+        : [["edit", "Code (ST)"], ["ladder", "Ladder preview"], ["compare", "Download & Plan (.plcb)"]];
 
     const modeSeg = el("div", { class: "seg" },
       ...modeOptions.map(([m, lbl]) =>
@@ -2125,7 +2042,7 @@ function main() {
       ),
     );
 
-    const showMonitorToggle = !isDb && (state.stViewMode === "edit" || state.stViewMode === "ladder");
+    const showMonitorToggle = state.sourceVerifiedOnline && !isDb && (state.stViewMode === "edit" || state.stViewMode === "ladder");
     const monBtn = showMonitorToggle
       ? el("button", {
           type: "button",
@@ -2138,25 +2055,20 @@ function main() {
         }, state.stLiveMonitor ? "\u25c9 Monitor ON" : "\u25cb Monitor")
       : null;
 
-    const crcLabel = el("span", { class: "mono" }, "\u2014");
-    const pathLabel = state.stViewMode === "linked"
-      ? "Linked output (all folders combined in scan order)"
-      : (activeFolder && activeBlock ? `${activeFolder.name} / ${activeBlock.name}` : "No block selected");
+    const crcLabel = el("span", { class: "mono" }, state.status ? formatCrc(state.status.program.crc) : "\u2014");
+    const pathLabel = activeFolder && activeBlock
+      ? `${activeFolder.name} / ${activeBlock.name} (Local browser draft \u2014 not verified against PLC)`
+      : "No local blocks loaded";
 
     setAttr(folderSel, "title", "Move block to another folder");
-    root.append(
-      fileInput,
-      plcbInput,
-      el("div", { class: "toolbar" },
-        modeSeg,
-        monBtn,
-        el("span", { class: "tb-spacer" }),
+    const tb = el("div", { class: "toolbar" }, modeSeg, monBtn, el("span", { class: "tb-spacer" }));
+    if (activeBlock) {
+      tb.append(
         folderSel,
         el("button", {
           type: "button",
           class: "sbtn",
           onclick: () => {
-            if (!activeBlock) return;
             const next = prompt("Rename block:", activeBlock.name);
             if (!next || !next.trim()) return;
             activeBlock.name = next.trim();
@@ -2168,14 +2080,11 @@ function main() {
           },
         }, "Rename"),
         el("button", { type: "button", class: "sbtn", onclick: () => fileInput.click(), title: "Import .st source into this block" }, "Import"),
-        el("button", { type: "button", class: "sbtn", onclick: saveLocal, title: "Export block or linked .st source" }, "Export"),
+        el("button", { type: "button", class: "sbtn", onclick: saveLocal, title: "Export this block as .st" }, "Export"),
         el("button", {
           type: "button",
           class: "sbtn sbtn-err",
           onclick: () => {
-            if (!activeFolder || !activeBlock) return;
-            const totalBlocks = state.programFolders.reduce((n, f) => n + f.blocks.length, 0);
-            if (totalBlocks <= 1) { showError("At least one program block is required."); return; }
             activeFolder.blocks = activeFolder.blocks.filter((b) => b.id !== activeBlock.id);
             const nextFound = findBlock("");
             state.activeBlockId = nextFound ? nextFound.block.id : "";
@@ -2186,89 +2095,38 @@ function main() {
             addLog(`Deleted block '${activeBlock.name}'`);
           },
         }, "Delete"),
-      ),
-    );
+      );
+    } else {
+      tb.append(el("button", { type: "button", class: "sbtn", onclick: () => openAddBlockModal("FC") }, "+ New local draft"));
+    }
+    root.append(fileInput, plcbInput, tb);
 
-    // MODE 0: DATA BLOCK (DB) LIVE DATA TABLE
+    // MODE 0: DATA BLOCK (DB) OFFLINE DECLARATION TABLE (NO FAKE ONLINE MATCHING)
     if (isDb && state.stViewMode === "db-data") {
       const decls = parseDbDeclarations(activeBlock ? activeBlock.code : "");
-      const view = table("Data block", ["Name", "Data type", "Online value", "Status", "Comment"]);
-      const syncDb = keyed(view.body);
-      const varPath = (name) => "/api/variables/" + encodeURIComponent(name);
-
+      const view = table("Data block declarations", ["Name", "Data type", "Initial value", "Comment"]);
+      for (const d of decls) {
+        view.body.append(el("tr", null,
+          el("td", { class: "name mono" }, d.name),
+          el("td", { class: "mono nowrap" }, d.type),
+          el("td", { class: "mono muted" }, d.initial || "\u2014"),
+          el("td", { class: "muted" }, d.comment || ""),
+        ));
+      }
       root.append(
-        el("div", { class: "st-col-head" }, el("span", null, `${pathLabel} — Data Block`), el("span", { class: "mono" }, "PLC CRC: ", crcLabel)),
+        el("div", { class: "st-col-head" }, el("span", null, pathLabel), el("span", { class: "mono" }, "PLC CRC: ", crcLabel)),
         view.node,
       );
       if (!decls.length) {
-        root.append(el("p", { class: "note" }, "No VAR declarations in this Data Block yet. Switch to Declaration (Edit) to add variables."));
+        root.append(el("p", { class: "note" }, "No VAR declarations in this Data Block yet. Switch to Declaration (ST) to add variables."));
       }
       root.append(
-        el("p", { class: "note" }, "Variables declared here are merged when linking the project. Online values reflect matching live PLC variables."),
+        el("p", { class: "note" }, "Local browser draft only. Open 'All live PLC variables' in the Project Tree to inspect and write live PLC variables."),
         statusBanner,
       );
-
       return {
-        paths: () => ({ variables: "/api/variables" }),
-        update({ variables }) {
-          if (state.status) setText(crcLabel, formatCrc(state.status.program.crc));
-          const varMap = new Map((variables || []).map((v) => [v.name.toLowerCase(), v]));
-          syncDb(
-            decls,
-            (d) => d.name + ":" + d.type,
-            (d) => {
-              const valCell = el("td");
-              const stCell = el("td");
-              const node = el("tr", null,
-                el("td", { class: "name mono" }, d.name),
-                el("td", { class: "mono nowrap" }, d.type),
-                valCell,
-                stCell,
-                el("td", { class: "muted" }, d.comment || ""),
-              );
-              const row = { node, valCell, stCell, liveName: null, liveVal: null, ctrl: null };
-              return row;
-            },
-            (row, d) => {
-              const live = varMap.get(d.name.toLowerCase());
-              if (!live) {
-                row.liveName = null;
-                row.ctrl = null;
-                row.valCell.replaceChildren(el("span", { class: "pill mono" }, d.initial || "\u2014"));
-                row.stCell.replaceChildren(el("span", { class: "muted" }, "Offline only"));
-                return;
-              }
-              row.liveName = live.name;
-              row.liveVal = live.value;
-              row.stCell.replaceChildren(el("span", { class: "pill pill-ok" }, "Online"));
-              if (live.type === "BOOL") {
-                if (!row.ctrl || row.ctrl.tagName !== "BUTTON") {
-                  const btn = el("button", { type: "button", class: "toggle" });
-                  btn.addEventListener("click", () => send("PUT", varPath(row.liveName), { value: !row.liveVal }, `Set ${row.liveName} = ${!row.liveVal}`));
-                  row.ctrl = btn;
-                  row.valCell.replaceChildren(btn);
-                }
-                setText(row.ctrl, formatValue("BOOL", live.value));
-                setClass(row.ctrl, "toggle" + (live.value ? " is-on" : ""));
-              } else {
-                if (!row.ctrl || row.ctrl.tagName !== "INPUT") {
-                  const inp = el("input", { class: "value-input mono", title: "Enter writes to PLC", autocomplete: "off", spellcheck: "false" });
-                  inp.addEventListener("keydown", async (ev) => {
-                    if (ev.key === "Enter") {
-                      const parsed = parseValue(live.type, inp.value);
-                      if (!parsed.ok) { inp.setAttribute("aria-invalid", "true"); showError(`${live.name}: ${parsed.error}`); return; }
-                      inp.removeAttribute("aria-invalid");
-                      await send("PUT", varPath(live.name), { value: parsed.value }, `Set ${live.name} = ${parsed.value}`);
-                    }
-                  });
-                  row.ctrl = inp;
-                  row.valCell.replaceChildren(inp);
-                }
-                if (document.activeElement !== row.ctrl) row.ctrl.value = formatValue(live.type, live.value);
-              }
-            },
-          );
-        },
+        paths: () => ({}),
+        update() { if (state.status) setText(crcLabel, formatCrc(state.status.program.crc)); },
       };
     }
 
@@ -2357,70 +2215,31 @@ function main() {
           netRefs.push({ body, wStart, wGrow, wEnd, coilSvg, fbBox, target: n.target, elems });
         });
       }
-      root.append(host, statusBanner);
+      root.append(
+        host,
+        el("p", { class: "note" }, "Offline ladder preview of local draft code. Live power-flow highlighting is disabled until online source is verified."),
+        statusBanner,
+      );
       return {
-        paths: () => ({ variables: "/api/variables?limit=1000", io: "/api/io" }),
-        update({ variables, io }) {
-          const list = Array.isArray(variables) ? variables : extractVariables(variables).variables;
-          const varMap = new Map(list.map((v) => [v.name.toLowerCase(), v]));
-          for (const nr of netRefs) {
-            let power = true;
-            for (const c of nr.elems) {
-              const r = resolveSymbolValue(c.sym, varMap, io);
-              const bit = r ? Boolean(r.value) : false;
-              const pass = c.nc ? !bit : bit;
-              power = power && pass;
-              c.svg.setAttribute("class", "l-svg" + (pass ? " on" : ""));
-              setClass(c.wire, "l-wire" + (power ? " on" : ""));
-            }
-            const tRes = resolveSymbolValue(nr.target, varMap, io);
-            const coilOn = tRes ? Boolean(tRes.value) : power;
-            setClass(nr.body, "lad-body" + (power ? " on" : ""));
-            setClass(nr.wStart, "l-wire" + (power ? " on" : ""));
-            setClass(nr.wGrow, "l-wire grow" + (power ? " on" : ""));
-            setClass(nr.wEnd, "l-wire" + (coilOn ? " on" : ""));
-            if (nr.coilSvg) nr.coilSvg.setAttribute("class", "l-svg" + (coilOn ? " on" : ""));
-            if (nr.fbBox) setClass(nr.fbBox, "l-fb" + (power ? " on" : ""));
-          }
-        },
+        paths: () => ({}),
+        update() {},
       };
     }
 
-    // MODE 2B: ONLINE VS OFFLINE COMPARE & SAFETY IMPACT REVIEW GATE
+    // MODE 2B: PLC ONLINE CHANGE PLAN & DEPLOY (STRICTLY BASED ON POST /api/program/plan)
     if (state.stViewMode === "compare") {
-      const linked = linkProgramBlocks(state.programFolders);
-      const proposed = linked.ok ? linked.source : "";
-      const ops = diffLines(state.onlineBaselineSource, proposed);
-      const impact = analyzeDiffImpact(ops, state.lastTags);
-      const hasChanges = impact.added > 0 || impact.removed > 0;
+      const runningCrc = state.status && state.status.program ? formatCrc(state.status.program.crc) : "\u2014";
+      const runningOps = state.status && state.status.program ? state.status.program.ops : "\u2014";
+      const runningSyms = state.status && state.status.program ? state.status.program.layout_symbols : "\u2014";
 
-      const impactBox = el("div", { class: "impact-box" + (impact.safetyTouched.length ? " has-safety" : "") },
+      const infoBox = el("div", { class: "impact-box" },
         el("div", { class: "impact-row" },
-          el("strong", null, hasChanges ? `Online vs. Offline Diff: +${impact.added} added, -${impact.removed} removed` : "Online and Offline programs are identical (0 differences)."),
-          el("button", { type: "button", class: "sbtn sbtn-primary", onclick: () => { plcbActionMode = "plan"; plcbInput.click(); }, title: "Dry-run POST /api/program/plan to inspect variable impact before applying" }, "Plan .plcb change"),
+          el("strong", null, "Running PLC program source is not loaded"),
+          el("button", { type: "button", class: "sbtn sbtn-primary", onclick: () => { plcbActionMode = "plan"; plcbInput.click(); }, title: "Dry-run POST /api/program/plan to inspect exact variable impact before applying" }, "Plan .plcb change"),
           el("button", { type: "button", class: "sbtn", onclick: () => { plcbActionMode = "deploy"; plcbInput.click(); }, title: "Upload raw compiled .plcb directly via PUT /api/program" }, "Deploy .plcb"),
-          el("button", { type: "button", class: "sbtn", onclick: saveLocal }, "Export .st"),
-          el("button", {
-            type: "button",
-            class: "sbtn",
-            onclick: () => {
-              if (!state.onlineFoldersSnapshot) return;
-              state.programFolders = JSON.parse(JSON.stringify(state.onlineFoldersSnapshot));
-              saveProgramTree();
-              updateSyncBadge();
-              remountProgram();
-              addLog("Reverted offline edits to Online baseline");
-            },
-          }, "Revert to Online"),
         ),
-        impact.safetyTouched.length
-          ? el("div", null, `SAFETY REVIEW REQUIRED: Touches safety-related signal(s): ${impact.safetyTouched.join(", ")}`)
-          : el("div", { class: "muted" }, "Safety check: No safety-tagged inputs modified in this diff."),
-        el("div", { class: "muted mono" },
-          impact.outputsTouched.length
-            ? `Physical outputs touched: ${impact.outputsTouched.join(", ")}`
-            : "Physical outputs touched: None",
-        ),
+        el("div", { class: "muted" }, "The PLC only executes compiled .plcb bytecode and does not store ST source text. Compile your project with plcctl build, then use 'Plan .plcb change' to inspect kept, new, lost, and retyped variables directly from the PLC before applying."),
+        el("div", { class: "mono muted" }, `Currently running on PLC: CRC ${runningCrc} \u00b7 ${runningOps} bytecode ops \u00b7 ${runningSyms} variables`),
       );
 
       let planCard = null;
@@ -2451,24 +2270,11 @@ function main() {
         );
       }
 
-      const diffWrap = el("div", { class: "diff-wrap" },
-        el("div", { class: "diff-head" }, el("div", null, "On#"), el("div", null, "Off#"), el("div", null, ""), el("div", null, "Online (Running) vs. Offline (Proposed / AI Agent)")),
-      );
-      for (const op of ops) {
-        const cls = op.type === "add" ? "diff-row d-add" : op.type === "del" ? "diff-row d-del" : "diff-row";
-        const sig = op.type === "add" ? "+" : op.type === "del" ? "-" : " ";
-        diffWrap.append(el("div", { class: cls },
-          el("div", { class: "diff-ln" }, op.oldLine ? String(op.oldLine) : ""),
-          el("div", { class: "diff-ln" }, op.newLine ? String(op.newLine) : ""),
-          el("div", { class: "diff-sig" }, sig),
-          el("div", { class: "diff-code" }, op.text),
-        ));
-      }
-      root.append(impactBox);
+      root.append(infoBox);
       if (planCard) root.append(planCard);
-      root.append(diffWrap, statusBanner);
+      root.append(statusBanner);
       return {
-        paths: () => ({ tags: "/api/tags" }),
+        paths: () => ({}),
         update() {},
       };
     }
@@ -2722,6 +2528,8 @@ function main() {
       return row;
     }
 
+    let lastPageCount = 0;
+    const offsetHistory = [];
     const prefixIn = el("input", {
       type: "search",
       class: "in-sm mono",
@@ -2734,13 +2542,14 @@ function main() {
     prefixIn.addEventListener("change", () => {
       state.varsPrefix = prefixIn.value.trim();
       state.varsOffset = 0;
+      offsetHistory.length = 0;
       poll();
     });
     const prevBtn = el("button", {
       type: "button",
       class: "sbtn",
       onclick: () => {
-        state.varsOffset = Math.max(0, state.varsOffset - state.varsLimit);
+        state.varsOffset = offsetHistory.length ? offsetHistory.pop() : Math.max(0, state.varsOffset - state.varsLimit);
         poll();
       },
     }, "\u2190 Prev");
@@ -2748,8 +2557,9 @@ function main() {
       type: "button",
       class: "sbtn",
       onclick: () => {
-        if (state.varsOffset + state.varsLimit < state.varsTotal) {
-          state.varsOffset += state.varsLimit;
+        if (lastPageCount > 0 && state.varsOffset + lastPageCount < state.varsTotal) {
+          offsetHistory.push(state.varsOffset);
+          state.varsOffset += lastPageCount;
           poll();
         }
       },
@@ -2775,8 +2585,9 @@ function main() {
       update({ variables, variablesTotal }) {
         const list = Array.isArray(variables) ? variables : extractVariables(variables).variables;
         const total = typeof variablesTotal === "number" ? variablesTotal : list.length;
+        lastPageCount = list.length;
         prevBtn.disabled = state.varsOffset <= 0;
-        nextBtn.disabled = state.varsOffset + list.length >= total;
+        nextBtn.disabled = list.length === 0 || state.varsOffset + list.length >= total;
         shown = [];
         sync(list, (v) => JSON.stringify([v.name, v.type]), createRow, (row, v) => {
           row.value = v.value;
