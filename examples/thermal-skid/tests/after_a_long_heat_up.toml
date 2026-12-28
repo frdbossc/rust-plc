@@ -1,13 +1,16 @@
 name = "After a long time at full output the heater goes down at once"
 
-# An hour of cold. Without a limit the integral would be at 90000 % by now.
 [[step]]
-set = { "%IX0.0" = true, "%IW64" = 3277 }
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 9174 }
+
+# An hour at 20 C. Without a limit the integral would be at 90000 % by now.
+[[step]]
+set = { "%IX0.1" = true, "%IX0.2" = true }
 run_ms = 3600000
 expect = { "Main.Heater.Output" = 100.0, "Main.Heater.Integral" = 0.0 }
 
 # 75 C: the output is the same as after a start.
 [[step]]
-set = { "%IW64" = 12288 }
+set = { "%IW64" = 16383 }
 tolerance = 0.01
-expect = { "Main.Heater.Output" = 24.999 }
+expect = { "Main.Heater.Output" = 25.005 }

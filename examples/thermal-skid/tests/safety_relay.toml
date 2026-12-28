@@ -1,20 +1,28 @@
-name = "Safety relay off: pump and output off, and the PID starts again"
+name = "Safety relay off: pump and heater off. When it comes back, nothing starts by itself"
 
 [[step]]
-set = { "%IX0.0" = true, "%IW64" = 12288 }
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 16383 }
+
+[[step]]
+set = { "%IX0.1" = true, "%IX0.2" = true }
 run_ms = 5000
-tolerance = 0.05
-expect = { "%QX0.0" = true, "Main.Heater.Output" = 44.98 }
+tolerance = 0.1
+expect = { "%QX0.0" = true, "Main.Heater.Output" = 45.0 }
 
 [[step]]
 set = { "%IX0.0" = false }
 expect = { "%QX0.0" = false, "Main.Heater.Output" = 0.0, "%QW64" = 0 }
 
-[[step]]
-run_ms = 1000
-expect = { "%QX0.0" = false, "%QW64" = 0, "Main.Temperature" = 75.002 }
-
-# Nothing is left of the integral.
+# Somebody still holds the start button.
 [[step]]
 set = { "%IX0.0" = true }
-expect = { "%QX0.0" = true, "Main.Heater.Output" = 24.995 }
+run_ms = 1000
+expect = { "%QX0.0" = false, "%QW64" = 0 }
+
+[[step]]
+set = { "%IX0.2" = false }
+
+# After a new start nothing is left of the integral.
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = true, "Main.Heater.Output" = 25.005 }

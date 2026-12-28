@@ -1,0 +1,27 @@
+name = "A flow switch that stays on without the pump gives an alarm, and the pump can't start"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.1" = true, "%IX0.3" = true, "%IW64" = 16383 }
+run_ms = 5000
+expect = { "%QX0.1" = false }
+
+[[step]]
+run_ms = 1
+expect = { "%QX0.1" = true, "Main.Alarm" = "FlowWrong" }
+
+# No reset helps while it is stuck.
+[[step]]
+set = { "%IX0.4" = true }
+expect = { "%QX0.1" = true }
+
+[[step]]
+set = { "%IX0.2" = true }
+run_ms = 100
+expect = { "%QX0.0" = false, "%QW64" = 0 }
+
+[[step]]
+set = { "%IX0.1" = false, "%IX0.2" = false, "%IX0.4" = false }
+
+[[step]]
+set = { "%IX0.4" = true }
+expect = { "%QX0.1" = false }

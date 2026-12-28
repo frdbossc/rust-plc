@@ -1,13 +1,15 @@
 name = "Near the setpoint the output follows the temperature in C"
 
-# Raw 12288 is 75.002 C, 9.998 C below the setpoint of 85 C.
-# The first scan has no time behind it, so only the gain counts: 2.5 * 9.998 = 24.995 %.
+# Raw 16383 is 74.998 C, 10.002 C below the setpoint of 85 C.
 [[step]]
-set = { "%IX0.0" = true, "%IW64" = 12288 }
-expect = { "Main.Temperature" = 75.002, "Main.Heater.Output" = 24.995, "%QW64" = 8190 }
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 16383 }
 
-# The integral adds 0.4 * 9.998 = 4 % each second.
+# The first scan has no time behind it, so only the gain counts: 2.5 * 10.002 = 25.005 %.
+[[step]]
+set = { "%IX0.1" = true, "%IX0.2" = true }
+expect = { "Main.Temperature" = 74.998, "Main.Heater.Output" = 25.005, "%QW64" = 8193 }
+
+# The integral adds 0.4 * 10.002 = 4 % each second.
 [[step]]
 run_ms = 1000
-tolerance = 0.01
-expect = { "Main.Heater.Output" = 28.994, "%QW64" = 9500 }
+expect = { "Main.Heater.Output" = 29.006, "%QW64" = 9504 }

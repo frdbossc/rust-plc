@@ -1,0 +1,44 @@
+name = "The pump runs from the start button to the stop button, and stop goes before start"
+
+# Raw 16383 is 75 C. All is well, but nobody has started it.
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 16383 }
+run_ms = 100
+expect = { "%QX0.0" = false, "%QX0.1" = false, "%QW64" = 0 }
+
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = true }
+
+[[step]]
+set = { "%IX0.1" = true, "%IX0.2" = false }
+run_ms = 1000
+tolerance = 0.1
+expect = { "%QX0.0" = true, "Main.Heater.Output" = 29.0 }
+
+# The stop button is off when somebody presses it.
+[[step]]
+set = { "%IX0.3" = false }
+expect = { "%QX0.0" = false, "%QW64" = 0 }
+
+[[step]]
+set = { "%IX0.1" = false, "%IX0.3" = true }
+run_ms = 100
+expect = { "%QX0.0" = false, "%QW64" = 0 }
+
+# Both at once, not even for one scan. Letting go of stop is no start.
+[[step]]
+set = { "%IX0.2" = true, "%IX0.3" = false }
+expect = { "%QX0.0" = false }
+
+[[step]]
+set = { "%IX0.3" = true }
+run_ms = 100
+expect = { "%QX0.0" = false }
+
+[[step]]
+set = { "%IX0.2" = false }
+
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = true }

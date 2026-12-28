@@ -1,34 +1,99 @@
-(* Thermal skid: a pump, and a heater that a PID keeps at temperature.
+(* Thermal skid: a pump sends water past an electric heater, and a PID keeps it at temperature.
 
-   Build, then run:
+   Build, then run on the simulator:
      plcctl build examples/thermal-skid
      plc-runtime --project examples/thermal-skid --fieldbus sim --no-rt
+   All inputs are off then, so after 1 s there is an alarm: no signal from the transmitter. The
+   files in tests/ show which inputs a start needs.
 
-   Assumed transmitter: 0 to 10 V is 0 to 200 degrees Celsius. The EL3004 gives 32767 at 10 V, and
-   the EL4004 gives 10 V for 32767. *)
+   THIS PROGRAM IS NO PROTECTION AGAINST OVERHEATING. The heater needs a hardwired temperature
+   limiter that takes its power away without the PLC. Only that helps when the heater relay
+   sticks on, when the transmitter hangs at a normal value, or when the pump fails while the
+   flow switch sticks on. The emergency stop also cuts pump and heater in hardware; the program
+   only follows. *)
 
-VAR_GLOBAL CONSTANT
-    RawAt10V : INT := 32767;
-END_VAR
+TYPE
+    SkidAlarm : (
+        None,
+        FlowWrong,    // no flow although the pump runs, or flow although it doesn't
+        NoSignal,     // the transmitter has no power, or its wire is broken
+        TooHot
+    );
+END_TYPE
 
 PROGRAM Main
 VAR
-    SafetyOk       AT %IX0.0  : BOOL;   // contact of the external safety relay
-    RawTemperature AT %IW64   : INT;
-    PumpRun        AT %QX0.0  : BOOL;
-    HeaterCommand  AT %QW64   : INT;
+    SafetyOk       AT %IX0.0 : BOOL;    // contact of the safety relay
+    Flow           AT %IX0.1 : BOOL;    // flow switch, on when the water flows
+    StartButton    AT %IX0.2 : BOOL;
+    StopOk         AT %IX0.3 : BOOL;    // stop button, normally closed: off when somebody
+                                        // presses it, and also when its wire is broken
+    ResetButton    AT %IX0.4 : BOOL;    // for an alarm
+    RawTemperature AT %IW64  : INT;
+    PumpRun        AT %QX0.0 : BOOL;
+    AlarmLamp      AT %QX0.1 : BOOL;
+    HeaterCommand  AT %QW64  : INT;     // 0 to 10 V is 0 to 100 %
+END_VAR
+VAR CONSTANT
+    // The transmitter gives 2 V at 0 degrees Celsius and 10 V at 200. It never gives less than
+    // 2 V, so less means that something is broken. With 0 to 10 V a broken wire would look like
+    // 0 degrees, and the heater would stay at 100 %. When an open input of your terminal
+    // doesn't go to 0 V by itself, put a resistor across it.
+    RawAt2V        : INT := 6553;
+    RawAt10V       : INT := 32767;      // for the output too
+    RawNoSignal    : INT := 4915;       // 1.5 V
+    MaxTemperature : REAL := 100.0;     // set the hardwired limiter a little higher
 END_VAR
 VAR
     Temperature : REAL;                 // degrees Celsius
-    Heater      : PID := (Setpoint := 85.0, Kp := 2.5, Ki := 0.4);
+    Alarm       : SkidAlarm;            // stays until somebody resets it
+    HeatOn      : BOOL;                 // somebody started it, and no alarm came since
+    Start, Reset                : Button;
+    FlowWrong, NoSignal, TooHot : TON;
+    Heater : PID := (Setpoint := 85.0, Kp := 2.5, Ki := 0.4);
 END_VAR
 
     Temperature := SCALE_X(MIN := 0.0,
-                           VALUE := NORM_X(MIN := 0, VALUE := RawTemperature, MAX := RawAt10V),
+                           VALUE := NORM_X(MIN := RawAt2V, VALUE := RawTemperature,
+                                           MAX := RawAt10V),
                            MAX := 200.0);
-    PumpRun := SafetyOk;
+    Start(Signal := StartButton);
+    Reset(Signal := ResetButton);
 
-    // Without the safety relay the output is 0, and the PID starts again afterwards.
-    Heater(Enable := SafetyOk, Actual := Temperature);
+    // Alarms. Each one waits, so that a short disturbance gives no alarm. The heater doesn't
+    // wait, see below. The flow has 5 s to come after a start, and to end after a stop.
+    FlowWrong(IN := PumpRun XOR Flow, PT := T#5s);
+    NoSignal(IN := RawTemperature < RawNoSignal, PT := T#1s);
+    TooHot(IN := Temperature > MaxTemperature, PT := T#1s);
+    IF FlowWrong.Q THEN
+        Alarm := SkidAlarm#FlowWrong;
+    ELSIF NoSignal.Q THEN
+        Alarm := SkidAlarm#NoSignal;
+    ELSIF TooHot.Q THEN
+        Alarm := SkidAlarm#TooHot;
+    ELSIF Reset.Pressed THEN            // last: no reset while something is still wrong
+        Alarm := SkidAlarm#None;
+    END_IF;
+    AlarmLamp := Alarm <> SkidAlarm#None;
+
+    // Pump. Stop goes before start, and nothing starts by itself: not at power-up, and not when
+    // the safety relay comes back. PumpRun is an output, so a STOP of the PLC turns it off, and
+    // it is still off at the next START. A variable would keep its value.
+    // Without flow the pump would run dry. When it is too hot, it goes on to cool.
+    IF NOT SafetyOk OR NOT StopOk OR Alarm = SkidAlarm#FlowWrong THEN
+        PumpRun := FALSE;
+    ELSIF Start.Pressed THEN
+        PumpRun := TRUE;
+    END_IF;
+
+    // Heater. After an alarm it needs a reset and then a start: a reset alone starts nothing.
+    IF NOT PumpRun OR Alarm <> SkidAlarm#None THEN
+        HeatOn := FALSE;
+    ELSIF Start.Pressed THEN
+        HeatOn := TRUE;
+    END_IF;
+    // It is off at once without flow, and with a temperature that is wrong or too high.
+    Heater(Enable := HeatOn AND Flow AND NOT NoSignal.IN AND NOT TooHot.IN,
+           Actual := Temperature);
     HeaterCommand := REAL_TO_INT(Heater.Output / 100.0 * RawAt10V);
 END_PROGRAM

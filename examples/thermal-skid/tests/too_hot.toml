@@ -1,0 +1,36 @@
+name = "Above 100 C the heater is off at once and the pump goes on, with an alarm until a reset"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 16383 }
+
+# Raw 19660 is 100 C. That is still allowed.
+[[step]]
+set = { "%IX0.1" = true, "%IX0.2" = true, "%IW64" = 19660 }
+run_ms = 2000
+expect = { "Main.Temperature" = 100.0, "%QX0.1" = false, "Main.Heater.IsRunning" = true }
+
+# Raw 19673 is 100.1 C.
+[[step]]
+set = { "%IX0.2" = false, "%IW64" = 19673 }
+expect = { "Main.Heater.IsRunning" = false, "%QW64" = 0, "%QX0.0" = true, "%QX0.1" = false }
+
+# A short circuit to the supply gives the highest value: that is too hot as well.
+[[step]]
+set = { "%IW64" = 32767 }
+run_ms = 1000
+expect = { "%QW64" = 0, "%QX0.0" = true, "%QX0.1" = true, "Main.Alarm" = "TooHot" }
+
+# It cools down to 75 C, but nobody has pressed the reset.
+[[step]]
+set = { "%IW64" = 16383 }
+run_ms = 5000
+expect = { "%QW64" = 0, "%QX0.0" = true, "%QX0.1" = true }
+
+[[step]]
+set = { "%IX0.4" = true }
+run_ms = 1000
+expect = { "%QW64" = 0, "%QX0.1" = false }
+
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "Main.Heater.Output" = 25.005, "%QX0.0" = true }
