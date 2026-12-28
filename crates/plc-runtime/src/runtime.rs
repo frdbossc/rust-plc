@@ -44,6 +44,8 @@ pub struct Options {
     pub period: Option<Duration>,
     pub bus: BusOptions,
     pub rt: RtConfig,
+    /// Refuse RUN when any requested real-time setting fails at startup.
+    pub require_rt: bool,
     pub hw_watchdog: Option<PathBuf>,
     /// The watchdog allows 20 periods between two scans, and at least 20 ms and this.
     pub min_watchdog_timeout: Duration,
@@ -154,6 +156,7 @@ impl Runtime {
                 ..EngineConfig::default()
             },
             rt: scan_settings.rt,
+            require_rt: options.require_rt,
             hw_watchdog: options.hw_watchdog,
         };
         let scan = scan::spawn(

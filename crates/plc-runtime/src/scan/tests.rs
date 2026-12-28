@@ -59,6 +59,7 @@ fn a_panic_in_the_scan_stops_the_bus_and_leaves_the_service_up() {
             lock_memory: false,
             prefault_stack_bytes: 0,
         },
+        require_rt: false,
         hw_watchdog: None,
     };
     let stop = Arc::new(AtomicBool::new(false));

@@ -4,7 +4,7 @@
 use std::io;
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -48,12 +48,14 @@ pub fn spawn(
     stop: Arc<AtomicBool>,
 ) -> io::Result<JoinHandle<()>> {
     let rt = rt_settings(scan_rt);
-    thread::Builder::new()
+    let (rt_ready_tx, rt_ready_rx) = mpsc::sync_channel::<()>(1);
+    let handle = thread::Builder::new()
         .name("plc-hang-watch".to_string())
         .spawn(move || {
             for warning in apply_rt_settings(&rt).warnings {
                 service.log(Severity::Warn, "Realtime", warning);
             }
+            let _ = rt_ready_tx.send(());
             let mut watch = PulseWatch::new(&pulse);
             while !stop.load(Ordering::Acquire) {
                 if let Some(silent) = watch.overdue(&pulse) {
@@ -61,7 +63,9 @@ pub fn spawn(
                 }
                 thread::park_timeout(CHECK_INTERVAL);
             }
-        })
+        })?;
+    let _ = rt_ready_rx.recv();
+    Ok(handle)
 }
 
 fn end_process(service: &Arc<Service>, silent: Duration) -> ! {

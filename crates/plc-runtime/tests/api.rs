@@ -693,3 +693,53 @@ fn mcp_over_http() {
     let bad = plc.call("POST", "/mcp", b"{");
     assert_eq!(bad.json()["error"]["code"], -32700);
 }
+
+#[test]
+fn require_rt_reports_warnings_at_start_and_refuses_run() {
+    // Request real-time settings that cannot be applied without privileges (or on non-Linux).
+    let rt = plc_rt::RtConfig {
+        cpu_core: Some(9_999),
+        fifo_priority: Some(80),
+        lock_memory: true,
+        prefault_stack_bytes: 0,
+    };
+
+    // With --require-rt: warnings are already logged before Runtime::start returns, the PLC
+    // stays in STOP with outputs off, and `start` is refused with 409.
+    let project = Project::new("%QX0.0 := TRUE;");
+    let mut options = project.options();
+    options.rt = rt.clone();
+    options.require_rt = true;
+    let runtime = plc_runtime::Runtime::start(options).unwrap();
+    let startup_events = runtime.service().events();
+    assert!(
+        startup_events
+            .iter()
+            .any(|e| e.source == "Realtime" && e.message.contains("--require-rt refused RUN")),
+        "{startup_events:?}"
+    );
+    let address = runtime.http_address().unwrap();
+    let plc = Plc { runtime, address };
+    plc.wait_for("/api/status", |s| s["state"] != "STARTING");
+    assert_eq!(plc.state(), "STOP");
+    assert_eq!(plc.get("/api/io")["dq"], json!(OFF));
+    let refused = plc.command("start").refused(409);
+    assert!(refused.contains("--require-rt"), "{refused}");
+    assert_eq!(plc.state(), "STOP");
+    assert!(plc.runtime.shutdown());
+
+    // Without --require-rt: failed RT settings are still logged at startup, and the PLC runs.
+    let project = Project::new("%QX0.0 := TRUE;");
+    let mut options = project.options();
+    options.rt = rt;
+    let runtime = plc_runtime::Runtime::start(options).unwrap();
+    let startup_events = runtime.service().events();
+    assert!(
+        startup_events.iter().any(|e| e.source == "Realtime"),
+        "{startup_events:?}"
+    );
+    let address = runtime.http_address().unwrap();
+    let plc = Plc { runtime, address };
+    plc.wait_for("/api/status", |s| s["state"] == "RUN");
+    assert!(plc.runtime.shutdown());
+}

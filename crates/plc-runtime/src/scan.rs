@@ -5,7 +5,7 @@ use std::io;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,8 @@ const STABLE: Duration = Duration::from_secs(30);
 pub struct ScanConfig {
     pub engine: EngineConfig,
     pub rt: RtConfig,
+    /// Refuse RUN when any requested real-time setting fails at startup.
+    pub require_rt: bool,
     /// Such as `/dev/watchdog`.
     pub hw_watchdog: Option<PathBuf>,
 }
@@ -65,14 +67,27 @@ pub fn spawn(
     stop: Arc<AtomicBool>,
     pulse: Arc<Pulse>,
 ) -> io::Result<JoinHandle<()>> {
-    thread::Builder::new()
+    let (rt_ready_tx, rt_ready_rx) = mpsc::sync_channel::<()>(1);
+    let handle = thread::Builder::new()
         .name("plc-scan".to_string())
         .stack_size(STACK_BYTES)
         .spawn(move || {
-            for warning in apply_rt_settings(&config.rt).warnings {
-                service.log(Severity::Warn, "Realtime", warning);
+            let ScanSide { mut host, channels } = side;
+            let report = apply_rt_settings(&config.rt);
+            for warning in &report.warnings {
+                service.log(Severity::Warn, "Realtime", warning.clone());
             }
-            let ScanSide { host, channels } = side;
+            if config.require_rt && !report.warnings.is_empty() {
+                let reason = report.warnings.join("; ");
+                service.block_run(reason.clone());
+                host.forbid_run();
+                service.log(
+                    Severity::Warn,
+                    "Realtime",
+                    format!("--require-rt refused RUN: {reason}"),
+                );
+            }
+            let _ = rt_ready_tx.send(());
             let mut scan = Scan {
                 bus,
                 engine: CyclicEngine::new(config.engine, Arc::clone(&pulse)),
@@ -98,7 +113,10 @@ pub fn spawn(
             }
             scan.service.scan_is_over();
             scan.pulse.end();
-        })
+        })?;
+    // Wait until real-time settings have been applied and any failures logged at startup.
+    let _ = rt_ready_rx.recv();
+    Ok(handle)
 }
 
 impl Scan {
