@@ -661,6 +661,17 @@ const EXPLANATIONS: &[Explanation] = &[
          See docs/language.md: chapter 13."
     ),
     entry!(
+        "W0003",
+        Warning,
+        "a hardware module in machine.toml is not used",
+        "An I/O or encoder module declared under `[[rack.slots]]` in `machine.toml` has no\n\
+         address referenced by the program, `tags.toml`, or `[safe_outputs]`.\n\n\
+         The project still builds and runs, because spare terminals are common on a rack, but\n\
+         an unused module can also mean a wrong slot order or a forgotten channel.\n\n\
+         Fix: wire an address on this module in your program or `tags.toml`, or remove the slot\n\
+         from `machine.toml` if the terminal is not fitted."
+    ),
+    entry!(
         codes::HIDES_GLOBAL,
         Warning,
         "a local name hides a global variable",
@@ -707,6 +718,7 @@ mod tests {
     use super::*;
 
     const RETIRED: [&str; 4] = ["E0304", "E0502", "E0503", "E0504"];
+    const PROJECT_WARNINGS: [&str; 1] = ["W0003"];
 
     #[test]
     fn every_compiler_code_has_a_matching_explanation() {
@@ -731,10 +743,20 @@ mod tests {
             assert_eq!(found.kind, CodeKind::Retired, "{code}");
             assert!(!found.detail.trim().is_empty(), "{code}");
         }
+        for code in PROJECT_WARNINGS {
+            let found = explain(code).unwrap_or_else(|| panic!("missing project warning {code}"));
+            assert_eq!(found.kind, CodeKind::Warning, "{code}");
+            assert!(!found.detail.trim().is_empty(), "{code}");
+        }
         for entry in EXPLANATIONS {
             let active = codes::ALL.iter().any(|&(code, _)| code == entry.code);
             let retired = RETIRED.contains(&entry.code);
-            assert!(active || retired, "stale explanation for {}", entry.code);
+            let project = PROJECT_WARNINGS.contains(&entry.code);
+            assert!(
+                active || retired || project,
+                "stale explanation for {}",
+                entry.code
+            );
             assert!(
                 !(active && retired),
                 "both active and retired: {}",
