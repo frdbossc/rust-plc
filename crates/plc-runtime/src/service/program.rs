@@ -220,6 +220,11 @@ impl Service {
         lock(&self.frames)
     }
 
+    /// Holds the lock of a save that takes long.
+    pub(crate) fn lock_retain_for_test(&self) -> impl Drop + '_ {
+        lock(&self.retain)
+    }
+
     /// Holds the lock that most reads need.
     pub(crate) fn lock_program_for_test(&self) -> impl Drop + '_ {
         self.desk.lock_for_test()
