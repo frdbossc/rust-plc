@@ -36,7 +36,7 @@ module = "EL2008"
 part_number = "8x DO 24VDC"
 role = "Digital Output"
 address_range = "%QX0.0 .. %QX0.7"
-description = "0 circulation pump contactor, 1 alarm lamp"
+description = "0 circulation pump contactor, 1 alarm lamp, 2 run lamp"
 
 [[rack.slots]]
 slot = 4

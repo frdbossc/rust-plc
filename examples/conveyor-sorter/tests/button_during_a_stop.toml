@@ -1,0 +1,44 @@
+name = "A button that goes on while the PLC is in STOP does nothing after the START"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.1" = true, "%IX0.3" = true }
+run_ms = 100
+
+# The start button sticks, or somebody leans on it.
+[[step]]
+restart = "stop"
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = false }
+
+[[step]]
+run_ms = 1000
+expect = { "%QX0.0" = false }
+
+[[step]]
+set = { "%IX0.2" = false }
+
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = true }
+
+# The same for the reset button, with an alarm that waits for it.
+[[step]]
+set = { "%IX0.1" = false }
+run_ms = 5100
+expect = { "%QX0.2" = true }
+
+[[step]]
+set = { "%IX0.1" = true }
+
+[[step]]
+restart = "stop"
+set = { "%IX0.4" = true }
+run_ms = 1000
+expect = { "%QX0.0" = false, "%QX0.2" = true }
+
+[[step]]
+set = { "%IX0.4" = false }
+
+[[step]]
+set = { "%IX0.4" = true }
+expect = { "%QX0.0" = false, "%QX0.2" = false }

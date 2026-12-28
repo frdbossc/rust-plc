@@ -31,10 +31,13 @@ VAR
     BeltRun       AT %QX0.0 : BOOL;
     DiverterValve AT %QX0.1 : BOOL;
     AlarmLamp     AT %QX0.2 : BOOL;
+    RunLamp       AT %QX0.3 : BOOL;    // the program runs
 END_VAR
 VAR
     Alarm        : SorterAlarm;        // stays until somebody resets it
-    Start, Reset : Button;
+    FirstScan    : BOOL;               // after a START of the PLC
+    Start, Reset : R_TRIG;
+    StartPressed, ResetPressed : BOOL; // on for one scan
     Pusher       : Diverter;
     Blocked      : TON;
 END_VAR
@@ -44,15 +47,22 @@ VAR RETAIN                             // also after a restart of the PLC
     Infeed      : PartSensor;          // so a part that stands there isn't seen twice
 END_VAR
 
-    Start(Signal := StartButton);
-    Reset(Signal := ResetButton);
+    // Variables keep their value while the PLC is in STOP, but outputs go off. So RunLamp is
+    // still off in the first scan after every START, also at power-up. A button that is on in
+    // that scan doesn't count: it is stuck, or somebody pressed it before the PLC was ready.
+    FirstScan := NOT RunLamp;
+    RunLamp := TRUE;
+    Start(CLK := StartButton);
+    Reset(CLK := ResetButton);
+    StartPressed := Start.Q AND NOT FirstScan;
+    ResetPressed := Reset.Q AND NOT FirstScan;
 
     // Stop goes before start, and nothing starts by itself: not at power-up, and not when the
     // safety relay comes back. BeltRun is an output, so a STOP of the PLC turns it off, and it
     // is still off at the next START. A variable would keep its value.
     IF NOT SafetyOk OR NOT StopOk OR Alarm <> SorterAlarm#None THEN
         BeltRun := FALSE;
-    ELSIF Start.Pressed THEN
+    ELSIF StartPressed THEN
         BeltRun := TRUE;
     END_IF;
 
@@ -79,7 +89,7 @@ END_VAR
         Alarm := SorterAlarm#PartLate;
     ELSIF Blocked.Q THEN
         Alarm := SorterAlarm#EyeBlocked;
-    ELSIF Reset.Pressed THEN           // starts nothing: the belt needs the start button
+    ELSIF ResetPressed THEN            // starts nothing: the belt needs the start button
         Alarm := SorterAlarm#None;
     END_IF;
     AlarmLamp := Alarm <> SorterAlarm#None;

@@ -32,6 +32,7 @@ VAR
     RawTemperature AT %IW64  : INT;
     PumpRun        AT %QX0.0 : BOOL;
     AlarmLamp      AT %QX0.1 : BOOL;
+    RunLamp        AT %QX0.2 : BOOL;    // the program runs
     HeaterCommand  AT %QW64  : INT;     // 0 to 10 V is 0 to 100 %
 END_VAR
 VAR CONSTANT
@@ -48,7 +49,9 @@ VAR
     Temperature : REAL;                 // degrees Celsius
     Alarm       : SkidAlarm;            // stays until somebody resets it
     HeatOn      : BOOL;                 // somebody started it, and no alarm came since
-    Start, Reset                : Button;
+    FirstScan   : BOOL;                 // after a START of the PLC
+    Start, Reset               : R_TRIG;
+    StartPressed, ResetPressed : BOOL;  // on for one scan
     FlowWrong, NoSignal, TooHot : TON;
     Heater : PID := (Setpoint := 85.0, Kp := 2.5, Ki := 0.4);
 END_VAR
@@ -57,8 +60,15 @@ END_VAR
                            VALUE := NORM_X(MIN := RawAt2V, VALUE := RawTemperature,
                                            MAX := RawAt10V),
                            MAX := 200.0);
-    Start(Signal := StartButton);
-    Reset(Signal := ResetButton);
+    // Variables keep their value while the PLC is in STOP, but outputs go off. So RunLamp is
+    // still off in the first scan after every START, also at power-up. A button that is on in
+    // that scan doesn't count: it is stuck, or somebody pressed it before the PLC was ready.
+    FirstScan := NOT RunLamp;
+    RunLamp := TRUE;
+    Start(CLK := StartButton);
+    Reset(CLK := ResetButton);
+    StartPressed := Start.Q AND NOT FirstScan;
+    ResetPressed := Reset.Q AND NOT FirstScan;
 
     // Alarms. Each one waits, so that a short disturbance gives no alarm. The heater doesn't
     // wait, see below. The flow has 5 s to come after a start, and to end after a stop.
@@ -71,7 +81,7 @@ END_VAR
         Alarm := SkidAlarm#NoSignal;
     ELSIF TooHot.Q THEN
         Alarm := SkidAlarm#TooHot;
-    ELSIF Reset.Pressed THEN            // last: no reset while something is still wrong
+    ELSIF ResetPressed THEN             // last: no reset while something is still wrong
         Alarm := SkidAlarm#None;
     END_IF;
     AlarmLamp := Alarm <> SkidAlarm#None;
@@ -82,14 +92,14 @@ END_VAR
     // Without flow the pump would run dry. When it is too hot, it goes on to cool.
     IF NOT SafetyOk OR NOT StopOk OR Alarm = SkidAlarm#FlowWrong THEN
         PumpRun := FALSE;
-    ELSIF Start.Pressed THEN
+    ELSIF StartPressed THEN
         PumpRun := TRUE;
     END_IF;
 
     // Heater. After an alarm it needs a reset and then a start: a reset alone starts nothing.
     IF NOT PumpRun OR Alarm <> SkidAlarm#None THEN
         HeatOn := FALSE;
-    ELSIF Start.Pressed THEN
+    ELSIF StartPressed THEN
         HeatOn := TRUE;
     END_IF;
     // It is off at once without flow, and with a temperature that is wrong or too high.

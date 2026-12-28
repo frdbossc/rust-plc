@@ -50,6 +50,12 @@ type = "BOOL"
 comment = "On until the reset button"
 
 [[tags]]
+name = "Panel.RunLamp"
+address = "%QX0.2"
+type = "BOOL"
+comment = "On while the program runs"
+
+[[tags]]
 name = "Heater.SsrCmd"
 address = "%QW64"
 type = "INT"

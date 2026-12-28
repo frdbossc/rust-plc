@@ -55,6 +55,12 @@ address = "%QX0.2"
 type = "BOOL"
 comment = "On until the reset button"
 
+[[tags]]
+name = "Panel.RunLamp"
+address = "%QX0.3"
+type = "BOOL"
+comment = "On while the program runs"
+
 # Without an address a tag shows the variable with its name.
 [[tags]]
 name = "Main.Alarm"
