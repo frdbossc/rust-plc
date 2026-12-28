@@ -145,7 +145,9 @@ fn wrong_requests_say_what_is_wrong() {
         assert!(text.contains(part), "{text}");
     }
     // Nothing is like this one.
-    let text = plc.call("POST", "/api/alarms/Main.Pump/ack", b"").refused(404);
+    let text = plc
+        .call("POST", "/api/alarms/Main.Pump/ack", b"")
+        .refused(404);
     assert_eq!(text, "there is no alarm \"Main.Pump\"");
     for query in [
         "/api/alarms?limit=10001",
