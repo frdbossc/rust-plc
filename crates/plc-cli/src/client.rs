@@ -3,6 +3,8 @@
 use std::time::Duration;
 
 use serde_json::Value;
+use ureq::config::ConfigBuilder;
+use ureq::typestate::AgentScope;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest answer that is read. A full trace is the largest one.
@@ -74,6 +76,16 @@ impl Status {
     }
 }
 
+/// How every request to a PLC is sent.
+pub fn agent_config() -> ConfigBuilder<AgentScope> {
+    // No proxy from the environment: the PLC is on the local network or behind a tunnel.
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(TIMEOUT))
+}
+
 impl Plc {
     /// `url` may leave out `http://`.
     pub fn new(url: &str) -> Plc {
@@ -83,14 +95,7 @@ impl Plc {
         } else {
             format!("http://{url}")
         };
-        // No proxy from the environment: the PLC is on the local network or behind a tunnel.
-        let agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .proxy(None)
-            .max_redirects(0)
-            .timeout_global(Some(TIMEOUT))
-            .build()
-            .into();
+        let agent = agent_config().build().into();
         Plc { base, agent }
     }
 

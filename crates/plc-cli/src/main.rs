@@ -1,13 +1,15 @@
-//! `plcctl`: check, build, test and deploy a PLC project, and talk to a running PLC.
+//! `plcctl`: check, build, test, deploy and serve a PLC project, and talk to a running PLC.
 
 #![forbid(unsafe_code)]
 
 mod args;
 mod client;
 mod diagnostic;
+mod disk;
 mod output;
 mod project;
 mod remote;
+mod serve;
 mod tags;
 mod testing;
 mod watch;
@@ -43,6 +45,7 @@ fn main() -> ExitCode {
             plc,
             ..
         } => testing::deploy_command(&dir, skip_tests, other_machine, &plc.url),
+        Command::Serve { dir, port, plc } => return serve::run(&dir, port, &plc.url, cli.json),
         Command::Remote(command) => remote::run(command),
     };
     outcome.emit(cli.json)

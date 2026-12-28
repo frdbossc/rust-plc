@@ -1,15 +1,13 @@
 //! `check` and `build`.
 
-use std::fs;
-use std::io::{self, Write};
 use std::path::Path;
-use std::process;
 
 use plc_lang::{codes, compile, Limits, SourceFile};
 use plc_project::{Problem, Project, SourceError};
 use plc_vm::Artifact;
 
 use crate::diagnostic::{Diagnostic, PROJECT_FILE};
+use crate::disk::write_atomically;
 use crate::output::Outcome;
 use crate::tags;
 
@@ -32,7 +30,8 @@ pub fn check(dir: &Path) -> Result<Checked, Outcome> {
     }
 }
 
-fn load(dir: &Path) -> Result<Checked, Vec<Diagnostic>> {
+/// As [`check`], for who needs no outcome.
+pub fn load(dir: &Path) -> Result<Checked, Vec<Diagnostic>> {
     let project_problems = |problems: Vec<Problem>| -> Vec<Diagnostic> {
         problems
             .into_iter()
@@ -116,22 +115,4 @@ pub fn build_command(dir: &Path) -> Outcome {
         .field("bytes", bytes.len())
         .field("crc", checked.artifact.program.id)
         .text(line)
-}
-
-/// Writes a temporary file next to `path`, then renames it, so that `path` is never half
-/// written.
-pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let folder = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(folder)?;
-    let temporary = folder.join(format!(".program.{}.tmp", process::id()));
-    let result = fs::File::create(&temporary)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        })
-        .and_then(|()| fs::rename(&temporary, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
 }

@@ -9,8 +9,9 @@ use serde_json::Value;
 
 use crate::client::{Plc, Status};
 use crate::diagnostic::{Diagnostic, SCENARIO_FILE};
+use crate::disk::write_atomically;
 use crate::output::Outcome;
-use crate::project::{check, report, write_atomically, Checked};
+use crate::project::{check, report, Checked};
 use crate::remote::show;
 use crate::watch;
 

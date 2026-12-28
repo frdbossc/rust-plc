@@ -44,6 +44,15 @@ pub enum Command {
         #[command(flatten)]
         plc: PlcArgs,
     },
+    /// Open the project for the Workbench, in the browser on this PC, and for agents
+    Serve {
+        dir: PathBuf,
+        /// Port on 127.0.0.1; 0 takes a free one
+        #[arg(long, default_value_t = 8090)]
+        port: u16,
+        #[command(flatten)]
+        plc: PlcArgs,
+    },
     #[command(flatten)]
     Remote(Remote),
 }
