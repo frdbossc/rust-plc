@@ -474,6 +474,35 @@ fn a_function_comes_before_those_that_call_it() {
     assert_eq!(names.collect::<Vec<_>>(), ["B", "A", "P"]);
 }
 
+// R-13.1.2
+#[test]
+fn one_mistake_gives_one_error() {
+    let uses = "TYPE A : ARRAY[1..N] OF INT; S : STRUCT a : A; t : STRING[N]; END_STRUCT; E : (X := N, Y); M : A := [1]; END_TYPE
+        VAR_GLOBAL CONSTANT C : A := [N(1)]; D : STRING[N] := 'a'; F : E := E#X; G : INT := N + 1; END_VAR
+        FUNCTION Fun : A VAR_INPUT a : A; b : INT := N; END_VAR Fun := a; Fun[N] := G; END_FUNCTION
+        FUNCTION_BLOCK B VAR_INPUT a : A; END_VAR VAR_OUTPUT s : S; END_VAR s.a := a; END_FUNCTION_BLOCK
+        PROGRAM P VAR a : A; s : S; e : E := E#Y; b : B; i : INT; END_VAR
+            a := Fun(a, N); b(a := C); s := b.s; e := F; i := a[N] + G * N; s.t := D; e := E#X;
+            CASE i OF N: ; G: ; END_CASE; CASE e OF F: ; E#Y: ; END_CASE;
+            FOR i := N TO G BY N DO ; END_FOR; WHILE i < N DO i := LEN(D); END_WHILE; i := i / N;
+        END_PROGRAM ";
+    accepted(&format!("{uses}VAR_GLOBAL CONSTANT N : INT := 2; END_VAR"));
+    for (n, code) in [
+        ("N : INT := 40000;", "E0404"),
+        ("N : INT := INT#32767 + INT#1;", "E0404"),
+        ("N : INT := Nix;", "E0301"),
+        ("N : Nix := 2;", "E0305"),
+        ("N : INT := 'a';", "E0401"),
+        ("N : INT := 1 / 0;", "E0410"),
+        ("N : INT;", "E0403"),
+    ] {
+        let text = format!("{uses}VAR_GLOBAL CONSTANT {n} END_VAR");
+        let found = check(&text);
+        let codes: Vec<_> = found.iter().map(|d| d.code).collect();
+        assert_eq!(codes, [code], "{n} {found:?}");
+    }
+}
+
 /// The errors and the warnings are counted on their own, so many warnings can't hide an error.
 #[test]
 fn an_error_behind_many_warnings() {

@@ -293,12 +293,14 @@ impl TypeTable {
         self.layouts[id.index()] = Some(layout);
     }
 
-    /// `None` for a type with an error, and for a block of the program before `set_layout`.
+    /// A type with something unknown in it has no size, and gives the proof that there is an
+    /// error. `Err(None)` is for a block of the program before `set_layout`.
     /// Types are never deeper than the limit of R-12.1.2, so this doesn't recurse far.
-    pub fn layout(&mut self, id: TypeId) -> Option<Layout> {
+    pub fn layout(&mut self, id: TypeId) -> Result<Layout, Option<Reported>> {
         if let Some(layout) = self.layouts[id.index()] {
-            return Some(layout);
+            return Ok(layout);
         }
+        id.known()?;
         let layout = match self.get(id) {
             Type::Enumeration(_) => Layout {
                 size: 2,
@@ -322,10 +324,10 @@ impl TypeTable {
                 }
                 packer.finish()
             }
-            _ => return None,
+            _ => return Err(None),
         };
         self.layouts[id.index()] = Some(layout);
-        Some(layout)
+        Ok(layout)
     }
 
     /// Whether the type is a block or an array of blocks.
@@ -439,8 +441,8 @@ pub fn as_real(ty: Elementary) -> Option<Elementary> {
 mod tests {
     use super::*;
 
-    fn layout(size: u64, align: u32, depth: u32) -> Option<Layout> {
-        Some(Layout { size, align, depth })
+    fn layout(size: u64, align: u32, depth: u32) -> Result<Layout, Option<Reported>> {
+        Ok(Layout { size, align, depth })
     }
 
     fn structure(types: &mut TypeTable, members: &[TypeId]) -> TypeId {
@@ -483,9 +485,9 @@ mod tests {
         let mut types = TypeTable::default();
         let all = (i32::MIN, i32::MAX);
         let array = types.array(vec![all; 6], TypeId::LREAL);
-        assert_eq!(types.layout(array).map(|l| l.size), Some(u64::MAX));
+        assert_eq!(types.layout(array).map(|l| l.size), Ok(u64::MAX));
         let outer = structure(&mut types, &[array, TypeId::LREAL]);
-        assert_eq!(types.layout(outer).map(|l| l.size), Some(u64::MAX));
+        assert_eq!(types.layout(outer).map(|l| l.size), Ok(u64::MAX));
     }
 
     #[test]

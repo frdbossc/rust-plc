@@ -205,6 +205,8 @@ fn check_all(text: &str) {
     let files = [file];
     let analysis = analyze(&files);
     let found = &analysis.diagnostics;
+    // Not even next to an error of the source.
+    assert!(found.iter().all(|d| d.code != "E0901"), "{found:?}\n{text}");
     if found.iter().any(|d| d.severity() == Severity::Error) {
         return;
     }

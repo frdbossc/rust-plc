@@ -274,6 +274,47 @@ fn a_long_row_of_types_and_constants() {
     }
 }
 
+// R-12.1.1, R-12.1.2
+#[test]
+fn the_deepest_row_of_constants() {
+    // Each constant needs the next one from inside as many brackets as there can be. This runs
+    // on a thread with the usual 2 MiB.
+    let deep = |inner: &str| format!("{}{inner}{}", "(".repeat(60), ")".repeat(60));
+    let codes = |text: &str| -> Vec<_> { errors(text).into_iter().map(|(code, _)| code).collect() };
+    for (form, count) in [
+        ("c{i} : INT := {next};", 32),
+        ("c{i} : INT := 0 + {next};", 32),
+        // Two constants in each step.
+        ("c{i} : INT := (((a{i}))); a{i} : INT := {next};", 16),
+    ] {
+        for (count, expected) in [(count, &[][..]), (count + 1, &["E0203"])] {
+            let mut text = "VAR_GLOBAL CONSTANT ".to_string();
+            for i in 1..count {
+                let next = deep(&format!("c{}", i + 1));
+                text += &form.replace("{next}", &next).replace("{i}", &i.to_string());
+            }
+            text += &format!("c{count} : INT := 1; END_VAR PROGRAM P END_PROGRAM");
+            assert_eq!(codes(&text), expected, "{form} {count}");
+        }
+    }
+    // Through the types, bounds and values of arrays and structures.
+    for count in [10, 200] {
+        let mut text = String::new();
+        for i in 1..count {
+            let next = deep(&format!("c{}", i + 1));
+            text += &format!(
+                "TYPE T{i} : (V{i} := {next}); U{i} : STRUCT m : ARRAY[0..{next}] OF T{i}; END_STRUCT; END_TYPE
+                VAR_GLOBAL CONSTANT k{i} : U{i} := (m := [c{0}(T{i}#V{i})]); c{i} : INT := {next}; END_VAR ",
+                i + 1
+            );
+        }
+        text += &format!("VAR_GLOBAL CONSTANT c{count} : INT := 1; END_VAR PROGRAM P END_PROGRAM");
+        let found = codes(&text);
+        assert!(found.iter().all(|code| *code == "E0203"), "{found:?}");
+        assert_eq!(found.is_empty(), count == 10);
+    }
+}
+
 // R-2.1.2
 #[test]
 fn all_orders_of_all_kinds_of_parts() {
@@ -332,6 +373,10 @@ fn a_semicolon_behind_a_part() {
         );
     }
     assert_eq!(errors(&format!(";{}", parts.join("\n"))), [("E0201", 1)]);
+    // Behind the sections the statements start.
+    accepted("PROGRAM P VAR a : INT; END_VAR;; a := 1; END_PROGRAM");
+    let text = "PROGRAM P VAR a : INT; END_VAR;; VAR b : INT; END_VAR END_PROGRAM";
+    assert_eq!(errors(text).len(), 1);
 }
 
 // R-2.5.1

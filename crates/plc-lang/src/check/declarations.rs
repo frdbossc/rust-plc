@@ -884,11 +884,12 @@ impl<'a> Checker<'a, '_> {
                     self.types.layout(ty),
                     inner.and_then(|inner| wrong.get(&inner)),
                 ) {
-                    (Some(layout), _) => {
+                    (Ok(layout), _) => {
                         packer.add(layout);
                     }
-                    (None, Some(reported)) => complete = Err(*reported),
-                    (None, None) => complete = Err(self.bug(place, "a type without a size")),
+                    (Err(Some(reported)), _) => complete = Err(reported),
+                    (Err(None), Some(reported)) => complete = Err(*reported),
+                    (Err(None), None) => complete = Err(self.bug(place, "a type without a size")),
                 }
             }
             if let Err(reported) = complete {
@@ -926,7 +927,7 @@ impl<'a> Checker<'a, '_> {
         let place = variable.declaration.map_or(name.span, |d| d.ty.span);
         self.file = variable.file;
         // Without a size it has an error already.
-        let Some(Layout { size, depth, .. }) = self.types.layout(ty) else {
+        let Ok(Layout { size, depth, .. }) = self.types.layout(ty) else {
             return;
         };
         let reported = if depth as usize > MAX_TYPE_DEPTH {

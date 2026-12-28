@@ -101,7 +101,7 @@ A minus sign in front of a number is an operator, except straight after `#`. R-6
 
 - **R-2.1.1** All files with the extension `.st` (in any case) in the folder `src` of the project and its subfolders form one program. Other files are ignored.
 - **R-2.1.2** The order of files, and of parts inside a file, has no influence. Something may be used before it is declared, except a local variable, which stands above the code anyway.
-- **R-2.1.3** A file holds any number of `PROGRAM`, `FUNCTION_BLOCK`, `FUNCTION`, `TYPE` and `VAR_GLOBAL` parts. Statements outside a POU are refused (E0201), and so are sections other than `VAR_GLOBAL` (E0309, R-3.1.1). One `;` may stand behind the end of a part or section, such as `END_VAR;` and `END_FUNCTION;`; a second one is refused (E0201). An empty file, or one with only comments, is fine.
+- **R-2.1.3** A file holds any number of `PROGRAM`, `FUNCTION_BLOCK`, `FUNCTION`, `TYPE` and `VAR_GLOBAL` parts. Statements outside a POU are refused (E0201), and so are sections other than `VAR_GLOBAL` (E0309, R-3.1.1). One `;` may stand behind the end of a part or section, such as `END_VAR;` and `END_FUNCTION;`. A second one is refused (E0201), but after the last section of a POU it is an empty statement (R-7.1.2). An empty file, or one with only comments, is fine.
 - **R-2.1.4** A project without `.st` files in `src` is refused (E0001). When there is a `main.st` next to `machine.toml`, the message says to move it into `src`.
 
 This replaces the single `main.st` of phase 1. The old text goes inside a PROGRAM:
@@ -857,14 +857,14 @@ F0005 is an internal error: the PLC found something that its own checks should h
 |---|---|---|---|
 | **R-12.1.1** | statements, brackets, one-operand operators, calls and indexes inside each other, counted together | 64 levels | E0203 |
 | **R-12.1.2** | structures, arrays, blocks and other names for types inside each other, and constants that need other constants, counted together where they need each other | 32 levels | E0203 |
-| **R-12.1.3** | values that one expression holds at the same time | 64 | E0602 |
+| **R-12.1.3** | values that one expression holds at the same time; the place of an element while its index is calculated counts as one | 64 | E0602 |
 | **R-12.1.4** | POUs that call each other, with the PROGRAM as the first; reported once | 32 levels | E0604 |
 | **R-12.1.5** | instructions of the compiled program | 1,000,000 | E0601 |
 | **R-12.1.6** | one source file | 1 MiB | E0605 |
 | **R-12.1.7** | all source files together | 1,000 files, 16 MiB | E0605 |
-| **R-12.1.9** | types, and names of types, variables, members and values of enumerations, of what the PROGRAM uses | 65,536 types, 250,000 names | E0601 |
 
 - **R-12.1.8** A POU that the PROGRAM doesn't call, directly or through others, isn't in the compiled program. It has to be right, but it doesn't count for R-12.1.3, R-12.1.5 and R-12.2.1. Only a single variable that is larger than the highest limit of R-12.2.1 is refused everywhere (E0603).
+- **R-12.1.9** The variables that have a path (R-3.6.4) can have 65,536 types, and 250,000 names together: of types, variables, members and values of enumerations. More is refused (E0601).
 
 Other fixed limits are in their own rules: names (R-1.3.3), strings (R-1.6.4, R-4.2.1), dimensions (R-4.5.2), number of inputs (R-9.5.9).
 
@@ -949,6 +949,7 @@ Codes never change their meaning. A retired code isn't used again.
 | W0102 | an instance that is never called |
 
 - **R-13.1.1** Each error has a code, a file, a line, a column and a text. A warning doesn't stop the build.
+- **R-13.1.2** One mistake gives one error. What needs something that is wrong gives no error because of that: after `N : INT := 40000;` (E0404), nothing is said about `ARRAY[1..N]` or about what uses such an array.
 
 ## 14. Online change
 

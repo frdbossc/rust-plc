@@ -46,7 +46,8 @@ impl Layouts {
             depth: 0,
         };
         let ids: Vec<TypeId> = checked.types.ids().collect();
-        let found: Vec<Option<Layout>> = ids.iter().map(|id| checked.types.layout(*id)).collect();
+        let layout = |id: &TypeId| checked.types.layout(*id).ok();
+        let found: Vec<Option<Layout>> = ids.iter().map(layout).collect();
         let mut both = ids.iter().zip(&found);
         let is_complete = both.all(|(id, layout)| layout.is_some() || id.is_unknown());
         let mut layouts = Self {

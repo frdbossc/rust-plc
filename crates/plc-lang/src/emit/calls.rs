@@ -87,7 +87,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn parameter_type(&self, callee: Callee, variable: u32) -> TypeId {
+    fn parameter_type(&mut self, callee: Callee, variable: u32) -> TypeId {
         let i = variable as usize;
         match callee {
             Callee::Function(pou) | Callee::Instance(_, _, Some(pou)) => {
@@ -95,7 +95,10 @@ impl<'a> Emitter<'a> {
             }
             Callee::Instance(_, ty, None) => match self.checked.types.get(ty) {
                 crate::types::Type::StandardBlock(block) => TypeId::of(block.members()[i].ty),
-                _ => TypeId::BOOL,
+                _ => {
+                    self.broken();
+                    TypeId::BOOL
+                }
             },
         }
     }
@@ -178,7 +181,7 @@ impl<'a> Emitter<'a> {
             Pending::Single(to, ty) => self.store(to, ty),
             Pending::Text(to, ty, src) => {
                 self.push(to);
-                let dst = self.max_of(ty).unwrap_or(1);
+                let dst = self.length_of(ty);
                 self.code.op(Op::StrCopy { dst, src });
             }
             Pending::Whole(to, ty) => {
@@ -280,7 +283,10 @@ impl<'a> Emitter<'a> {
         for output in &call.outputs {
             let spot = self.parameter(callee, output.variable);
             let spot = match is_changed {
-                true => self.kept(spot, self.parameter_type(callee, output.variable)),
+                true => {
+                    let ty = self.parameter_type(callee, output.variable);
+                    self.kept(spot, ty)
+                }
                 false => spot,
             };
             from.push(spot);

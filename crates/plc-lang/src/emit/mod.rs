@@ -233,6 +233,11 @@ pub fn emit(
         if let Some(problem) = needs(homes.data + constants + emitter.work_end) {
             return Err(vec![problem]);
         }
+        // The rest of this POU was left out, so there must be an error.
+        if emitter.constants.lost > 0 {
+            let why = "constants that fit were left out";
+            return Err(vec![internal(Some(main), why)]);
+        }
     }
     if emitter.is_broken {
         return Err(vec![internal(
@@ -414,7 +419,8 @@ impl<'a> Emitter<'a> {
         }
         let at = constants.bytes.len().next_multiple_of(align);
         if (at + bytes.len()) as u64 > constants.room {
-            constants.lost += bytes.len() as u64;
+            // With the gap in front, or the sum could seem to fit.
+            constants.lost += (at - constants.bytes.len() + bytes.len()) as u64;
             return self.constants_start;
         }
         constants.bytes.resize(at, 0);
@@ -502,7 +508,8 @@ impl<'a> Emitter<'a> {
                     (_, Type::Elementary(Elementary::Bool)) => Value::Bool(false),
                     (_, Type::Elementary(Elementary::Real)) => Value::Real(0.0),
                     (_, Type::Elementary(Elementary::Lreal)) => Value::Lreal(0.0),
-                    _ => Value::Int(0),
+                    (_, Type::Elementary(_)) => Value::Int(0),
+                    _ => return self.broken(),
                 };
                 self.push_value(&value);
                 self.store(to, ty);

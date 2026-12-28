@@ -78,6 +78,7 @@ END_PROGRAM
 @then Main.s.a = #1
 
 === B text constant hides error
+# The type of `C` is wrong because `N` is, so nothing is said about `ARRAY[1..C]` (R-13.1.2).
 TYPE A : ARRAY[1..C] OF INT; END_TYPE
 VAR_GLOBAL CONSTANT C : STRING[N] := 'x'; N : INT := INT#32767 + INT#1; END_VAR
 PROGRAM Main

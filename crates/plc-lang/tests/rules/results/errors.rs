@@ -163,6 +163,24 @@ fn too_many_instructions() {
     }
 }
 
+// R-12.2.1
+#[test]
+fn constants_that_just_do_not_fit() {
+    // `b` needs 56 bytes at a place that divides by 8, so 64 bytes with `a`.
+    let text = "VAR_GLOBAL CONSTANT a : ARRAY[0..0] OF BYTE := [1]; b : ARRAY[0..6] OF LINT := [7(1)]; END_VAR
+        PROGRAM P %QB0 := a[BYTE_TO_INT(%IB0)]; %QX1.0 := b[BYTE_TO_INT(%IB1)] = 1; %QB2 := 1; END_PROGRAM";
+    for memory in 0..100 {
+        let limits = Limits {
+            memory,
+            ..Limits::default()
+        };
+        let output = compile(&[source("src/a.st", text)], &limits);
+        let codes: Vec<_> = output.diagnostics.iter().map(|d| d.code).collect();
+        let expected: &[&str] = if memory < 64 { &["E0603"] } else { &[] };
+        assert_eq!(codes, expected, "{memory}");
+    }
+}
+
 // R-12.1.9
 #[test]
 fn too_many_names() {
