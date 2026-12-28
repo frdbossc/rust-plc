@@ -14,6 +14,7 @@ use core::fmt;
 use sha2::{Digest, Sha256};
 
 use super::check::SymbolError;
+use super::memory::{MAX_NAMES, MAX_OPS, MAX_TABLE, MAX_TYPES};
 use super::{
     op, verify, CaseRange, CaseTable, Elementary, Flags, Function, IndexTable, Kind, LineEntry,
     Lines, Op, Place, Program, Symbol, Symbols, TypeDef, TypeId, VerifyError,
@@ -100,10 +101,11 @@ impl Artifact {
     }
 
     /// Reads a file and checks everything in it, so what comes out can run. The memory that it
-    /// needs grows with the length of the file, whatever numbers are in there.
+    /// needs is a few times the length of the file, whatever is in there.
     pub fn decode(file: &[u8]) -> Result<Self, ArtifactError> {
-        let mut bytes = file.strip_prefix(&MAGIC).ok_or(ArtifactError::NotPlcb)?;
-        let version = u16::take(&mut bytes).ok_or(ArtifactError::Checksum)?;
+        let bytes = file.strip_prefix(&MAGIC).ok_or(ArtifactError::NotPlcb)?;
+        let version = bytes.split_first_chunk().ok_or(ArtifactError::Checksum)?;
+        let (version, bytes) = (u16::from_le_bytes(*version.0), version.1);
         if version != FORMAT_VERSION {
             return Err(ArtifactError::Version(version));
         }
@@ -140,31 +142,60 @@ impl Symbols {
     }
 
     /// `None` when the bytes have no meaning. What comes out needs [`Symbols::check`].
-    pub fn decode(mut bytes: &[u8]) -> Option<Self> {
-        let symbols = Self::take(&mut bytes)?;
-        bytes.is_empty().then_some(symbols)
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let from = &mut Reader::new(bytes);
+        let symbols = Self::take(from)?;
+        from.bytes.is_empty().then_some(symbols)
+    }
+
+    /// Whether [`Symbols::decode`] accepts so many (R-12.1.9).
+    pub fn is_too_large(&self) -> bool {
+        let names = self.types.iter().map(|ty| match ty {
+            TypeDef::Elementary(_) | TypeDef::Text { .. } | TypeDef::Array { .. } => 0,
+            TypeDef::Enumeration { values, .. } => 1 + values.len(),
+            TypeDef::Structure { members, .. } => 1 + members.len(),
+        });
+        self.types.len() > MAX_TYPES || names.sum::<usize>() + self.roots.len() > MAX_NAMES
     }
 }
 
 /// `None` also when something is left at the end.
-fn read(mut bytes: &[u8]) -> Option<([u8; 32], Program, Symbols, Lines)> {
-    let bytes = &mut bytes;
+fn read(bytes: &[u8]) -> Option<([u8; 32], Program, Symbols, Lines)> {
+    let from = &mut Reader::new(bytes);
     let parts = (
-        Part::take(bytes)?,
-        Part::take(bytes)?,
-        Part::take(bytes)?,
-        Part::take(bytes)?,
+        Part::take(from)?,
+        Part::take(from)?,
+        Part::take(from)?,
+        Part::take(from)?,
     );
-    bytes.is_empty().then_some(parts)
+    from.bytes.is_empty().then_some(parts)
+}
+
+/// What is left of a file.
+pub(super) struct Reader<'b> {
+    bytes: &'b [u8],
+    /// How many texts may still come. A text without letters has 4 bytes in the file and many
+    /// more in memory.
+    texts: usize,
+}
+
+impl<'b> Reader<'b> {
+    fn new(bytes: &'b [u8]) -> Self {
+        // Names of POUs and files.
+        let texts = 2 * MAX_TABLE;
+        Self { bytes, texts }
+    }
 }
 
 /// Something in the file.
 pub(super) trait Part: Sized {
     /// The fewest bytes that it can have, 1 or more.
     const MIN: usize;
+    /// The most in one list. Only for what is much larger in memory than in the file.
+    const MOST: usize = usize::MAX;
     fn put(&self, out: &mut Vec<u8>);
     /// Takes its bytes from the front. `None` when they are missing or have no meaning.
-    fn take(bytes: &mut &[u8]) -> Option<Self>;
+    fn take(from: &mut Reader) -> Option<Self>;
 }
 
 /// What can be an operand of an instruction looks the same elsewhere.
@@ -175,8 +206,8 @@ macro_rules! operands {
             fn put(&self, out: &mut Vec<u8>) {
                 op::Operand::put(*self, out);
             }
-            fn take(bytes: &mut &[u8]) -> Option<Self> {
-                op::Operand::take(bytes)
+            fn take(from: &mut Reader) -> Option<Self> {
+                op::Operand::take(&mut from.bytes)
             }
         }
     )*};
@@ -189,9 +220,9 @@ impl<const N: usize> Part for [u8; N] {
     fn put(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self);
     }
-    fn take(bytes: &mut &[u8]) -> Option<Self> {
-        let (head, rest) = bytes.split_first_chunk()?;
-        *bytes = rest;
+    fn take(from: &mut Reader) -> Option<Self> {
+        let (head, rest) = from.bytes.split_first_chunk()?;
+        from.bytes = rest;
         Some(*head)
     }
 }
@@ -201,16 +232,15 @@ impl<T: Part> Part for Vec<T> {
     fn put(&self, out: &mut Vec<u8>) {
         put_list(self, out);
     }
-    fn take(bytes: &mut &[u8]) -> Option<Self> {
-        let count = u32::take(bytes)? as usize;
-        // Checked before the memory is reserved: a wrong number can't ask for more than some
-        // times the length of the file.
-        if count > bytes.len() / T::MIN {
+    fn take(from: &mut Reader) -> Option<Self> {
+        let count = u32::take(from)? as usize;
+        if count > T::MOST || count > from.bytes.len() / T::MIN {
             return None;
         }
-        let mut items = Vec::with_capacity(count);
+        // The list grows with what is really there: a wrong number reserves nothing.
+        let mut items = Vec::with_capacity(count.min(1024));
         for _ in 0..count {
-            items.push(T::take(bytes)?);
+            items.push(T::take(from)?);
         }
         Some(items)
     }
@@ -226,8 +256,8 @@ impl<T: Part> Part for Box<[T]> {
     fn put(&self, out: &mut Vec<u8>) {
         put_list(self, out);
     }
-    fn take(bytes: &mut &[u8]) -> Option<Self> {
-        Vec::take(bytes).map(Vec::into_boxed_slice)
+    fn take(from: &mut Reader) -> Option<Self> {
+        Vec::take(from).map(Vec::into_boxed_slice)
     }
 }
 
@@ -236,8 +266,9 @@ impl Part for String {
     fn put(&self, out: &mut Vec<u8>) {
         put_list(self.as_bytes(), out);
     }
-    fn take(bytes: &mut &[u8]) -> Option<Self> {
-        String::from_utf8(Vec::take(bytes)?).ok()
+    fn take(from: &mut Reader) -> Option<Self> {
+        from.texts = from.texts.checked_sub(1)?;
+        String::from_utf8(Vec::take(from)?).ok()
     }
 }
 
@@ -247,21 +278,22 @@ impl<A: Part, B: Part> Part for (A, B) {
         self.0.put(out);
         self.1.put(out);
     }
-    fn take(bytes: &mut &[u8]) -> Option<Self> {
-        Some((A::take(bytes)?, B::take(bytes)?))
+    fn take(from: &mut Reader) -> Option<Self> {
+        Some((A::take(from)?, B::take(from)?))
     }
 }
 
 /// The fields one after the other.
 macro_rules! fields {
-    ($($name:ident { $($field:tt: $ty:ty),* $(; $extra:ident: $value:expr)? })*) => {$(
+    ($($name:ident $([$most:expr])? { $($field:tt: $ty:ty),* $(; $extra:ident: $value:expr)? })*) => {$(
         impl Part for $name {
             const MIN: usize = 0 $(+ <$ty as Part>::MIN)*;
+            $(const MOST: usize = $most;)?
             fn put(&self, out: &mut Vec<u8>) {
                 $(self.$field.put(out);)*
             }
-            fn take(bytes: &mut &[u8]) -> Option<Self> {
-                Some(Self { $($field: <$ty>::take(bytes)?,)* $($extra: $value)? })
+            fn take(from: &mut Reader) -> Option<Self> {
+                Some(Self { $($field: <$ty>::take(from)?,)* $($extra: $value)? })
             }
         }
     )*};
@@ -272,24 +304,41 @@ fields! {
         functions: Box<[Function]>, numbers: Box<[u64]>, indexes: Box<[IndexTable]>,
         cases: Box<[CaseTable]>, refs: Box<[u32]>, image: Box<[u8]>, written: [u8; 80]; id: 0
     }
-    Function { name: String, start: u32, end: u32, this_size: u32 }
+    Function [MAX_TABLE] { name: String, start: u32, end: u32, this_size: u32 }
     IndexTable { low: i32, count: u32, stride: u32 }
-    CaseTable { unsigned: bool, ranges: Box<[CaseRange]>, other: u32 }
+    CaseTable [MAX_TABLE] { unsigned: bool, ranges: Box<[CaseRange]>, other: u32 }
     CaseRange { low: i64, high: i64, to: u32 }
-    Symbols { types: Vec<TypeDef>, roots: Vec<Symbol> }
     Symbol { name: String, ty: TypeId, place: Place, flags: Flags }
     TypeId { 0: u32 }
     Lines { files: Vec<String>, entries: Vec<LineEntry> }
     LineEntry { pc: u32, file: u16, line: u32 }
 }
 
+impl Part for Symbols {
+    const MIN: usize = Vec::<TypeDef>::MIN + Vec::<Symbol>::MIN;
+    fn put(&self, out: &mut Vec<u8>) {
+        self.types.put(out);
+        self.roots.put(out);
+    }
+    fn take(from: &mut Reader) -> Option<Self> {
+        from.texts = MAX_NAMES;
+        let symbols = Self {
+            types: Part::take(from)?,
+            roots: Part::take(from)?,
+        };
+        from.texts = 2 * MAX_TABLE;
+        Some(symbols)
+    }
+}
+
 impl Part for Op {
     const MIN: usize = 1;
+    const MOST: usize = MAX_OPS;
     fn put(&self, out: &mut Vec<u8>) {
         self.encode(out);
     }
-    fn take(bytes: &mut &[u8]) -> Option<Self> {
-        Op::decode(bytes)
+    fn take(from: &mut Reader) -> Option<Self> {
+        Op::decode(&mut from.bytes)
     }
 }
 
@@ -301,10 +350,10 @@ impl Part for Place {
             Self::Bit(at, bit) => (1u8, (at, bit)).put(out),
         }
     }
-    fn take(bytes: &mut &[u8]) -> Option<Self> {
-        Some(match u8::take(bytes)? {
-            0 => Self::Byte(Part::take(bytes)?),
-            1 => Self::Bit(Part::take(bytes)?, Part::take(bytes)?),
+    fn take(from: &mut Reader) -> Option<Self> {
+        Some(match u8::take(from)? {
+            0 => Self::Byte(Part::take(from)?),
+            1 => Self::Bit(Part::take(from)?, Part::take(from)?),
             _ => return None,
         })
     }
@@ -327,8 +376,8 @@ impl Part for Flags {
             .fold(0, |bits, on| bits << 1 | u8::from(*on));
         bits.put(out);
     }
-    fn take(bytes: &mut &[u8]) -> Option<Self> {
-        let bits = u8::take(bytes)?;
+    fn take(from: &mut Reader) -> Option<Self> {
+        let bits = u8::take(from)?;
         let flag = |bit: u8| bits >> bit & 1 == 1;
         (bits < 1 << 5).then(|| Self {
             retain: flag(0),
@@ -342,6 +391,7 @@ impl Part for Flags {
 
 impl Part for TypeDef {
     const MIN: usize = 2;
+    const MOST: usize = MAX_TYPES;
     fn put(&self, out: &mut Vec<u8>) {
         match self {
             Self::Elementary(elementary) => {
@@ -381,26 +431,26 @@ impl Part for TypeDef {
             }
         }
     }
-    fn take(bytes: &mut &[u8]) -> Option<Self> {
-        Some(match u8::take(bytes)? {
-            0 => Self::Elementary(Part::take(bytes)?),
+    fn take(from: &mut Reader) -> Option<Self> {
+        Some(match u8::take(from)? {
+            0 => Self::Elementary(Part::take(from)?),
             1 => Self::Text {
-                max: Part::take(bytes)?,
+                max: Part::take(from)?,
             },
             2 => Self::Enumeration {
-                name: Part::take(bytes)?,
-                values: Part::take(bytes)?,
+                name: Part::take(from)?,
+                values: Part::take(from)?,
             },
             3 => Self::Structure {
-                name: Part::take(bytes)?,
-                kind: Part::take(bytes)?,
-                size: Part::take(bytes)?,
-                members: Part::take(bytes)?,
+                name: Part::take(from)?,
+                kind: Part::take(from)?,
+                size: Part::take(from)?,
+                members: Part::take(from)?,
             },
             4 => Self::Array {
-                bounds: Part::take(bytes)?,
-                element: Part::take(bytes)?,
-                stride: Part::take(bytes)?,
+                bounds: Part::take(from)?,
+                element: Part::take(from)?,
+                stride: Part::take(from)?,
             },
             _ => return None,
         })

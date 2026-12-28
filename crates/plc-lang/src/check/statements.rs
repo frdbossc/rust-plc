@@ -234,7 +234,9 @@ impl<'a> Checker<'a, '_> {
                     (label, other)
                 };
                 let value = match self.types.get(ty) {
-                    Type::Enumeration(e) => {
+                    // Looking for the name takes as long as the list.
+                    Type::Enumeration(e) if self.suggestions > 0 => {
+                        self.suggestions -= 1;
                         let name = e.values.iter().find(|(_, n)| i128::from(*n) == label.0);
                         name.map_or(String::new(), |(name, _)| name.clone())
                     }

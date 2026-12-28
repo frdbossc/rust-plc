@@ -1,5 +1,7 @@
 //! Calls of POUs and standard blocks.
 
+use std::collections::HashSet;
+
 use plc_vm::Op;
 
 use super::places::Spot;
@@ -228,16 +230,22 @@ impl<'a> Emitter<'a> {
     /// The inputs of a FUNCTION that the call leaves out (R-8.3.2).
     fn missing_inputs(&mut self, pou: usize, arguments: &[Argument]) {
         let variables = &self.checked.pous[pou].variables;
-        let mut is_given = vec![false; variables.len()];
-        for argument in arguments {
-            if let Argument::Input { variable, .. } = argument {
-                is_given[*variable as usize] = true;
-            }
-        }
-        for (position, variable) in variables.iter().enumerate() {
-            if variable.class != Class::Input || is_given[position] {
-                continue;
-            }
+        // A FUNCTION can have many more variables than inputs, and many calls.
+        let inputs = self.input_lists.entry(pou).or_insert_with(|| {
+            let all = variables.iter().enumerate();
+            let inputs = all.filter(|(_, v)| v.class == Class::Input);
+            inputs.map(|(position, _)| position).collect()
+        });
+        let inputs = inputs.clone();
+        let given: HashSet<usize> = arguments
+            .iter()
+            .filter_map(|argument| match argument {
+                Argument::Input { variable, .. } => Some(*variable as usize),
+                Argument::InOut { .. } => None,
+            })
+            .collect();
+        for position in inputs.iter().copied().filter(|i| !given.contains(i)) {
+            let variable = &variables[position];
             if let Home::Memory(at) = self.homes.pous[pou][position] {
                 let key = (pou, position);
                 let source = match self.inputs.get(&key) {

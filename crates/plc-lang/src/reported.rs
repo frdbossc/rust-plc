@@ -22,31 +22,49 @@ pub type Outcome<T> = Result<T, Reported>;
 
 /// All problems of a part of the work. They can be read and added, never taken away.
 #[derive(Clone, Debug, Default)]
-pub struct Reports(Vec<Problem>);
+pub struct Reports {
+    problems: Vec<Problem>,
+    /// The last one isn't in the list.
+    is_full: bool,
+}
+
+/// Nobody reads more than [`MAX_ERRORS`](super::MAX_ERRORS), and a file can have an error in
+/// each byte. Far more than are shown, because they are sorted by place later.
+const MOST: usize = 100 * super::MAX_ERRORS;
 
 impl Reports {
     /// `problem` must be an error, not a warning.
     pub fn error(&mut self, problem: Problem) -> Reported {
         debug_assert_eq!(severity(problem.code), Severity::Error);
-        self.0.push(problem);
+        self.add(problem);
         Reported(())
     }
 
     /// Something that doesn't keep the program from running, so it proves nothing.
     pub fn warning(&mut self, problem: Problem) {
         debug_assert_eq!(severity(problem.code), Severity::Warning);
-        self.0.push(problem);
+        self.add(problem);
+    }
+
+    fn add(&mut self, problem: Problem) {
+        self.is_full = self.problems.len() >= MOST;
+        if !self.is_full {
+            self.problems.push(problem);
+        }
     }
 
     /// Adds what to do to the last problem.
     pub fn help(&mut self, help: impl Into<String>) {
-        if let Some(problem) = self.0.last_mut() {
+        if self.is_full {
+            return;
+        }
+        if let Some(problem) = self.problems.last_mut() {
             problem.help = Some(help.into());
         }
     }
 
     pub fn into_vec(self) -> Vec<Problem> {
-        self.0
+        self.problems
     }
 }
 
@@ -54,7 +72,7 @@ impl Deref for Reports {
     type Target = [Problem];
 
     fn deref(&self) -> &[Problem] {
-        &self.0
+        &self.problems
     }
 }
 

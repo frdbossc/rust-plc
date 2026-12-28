@@ -862,6 +862,7 @@ F0005 is an internal error: the PLC found something that its own checks should h
 | **R-12.1.5** | instructions of the compiled program | 1,000,000 | E0601 |
 | **R-12.1.6** | one source file | 1 MiB | E0605 |
 | **R-12.1.7** | all source files together | 1,000 files, 16 MiB | E0605 |
+| **R-12.1.9** | types, and names of types, variables, members and values of enumerations, of what the PROGRAM uses | 65,536 types, 250,000 names | E0601 |
 
 - **R-12.1.8** A POU that the PROGRAM doesn't call, directly or through others, isn't in the compiled program. It has to be right, but it doesn't count for R-12.1.3, R-12.1.5 and R-12.2.1. Only a single variable that is larger than the highest limit of R-12.2.1 is refused everywhere (E0603).
 

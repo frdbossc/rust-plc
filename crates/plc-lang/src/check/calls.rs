@@ -502,7 +502,14 @@ impl<'a> Checker<'a, '_> {
         let callee = &call.target.name.text;
         let named = self.has_names(call)?;
         if !named && !call.arguments.is_empty() && !is_function {
-            let names = self.parameter_names(pou, block, false);
+            // A block can have many, and there can be many calls.
+            let names = match self.suggestions.checked_sub(1) {
+                Some(left) => {
+                    self.suggestions = left;
+                    self.parameter_names(pou, block, false)
+                }
+                None => Vec::new(),
+            };
             let message = "the parameters of an instance need their names";
             let reported = self.report(codes::PARAMETER_NAMES, call.arguments[0].span, message);
             if let Some(name) = self.compared_parameter(&call.arguments[0].value, &names) {

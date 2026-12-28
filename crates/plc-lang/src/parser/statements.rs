@@ -516,6 +516,8 @@ impl Parser<'_> {
                     TokenKind::Symbol(Sym::Open) => depth += 1,
                     TokenKind::Symbol(Sym::Close) => depth -= 1,
                     TokenKind::Symbol(Sym::Semicolon) | TokenKind::End => return false,
+                    // Without this, every line would look at all lines behind it.
+                    _ if token.starts_line => return false,
                     _ => {}
                 }
                 continue;

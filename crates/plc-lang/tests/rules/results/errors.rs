@@ -1,6 +1,7 @@
 //! Chapters 11 and 12.
 
-use plc_lang::{compile, Limits};
+use plc_lang::{compile, Limits, SourceFile};
+use plc_vm::Artifact;
 
 use crate::run::*;
 use crate::support::{main_with, short, source};
@@ -160,6 +161,46 @@ fn too_many_instructions() {
         assert_eq!(found, errors);
         assert_eq!(output.artifact.is_some(), errors.is_empty());
     }
+}
+
+// R-12.1.9
+#[test]
+fn too_many_names() {
+    let files = |types: usize, names: usize, call: &str| {
+        let mut files = Vec::new();
+        for i in 0..types {
+            let names: Vec<_> = (0..names).map(|n| format!("m{n}")).collect();
+            let text = format!(
+                "TYPE T{i} : STRUCT {} : BOOL; END_STRUCT; END_TYPE",
+                names.join(", ")
+            );
+            files.push(source(&format!("src/t{i}.st"), &text));
+        }
+        let all: String = (0..types).map(|i| format!("v{i} : T{i};\n")).collect();
+        let main = format!(
+            "FUNCTION F VAR {all} END_VAR END_FUNCTION
+            FUNCTION_BLOCK B VAR {all} END_VAR END_FUNCTION_BLOCK
+            PROGRAM Main VAR {} END_VAR {call} END_PROGRAM",
+            if call.is_empty() { "b : B;" } else { "" }
+        );
+        files.push(source("src/a.st", &main));
+        files
+    };
+    let found = |files: &[SourceFile]| {
+        let output = compile(files, &Limits::default());
+        let mut codes: Vec<_> = output.diagnostics.iter().map(|d| d.code).collect();
+        codes.retain(|code| *code != "W0102");
+        if let Some(artifact) = output.artifact {
+            assert_eq!(Artifact::decode(&artifact.encode()).map(drop), Ok(()));
+        }
+        codes
+    };
+    // 50 types with their members, `B` with 50 variables, `Main` with its type and `b`: 249,954
+    // names, and then 50 more.
+    assert_eq!(found(&files(50, 4_997, "")), [""; 0]);
+    assert_eq!(found(&files(50, 4_998, "")), ["E0601"]);
+    // The variables of `F` have no path, so they don't count.
+    assert_eq!(found(&files(50, 4_998, "F();")), [""; 0]);
 }
 
 // R-12.1.8

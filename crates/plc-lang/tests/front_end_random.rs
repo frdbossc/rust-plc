@@ -323,6 +323,19 @@ fn long_text_of_any_kind_is_read_in_bounded_time() {
         "UNTIL ",
         "EXTENDS ",
         "a AT ",
+        "IF b THEN ; END_IF; ",
+        "FOR a := 1 TO 2 DO ",
+        "{\n",
+        "a(b :=\n",
+        "a(b, ",
+        "a(1): ",
+        "1..",
+        "a AND ",
+        "VAR END_VAR ",
+        "VAR END_VAR; ",
+        "TYPE END_TYPE; ",
+        "/* ",
+        "'$",
     ] {
         for front in [
             "",
@@ -530,6 +543,69 @@ fn a_file_at_its_limit_is_checked_in_bounded_time() {
                 end,
             ),
         ),
+        ("calls with many local variables", {
+            let locals: String = (0..40_000).map(|i| format!("v{i} : INT; ")).collect();
+            let front = format!("FUNCTION F VAR_INPUT a : INT; END_VAR VAR {locals} END_VAR END_FUNCTION PROGRAM P\n");
+            lines(&front, &|i| format!("F();F(a:={i});\n"), end)
+        }),
+        ("calls without their VAR_IN_OUT", {
+            let names: String = (0..20_000).map(|i| format!("v{i} : INT; ")).collect();
+            let front = format!("FUNCTION F VAR_IN_OUT {names} END_VAR END_FUNCTION PROGRAM P\n");
+            lines(&front, &|_| "F();\n".into(), end)
+        }),
+        ("calls of an instance without names", {
+            let names: String = (0..20_000).map(|i| format!("v{i} : INT; ")).collect();
+            let front = format!("FUNCTION_BLOCK F VAR_INPUT {names} END_VAR END_FUNCTION_BLOCK PROGRAM P VAR f : F; END_VAR\n");
+            lines(&front, &|_| "f(1);\n".into(), end)
+        }),
+        ("many constant arrays", {
+            let all = |part: &dyn Fn(usize) -> String| (0..9_000).map(part).collect::<String>();
+            let constants = all(&|i| format!("c{i} : ARRAY[1..15000000] OF BYTE := [{}, {}];\n", i % 250, i / 250));
+            let uses = all(&|i| format!("b := c{i}[n];\n"));
+            format!("VAR_GLOBAL CONSTANT\n{constants}END_VAR PROGRAM P VAR b : BYTE; n : INT; END_VAR\n{uses}{end}")
+        }),
+        ("many functions with a call", {
+            let all = |part: &dyn Fn(usize) -> String| (0..11_000).map(part).collect::<String>();
+            let functions = all(&|i| format!("FUNCTION F{i} VAR_INPUT a : INT; END_VAR END_FUNCTION\n"));
+            let calls = all(&|i| format!("F{i}(a := {i});\n"));
+            format!("{functions}PROGRAM P\n{calls}{end}")
+        }),
+        (
+            "one declaration with many names",
+            lines("PROGRAM P VAR v", &|i| format!(", v{i}"), " : INT := 5; END_VAR END_PROGRAM"),
+        ),
+        (
+            "a long row of constants",
+            lines(
+                "VAR_GLOBAL CONSTANT\n",
+                &|i| format!("c{i} : INT := c{};\n", i + 1),
+                "END_VAR PROGRAM P END_PROGRAM",
+            ),
+        ),
+        (
+            "a long row of constants and types",
+            lines(
+                "",
+                &|i| format!("TYPE T{i} : ARRAY[1..c{i}] OF INT; END_TYPE VAR_GLOBAL CONSTANT c{i} : INT := 1; d{i} : T{i} := [d{}]; END_VAR\n", i + 1),
+                "PROGRAM P END_PROGRAM",
+            ),
+        ),
+        ("double labels of an enumeration", {
+            let values: Vec<_> = (0..30_000).map(|i| format!("e{i}")).collect();
+            let front = format!(
+                "TYPE M : ({}); END_TYPE PROGRAM P VAR m : M; END_VAR CASE m OF\n",
+                values.join(", ")
+            );
+            lines(&front, &|_| "M#e29999: ;\n".into(), "END_CASE; END_PROGRAM")
+        }),
+        ("variables of other files", {
+            let globals: String = (0..25_000).map(|i| format!("g{i} : INT;\n")).collect();
+            lines(
+                &format!("VAR_GLOBAL\n{globals}END_VAR PROGRAM P VAR_EXTERNAL\n"),
+                &|i| format!("g{i} : INT;\n"),
+                "END_VAR END_PROGRAM",
+            )
+        }),
         (
             "a normal program",
             lines(
