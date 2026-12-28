@@ -18,54 +18,54 @@ VAR_OUTPUT
     Output : REAL;
 END_VAR
 VAR
-    Integral   : REAL;        // percent
+    // Percent. One scan adds very little to it. A REAL has 7 digits, and at 50 % it would lose
+    // all steps below 0.000002 %: a small error would then stay for ever.
+    Integral   : LREAL;
     LastActual : REAL;
     LastCall   : TIME;
     IsRunning  : BOOL;        // there was a call before this one
 END_VAR
 VAR_TEMP
     Error   : REAL;
-    Seconds : REAL;           // since the last call
-    Rate    : REAL;           // units per second
+    Seconds : LREAL;          // since the last call
+    Rate    : LREAL;          // units per second
+    Total   : LREAL;          // the output before its limits
 END_VAR
 
-    IF NOT Enable THEN
+    Error := Setpoint - Actual;
+    IF IsRunning THEN
+        Seconds := TIME_TO_LREAL(TIME() - LastCall) / 1000.0;
+    END_IF;
+    IF Seconds > 0.0 THEN
+        Rate := (Actual - LastActual) / Seconds;
+        Integral := Integral + Ki * Error * Seconds;
+    END_IF;
+    Total := Kp * Error + Integral - Kd * Rate;
+
+    // An input that is infinite or no number at all (NaN) makes Total the same, and then the
+    // difference isn't 0. The output goes to 0, and the next good value starts again.
+    IF NOT Enable OR NOT (Total - Total = 0.0) THEN
         Output := 0.0;
         Integral := 0.0;
         IsRunning := FALSE;
         RETURN;
     END_IF;
 
-    Error := Setpoint - Actual;
-    // Infinity, or no number at all (NaN): everything stays, as if there was no call. Otherwise
-    // the integral would never be a number again.
-    IF NOT (Error - Error = 0.0) THEN
-        RETURN;
-    END_IF;
-
-    IF IsRunning THEN
-        Seconds := TIME_TO_REAL(TIME() - LastCall) / 1000.0;
-    END_IF;
-    IF Seconds > 0.0 THEN
-        Rate := (Actual - LastActual) / Seconds;
-        Integral := Integral + Ki * Error * Seconds;
-    END_IF;
-    Output := Kp * Error + Integral - Kd * Rate;
-
     // At a limit the integral goes no further than the limit needs. So the output comes back at
     // once when the actual value does.
-    IF Output > High THEN
+    IF Total > High THEN
         IF Integral > 0.0 THEN
-            Integral := MAX(0.0, Integral - (Output - High));
+            Integral := MAX(0.0, Integral - (Total - High));
         END_IF;
-        Output := High;
-    ELSIF Output < Low THEN
+        Total := High;
+    ELSIF Total < Low THEN
         IF Integral < 0.0 THEN
-            Integral := MIN(0.0, Integral + (Low - Output));
+            Integral := MIN(0.0, Integral + (Low - Total));
         END_IF;
-        Output := Low;
+        Total := Low;
     END_IF;
 
+    Output := LREAL_TO_REAL(Total);
     LastActual := Actual;
     LastCall := TIME();
     IsRunning := TRUE;
