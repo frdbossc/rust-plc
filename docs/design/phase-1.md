@@ -197,7 +197,7 @@ SIGTERM, SIGINT, SIGHUP and SIGQUIT stop the PLC, and so do `--duration-s` and t
 3. The PLC waits up to 5 s for the device to confirm that its outputs are off.
 4. The web, MCP and OPC UA servers close.
 
-The exit code is 0 after a normal end. It is 1 when no scan ran because of a fault, when the device did not confirm, when the retained variables could not be saved, and when the state is `FAULT` at the end of `--duration-s`. It is 2 when the PLC did not start: wrong usage, a wrong project, or a project or bus that is in use. It is 3 when the scan hung. `deploy/rust-plc.service` starts the PLC again after 1 and 3, but not after 2, and gives up after 5 times in 5 minutes.
+The exit code is 0 after a normal end. It is 1 when no scan ran because of a fault, when the device did not confirm, when the retained variables could not be saved, and when the state is `FAULT` at the end of `--duration-s`. It is 2 when the PLC did not start: wrong usage, a wrong project, or a project or bus that is in use. It is 3 when the scan hung. `deploy/rust-plc.service` uses `Type=notify` (`plc-runtime` sends `READY=1`, `WATCHDOG=1` and `STOPPING=1` over `NOTIFY_SOCKET` when set), enables `--watchdog /dev/watchdog` and `WatchdogSec=15s`, starts the PLC again after 1 and 3, but not after 2, and gives up after 5 times in 5 minutes.
 
 ### One PLC per project and bus
 

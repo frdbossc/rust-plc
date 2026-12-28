@@ -39,6 +39,7 @@ mod runtime;
 mod scan;
 pub mod service;
 pub mod state;
+pub mod systemd;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
