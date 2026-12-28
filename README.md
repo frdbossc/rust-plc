@@ -90,6 +90,7 @@ After a crash, SIGKILL or a power failure, nothing here can turn an output off a
 | `crates/plc-testing` | Runs the test files |
 | `crates/plc-cli` | `plcctl` |
 | `crates/plc-runtime` | The PLC process: scan, web page, API |
+| `crates/plc-http` | What the web servers of `plc-runtime` and `plcctl` share |
 | `crates/plc-rt` | Real-time scan loop and buffers between threads |
 | `crates/plc-core` | Inputs and outputs, timers, motion |
 | `crates/plc-fieldbus`, `crates/plc-sim` | EtherCAT and Modbus TCP; simulated I/O |

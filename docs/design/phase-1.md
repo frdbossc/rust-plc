@@ -19,6 +19,7 @@ The compiler never runs inside `plc-runtime`. The runtime loads only a `.plcb` f
 | `plc-vm` | `plc-core` | no, but `alloc` |
 | `plc-lang` | `plc-vm` | yes |
 | `plc-project` | nothing of ours | yes |
+| `plc-http` | nothing of ours, but it holds the web page of `plc-runtime` | yes |
 | `plc-rt`, `plc-fieldbus`, `plc-sim` | `plc-core` (fieldbus and sim also `plc-rt`) | yes |
 | `plc-testing` | `plc-vm`, `plc-project`, `plc-core` (`plc-lang` for its tests) | yes |
 | `plc-runtime` | all except `plc-lang` and `plc-testing` | yes |
