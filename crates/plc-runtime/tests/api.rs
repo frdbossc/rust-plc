@@ -510,26 +510,34 @@ fn every_error_is_json() {
     plc.call("PUT", "/api/variables/%ff", b"{\"value\": 1}")
         .refused(400);
     // Deep nesting must not overflow a stack.
-    let deep = "[".repeat(500_000);
+    let deep = "[".repeat(10_000);
     plc.call("PUT", "/api/sim/inputs", deep.as_bytes())
         .refused(400);
     assert_eq!(plc.state(), "RUN");
 }
 
 #[test]
-fn a_body_has_at_most_one_mebibyte_and_a_program_64() {
+fn a_body_has_at_most_16_kib_except_programs_and_mcp() {
     let project = Project::new(SOURCE);
     let plc = project.start();
-    const LIMIT: usize = 1024 * 1024;
     let blanks = |len: usize| vec![b' '; len];
-    plc.call("PUT", "/api/sim/inputs", &blanks(LIMIT))
-        .refused(400);
-    plc.call("PUT", "/api/sim/inputs", &blanks(LIMIT + 1))
-        .refused(413);
-    for (method, path) in [("PUT", "/api/program"), ("POST", "/api/program/plan")] {
-        plc.call(method, path, &blanks(64 * LIMIT)).refused(422);
-        plc.call(method, path, &blanks(64 * LIMIT + 1)).refused(413);
+    for (method, path) in [
+        ("PUT", "/api/sim/inputs"),
+        ("PUT", "/api/variables/Main.Count"),
+        ("PUT", "/api/forces/IX0.0"),
+        ("POST", "/api/command"),
+    ] {
+        plc.call(method, path, &blanks(16 * 1024)).refused(400);
+        plc.call(method, path, &blanks(16 * 1024 + 1)).refused(413);
     }
+    for (method, path) in [("PUT", "/api/program"), ("POST", "/api/program/plan")] {
+        plc.call(method, path, &blanks(2 * 1024 * 1024))
+            .refused(422);
+    }
+    let answer = plc.call("POST", "/mcp", &blanks(1024 * 1024)).json();
+    assert_eq!(answer["error"]["code"], -32700);
+    plc.call("POST", "/mcp", &blanks(1024 * 1024 + 1))
+        .refused(413);
     assert_eq!(plc.state(), "RUN");
 }
 

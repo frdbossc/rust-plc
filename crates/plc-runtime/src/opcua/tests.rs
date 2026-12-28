@@ -4,7 +4,7 @@ use std::time::Instant;
 use plc_project::Tag;
 
 use super::*;
-use crate::service::testing::{compile, scanning, setup};
+use crate::service::testing::{change as exchange, compile, scanning, setup};
 
 const FIRST: &str = "
 TYPE Step : (Idle, Busy := 5); END_TYPE
@@ -97,7 +97,7 @@ fn other_variables_need_another_server() {
     scanning(setup(source("a : INT := 1; b : DINT := 2;")), |service| {
         let (mut shown, first) = read(service).unwrap();
         let mut change = |variables: &str| {
-            service.change_program(&source(variables).encode()).unwrap();
+            exchange(service, &source(variables)).unwrap();
             shown.fits(&service.values().unwrap())
         };
         // Another start value and a constant change nothing.
@@ -143,7 +143,7 @@ fn values_come_from_the_places_of_the_program_that_runs() {
         assert_eq!(lamp(), Scalar::Bool(true));
         for (at, value, shown) in [("1", "TRUE", false), ("1", "FALSE", true)] {
             let new = source(at, value);
-            service.change_program(&new.encode()).unwrap();
+            exchange(service, &new).unwrap();
             assert_eq!(lamp(), Scalar::Bool(shown), "{at} {value}");
         }
     });
@@ -164,7 +164,7 @@ fn a_server_ends_with_its_program() {
             thread::sleep(UPDATE_INTERVAL * 4);
             assert!(!server.is_finished());
             let other = compile("VAR a : INT; b : INT; END_VAR");
-            service.change_program(&other.encode()).unwrap();
+            exchange(service, &other).unwrap();
             let start = Instant::now();
             while !server.is_finished() && start.elapsed() < Duration::from_secs(30) {
                 thread::sleep(UPDATE_INTERVAL);

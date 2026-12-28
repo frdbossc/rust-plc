@@ -1,5 +1,9 @@
 //! Variables, retained variables and the online change. The [`Desk`] does the work.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use plc_vm::memory::DATA_START;
 use plc_vm::{Artifact, ArtifactError, ChangeReport};
 use serde_json::Value as Json;
 
@@ -11,6 +15,9 @@ use crate::program::{Outcome, ProgramFrame, Write};
 
 use super::{ChangeView, Result, Service, ServiceError, LARGEST_PAGE};
 
+/// What a `.plcb` file has besides the start values of the variables: at most 1,000,000
+/// instructions, their lines, and the names.
+const REST_OF_PROGRAM: usize = 24 * 1024 * 1024;
 /// Names of variables in one line of the log. The answer to the request has all of them.
 const NAMES_IN_LOG: usize = 5;
 
@@ -31,11 +38,35 @@ impl Scan for Service {
     }
 
     fn has_ended(&self) -> bool {
-        self.scan_is_over.load(std::sync::atomic::Ordering::Acquire)
+        self.scan_is_over.load(Ordering::Acquire)
+    }
+}
+
+/// The right to send a program. There is one at a time, because a program can take a lot of
+/// memory. It is free again when this is dropped.
+pub struct Upload(Arc<AtomicBool>);
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
 impl Service {
+    /// To be called before the first byte of a program is taken.
+    pub fn begin_upload(&self) -> Result<Upload> {
+        if self.is_uploading.swap(true, Ordering::AcqRel) {
+            let text = "the PLC takes another program at the moment. Try again later";
+            return Err(ServiceError::Busy(text.to_string()));
+        }
+        Ok(Upload(Arc::clone(&self.is_uploading)))
+    }
+
+    /// The longest `.plcb` file that can fit in this PLC.
+    pub fn program_limit(&self) -> usize {
+        self.memory_limit as usize + REST_OF_PROGRAM
+    }
+
     /// The program that runs.
     pub fn artifact(&self) -> Artifact {
         self.desk.artifact(self)
@@ -65,8 +96,8 @@ impl Service {
     }
 
     /// Online change to the program in `plcb`, the content of a `.plcb` file.
-    pub fn change_program(&self, plcb: &[u8]) -> Result<ChangeView> {
-        let new = decode(plcb)?;
+    pub fn change_program(&self, _: &Upload, plcb: &[u8]) -> Result<ChangeView> {
+        let new = self.decode(plcb)?;
         self.check_scan()?;
         let report = self.desk.change(self, &new)?;
         let text = format!(
@@ -79,10 +110,26 @@ impl Service {
     }
 
     /// What [`Service::change_program`] would do with the variables. Nothing changes.
-    pub fn plan_change(&self, plcb: &[u8]) -> Result<ChangeView> {
-        let new = decode(plcb)?;
+    pub fn plan_change(&self, _: &Upload, plcb: &[u8]) -> Result<ChangeView> {
+        let new = self.decode(plcb)?;
         let report = self.desk.plan(self, &new)?;
         Ok(ChangeView::new(&new, report))
+    }
+
+    /// A program that can run here.
+    fn decode(&self, plcb: &[u8]) -> Result<Artifact> {
+        let new = Artifact::decode(plcb)
+            .map_err(|e: ArtifactError| ServiceError::BadProgram(e.to_string()))?;
+        let needed = new.program.memory_len.saturating_sub(DATA_START);
+        if needed > self.memory_limit {
+            return Err(ServiceError::Conflict(format!(
+                "the program needs {} KiB of memory, and this PLC has started with a limit of \
+                 {} KiB. It takes a new memory_kib of machine.toml only at a start",
+                needed.div_ceil(1024),
+                self.memory_limit / 1024
+            )));
+        }
+        Ok(new)
     }
 
     /// Runs every few seconds. Asking for the program also frees the old one of an online change
@@ -107,10 +154,6 @@ impl Service {
             self.log(Severity::Warn, "Retain", e);
         }
     }
-}
-
-fn decode(plcb: &[u8]) -> Result<Artifact> {
-    Artifact::decode(plcb).map_err(|e: ArtifactError| ServiceError::BadProgram(e.to_string()))
 }
 
 /// For the log: `12 values kept, 1 new (Main.Speed), 0 lost, 0 with another type`.

@@ -32,6 +32,7 @@ use crate::retain::RetainFile;
 use crate::state::{Machine, State};
 use crate::{lock, Forces, Image, Trace, ENCODERS};
 
+pub use program::Upload;
 pub use views::{ChangeView, ForceView, IoView, SampleView, StatusView, TagView, TraceView};
 
 /// Added to the time of a few scans, for a PC that is busy.
@@ -58,6 +59,8 @@ pub enum ServiceError {
     BadProgram(String),
     /// The scan did not answer in time.
     NoAnswer(String),
+    /// Too much at the same time. It is worth trying again.
+    Busy(String),
 }
 
 impl ServiceError {
@@ -67,7 +70,8 @@ impl ServiceError {
             | ServiceError::NotFound(text)
             | ServiceError::Conflict(text)
             | ServiceError::BadProgram(text)
-            | ServiceError::NoAnswer(text) => text,
+            | ServiceError::NoAnswer(text)
+            | ServiceError::Busy(text) => text,
         }
     }
 }
@@ -131,6 +135,10 @@ pub struct Service {
     stops: Mutex<Line>,
     /// The program and its variables.
     desk: Desk,
+    /// Bytes that the memory of a program may have, from `[limits]` of the project.
+    memory_limit: u32,
+    /// Somebody sends a program, or the PLC works on it.
+    is_uploading: Arc<AtomicBool>,
     forces: Mutex<(Forces, TripleBufferWriter<Forces>)>,
     trace: Mutex<TripleBufferReader<Trace>>,
     trace_rearm: Arc<AtomicBool>,
@@ -225,6 +233,8 @@ impl Service {
                 answer: |frame| frame.stop_answer,
             }),
             desk,
+            memory_limit: setup.config.limits.memory_kib.saturating_mul(1024),
+            is_uploading: Arc::default(),
             forces: Mutex::new((Forces::new(), force_writer)),
             trace: Mutex::new(trace_reader),
             trace_rearm,

@@ -49,6 +49,14 @@ pub struct VariableView {
     pub retain: bool,
 }
 
+impl VariableView {
+    /// About as many bytes as it has in JSON. Characters that need more there are rare.
+    fn size(&self) -> usize {
+        let value = self.value.as_str().map_or(8, str::len);
+        self.name.len() + self.ty.len() + value + 48
+    }
+}
+
 /// A part of the list of variables.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Page {
@@ -212,7 +220,8 @@ impl Desk {
         })
     }
 
-    /// The variables at or inside `prefix`, all of them when it is empty.
+    /// The variables at or inside `prefix`, all of them when it is empty. Fewer than `limit` when
+    /// they would make a page of more than [`PAGE_BYTES`].
     pub fn variables(
         &self,
         scan: &dyn Scan,
@@ -226,11 +235,20 @@ impl Desk {
                 return Err(unknown(symbols, prefix));
             }
             let leaves = symbols.leaves_from(prefix, offset).take(limit);
+            let mut room = PAGE_BYTES;
+            let mut variables = Vec::new();
+            for (name, leaf) in leaves {
+                let variable = view(symbols, name, &leaf, &copy.data);
+                let size = variable.size();
+                if size > room && !variables.is_empty() {
+                    break;
+                }
+                room = room.saturating_sub(size);
+                variables.push(variable);
+            }
             Ok(Page {
                 total: symbols.count(prefix),
-                variables: leaves
-                    .map(|(name, leaf)| view(symbols, name, &leaf, &copy.data))
-                    .collect(),
+                variables,
             })
         })?
     }
@@ -375,6 +393,9 @@ impl Desk {
     }
 }
 
+/// Of the names, types and values in one [`Page`]. 10,000 variables with names of 100 characters
+/// fit in it.
+const PAGE_BYTES: usize = 2 * 1024 * 1024;
 /// Between two looks for a frame of the program that was just exchanged.
 const NEXT_FRAME: Duration = Duration::from_micros(200);
 /// It comes at the end of the same scan.

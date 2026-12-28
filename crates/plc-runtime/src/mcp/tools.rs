@@ -117,7 +117,8 @@ pub fn list() -> Json {
             json!({
                 "plcb_base64": {
                     "type": "string",
-                    "description": "Content of build/program.plcb in base64",
+                    "description": "Content of build/program.plcb in base64, of a file up to 750 KB. \
+Use `plcctl deploy` or PUT /api/program for a larger one",
                 },
                 "only_plan": {
                     "type": "boolean",
@@ -263,10 +264,10 @@ fn change_program(service: &Service, arguments: &Json) -> Result<Json, String> {
     let plcb = BASE64_STANDARD
         .decode(plcb_base64)
         .map_err(|e| format!("plcb_base64 is not base64: {e}"))?;
-    allowed(match only_plan {
-        true => service.plan_change(&plcb),
-        false => service.change_program(&plcb),
-    })
+    allowed(service.begin_upload().and_then(|upload| match only_plan {
+        true => service.plan_change(&upload, &plcb),
+        false => service.change_program(&upload, &plcb),
+    }))
 }
 
 fn allowed(result: ServiceResult<impl Serialize>) -> Result<Json, String> {

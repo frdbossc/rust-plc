@@ -10,6 +10,9 @@ use crate::Image;
 
 use super::{Service, NOT_CONFIRMED};
 
+/// Bytes of all names in one [`ChangeView`].
+const NAMES_IN_VIEW: usize = 1024 * 1024;
+
 #[derive(Debug, Serialize)]
 pub struct StatusView {
     pub name: String,
@@ -229,18 +232,37 @@ pub struct RetypedView {
 
 impl ChangeView {
     pub(super) fn new(program: &Artifact, report: ChangeReport) -> Self {
-        let retyped = report.retyped.into_iter().map(|variable| RetypedView {
-            name: variable.path,
-            old: variable.old,
-            new: variable.new,
-        });
+        // A name can have thousands of characters.
+        let mut room = NAMES_IN_VIEW;
+        let mut left_out = report.left_out;
+        let mut fits = |bytes: usize| {
+            let rest = room.checked_sub(bytes);
+            room = rest.unwrap_or(0);
+            left_out += usize::from(rest.is_none());
+            rest.is_some()
+        };
+        let names = |names: Vec<String>, fits: &mut dyn FnMut(usize) -> bool| {
+            let names = names.into_iter().filter(|name| fits(name.len()));
+            names.collect()
+        };
+        let lost = names(report.lost, &mut fits);
+        let new = names(report.new, &mut fits);
+        let retyped = report.retyped.into_iter();
+        let retyped = retyped
+            .filter(|v| fits(v.path.len() + v.old.len() + v.new.len()))
+            .map(|variable| RetypedView {
+                name: variable.path,
+                old: variable.old,
+                new: variable.new,
+            })
+            .collect();
         Self {
             crc: program.program.id,
             kept: report.kept,
-            new: report.new,
-            lost: report.lost,
-            retyped: retyped.collect(),
-            left_out: report.left_out,
+            new,
+            lost,
+            retyped,
+            left_out,
         }
     }
 }

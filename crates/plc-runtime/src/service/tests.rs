@@ -1,7 +1,7 @@
 use plc_core::{PlcProgram, ScanContext};
 use serde_json::json;
 
-use super::testing::{compile, without_scan};
+use super::testing::{change, compile, without_scan};
 use super::*;
 
 #[test]
@@ -12,7 +12,7 @@ fn no_change_succeeds_when_the_scan_does_not_answer() {
     let changes: [&(dyn Fn() -> Result<()> + Sync); 8] = [
         &|| service.command("stop"),
         &|| service.write_variable("Main.A", &json!(1)),
-        &|| service.change_program(&program.encode()).map(drop),
+        &|| change(&service, &program).map(drop),
         &|| service.force("QX0.0", &json!(true)),
         &|| service.unforce(Some("QX0.0")),
         &|| service.unforce(None),
@@ -99,7 +99,7 @@ fn an_online_change_that_waits_holds_up_nobody_else() {
     let (service, _scan) = without_scan();
     let program = compile("VAR A : INT; END_VAR A := 2;");
     thread::scope(|scope| {
-        let change = scope.spawn(|| service.change_program(&program.encode()));
+        let change = scope.spawn(|| change(&service, &program));
         let mut longest = Duration::ZERO;
         while !change.is_finished() {
             let start = Instant::now();

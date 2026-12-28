@@ -7,6 +7,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::body::Bytes;
 use axum::Router;
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -27,6 +28,12 @@ const QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_THREADS: usize = 8;
 const MCP_THREADS: usize = 4;
 const STOP_THREADS: usize = 4;
+/// MCP messages with a program in it, that are there at the same time.
+const LONG_MESSAGES: usize = 4;
+/// Large answers that wait for their client to take them.
+const LARGE_ANSWERS: usize = 16;
+/// For the head of a request. A path with 32 names of 128 characters fits in it.
+const HEAD_LIMIT: usize = 32 * 1024;
 pub const THREADS: usize = REQUEST_THREADS + MCP_THREADS + STOP_THREADS;
 
 /// Which threads a request may use. Requests wait for the scan, and one MCP request can be a
@@ -42,6 +49,8 @@ pub enum Lane {
 struct Lanes {
     requests: Arc<Semaphore>,
     mcp: Arc<Semaphore>,
+    long_messages: Arc<Semaphore>,
+    large_answers: Arc<Semaphore>,
 }
 
 struct Connection {
@@ -81,6 +90,8 @@ pub async fn serve(listener: TcpListener, router: Router) {
     let lanes = Arc::new(Lanes {
         requests: Arc::new(Semaphore::new(REQUEST_THREADS)),
         mcp: Arc::new(Semaphore::new(MCP_THREADS)),
+        long_messages: Arc::new(Semaphore::new(LONG_MESSAGES)),
+        large_answers: Arc::new(Semaphore::new(LARGE_ANSWERS)),
     });
     let service = TowerToHyperService::new(router);
     let mut open: Vec<(Arc<Connection>, AbortHandle)> = Vec::new();
@@ -98,7 +109,9 @@ pub async fn serve(listener: TcpListener, router: Router) {
             waits_since: Mutex::new(Some(Instant::now())),
             lanes: Arc::clone(&lanes),
         });
-        let http = http1::Builder::new().serve_connection(TokioIo::new(stream), service.clone());
+        let http = http1::Builder::new()
+            .max_buf_size(HEAD_LIMIT)
+            .serve_connection(TokioIo::new(stream), service.clone());
         let task = tokio::spawn(CONNECTION.scope(Arc::clone(&connection), async {
             tokio::select! {
                 _ = http => {} // an error is for the client
@@ -124,6 +137,32 @@ fn close_the_slowest(open: &mut Vec<(Arc<Connection>, AbortHandle)>) -> bool {
 /// Called when the head of a request is complete.
 pub fn request_begins() {
     CONNECTION.with(|c| c.set_waiting(true));
+}
+
+/// For an MCP message that isn't short. `None` when there are enough of them.
+pub fn long_message() -> Option<OwnedSemaphorePermit> {
+    let messages = CONNECTION.with(|c| Arc::clone(&c.lanes.long_messages));
+    messages.try_acquire_owned().ok()
+}
+
+/// A text that counts as a large answer until the client has it, or has gone. `None` when there
+/// are enough of them.
+pub fn large_answer(text: String) -> Option<Bytes> {
+    struct Answer {
+        text: String,
+        _permit: OwnedSemaphorePermit,
+    }
+    impl AsRef<[u8]> for Answer {
+        fn as_ref(&self) -> &[u8] {
+            self.text.as_bytes()
+        }
+    }
+    let answers = CONNECTION.with(|c| Arc::clone(&c.lanes.large_answers));
+    let permit = answers.try_acquire_owned().ok()?;
+    Some(Bytes::from_owner(Answer {
+        text,
+        _permit: permit,
+    }))
 }
 
 /// A place on one of the threads. The connection stays open while this exists.
