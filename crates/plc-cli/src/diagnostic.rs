@@ -13,6 +13,8 @@ pub const SCENARIO_FILE: &str = "E0002";
 pub const SHARED_ADDRESS: &str = "W0001";
 /// A tag without an address names no variable, or one of another type.
 pub const WRONG_TAG: &str = "W0002";
+/// A hardware I/O or encoder slot in `machine.toml` is not used.
+pub const UNUSED_HARDWARE: &str = "W0003";
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]

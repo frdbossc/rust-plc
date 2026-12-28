@@ -280,7 +280,7 @@ flowchart LR
 - [ ] 4.5 Retain any tag marked `retain`, stored by name with a checksum, written safely, with two copies.
 - [ ] 4.6 Generic alarms from `alarms.toml`: raise, acknowledge, reset, history, timestamps.
 - [ ] 4.7 Feed telemetry, trace and diagnostics from the tag table. No input has a fixed meaning any more; a project marks its own power-fail tag, for example.
-- [ ] 4.8 Reject mistakes at `plcctl check`: unknown tag, wrong type, value out of range, overlapping terminals, an address without hardware, an output written by two programs (also when one uses the name and the other the address). Unused hardware is a warning.
+- [x] 4.8 Reject mistakes at `plcctl check`: unknown tag, wrong type, value out of range, overlapping terminals, an address without hardware, an output written by two programs (also when one uses the name and the other the address). Unused hardware is a warning. *Proof: `crates/plc-project/src/rack.rs` (overlapping `address_range`), `crates/plc-cli/src/hardware.rs` (missing hardware, duplicate output writes, `W0003` unused hardware), `crates/plc-cli/tests/check_hardware.rs`.*
 
 **Gate 4**
 - Adding a tag to `tags.toml` makes it visible in the CLI, API and trace without a Rust change, proven by a test.
