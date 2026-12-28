@@ -29,6 +29,8 @@
 //! | `@input 3 255` | `%IB3` for all scans |
 //! | `@then Main.x = 5` | the value of a variable at the end |
 //! | `@output 0 255` | `%QB0` at the end |
+//! | `@alarms 3` | how many alarms the program has |
+//! | `@alarm Main.x Error No water` | path, class and text of one of them |
 //! | `@stops F0002: division by zero` | the start of the message of the error that stops it |
 //! | `@errors E0401 E0404` | the compiler refuses it |
 //! | `@one_error E0401` | the compiler refuses it with only this error; warnings don't count |
@@ -50,6 +52,7 @@
 //! python values.py mistake 1 351 ../generated/mistakes.txt
 //! python flow.py 1 401 ../generated/flow.txt 3000
 //! python calls.py 1 221 ../generated/calls.txt 3000
+//! python alarms.py 1 71 ../generated/alarms.txt
 //! ```
 //!
 //! The first two numbers are seeds, and programs with more characters than the last one are left
@@ -242,7 +245,8 @@ fn run_case(text: &str, report: &mut Report) {
             "@scans" => stage.scans = rest.trim().parse().expect("a number of scans"),
             "@file" => stage.files.push(file(rest.trim(), "")),
             "@change" => stages.push(Stage::default()),
-            "@then" | "@input" | "@output" | "@stops" | "@errors" | "@one_error" | "@accepted" => {
+            "@then" | "@input" | "@output" | "@stops" | "@errors" | "@one_error" | "@accepted"
+            | "@alarms" | "@alarm" => {
                 stage.checks.push((word, rest.trim()));
             }
             "#" => {}
@@ -353,6 +357,18 @@ fn run_program(stages: &[Stage], report: &mut Report) {
                     report.compare(&what("the message"), rest, start, "");
                 }
                 "@accepted" => report.right += 1,
+                "@alarms" => {
+                    let count = artifact.alarms.list(&artifact.symbols).len();
+                    report.compare(&what("alarms"), rest, &count.to_string(), "");
+                }
+                "@alarm" => {
+                    let (path, expected) = split(rest);
+                    let all = artifact.alarms.list(&artifact.symbols);
+                    let found = all.iter().find(|alarm| alarm.path == path);
+                    let found = found.map(|alarm| format!("{} {}", alarm.class.name(), alarm.text));
+                    let found = found.unwrap_or("no such alarm".to_string());
+                    report.compare(&what(path), expected, &found, "");
+                }
                 _ => {}
             }
         }

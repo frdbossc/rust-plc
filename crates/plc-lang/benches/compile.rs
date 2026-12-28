@@ -130,4 +130,48 @@ fn main() {
         "{:.1} ns for a statement",
         scan.0.as_nanos() as f64 / 10_000.0
     );
+    alarms();
+}
+
+/// As many alarms as a program can have, in 100 instances of a block with 50, each called in
+/// every scan.
+fn alarms() {
+    let all = |line: &dyn Fn(usize) -> String| (1..=50).map(line).collect::<String>();
+    let declared = all(&|i| format!("a{i} : ALARM := (Text := 'Something is wrong with {i}');\n"));
+    let calls = all(&|i| {
+        format!(
+            "a{i}(Signal := n MOD {} = 0, Delay := T#1s, Ack := x);\n",
+            i + 1
+        )
+    });
+    let text = format!(
+        "FUNCTION_BLOCK B VAR_INPUT n : DINT; x : BOOL; END_VAR VAR {declared} END_VAR
+        {calls} END_FUNCTION_BLOCK
+        PROGRAM Main VAR b : ARRAY[1..100] OF B; i, n : DINT; x : BOOL; END_VAR
+        n := n + 1; FOR i := 1 TO 100 DO b[i](n := n + i, x := x); END_FOR; END_PROGRAM"
+    );
+    let files = [SourceFile {
+        path: "src/main.st".to_string(),
+        text: text.into_bytes(),
+    }];
+    let artifact = compile(&files, &Limits::default()).artifact;
+    let artifact = artifact.expect("a right program");
+    let count = artifact.alarms.list(&artifact.symbols).len();
+    let mut machine = Machine::new(artifact.program.clone());
+    let mut io = IoBytes::default();
+    println!("\n{count} alarms");
+    let scan = time(2_000, || {
+        machine.scan(10_000_000, &mut io).expect("no error");
+    });
+    show("one scan that calls all of them", scan);
+    println!(
+        "{:.1} ns for an alarm, with its condition",
+        scan.0.as_nanos() as f64 / count as f64
+    );
+    show(
+        "the list with paths, places and texts",
+        time(50, || {
+            artifact.alarms.list(&artifact.symbols);
+        }),
+    );
 }

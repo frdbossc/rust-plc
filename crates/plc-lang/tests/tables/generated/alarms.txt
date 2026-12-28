@@ -1,0 +1,3467 @@
+
+=== alarms 1
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (Text := 'café', NeedsAck := Two > 1); END_VAR
+a0(Signal := (n + id) / 4 MOD 5 > 3, Ack := (n + id) / 1 MOD 2 = 0, Delay := T#0ms); a0();
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+PROGRAM Main
+VAR a1 : ALARM := (Text := 'a, b; c := (d)', Delay := T#15ms, NeedsAck := NOT (TRUE), Class := IsInfo); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR a2 : Fault := (Text := 'No water', Delay := T#10ms); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a1(Signal := (n + id) / 4 MOD 4 > 1, Ack := (n + id) / 3 MOD 2 = 0);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 2 MOD 5 > 0, Ack := (n + id) / 3 MOD 3 = 0, Delay := T#10ms); a2();
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+@scans 27
+@then Main.one.h = 124466
+@then Main.row[1].h = 174072
+@then Main.h = 735212
+@alarms 4
+@alarm Main.one.a0 Error café
+@alarm Main.row[1].a0 Error café
+@alarm Main.a1 Info a, b; c := (d)
+@alarm Main.a2 Error No water
+
+=== alarms 2
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+PROGRAM Main
+VAR a1 : alarm := (Class := IsInfo, Text := Say5, NeedsAck := Two > 1); END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a1(Signal := (n + id) / 3 MOD 2 > 0, Ack := (n + id) / 2 MOD 5 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (NeedsAck := TRUE, Delay := T#-20ms, Text := 'No water'); END_VAR
+a0(Signal := (n + id) / 3 MOD 4 > 1, Ack := (n + id) / 3 MOD 2 = 0);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+@scans 38
+@then Main.one.h = 603931
+@then Main.row[1].h = 720788
+@then Main.h = 155622
+@alarms 3
+@alarm Main.one.a0 Error No water
+@alarm Main.row[1].a0 Error No water
+@alarm Main.a1 Info xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+=== alarms 3
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[3..5] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 3 TO 5 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (NeedsAck := TRUE, Text := 'café', Class := AlarmClass.Error); END_VAR
+VAR a1 : alarm := (Text := Say5, Class := AlarmClass#Info, NeedsAck := NOT (Two > 1), Delay := T#10ms); END_VAR
+VAR a2 : Fault := (Text := 'a, b; c := (d)', Delay := T#-20ms); END_VAR
+a0(Signal := (n + id) / 1 MOD 6 > 0, Ack := (n + id) / 2 MOD 4 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 2 MOD 3 > 1, Ack := (n + id) / 3 MOD 5 = 0, Delay := T#10ms); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a2(Signal := (n + id) / 1 MOD 4 > 0, Ack := (n + id) / 2 MOD 5 = 0, Delay := T#-20ms); a2(); END_IF;
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+@scans 30
+@then Main.one.h = 394590
+@then Main.row[3].h = 714302
+@then Main.row[4].h = 641342
+@then Main.row[5].h = 836850
+@then Main.h = 0
+@alarms 12
+@alarm Main.one.a0 Error café
+@alarm Main.one.a1 Info xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.one.a2 Error a, b; c := (d)
+@alarm Main.row[3].a0 Error café
+@alarm Main.row[3].a1 Info xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[3].a2 Error a, b; c := (d)
+@alarm Main.row[4].a0 Error café
+@alarm Main.row[4].a1 Info xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[4].a2 Error a, b; c := (d)
+@alarm Main.row[5].a0 Error café
+@alarm Main.row[5].a1 Info xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[5].a2 Error a, b; c := (d)
+
+=== alarms 4
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+PROGRAM Main
+VAR a1 : alarm := (Text := 'It isn$'t open', NeedsAck := TRUE, Class := IsWarning, Delay := T#-20ms); END_VAR
+VAR a2 : Fault := (NeedsAck := TRUE, Class := AlarmClass.Error, Delay := T#5ms, Text := Say1); END_VAR
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a1(Signal := (n + id) / 1 MOD 4 > 1, Ack := (n + id) / 1 MOD 7 = 0);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 3 MOD 2 > 2, Ack := (n + id) / 3 MOD 5 = 0, Delay := T#5ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : Fault := (Delay := T#10ms, NeedsAck := NOT (Two > 1), Text := Say2); END_VAR
+a0(Signal := (n + id) / 1 MOD 2 > 0, Ack := (n + id) / 2 MOD 6 = 0);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+@scans 35
+@then Main.one.h = 0
+@then Main.row[-1].h = 0
+@then Main.row[0].h = 0
+@then Main.row[1].h = 0
+@then Main.h = 327694
+@alarms 6
+@alarm Main.one.a0 Error Too hot
+@alarm Main.row[-1].a0 Error Too hot
+@alarm Main.row[0].a0 Error Too hot
+@alarm Main.row[1].a0 Error Too hot
+@alarm Main.a1 Warning It isn't open
+@alarm Main.a2 Error It isn't open
+
+=== alarms 5
+VAR_GLOBAL a3 : alarm := (Text := 'It isn$'t open', Class := IsError, Delay := T#30ms); END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+VAR a1 : ALARM := (Delay := T#0ms, Text := '100 %'); END_VAR
+VAR a5 : Fault := (Text := '100 %', Class := AlarmClass.Warning); END_VAR
+VAR a2 : Fault := (Text := 'It isn$'t open', Delay := T#0ms, Class := AlarmClass.Info); END_VAR
+VAR a0 : ALARM := (Text := 'Too hot', Class := AlarmClass#Warning); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a0(Signal := (n + id) / 2 MOD 2 > 1, Ack := (n + id) / 1 MOD 4 = 0, Delay := T#-20ms); a0();
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 2 MOD 5 > 2, Ack := (n + id) / 1 MOD 5 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 1 MOD 3 > 1, Ack := (n + id) / 1 MOD 3 = 0);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+a3(Signal := (n + id) / 4 MOD 4 > 0, Ack := (n + id) / 2 MOD 5 = 0);
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 1 MOD 6 > 2, Ack := (n + id) / 1 MOD 4 = 0, Delay := T#5ms);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+a5(Signal := (n + id) / 2 MOD 2 > 2, Ack := (n + id) / 1 MOD 7 = 0, Delay := T#10ms);
+h := h * 5 MOD 1000003; IF a5.Active THEN h := h + 1; END_IF; IF a5.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL a4 : Fault := (Delay := T#5ms, NeedsAck := TRUE, Text := 'Too hot'); END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+@scans 40
+@then Main.one.h = 0
+@then Main.row[-1].h = 0
+@then Main.row[0].h = 0
+@then Main.row[1].h = 0
+@then Main.h = 372043
+@alarms 6
+@alarm Main.a0 Warning Too hot
+@alarm Main.a1 Error 100 %
+@alarm Main.a2 Info It isn't open
+@alarm a3 Error It isn't open
+@alarm a4 Error Too hot
+@alarm Main.a5 Warning 100 %
+
+=== alarms 6
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : alarm := (Text := 'a, b; c := (d)', NeedsAck := NOT (Two > 1)); END_VAR
+VAR a1 : Fault := (Class := AlarmClass.Warning, Text := 'Too hot'); END_VAR
+VAR a2 : Fault := (Delay := T#5ms, NeedsAck := NOT (TRUE), Text := 'a, b; c := (d)'); END_VAR
+VAR a3 : ALARM := (Delay := T#0ms, Class := AlarmClass.Warning, Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); END_VAR
+VAR a4 : ALARM := (Text := 'Too hot', NeedsAck := NOT (Two > 1), Class := AlarmClass#Error); END_VAR
+VAR a5 : Fault := (Class := AlarmClass.Error, NeedsAck := NOT (Two > 1), Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', Delay := T#10ms); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 1 MOD 2 > 1, Ack := (n + id) / 3 MOD 6 = 0, Delay := T#-20ms); a0(); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 2 MOD 5 > 0, Ack := (n + id) / 1 MOD 6 = 0, Delay := T#5ms); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 3 MOD 5 > 2, Ack := (n + id) / 2 MOD 7 = 0);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 2 MOD 4 > 3, Ack := (n + id) / 1 MOD 6 = 0, Delay := T#0ms); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 1 MOD 2 > 1, Ack := (n + id) / 1 MOD 6 = 0, Delay := T#5ms);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+a5(Signal := (n + id) / 2 MOD 6 > 1, Ack := (n + id) / 3 MOD 6 = 0);
+h := h * 5 MOD 1000003; IF a5.Active THEN h := h + 1; END_IF; IF a5.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+
+END_PROGRAM
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+@scans 15
+@then Main.one.h = 142899
+@then Main.row[1].h = 855398
+@then Main.h = 0
+@alarms 12
+@alarm Main.one.a0 Error a, b; c := (d)
+@alarm Main.one.a1 Warning Too hot
+@alarm Main.one.a2 Error a, b; c := (d)
+@alarm Main.one.a3 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.one.a4 Error Too hot
+@alarm Main.one.a5 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[1].a0 Error a, b; c := (d)
+@alarm Main.row[1].a1 Warning Too hot
+@alarm Main.row[1].a2 Error a, b; c := (d)
+@alarm Main.row[1].a3 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[1].a4 Error Too hot
+@alarm Main.row[1].a5 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+=== alarms 7
+VAR_GLOBAL a1 : Fault := (Class := IsInfo, Delay := T#0ms, Text := '100 %'); END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+PROGRAM Main
+VAR a3 : alarm := (Delay := T#15ms, Text := Say2, Class := IsError); END_VAR
+VAR a0 : alarm := (Text := 'It isn$'t open', Delay := T#0ms, Class := AlarmClass.Info); END_VAR
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a2 : alarm := (Text := 'café', Class := AlarmClass.Info, Delay := T#0ms); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a0(Signal := (n + id) / 1 MOD 4 > 0, Ack := (n + id) / 3 MOD 3 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 4 MOD 2 > 0, Ack := (n + id) / 1 MOD 7 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a2(Signal := (n + id) / 2 MOD 4 > 3, Ack := (n + id) / 1 MOD 6 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 2 MOD 4 > 0, Ack := (n + id) / 3 MOD 7 = 0, Delay := T#15ms); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+@scans 18
+@then Main.one.h = 0
+@then Main.row[-1].h = 0
+@then Main.row[0].h = 0
+@then Main.row[1].h = 0
+@then Main.h = 909152
+@alarms 4
+@alarm Main.a0 Info It isn't open
+@alarm a1 Info 100 %
+@alarm Main.a2 Info café
+@alarm Main.a3 Error Too hot
+
+=== alarms 8
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+
+END_PROGRAM
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : alarm := (Class := AlarmClass.Info, Delay := T#0ms, Text := 'Too hot'); END_VAR
+VAR a1 : Fault := (NeedsAck := NOT (TRUE), Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); END_VAR
+VAR a2 : Fault := (Text := Say6, NeedsAck := TRUE); END_VAR
+a0(Signal := (n + id) / 1 MOD 2 > 1, Ack := (n + id) / 1 MOD 6 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 4 MOD 5 > 1, Ack := (n + id) / 2 MOD 2 = 0, Delay := T#10ms); a1();
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 4 MOD 5 > 0, Ack := (n + id) / 3 MOD 4 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+@scans 29
+@then Main.one.h = 177438
+@then Main.row[1].h = 420942
+@then Main.h = 0
+@alarms 6
+@alarm Main.one.a0 Info Too hot
+@alarm Main.one.a1 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.one.a2 Error a, b; c := (d)
+@alarm Main.row[1].a0 Info Too hot
+@alarm Main.row[1].a1 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[1].a2 Error a, b; c := (d)
+
+=== alarms 9
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : alarm := (Class := AlarmClass#Warning, Text := Say4, NeedsAck := TRUE, Delay := T#0ms); END_VAR
+VAR a1 : Fault := (NeedsAck := NOT (TRUE), Text := Say4, Delay := T#0ms); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 1 MOD 4 > 3, Ack := (n + id) / 3 MOD 2 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 4 MOD 5 > 1, Ack := (n + id) / 1 MOD 3 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR a4 : ALARM := (Text := '100 %', Class := AlarmClass#Info, Delay := T#0ms); END_VAR
+VAR a2 : Fault := (Delay := T#-20ms, NeedsAck := NOT (TRUE), Text := Say1); END_VAR
+VAR a3 : Fault := (Text := 'a, b; c := (d)', Class := IsWarning); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a2(Signal := (n + id) / 1 MOD 4 > 1, Ack := (n + id) / 3 MOD 3 = 0, Delay := T#-20ms); a2();
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+a3(Signal := (n + id) / 3 MOD 2 > 1, Ack := (n + id) / 3 MOD 2 = 0, Delay := T#10ms); a3();
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 4 MOD 2 > 0, Ack := (n + id) / 1 MOD 6 = 0);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+@scans 5
+@then Main.one.h = 0
+@then Main.row[1].h = 406901
+@then Main.h = 393751
+@alarms 7
+@alarm Main.one.a0 Warning café
+@alarm Main.one.a1 Error café
+@alarm Main.row[1].a0 Warning café
+@alarm Main.row[1].a1 Error café
+@alarm Main.a2 Error It isn't open
+@alarm Main.a3 Warning a, b; c := (d)
+@alarm Main.a4 Info 100 %
+
+=== alarms 10
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (Text := 'No water', Delay := T#15ms, NeedsAck := NOT (Two > 1), Class := AlarmClass.Info); END_VAR
+VAR a1 : ALARM := (Text := 'café', Delay := T#0ms, Class := AlarmClass#Info, NeedsAck := TRUE); END_VAR
+VAR a2 : alarm := (Text := '100 %', NeedsAck := TRUE, Class := AlarmClass#Warning, Delay := T#10ms); END_VAR
+VAR a3 : alarm := (Delay := T#0ms, Text := Say3); END_VAR
+VAR a4 : alarm := (Delay := T#-20ms, NeedsAck := TRUE, Text := '100 %'); END_VAR
+VAR a5 : ALARM := (Text := 'Too hot'); END_VAR
+a0(Signal := (n + id) / 2 MOD 5 > 3, Ack := (n + id) / 2 MOD 7 = 0);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 3 MOD 2 > 3, Ack := (n + id) / 1 MOD 6 = 0);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a2(Signal := (n + id) / 3 MOD 4 > 1, Ack := (n + id) / 2 MOD 3 = 0); a2(); END_IF;
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+a3(Signal := (n + id) / 2 MOD 4 > 2, Ack := (n + id) / 1 MOD 4 = 0); a3();
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 2 MOD 3 > 3, Ack := (n + id) / 1 MOD 2 = 0, Delay := T#-20ms);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+a5(Signal := (n + id) / 3 MOD 6 > 1, Ack := (n + id) / 1 MOD 2 = 0, Delay := T#0ms); a5();
+h := h * 5 MOD 1000003; IF a5.Active THEN h := h + 1; END_IF; IF a5.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+
+END_PROGRAM
+@scans 17
+@then Main.one.h = 978021
+@then Main.row[-1].h = 504606
+@then Main.row[0].h = 833562
+@then Main.row[1].h = 848037
+@then Main.h = 0
+@alarms 24
+@alarm Main.one.a0 Info No water
+@alarm Main.one.a1 Info café
+@alarm Main.one.a2 Warning 100 %
+@alarm Main.one.a3 Error 100 %
+@alarm Main.one.a4 Error 100 %
+@alarm Main.one.a5 Error Too hot
+@alarm Main.row[-1].a0 Info No water
+@alarm Main.row[-1].a1 Info café
+@alarm Main.row[-1].a2 Warning 100 %
+@alarm Main.row[-1].a3 Error 100 %
+@alarm Main.row[-1].a4 Error 100 %
+@alarm Main.row[-1].a5 Error Too hot
+@alarm Main.row[0].a0 Info No water
+@alarm Main.row[0].a1 Info café
+@alarm Main.row[0].a2 Warning 100 %
+@alarm Main.row[0].a3 Error 100 %
+@alarm Main.row[0].a4 Error 100 %
+@alarm Main.row[0].a5 Error Too hot
+@alarm Main.row[1].a0 Info No water
+@alarm Main.row[1].a1 Info café
+@alarm Main.row[1].a2 Warning 100 %
+@alarm Main.row[1].a3 Error 100 %
+@alarm Main.row[1].a4 Error 100 %
+@alarm Main.row[1].a5 Error Too hot
+
+=== alarms 11
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : alarm := (Delay := T#15ms, NeedsAck := NOT (TRUE), Text := 'a, b; c := (d)', Class := IsInfo); END_VAR
+VAR a1 : ALARM := (Text := '100 %', Delay := T#0ms, Class := IsWarning); END_VAR
+a0(Signal := (n + id) / 2 MOD 3 > 3, Ack := (n + id) / 3 MOD 6 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 1 MOD 6 > 3, Ack := (n + id) / 2 MOD 7 = 0, Delay := T#0ms); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a2 : alarm := (Text := Say0, Delay := T#0ms); END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+IF n MOD 5 <> 0 THEN a2(Signal := (n + id) / 2 MOD 6 > 0, Ack := (n + id) / 2 MOD 4 = 0); a2(); END_IF;
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+a3(Signal := (n + id) / 4 MOD 2 > 0, Ack := (n + id) / 2 MOD 7 = 0, Delay := T#30ms);
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 3 MOD 2 > 0, Ack := (n + id) / 3 MOD 2 = 0); a4();
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL a3 : ALARM := (Class := AlarmClass.Error, Text := 'a, b; c := (d)'); END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL a4 : ALARM := (Text := Say4, Delay := T#5ms, NeedsAck := TRUE); END_VAR
+@scans 29
+@then Main.one.h = 459457
+@then Main.row[1].h = 847016
+@then Main.h = 935274
+@alarms 7
+@alarm Main.one.a0 Info a, b; c := (d)
+@alarm Main.one.a1 Warning 100 %
+@alarm Main.row[1].a0 Info a, b; c := (d)
+@alarm Main.row[1].a1 Warning 100 %
+@alarm Main.a2 Error No water
+@alarm a3 Error a, b; c := (d)
+@alarm a4 Error café
+
+=== alarms 12
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : alarm := (Delay := T#10ms, Class := AlarmClass.Warning, Text := 'Too hot'); END_VAR
+VAR a1 : ALARM := (Delay := T#5ms, NeedsAck := NOT (TRUE), Class := IsError, Text := 'No water'); END_VAR
+VAR a2 : Fault := (NeedsAck := NOT (Two > 1), Delay := T#-20ms, Class := AlarmClass#Warning, Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); END_VAR
+VAR a3 : ALARM := (Class := IsInfo, Text := Say5); END_VAR
+VAR a4 : alarm := (Text := Say3, NeedsAck := NOT (TRUE), Class := AlarmClass.Info); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 3 MOD 5 > 2, Ack := (n + id) / 3 MOD 5 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 3 MOD 3 > 0, Ack := (n + id) / 3 MOD 3 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 1 MOD 2 > 1, Ack := (n + id) / 1 MOD 5 = 0); a2();
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 2 MOD 2 > 1, Ack := (n + id) / 3 MOD 2 = 0, Delay := T#15ms); a3(); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 1 MOD 2 > 1, Ack := (n + id) / 3 MOD 4 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[3..5] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 3 TO 5 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+@scans 29
+@then Main.one.h = 847528
+@then Main.row[3].h = 986653
+@then Main.row[4].h = 752183
+@then Main.row[5].h = 172302
+@then Main.h = 0
+@alarms 20
+@alarm Main.one.a0 Warning Too hot
+@alarm Main.one.a1 Error No water
+@alarm Main.one.a2 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.one.a3 Info xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.one.a4 Info 100 %
+@alarm Main.row[3].a0 Warning Too hot
+@alarm Main.row[3].a1 Error No water
+@alarm Main.row[3].a2 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[3].a3 Info xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[3].a4 Info 100 %
+@alarm Main.row[4].a0 Warning Too hot
+@alarm Main.row[4].a1 Error No water
+@alarm Main.row[4].a2 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[4].a3 Info xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[4].a4 Info 100 %
+@alarm Main.row[5].a0 Warning Too hot
+@alarm Main.row[5].a1 Error No water
+@alarm Main.row[5].a2 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[5].a3 Info xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[5].a4 Info 100 %
+
+=== alarms 13
+VAR_GLOBAL a2 : Fault := (NeedsAck := Two > 1, Delay := T#5ms, Text := Say3, Class := AlarmClass#Error); END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL a1 : Fault := (Text := Say2, NeedsAck := NOT (TRUE), Delay := T#0ms); END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+TYPE Fault : ALARM; END_TYPE
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : alarm := (Text := Say2, Delay := T#30ms, Class := AlarmClass.Error); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 2 MOD 3 > 1, Ack := (n + id) / 1 MOD 6 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR a3 : ALARM := (Text := 'Too hot', NeedsAck := TRUE, Delay := T#-20ms); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 1 MOD 4 > 1, Ack := (n + id) / 1 MOD 4 = 0, Delay := T#0ms); a1(); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a2(Signal := (n + id) / 4 MOD 6 > 3, Ack := (n + id) / 3 MOD 4 = 0); a2(); END_IF;
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 3 MOD 5 > 1, Ack := (n + id) / 2 MOD 7 = 0, Delay := T#-20ms); a3(); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+@scans 23
+@then Main.one.h = 0
+@then Main.row[1].h = 0
+@then Main.h = 126070
+@alarms 5
+@alarm Main.one.a0 Error Too hot
+@alarm Main.row[1].a0 Error Too hot
+@alarm a1 Error Too hot
+@alarm a2 Error 100 %
+@alarm Main.a3 Error Too hot
+
+=== alarms 14
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (Text := Say4, Class := AlarmClass#Error, NeedsAck := TRUE); END_VAR
+VAR a1 : alarm := (Text := Say6, NeedsAck := TRUE); END_VAR
+a0(Signal := (n + id) / 3 MOD 2 > 3, Ack := (n + id) / 2 MOD 5 = 0, Delay := T#30ms); a0();
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 3 MOD 4 > 2, Ack := (n + id) / 3 MOD 7 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+@scans 22
+@then Main.one.h = 79441
+@then Main.row[1].h = 163178
+@then Main.h = 0
+@alarms 4
+@alarm Main.one.a0 Error café
+@alarm Main.one.a1 Error a, b; c := (d)
+@alarm Main.row[1].a0 Error café
+@alarm Main.row[1].a1 Error a, b; c := (d)
+
+=== alarms 15
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+PROGRAM Main
+VAR a2 : alarm := (Class := IsInfo, Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a2(Signal := (n + id) / 4 MOD 5 > 0, Ack := (n + id) / 2 MOD 6 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : alarm := (Delay := T#0ms, Text := 'No water'); END_VAR
+VAR a1 : Fault := (Class := AlarmClass#Warning, NeedsAck := TRUE, Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); END_VAR
+a0(Signal := (n + id) / 1 MOD 3 > 2, Ack := (n + id) / 1 MOD 2 = 0);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 3 MOD 3 > 1, Ack := (n + id) / 2 MOD 4 = 0, Delay := T#10ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+@scans 33
+@then Main.one.h = 893025
+@then Main.row[-1].h = 82347
+@then Main.row[0].h = 58672
+@then Main.row[1].h = 466800
+@then Main.h = 131676
+@alarms 9
+@alarm Main.one.a0 Error No water
+@alarm Main.one.a1 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[-1].a0 Error No water
+@alarm Main.row[-1].a1 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[0].a0 Error No water
+@alarm Main.row[0].a1 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[1].a0 Error No water
+@alarm Main.row[1].a1 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.a2 Info xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+=== alarms 16
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL a0 : ALARM := (NeedsAck := Two > 1, Text := Say3, Class := AlarmClass.Info, Delay := T#10ms); END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL a2 : alarm := (Delay := T#10ms, Text := 'It isn$'t open', NeedsAck := NOT (TRUE)); END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+VAR a3 : Fault := (NeedsAck := NOT (TRUE), Text := 'Too hot', Class := IsInfo, Delay := T#15ms); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a1 : alarm := (Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', Class := AlarmClass#Error); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a0(Signal := (n + id) / 4 MOD 2 > 3, Ack := (n + id) / 3 MOD 7 = 0);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 3 MOD 3 > 2, Ack := (n + id) / 1 MOD 3 = 0, Delay := T#5ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 3 MOD 3 > 2, Ack := (n + id) / 2 MOD 4 = 0, Delay := T#10ms); a2();
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+a3(Signal := (n + id) / 2 MOD 6 > 2, Ack := (n + id) / 3 MOD 2 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+@scans 38
+@then Main.one.h = 0
+@then Main.row[-1].h = 0
+@then Main.row[0].h = 0
+@then Main.row[1].h = 0
+@then Main.h = 294243
+@alarms 4
+@alarm a0 Info 100 %
+@alarm Main.a1 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm a2 Error It isn't open
+@alarm Main.a3 Info Too hot
+
+=== alarms 17
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL a3 : Fault := (Class := AlarmClass#Info, NeedsAck := TRUE, Text := 'a, b; c := (d)'); END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+PROGRAM Main
+VAR a2 : alarm := (Text := 'café'); END_VAR
+VAR a5 : alarm := (Text := Say1, Class := AlarmClass.Error, NeedsAck := Two > 1); END_VAR
+VAR a4 : ALARM := (Delay := T#0ms, Text := 'Too hot', NeedsAck := NOT (Two > 1)); END_VAR
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a1 : Fault := (Text := 'a, b; c := (d)', NeedsAck := NOT (TRUE), Delay := T#0ms, Class := AlarmClass.Warning); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a0(Signal := (n + id) / 3 MOD 2 > 0, Ack := (n + id) / 1 MOD 5 = 0); a0();
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 1 MOD 3 > 1, Ack := (n + id) / 1 MOD 7 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a2(Signal := (n + id) / 1 MOD 6 > 3, Ack := (n + id) / 3 MOD 6 = 0, Delay := T#5ms); END_IF;
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+a3(Signal := (n + id) / 3 MOD 6 > 0, Ack := (n + id) / 3 MOD 4 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 2 MOD 3 > 2, Ack := (n + id) / 1 MOD 4 = 0);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+a5(Signal := (n + id) / 3 MOD 4 > 1, Ack := (n + id) / 2 MOD 2 = 0, Delay := T#30ms);
+h := h * 5 MOD 1000003; IF a5.Active THEN h := h + 1; END_IF; IF a5.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL a0 : ALARM := (Text := '100 %', NeedsAck := TRUE, Delay := T#5ms, Class := AlarmClass.Warning); END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+@scans 8
+@then Main.one.h = 0
+@then Main.row[-1].h = 0
+@then Main.row[0].h = 0
+@then Main.row[1].h = 0
+@then Main.h = 914435
+@alarms 6
+@alarm a0 Warning 100 %
+@alarm Main.a1 Warning a, b; c := (d)
+@alarm Main.a2 Error café
+@alarm a3 Info a, b; c := (d)
+@alarm Main.a4 Error Too hot
+@alarm Main.a5 Error It isn't open
+
+=== alarms 18
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+
+END_PROGRAM
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : Fault := (Text := 'No water', Class := IsInfo, Delay := T#0ms, NeedsAck := Two > 1); END_VAR
+VAR a1 : alarm := (Class := AlarmClass.Warning, Text := Say1, Delay := T#5ms); END_VAR
+VAR a2 : ALARM := (NeedsAck := NOT (TRUE), Delay := T#0ms, Text := 'café', Class := IsError); END_VAR
+a0(Signal := (n + id) / 4 MOD 5 > 1, Ack := (n + id) / 2 MOD 4 = 0); a0();
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 2 MOD 3 > 1, Ack := (n + id) / 1 MOD 3 = 0, Delay := T#5ms); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a2(Signal := (n + id) / 3 MOD 4 > 0, Ack := (n + id) / 2 MOD 5 = 0, Delay := T#0ms); END_IF;
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+@scans 39
+@then Main.one.h = 319522
+@then Main.row[-1].h = 294339
+@then Main.row[0].h = 494338
+@then Main.row[1].h = 323004
+@then Main.h = 0
+@alarms 12
+@alarm Main.one.a0 Info No water
+@alarm Main.one.a1 Warning It isn't open
+@alarm Main.one.a2 Error café
+@alarm Main.row[-1].a0 Info No water
+@alarm Main.row[-1].a1 Warning It isn't open
+@alarm Main.row[-1].a2 Error café
+@alarm Main.row[0].a0 Info No water
+@alarm Main.row[0].a1 Warning It isn't open
+@alarm Main.row[0].a2 Error café
+@alarm Main.row[1].a0 Info No water
+@alarm Main.row[1].a1 Warning It isn't open
+@alarm Main.row[1].a2 Error café
+
+=== alarms 19
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+PROGRAM Main
+VAR a0 : ALARM := (Text := 'a, b; c := (d)'); END_VAR
+VAR one : B; row : ARRAY[3..5] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a1 : Fault := (Text := '100 %', NeedsAck := Two > 1, Class := AlarmClass#Warning, Delay := T#-20ms); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 3 TO 5 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a0(Signal := (n + id) / 3 MOD 6 > 1, Ack := (n + id) / 3 MOD 4 = 0, Delay := T#10ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 3 MOD 4 > 0, Ack := (n + id) / 3 MOD 6 = 0);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+@scans 12
+@then Main.one.h = 0
+@then Main.row[3].h = 0
+@then Main.row[4].h = 0
+@then Main.row[5].h = 0
+@then Main.h = 798902
+@alarms 2
+@alarm Main.a0 Error a, b; c := (d)
+@alarm Main.a1 Warning 100 %
+
+=== alarms 20
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (Delay := T#15ms, Text := Say2, NeedsAck := TRUE); END_VAR
+VAR a1 : Fault := (Delay := T#0ms, Text := '100 %', Class := AlarmClass#Info, NeedsAck := NOT (TRUE)); END_VAR
+a0(Signal := (n + id) / 1 MOD 5 > 3, Ack := (n + id) / 1 MOD 2 = 0);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 3 MOD 4 > 2, Ack := (n + id) / 2 MOD 2 = 0); a1();
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR one : B; row : ARRAY[3..5] OF B; END_VAR
+VAR a2 : Fault := (Delay := T#0ms, Class := AlarmClass.Error, Text := 'No water'); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 3 TO 5 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a2(Signal := (n + id) / 1 MOD 2 > 1, Ack := (n + id) / 2 MOD 7 = 0);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+@scans 15
+@then Main.one.h = 296113
+@then Main.row[3].h = 402804
+@then Main.row[4].h = 70070
+@then Main.row[5].h = 751747
+@then Main.h = 0
+@alarms 9
+@alarm Main.one.a0 Error Too hot
+@alarm Main.one.a1 Info 100 %
+@alarm Main.row[3].a0 Error Too hot
+@alarm Main.row[3].a1 Info 100 %
+@alarm Main.row[4].a0 Error Too hot
+@alarm Main.row[4].a1 Info 100 %
+@alarm Main.row[5].a0 Error Too hot
+@alarm Main.row[5].a1 Info 100 %
+@alarm Main.a2 Error No water
+
+=== alarms 21
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+PROGRAM Main
+VAR a0 : alarm := (Delay := T#10ms, Text := '100 %', NeedsAck := TRUE, Class := AlarmClass.Info); END_VAR
+VAR a1 : Fault := (NeedsAck := NOT (TRUE), Class := AlarmClass#Warning, Delay := T#0ms, Text := Say0); END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a2 : alarm := (Text := Say3, NeedsAck := TRUE); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a0(Signal := (n + id) / 4 MOD 6 > 1, Ack := (n + id) / 3 MOD 6 = 0);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 2 MOD 3 > 0, Ack := (n + id) / 2 MOD 7 = 0); a1(); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 1 MOD 4 > 0, Ack := (n + id) / 1 MOD 7 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+@scans 34
+@then Main.one.h = 0
+@then Main.row[1].h = 0
+@then Main.h = 381207
+@alarms 3
+@alarm Main.a0 Info 100 %
+@alarm Main.a1 Warning No water
+@alarm Main.a2 Error 100 %
+
+=== alarms 22
+TYPE Fault : ALARM; END_TYPE
+PROGRAM Main
+VAR a2 : Fault := (Text := Say6); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a2(Signal := (n + id) / 3 MOD 4 > 1, Ack := (n + id) / 2 MOD 4 = 0, Delay := T#30ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : Fault := (Text := Say1, Delay := T#0ms, NeedsAck := NOT (TRUE)); END_VAR
+VAR a1 : alarm := (Text := Say4, NeedsAck := NOT (Two > 1), Delay := T#30ms, Class := AlarmClass.Error); END_VAR
+a0(Signal := (n + id) / 1 MOD 4 > 0, Ack := (n + id) / 1 MOD 4 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 1 MOD 6 > 2, Ack := (n + id) / 2 MOD 5 = 0);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+@scans 16
+@then Main.one.h = 435615
+@then Main.row[-1].h = 488429
+@then Main.row[0].h = 808776
+@then Main.row[1].h = 817427
+@then Main.h = 294406
+@alarms 9
+@alarm Main.one.a0 Error It isn't open
+@alarm Main.one.a1 Error café
+@alarm Main.row[-1].a0 Error It isn't open
+@alarm Main.row[-1].a1 Error café
+@alarm Main.row[0].a0 Error It isn't open
+@alarm Main.row[0].a1 Error café
+@alarm Main.row[1].a0 Error It isn't open
+@alarm Main.row[1].a1 Error café
+@alarm Main.a2 Error a, b; c := (d)
+
+=== alarms 23
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL a2 : ALARM := (Text := 'café', Class := IsInfo, Delay := T#-20ms, NeedsAck := Two > 1); END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a1 : ALARM := (Text := Say3); END_VAR
+VAR a3 : alarm := (Class := AlarmClass.Warning, Text := Say2, NeedsAck := Two > 1); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a1(Signal := (n + id) / 1 MOD 2 > 0, Ack := (n + id) / 3 MOD 5 = 0, Delay := T#15ms); a1();
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a2(Signal := (n + id) / 2 MOD 2 > 2, Ack := (n + id) / 3 MOD 3 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 1 MOD 5 > 1, Ack := (n + id) / 3 MOD 5 = 0, Delay := T#30ms); a3(); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : Fault := (Text := 'a, b; c := (d)'); END_VAR
+a0(Signal := (n + id) / 4 MOD 5 > 2, Ack := (n + id) / 1 MOD 7 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+TYPE Fault : ALARM; END_TYPE
+@scans 16
+@then Main.one.h = 93
+@then Main.row[1].h = 486269
+@then Main.h = 0
+@alarms 5
+@alarm Main.one.a0 Error a, b; c := (d)
+@alarm Main.row[1].a0 Error a, b; c := (d)
+@alarm Main.a1 Error 100 %
+@alarm a2 Info café
+@alarm Main.a3 Warning Too hot
+
+=== alarms 24
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : alarm := (Class := IsError, Text := 'a, b; c := (d)', Delay := T#0ms); END_VAR
+VAR a1 : alarm := (Text := Say3, Delay := T#15ms); END_VAR
+VAR a2 : alarm := (Delay := T#0ms, Class := AlarmClass.Warning, Text := Say1, NeedsAck := Two > 1); END_VAR
+VAR a3 : ALARM := (Text := 'No water', Class := AlarmClass#Error); END_VAR
+VAR a4 : ALARM := (NeedsAck := Two > 1, Text := Say5, Class := AlarmClass.Error, Delay := T#10ms); END_VAR
+a0(Signal := (n + id) / 2 MOD 2 > 1, Ack := (n + id) / 3 MOD 4 = 0);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 4 MOD 5 > 2, Ack := (n + id) / 2 MOD 2 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 3 MOD 2 > 1, Ack := (n + id) / 2 MOD 4 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+a3(Signal := (n + id) / 3 MOD 4 > 2, Ack := (n + id) / 1 MOD 2 = 0, Delay := T#-20ms); a3();
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 2 MOD 5 > 2, Ack := (n + id) / 3 MOD 3 = 0);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+@scans 13
+@then Main.one.h = 420588
+@then Main.row[-1].h = 443232
+@then Main.row[0].h = 66443
+@then Main.row[1].h = 199604
+@then Main.h = 0
+@alarms 20
+@alarm Main.one.a0 Error a, b; c := (d)
+@alarm Main.one.a1 Error 100 %
+@alarm Main.one.a2 Warning It isn't open
+@alarm Main.one.a3 Error No water
+@alarm Main.one.a4 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[-1].a0 Error a, b; c := (d)
+@alarm Main.row[-1].a1 Error 100 %
+@alarm Main.row[-1].a2 Warning It isn't open
+@alarm Main.row[-1].a3 Error No water
+@alarm Main.row[-1].a4 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[0].a0 Error a, b; c := (d)
+@alarm Main.row[0].a1 Error 100 %
+@alarm Main.row[0].a2 Warning It isn't open
+@alarm Main.row[0].a3 Error No water
+@alarm Main.row[0].a4 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[1].a0 Error a, b; c := (d)
+@alarm Main.row[1].a1 Error 100 %
+@alarm Main.row[1].a2 Warning It isn't open
+@alarm Main.row[1].a3 Error No water
+@alarm Main.row[1].a4 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+=== alarms 25
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL a4 : alarm := (Text := 'a, b; c := (d)', Delay := T#10ms, Class := IsInfo, NeedsAck := NOT (Two > 1)); END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : alarm := (Text := 'a, b; c := (d)'); END_VAR
+VAR a1 : ALARM := (Text := 'café', Delay := T#15ms); END_VAR
+VAR a2 : ALARM := (NeedsAck := TRUE, Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); END_VAR
+a0(Signal := (n + id) / 4 MOD 2 > 2, Ack := (n + id) / 1 MOD 4 = 0, Delay := T#-20ms); a0();
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 3 MOD 3 > 2, Ack := (n + id) / 3 MOD 5 = 0, Delay := T#15ms); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a2(Signal := (n + id) / 2 MOD 3 > 3, Ack := (n + id) / 1 MOD 2 = 0, Delay := T#10ms); a2(); END_IF;
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR a3 : alarm := (Class := AlarmClass#Error, Delay := T#15ms, Text := 'No water'); END_VAR
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a3(Signal := (n + id) / 1 MOD 6 > 1, Ack := (n + id) / 2 MOD 6 = 0); a3();
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a4(Signal := (n + id) / 4 MOD 4 > 1, Ack := (n + id) / 1 MOD 5 = 0); a4(); END_IF;
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+@scans 6
+@then Main.one.h = 0
+@then Main.row[-1].h = 0
+@then Main.row[0].h = 0
+@then Main.row[1].h = 0
+@then Main.h = 650651
+@alarms 14
+@alarm Main.one.a0 Error a, b; c := (d)
+@alarm Main.one.a1 Error café
+@alarm Main.one.a2 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[-1].a0 Error a, b; c := (d)
+@alarm Main.row[-1].a1 Error café
+@alarm Main.row[-1].a2 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[0].a0 Error a, b; c := (d)
+@alarm Main.row[0].a1 Error café
+@alarm Main.row[0].a2 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[1].a0 Error a, b; c := (d)
+@alarm Main.row[1].a1 Error café
+@alarm Main.row[1].a2 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.a3 Error No water
+@alarm a4 Info a, b; c := (d)
+
+=== alarms 26
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : Fault := (NeedsAck := NOT (TRUE), Delay := T#15ms, Class := IsError, Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); END_VAR
+VAR a1 : ALARM := (Class := AlarmClass.Error, NeedsAck := NOT (TRUE), Delay := T#30ms, Text := '100 %'); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 1 MOD 3 > 3, Ack := (n + id) / 1 MOD 7 = 0, Delay := T#15ms); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 1 MOD 3 > 1, Ack := (n + id) / 1 MOD 3 = 0); a1();
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[3..5] OF B; END_VAR
+VAR a2 : ALARM := (Delay := T#0ms, Class := AlarmClass#Error, Text := 'Too hot'); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 3 TO 5 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a2(Signal := (n + id) / 3 MOD 6 > 0, Ack := (n + id) / 3 MOD 2 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+@scans 25
+@then Main.one.h = 0
+@then Main.row[3].h = 0
+@then Main.row[4].h = 0
+@then Main.row[5].h = 0
+@then Main.h = 381518
+@alarms 9
+@alarm Main.one.a0 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.one.a1 Error 100 %
+@alarm Main.row[3].a0 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[3].a1 Error 100 %
+@alarm Main.row[4].a0 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[4].a1 Error 100 %
+@alarm Main.row[5].a0 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[5].a1 Error 100 %
+@alarm Main.a2 Error Too hot
+
+=== alarms 27
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL a2 : Fault := (Text := '100 %', Delay := T#-20ms, Class := AlarmClass#Warning); END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a4 : Fault := (Delay := T#30ms, Text := Say4); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+IF n MOD 5 <> 0 THEN a2(Signal := (n + id) / 4 MOD 4 > 1, Ack := (n + id) / 3 MOD 4 = 0, Delay := T#-20ms); END_IF;
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+a3(Signal := (n + id) / 1 MOD 6 > 0, Ack := (n + id) / 1 MOD 5 = 0, Delay := T#10ms);
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 4 MOD 3 > 2, Ack := (n + id) / 3 MOD 6 = 0); a4();
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : alarm := (Delay := T#0ms, Class := AlarmClass.Warning, Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', NeedsAck := TRUE); END_VAR
+VAR a1 : Fault := (NeedsAck := NOT (TRUE), Delay := T#-20ms, Text := 'It isn$'t open', Class := AlarmClass#Error); END_VAR
+a0(Signal := (n + id) / 1 MOD 4 > 2, Ack := (n + id) / 2 MOD 4 = 0); a0();
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 1 MOD 6 > 3, Ack := (n + id) / 2 MOD 7 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL a3 : alarm := (Class := IsError, Text := Say6); END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+@scans 33
+@then Main.one.h = 965591
+@then Main.row[-1].h = 110529
+@then Main.row[0].h = 382673
+@then Main.row[1].h = 748534
+@then Main.h = 719256
+@alarms 11
+@alarm Main.one.a0 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.one.a1 Error It isn't open
+@alarm Main.row[-1].a0 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[-1].a1 Error It isn't open
+@alarm Main.row[0].a0 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[0].a1 Error It isn't open
+@alarm Main.row[1].a0 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[1].a1 Error It isn't open
+@alarm a2 Warning 100 %
+@alarm a3 Error a, b; c := (d)
+@alarm Main.a4 Error café
+
+=== alarms 28
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+PROGRAM Main
+VAR a1 : ALARM := (Text := Say6, Class := AlarmClass.Error, Delay := T#0ms); END_VAR
+VAR a0 : Fault := (Class := AlarmClass.Error, Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', Delay := T#0ms); END_VAR
+VAR one : B; row : ARRAY[3..5] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 3 TO 5 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a0(Signal := (n + id) / 4 MOD 5 > 1, Ack := (n + id) / 1 MOD 3 = 0); a0();
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 4 MOD 3 > 0, Ack := (n + id) / 1 MOD 5 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+TYPE Fault : ALARM; END_TYPE
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+@scans 16
+@then Main.one.h = 0
+@then Main.row[3].h = 0
+@then Main.row[4].h = 0
+@then Main.row[5].h = 0
+@then Main.h = 622314
+@alarms 2
+@alarm Main.a0 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.a1 Error a, b; c := (d)
+
+=== alarms 29
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (Delay := T#0ms, Class := AlarmClass#Warning, NeedsAck := TRUE, Text := Say0); END_VAR
+a0(Signal := (n + id) / 3 MOD 5 > 3, Ack := (n + id) / 1 MOD 2 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL a2 : alarm := (Class := AlarmClass#Info, Delay := T#30ms, NeedsAck := NOT (TRUE), Text := 'It isn$'t open'); END_VAR
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a4 : alarm := (Delay := T#0ms, Text := 'Too hot', NeedsAck := TRUE, Class := AlarmClass#Error); END_VAR
+VAR a3 : ALARM := (Class := AlarmClass#Info, Text := Say6); END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a1(Signal := (n + id) / 3 MOD 6 > 3, Ack := (n + id) / 3 MOD 3 = 0, Delay := T#0ms); a1();
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 2 MOD 6 > 3, Ack := (n + id) / 2 MOD 4 = 0, Delay := T#30ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 3 MOD 6 > 3, Ack := (n + id) / 2 MOD 6 = 0, Delay := T#-20ms); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 3 MOD 2 > 3, Ack := (n + id) / 1 MOD 5 = 0, Delay := T#0ms); a4();
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a5(Signal := (n + id) / 2 MOD 4 > 0, Ack := (n + id) / 1 MOD 5 = 0, Delay := T#30ms); a5(); END_IF;
+h := h * 5 MOD 1000003; IF a5.Active THEN h := h + 1; END_IF; IF a5.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL a5 : Fault := (Delay := T#30ms, Text := 'Too hot', Class := AlarmClass#Error, NeedsAck := TRUE); END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL a1 : ALARM := (Class := AlarmClass#Error, Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', NeedsAck := TRUE); END_VAR
+@scans 32
+@then Main.one.h = 772773
+@then Main.row[1].h = 441814
+@then Main.h = 174813
+@alarms 7
+@alarm Main.one.a0 Warning No water
+@alarm Main.row[1].a0 Warning No water
+@alarm a1 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm a2 Info It isn't open
+@alarm Main.a3 Info a, b; c := (d)
+@alarm Main.a4 Error Too hot
+@alarm a5 Error Too hot
+
+=== alarms 30
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : alarm := (Text := Say6, Class := AlarmClass#Warning, Delay := T#15ms); END_VAR
+VAR a1 : alarm := (Delay := T#0ms, Text := '100 %'); END_VAR
+VAR a2 : Fault := (Text := 'No water', Class := AlarmClass.Error, NeedsAck := Two > 1); END_VAR
+VAR a3 : Fault := (Text := 'a, b; c := (d)', NeedsAck := Two > 1, Class := AlarmClass.Warning, Delay := T#5ms); END_VAR
+VAR a4 : ALARM := (Text := Say3, Delay := T#15ms, Class := AlarmClass#Warning); END_VAR
+a0(Signal := (n + id) / 2 MOD 4 > 0, Ack := (n + id) / 2 MOD 5 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 2 MOD 6 > 3, Ack := (n + id) / 3 MOD 4 = 0);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 1 MOD 4 > 0, Ack := (n + id) / 3 MOD 5 = 0, Delay := T#-20ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+a3(Signal := (n + id) / 1 MOD 3 > 1, Ack := (n + id) / 3 MOD 4 = 0, Delay := T#5ms);
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a4(Signal := (n + id) / 2 MOD 5 > 2, Ack := (n + id) / 3 MOD 5 = 0, Delay := T#15ms); END_IF;
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[3..5] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a5 : Fault := (Text := Say2, Delay := T#30ms); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 3 TO 5 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+IF n MOD 5 <> 0 THEN a5(Signal := (n + id) / 4 MOD 5 > 2, Ack := (n + id) / 2 MOD 4 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a5.Active THEN h := h + 1; END_IF; IF a5.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+@scans 15
+@then Main.one.h = 587351
+@then Main.row[3].h = 423690
+@then Main.row[4].h = 887738
+@then Main.row[5].h = 365211
+@then Main.h = 58562
+@alarms 21
+@alarm Main.one.a0 Warning a, b; c := (d)
+@alarm Main.one.a1 Error 100 %
+@alarm Main.one.a2 Error No water
+@alarm Main.one.a3 Warning a, b; c := (d)
+@alarm Main.one.a4 Warning 100 %
+@alarm Main.row[3].a0 Warning a, b; c := (d)
+@alarm Main.row[3].a1 Error 100 %
+@alarm Main.row[3].a2 Error No water
+@alarm Main.row[3].a3 Warning a, b; c := (d)
+@alarm Main.row[3].a4 Warning 100 %
+@alarm Main.row[4].a0 Warning a, b; c := (d)
+@alarm Main.row[4].a1 Error 100 %
+@alarm Main.row[4].a2 Error No water
+@alarm Main.row[4].a3 Warning a, b; c := (d)
+@alarm Main.row[4].a4 Warning 100 %
+@alarm Main.row[5].a0 Warning a, b; c := (d)
+@alarm Main.row[5].a1 Error 100 %
+@alarm Main.row[5].a2 Error No water
+@alarm Main.row[5].a3 Warning a, b; c := (d)
+@alarm Main.row[5].a4 Warning 100 %
+@alarm Main.a5 Error Too hot
+
+=== alarms 31
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+VAR_GLOBAL a0 : ALARM := (NeedsAck := NOT (Two > 1), Text := '100 %', Delay := T#0ms); END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a1 : ALARM := (Delay := T#0ms, Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a0(Signal := (n + id) / 1 MOD 3 > 0, Ack := (n + id) / 3 MOD 3 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 4 MOD 6 > 3, Ack := (n + id) / 1 MOD 6 = 0);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+@scans 30
+@then Main.one.h = 0
+@then Main.row[-1].h = 0
+@then Main.row[0].h = 0
+@then Main.row[1].h = 0
+@then Main.h = 875136
+@alarms 2
+@alarm a0 Error 100 %
+@alarm Main.a1 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+=== alarms 32
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR a0 : alarm := (NeedsAck := TRUE, Text := Say1, Delay := T#30ms, Class := IsError); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a0(Signal := (n + id) / 4 MOD 2 > 0, Ack := (n + id) / 1 MOD 4 = 0);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 2 MOD 6 > 0, Ack := (n + id) / 2 MOD 7 = 0);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL a1 : Fault := (Text := Say4, NeedsAck := TRUE, Delay := T#15ms, Class := AlarmClass.Info); END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+@scans 33
+@then Main.one.h = 0
+@then Main.row[1].h = 0
+@then Main.h = 393791
+@alarms 2
+@alarm Main.a0 Error It isn't open
+@alarm a1 Info café
+
+=== alarms 33
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+PROGRAM Main
+VAR a4 : alarm := (Text := 'Too hot', Delay := T#0ms); END_VAR
+VAR a3 : alarm := (Text := Say2, Delay := T#5ms, Class := AlarmClass.Warning); END_VAR
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a3(Signal := (n + id) / 3 MOD 6 > 3, Ack := (n + id) / 2 MOD 3 = 0, Delay := T#5ms);
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 1 MOD 4 > 0, Ack := (n + id) / 1 MOD 5 = 0);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+a5(Signal := (n + id) / 4 MOD 4 > 3, Ack := (n + id) / 2 MOD 5 = 0, Delay := T#10ms);
+h := h * 5 MOD 1000003; IF a5.Active THEN h := h + 1; END_IF; IF a5.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL a5 : Fault := (NeedsAck := NOT (TRUE), Class := AlarmClass.Error, Delay := T#10ms, Text := 'It isn$'t open'); END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : Fault := (NeedsAck := TRUE, Delay := T#10ms, Text := 'It isn$'t open', Class := AlarmClass.Error); END_VAR
+VAR a1 : Fault := (Text := 'Too hot', NeedsAck := TRUE); END_VAR
+VAR a2 : Fault := (NeedsAck := TRUE, Text := 'a, b; c := (d)', Delay := T#5ms); END_VAR
+a0(Signal := (n + id) / 2 MOD 6 > 2, Ack := (n + id) / 3 MOD 6 = 0, Delay := T#10ms); a0();
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 4 MOD 2 > 3, Ack := (n + id) / 2 MOD 4 = 0, Delay := T#10ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a2(Signal := (n + id) / 1 MOD 4 > 0, Ack := (n + id) / 3 MOD 4 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+@scans 29
+@then Main.one.h = 861810
+@then Main.row[-1].h = 285625
+@then Main.row[0].h = 249122
+@then Main.row[1].h = 682746
+@then Main.h = 667687
+@alarms 15
+@alarm Main.one.a0 Error It isn't open
+@alarm Main.one.a1 Error Too hot
+@alarm Main.one.a2 Error a, b; c := (d)
+@alarm Main.row[-1].a0 Error It isn't open
+@alarm Main.row[-1].a1 Error Too hot
+@alarm Main.row[-1].a2 Error a, b; c := (d)
+@alarm Main.row[0].a0 Error It isn't open
+@alarm Main.row[0].a1 Error Too hot
+@alarm Main.row[0].a2 Error a, b; c := (d)
+@alarm Main.row[1].a0 Error It isn't open
+@alarm Main.row[1].a1 Error Too hot
+@alarm Main.row[1].a2 Error a, b; c := (d)
+@alarm Main.a3 Warning Too hot
+@alarm Main.a4 Error Too hot
+@alarm a5 Error It isn't open
+
+=== alarms 34
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : Fault := (Text := 'Too hot'); END_VAR
+VAR a1 : alarm := (Text := Say4, Class := IsError); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 3 MOD 2 > 3, Ack := (n + id) / 2 MOD 4 = 0, Delay := T#0ms); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 1 MOD 3 > 0, Ack := (n + id) / 1 MOD 4 = 0, Delay := T#5ms); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+PROGRAM Main
+VAR a4 : alarm := (Text := Say5, NeedsAck := NOT (TRUE)); END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR a5 : Fault := (Text := '100 %', NeedsAck := NOT (TRUE)); END_VAR
+VAR a3 : alarm := (Class := AlarmClass#Error, Delay := T#15ms, Text := 'café'); END_VAR
+VAR a2 : Fault := (Text := 'café', NeedsAck := NOT (Two > 1), Delay := T#0ms); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a2(Signal := (n + id) / 3 MOD 4 > 3, Ack := (n + id) / 2 MOD 3 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 4 MOD 6 > 3, Ack := (n + id) / 1 MOD 3 = 0, Delay := T#15ms); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 1 MOD 6 > 2, Ack := (n + id) / 1 MOD 3 = 0, Delay := T#5ms); a4();
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+a5(Signal := (n + id) / 3 MOD 3 > 3, Ack := (n + id) / 2 MOD 3 = 0, Delay := T#10ms);
+h := h * 5 MOD 1000003; IF a5.Active THEN h := h + 1; END_IF; IF a5.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+@scans 24
+@then Main.one.h = 764551
+@then Main.row[1].h = 813935
+@then Main.h = 77117
+@alarms 8
+@alarm Main.one.a0 Error Too hot
+@alarm Main.one.a1 Error café
+@alarm Main.row[1].a0 Error Too hot
+@alarm Main.row[1].a1 Error café
+@alarm Main.a2 Error café
+@alarm Main.a3 Error café
+@alarm Main.a4 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.a5 Error 100 %
+
+=== alarms 35
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a5 : Fault := (Text := Say3); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+IF n MOD 5 <> 0 THEN a5(Signal := (n + id) / 2 MOD 5 > 3, Ack := (n + id) / 3 MOD 2 = 0, Delay := T#10ms); END_IF;
+h := h * 5 MOD 1000003; IF a5.Active THEN h := h + 1; END_IF; IF a5.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : Fault := (Class := AlarmClass#Error, NeedsAck := TRUE, Delay := T#-20ms, Text := 'Too hot'); END_VAR
+VAR a1 : Fault := (Text := Say2, NeedsAck := TRUE, Delay := T#0ms); END_VAR
+VAR a2 : Fault := (Delay := T#0ms, Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', Class := IsInfo); END_VAR
+VAR a3 : ALARM := (Text := Say6, Class := AlarmClass.Warning, Delay := T#5ms); END_VAR
+VAR a4 : alarm := (NeedsAck := Two > 1, Text := '100 %', Delay := T#-20ms); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 3 MOD 5 > 2, Ack := (n + id) / 3 MOD 2 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 1 MOD 2 > 3, Ack := (n + id) / 2 MOD 7 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 3 MOD 2 > 1, Ack := (n + id) / 2 MOD 3 = 0);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 1 MOD 3 > 3, Ack := (n + id) / 2 MOD 4 = 0); a3(); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a4(Signal := (n + id) / 4 MOD 6 > 0, Ack := (n + id) / 1 MOD 7 = 0, Delay := T#-20ms); END_IF;
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+@scans 19
+@then Main.one.h = 841437
+@then Main.row[1].h = 475836
+@then Main.h = 599816
+@alarms 11
+@alarm Main.one.a0 Error Too hot
+@alarm Main.one.a1 Error Too hot
+@alarm Main.one.a2 Info xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.one.a3 Warning a, b; c := (d)
+@alarm Main.one.a4 Error 100 %
+@alarm Main.row[1].a0 Error Too hot
+@alarm Main.row[1].a1 Error Too hot
+@alarm Main.row[1].a2 Info xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[1].a3 Warning a, b; c := (d)
+@alarm Main.row[1].a4 Error 100 %
+@alarm Main.a5 Error 100 %
+
+=== alarms 36
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL a2 : Fault := (Class := IsInfo, Text := 'No water'); END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR one : B; row : ARRAY[3..5] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a0 : ALARM := (Delay := T#0ms, Text := 'No water', NeedsAck := Two > 1); END_VAR
+VAR a3 : ALARM := (NeedsAck := NOT (Two > 1), Class := IsInfo, Delay := T#0ms, Text := 'café'); END_VAR
+VAR a1 : Fault := (Class := AlarmClass#Warning, Text := 'café'); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 3 TO 5 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a0(Signal := (n + id) / 2 MOD 3 > 2, Ack := (n + id) / 3 MOD 7 = 0); a0();
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 4 MOD 5 > 2, Ack := (n + id) / 2 MOD 3 = 0, Delay := T#15ms); a1();
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 2 MOD 5 > 2, Ack := (n + id) / 3 MOD 6 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 4 MOD 4 > 1, Ack := (n + id) / 2 MOD 7 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+@scans 20
+@then Main.one.h = 0
+@then Main.row[3].h = 0
+@then Main.row[4].h = 0
+@then Main.row[5].h = 0
+@then Main.h = 616870
+@alarms 4
+@alarm Main.a0 Error No water
+@alarm Main.a1 Warning café
+@alarm a2 Info No water
+@alarm Main.a3 Info café
+
+=== alarms 37
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+PROGRAM Main
+VAR a5 : ALARM := (Delay := T#5ms, Text := '100 %'); END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR a3 : alarm := (Class := IsError, Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a0(Signal := (n + id) / 1 MOD 5 > 2, Ack := (n + id) / 2 MOD 7 = 0, Delay := T#10ms); a0();
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 3 MOD 4 > 3, Ack := (n + id) / 3 MOD 6 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 1 MOD 2 > 0, Ack := (n + id) / 3 MOD 6 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 2 MOD 2 > 0, Ack := (n + id) / 1 MOD 7 = 0, Delay := T#5ms); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 2 MOD 5 > 1, Ack := (n + id) / 1 MOD 4 = 0, Delay := T#5ms);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+a5(Signal := (n + id) / 2 MOD 2 > 3, Ack := (n + id) / 3 MOD 3 = 0, Delay := T#5ms);
+h := h * 5 MOD 1000003; IF a5.Active THEN h := h + 1; END_IF; IF a5.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL a4 : ALARM := (Class := AlarmClass#Warning, Text := 'It isn$'t open'); END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL a0 : alarm := (Text := Say0, NeedsAck := TRUE, Delay := T#10ms); END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL a2 : alarm := (Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); END_VAR
+VAR_GLOBAL a1 : ALARM := (Text := Say1, Delay := T#10ms); END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+@scans 11
+@then Main.one.h = 0
+@then Main.row[1].h = 0
+@then Main.h = 579692
+@alarms 6
+@alarm a0 Error No water
+@alarm a1 Error It isn't open
+@alarm a2 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.a3 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm a4 Warning It isn't open
+@alarm Main.a5 Error 100 %
+
+=== alarms 38
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : alarm := (Delay := T#5ms, Text := '100 %'); END_VAR
+VAR a1 : alarm := (NeedsAck := TRUE, Text := 'Too hot', Class := AlarmClass#Warning); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 4 MOD 4 > 0, Ack := (n + id) / 3 MOD 7 = 0, Delay := T#5ms); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 3 MOD 5 > 3, Ack := (n + id) / 1 MOD 6 = 0, Delay := T#30ms); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR a3 : Fault := (NeedsAck := TRUE, Delay := T#0ms, Text := '100 %'); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a4 : ALARM := (Text := Say1, Class := AlarmClass.Warning, NeedsAck := NOT (TRUE)); END_VAR
+VAR a2 : ALARM := (NeedsAck := NOT (Two > 1), Class := IsError, Delay := T#15ms, Text := Say3); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a2(Signal := (n + id) / 1 MOD 5 > 2, Ack := (n + id) / 3 MOD 6 = 0);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 2 MOD 5 > 0, Ack := (n + id) / 1 MOD 5 = 0, Delay := T#0ms); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a4(Signal := (n + id) / 3 MOD 4 > 1, Ack := (n + id) / 2 MOD 4 = 0, Delay := T#10ms); END_IF;
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+@scans 10
+@then Main.one.h = 103497
+@then Main.row[1].h = 603982
+@then Main.h = 747505
+@alarms 7
+@alarm Main.one.a0 Error 100 %
+@alarm Main.one.a1 Warning Too hot
+@alarm Main.row[1].a0 Error 100 %
+@alarm Main.row[1].a1 Warning Too hot
+@alarm Main.a2 Error 100 %
+@alarm Main.a3 Error 100 %
+@alarm Main.a4 Warning It isn't open
+
+=== alarms 39
+PROGRAM Main
+VAR a1 : alarm := (Text := 'It isn$'t open', NeedsAck := Two > 1, Delay := T#30ms); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[3..5] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 3 TO 5 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 4 MOD 6 > 0, Ack := (n + id) / 3 MOD 4 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 3 MOD 2 > 0, Ack := (n + id) / 2 MOD 4 = 0); a1();
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a2(Signal := (n + id) / 1 MOD 5 > 3, Ack := (n + id) / 2 MOD 6 = 0, Delay := T#5ms); END_IF;
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+VAR_GLOBAL a2 : alarm := (Class := AlarmClass#Info, Delay := T#5ms, Text := 'a, b; c := (d)', NeedsAck := Two > 1); END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL a0 : alarm := (Text := 'Too hot', Delay := T#0ms, Class := IsInfo); END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+@scans 7
+@then Main.one.h = 0
+@then Main.row[3].h = 0
+@then Main.row[4].h = 0
+@then Main.row[5].h = 0
+@then Main.h = 422570
+@alarms 3
+@alarm a0 Info Too hot
+@alarm Main.a1 Error It isn't open
+@alarm a2 Info a, b; c := (d)
+
+=== alarms 40
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+PROGRAM Main
+VAR a3 : ALARM := (NeedsAck := TRUE, Text := 'café', Class := IsWarning, Delay := T#10ms); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[3..5] OF B; END_VAR
+VAR a4 : ALARM := (Delay := T#10ms, Text := 'It isn$'t open'); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 3 TO 5 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 2 MOD 5 > 3, Ack := (n + id) / 3 MOD 2 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 3 MOD 2 > 1, Ack := (n + id) / 1 MOD 5 = 0, Delay := T#10ms); a4();
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : Fault := (Text := 'café', Delay := T#5ms); END_VAR
+VAR a1 : ALARM := (Class := AlarmClass#Error, Delay := T#30ms, Text := 'café'); END_VAR
+VAR a2 : ALARM := (Text := 'Too hot', Class := AlarmClass#Error, Delay := T#10ms); END_VAR
+a0(Signal := (n + id) / 2 MOD 3 > 2, Ack := (n + id) / 2 MOD 7 = 0, Delay := T#5ms); a0();
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 4 MOD 2 > 1, Ack := (n + id) / 3 MOD 4 = 0);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 3 MOD 4 > 1, Ack := (n + id) / 3 MOD 3 = 0);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+@scans 26
+@then Main.one.h = 44847
+@then Main.row[3].h = 662696
+@then Main.row[4].h = 836754
+@then Main.row[5].h = 593938
+@then Main.h = 719855
+@alarms 14
+@alarm Main.one.a0 Error café
+@alarm Main.one.a1 Error café
+@alarm Main.one.a2 Error Too hot
+@alarm Main.row[3].a0 Error café
+@alarm Main.row[3].a1 Error café
+@alarm Main.row[3].a2 Error Too hot
+@alarm Main.row[4].a0 Error café
+@alarm Main.row[4].a1 Error café
+@alarm Main.row[4].a2 Error Too hot
+@alarm Main.row[5].a0 Error café
+@alarm Main.row[5].a1 Error café
+@alarm Main.row[5].a2 Error Too hot
+@alarm Main.a3 Warning café
+@alarm Main.a4 Error It isn't open
+
+=== alarms 41
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+PROGRAM Main
+VAR a1 : alarm := (Delay := T#0ms, NeedsAck := NOT (TRUE), Text := Say5); END_VAR
+VAR a3 : Fault := (Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', Delay := T#0ms); END_VAR
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a4 : alarm := (Class := IsError, NeedsAck := NOT (Two > 1), Delay := T#-20ms, Text := Say4); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a0(Signal := (n + id) / 3 MOD 6 > 2, Ack := (n + id) / 2 MOD 7 = 0, Delay := T#10ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 3 MOD 3 > 2, Ack := (n + id) / 3 MOD 7 = 0);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a2(Signal := (n + id) / 2 MOD 2 > 2, Ack := (n + id) / 3 MOD 5 = 0, Delay := T#-20ms); END_IF;
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 2 MOD 2 > 2, Ack := (n + id) / 2 MOD 3 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 3 MOD 5 > 1, Ack := (n + id) / 1 MOD 7 = 0);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+VAR_GLOBAL a0 : alarm := (Text := Say2, Delay := T#10ms, Class := AlarmClass#Error); END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL a2 : Fault := (NeedsAck := NOT (TRUE), Text := 'a, b; c := (d)'); END_VAR
+@scans 36
+@then Main.one.h = 0
+@then Main.row[-1].h = 0
+@then Main.row[0].h = 0
+@then Main.row[1].h = 0
+@then Main.h = 774247
+@alarms 5
+@alarm a0 Error Too hot
+@alarm Main.a1 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm a2 Error a, b; c := (d)
+@alarm Main.a3 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.a4 Error café
+
+=== alarms 42
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : alarm := (Text := 'No water', Class := AlarmClass#Warning, Delay := T#0ms); END_VAR
+a0(Signal := (n + id) / 1 MOD 6 > 0, Ack := (n + id) / 3 MOD 5 = 0);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a1(Signal := (n + id) / 1 MOD 6 > 1, Ack := (n + id) / 3 MOD 7 = 0, Delay := T#15ms); a1();
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL a1 : alarm := (Class := AlarmClass.Error, Delay := T#15ms, Text := Say0); END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+@scans 22
+@then Main.one.h = 420845
+@then Main.row[1].h = 484170
+@then Main.h = 850865
+@alarms 3
+@alarm Main.one.a0 Warning No water
+@alarm Main.row[1].a0 Warning No water
+@alarm a1 Error No water
+
+=== alarms 43
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (NeedsAck := NOT (Two > 1), Text := 'Too hot', Delay := T#5ms, Class := IsError); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 1 MOD 5 > 3, Ack := (n + id) / 3 MOD 2 = 0, Delay := T#5ms); a0(); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a1 : Fault := (Delay := T#0ms, Text := Say2, Class := AlarmClass#Info, NeedsAck := NOT (TRUE)); END_VAR
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 1 MOD 2 > 3, Ack := (n + id) / 1 MOD 2 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+@scans 13
+@then Main.one.h = 0
+@then Main.row[-1].h = 0
+@then Main.row[0].h = 0
+@then Main.row[1].h = 0
+@then Main.h = 0
+@alarms 5
+@alarm Main.one.a0 Error Too hot
+@alarm Main.row[-1].a0 Error Too hot
+@alarm Main.row[0].a0 Error Too hot
+@alarm Main.row[1].a0 Error Too hot
+@alarm Main.a1 Info Too hot
+
+=== alarms 44
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : alarm := (Delay := T#10ms, Text := 'café'); END_VAR
+VAR a1 : alarm := (Text := Say1, Class := AlarmClass#Warning, NeedsAck := NOT (TRUE)); END_VAR
+VAR a2 : alarm := (Text := 'café'); END_VAR
+VAR a3 : ALARM := (Class := AlarmClass.Error, Text := Say3); END_VAR
+VAR a4 : ALARM := (NeedsAck := Two > 1, Class := AlarmClass#Warning, Text := 'No water'); END_VAR
+a0(Signal := (n + id) / 3 MOD 2 > 1, Ack := (n + id) / 1 MOD 6 = 0);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 3 MOD 4 > 0, Ack := (n + id) / 2 MOD 4 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 1 MOD 4 > 0, Ack := (n + id) / 2 MOD 5 = 0, Delay := T#5ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 2 MOD 2 > 0, Ack := (n + id) / 3 MOD 7 = 0, Delay := T#0ms); a3(); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a4(Signal := (n + id) / 4 MOD 6 > 1, Ack := (n + id) / 1 MOD 5 = 0, Delay := T#-20ms); a4(); END_IF;
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR one : B; row : ARRAY[3..5] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 3 TO 5 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+@scans 27
+@then Main.one.h = 828687
+@then Main.row[3].h = 282424
+@then Main.row[4].h = 685837
+@then Main.row[5].h = 852375
+@then Main.h = 0
+@alarms 20
+@alarm Main.one.a0 Error café
+@alarm Main.one.a1 Warning It isn't open
+@alarm Main.one.a2 Error café
+@alarm Main.one.a3 Error 100 %
+@alarm Main.one.a4 Warning No water
+@alarm Main.row[3].a0 Error café
+@alarm Main.row[3].a1 Warning It isn't open
+@alarm Main.row[3].a2 Error café
+@alarm Main.row[3].a3 Error 100 %
+@alarm Main.row[3].a4 Warning No water
+@alarm Main.row[4].a0 Error café
+@alarm Main.row[4].a1 Warning It isn't open
+@alarm Main.row[4].a2 Error café
+@alarm Main.row[4].a3 Error 100 %
+@alarm Main.row[4].a4 Warning No water
+@alarm Main.row[5].a0 Error café
+@alarm Main.row[5].a1 Warning It isn't open
+@alarm Main.row[5].a2 Error café
+@alarm Main.row[5].a3 Error 100 %
+@alarm Main.row[5].a4 Warning No water
+
+=== alarms 45
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+VAR a3 : alarm := (Text := 'a, b; c := (d)', Class := AlarmClass#Warning, Delay := T#10ms); END_VAR
+VAR a0 : Fault := (NeedsAck := TRUE, Class := IsInfo, Text := '100 %'); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a1 : ALARM := (Text := Say6, Delay := T#-20ms, NeedsAck := Two > 1); END_VAR
+VAR a2 : ALARM := (Text := 'a, b; c := (d)', Class := IsInfo); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a0(Signal := (n + id) / 3 MOD 2 > 0, Ack := (n + id) / 2 MOD 2 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 1 MOD 6 > 0, Ack := (n + id) / 1 MOD 4 = 0, Delay := T#-20ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 2 MOD 2 > 0, Ack := (n + id) / 1 MOD 4 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 1 MOD 4 > 2, Ack := (n + id) / 2 MOD 7 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+@scans 36
+@then Main.one.h = 0
+@then Main.row[-1].h = 0
+@then Main.row[0].h = 0
+@then Main.row[1].h = 0
+@then Main.h = 448387
+@alarms 4
+@alarm Main.a0 Info 100 %
+@alarm Main.a1 Error a, b; c := (d)
+@alarm Main.a2 Info a, b; c := (d)
+@alarm Main.a3 Warning a, b; c := (d)
+
+=== alarms 46
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : alarm := (Delay := T#30ms, Text := '100 %'); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 2 MOD 6 > 0, Ack := (n + id) / 1 MOD 2 = 0, Delay := T#30ms); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a1 : alarm := (Delay := T#0ms, Text := 'a, b; c := (d)'); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 3 MOD 6 > 2, Ack := (n + id) / 3 MOD 2 = 0, Delay := T#0ms); a1(); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+@scans 28
+@then Main.one.h = 850013
+@then Main.row[1].h = 517195
+@then Main.h = 449774
+@alarms 3
+@alarm Main.one.a0 Error 100 %
+@alarm Main.row[1].a0 Error 100 %
+@alarm Main.a1 Error a, b; c := (d)
+
+=== alarms 47
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : Fault := (Text := 'No water', Class := AlarmClass#Info, NeedsAck := NOT (Two > 1)); END_VAR
+a0(Signal := (n + id) / 3 MOD 6 > 3, Ack := (n + id) / 2 MOD 6 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR a3 : Fault := (Delay := T#5ms, Text := 'a, b; c := (d)'); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a2 : alarm := (Text := 'It isn$'t open', NeedsAck := NOT (TRUE), Class := AlarmClass.Warning, Delay := T#0ms); END_VAR
+VAR a1 : ALARM := (Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a1(Signal := (n + id) / 4 MOD 6 > 0, Ack := (n + id) / 2 MOD 6 = 0, Delay := T#0ms); a1();
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 3 MOD 4 > 2, Ack := (n + id) / 3 MOD 6 = 0);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+a3(Signal := (n + id) / 3 MOD 6 > 3, Ack := (n + id) / 3 MOD 6 = 0);
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+@scans 26
+@then Main.one.h = 686588
+@then Main.row[1].h = 117288
+@then Main.h = 703470
+@alarms 5
+@alarm Main.one.a0 Info No water
+@alarm Main.row[1].a0 Info No water
+@alarm Main.a1 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.a2 Warning It isn't open
+@alarm Main.a3 Error a, b; c := (d)
+
+=== alarms 48
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+PROGRAM Main
+VAR a4 : alarm := (Text := Say2, NeedsAck := TRUE); END_VAR
+VAR a5 : Fault := (NeedsAck := NOT (Two > 1), Class := IsWarning, Text := 'café', Delay := T#0ms); END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a3 : ALARM := (Text := Say5, NeedsAck := Two > 1, Delay := T#30ms); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a3(Signal := (n + id) / 3 MOD 5 > 1, Ack := (n + id) / 1 MOD 5 = 0);
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 4 MOD 2 > 0, Ack := (n + id) / 1 MOD 3 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+a5(Signal := (n + id) / 3 MOD 5 > 3, Ack := (n + id) / 2 MOD 2 = 0); a5();
+h := h * 5 MOD 1000003; IF a5.Active THEN h := h + 1; END_IF; IF a5.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (Delay := T#-20ms, Text := 'Too hot', NeedsAck := Two > 1, Class := AlarmClass#Error); END_VAR
+VAR a1 : Fault := (Text := Say5, Class := AlarmClass.Error, Delay := T#-20ms); END_VAR
+VAR a2 : Fault := (Text := 'It isn$'t open', Class := AlarmClass.Info, Delay := T#0ms); END_VAR
+a0(Signal := (n + id) / 2 MOD 5 > 1, Ack := (n + id) / 1 MOD 7 = 0, Delay := T#-20ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 2 MOD 5 > 1, Ack := (n + id) / 1 MOD 2 = 0, Delay := T#-20ms); a1();
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 3 MOD 4 > 2, Ack := (n + id) / 1 MOD 3 = 0);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+@scans 21
+@then Main.one.h = 755110
+@then Main.row[1].h = 392403
+@then Main.h = 219032
+@alarms 9
+@alarm Main.one.a0 Error Too hot
+@alarm Main.one.a1 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.one.a2 Info It isn't open
+@alarm Main.row[1].a0 Error Too hot
+@alarm Main.row[1].a1 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[1].a2 Info It isn't open
+@alarm Main.a3 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.a4 Error Too hot
+@alarm Main.a5 Warning café
+
+=== alarms 49
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : Fault := (Text := 'Too hot', Class := AlarmClass.Info, Delay := T#5ms); END_VAR
+VAR a1 : Fault := (Class := IsError, Text := 'café', NeedsAck := Two > 1); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 1 MOD 2 > 2, Ack := (n + id) / 1 MOD 5 = 0, Delay := T#5ms); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 4 MOD 2 > 1, Ack := (n + id) / 3 MOD 3 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+PROGRAM Main
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+
+END_PROGRAM
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+@scans 29
+@then Main.one.h = 0
+@then Main.row[-1].h = 0
+@then Main.row[0].h = 0
+@then Main.row[1].h = 0
+@then Main.h = 0
+@alarms 8
+@alarm Main.one.a0 Info Too hot
+@alarm Main.one.a1 Error café
+@alarm Main.row[-1].a0 Info Too hot
+@alarm Main.row[-1].a1 Error café
+@alarm Main.row[0].a0 Info Too hot
+@alarm Main.row[0].a1 Error café
+@alarm Main.row[1].a0 Info Too hot
+@alarm Main.row[1].a1 Error café
+
+=== alarms 50
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL a2 : Fault := (Class := AlarmClass#Info, Text := 'café', Delay := T#0ms); END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[3..5] OF B; END_VAR
+VAR a4 : alarm := (Delay := T#10ms, Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', NeedsAck := NOT (Two > 1)); END_VAR
+VAR a3 : alarm := (Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 3 TO 5 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a2(Signal := (n + id) / 3 MOD 5 > 0, Ack := (n + id) / 1 MOD 4 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+a3(Signal := (n + id) / 4 MOD 3 > 2, Ack := (n + id) / 3 MOD 3 = 0, Delay := T#10ms);
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 2 MOD 5 > 2, Ack := (n + id) / 1 MOD 4 = 0, Delay := T#10ms);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (Delay := T#30ms, Text := 'a, b; c := (d)', NeedsAck := TRUE, Class := AlarmClass.Warning); END_VAR
+VAR a1 : alarm := (Delay := T#5ms, Text := Say4); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 4 MOD 4 > 0, Ack := (n + id) / 3 MOD 4 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 3 MOD 4 > 1, Ack := (n + id) / 1 MOD 2 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+@scans 5
+@then Main.one.h = 0
+@then Main.row[3].h = 0
+@then Main.row[4].h = 0
+@then Main.row[5].h = 78
+@then Main.h = 672188
+@alarms 11
+@alarm Main.one.a0 Warning a, b; c := (d)
+@alarm Main.one.a1 Error café
+@alarm Main.row[3].a0 Warning a, b; c := (d)
+@alarm Main.row[3].a1 Error café
+@alarm Main.row[4].a0 Warning a, b; c := (d)
+@alarm Main.row[4].a1 Error café
+@alarm Main.row[5].a0 Warning a, b; c := (d)
+@alarm Main.row[5].a1 Error café
+@alarm a2 Info café
+@alarm Main.a3 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.a4 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+=== alarms 51
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a1 : alarm := (NeedsAck := NOT (Two > 1), Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', Class := AlarmClass#Warning); END_VAR
+VAR a0 : Fault := (Class := IsError, Delay := T#-20ms, Text := 'a, b; c := (d)'); END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 3 MOD 5 > 3, Ack := (n + id) / 3 MOD 7 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 1 MOD 2 > 0, Ack := (n + id) / 3 MOD 4 = 0, Delay := T#5ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 3 MOD 5 > 1, Ack := (n + id) / 1 MOD 5 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL a2 : alarm := (Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', Class := IsError, NeedsAck := TRUE); END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+@scans 8
+@then Main.one.h = 0
+@then Main.row[1].h = 0
+@then Main.h = 967302
+@alarms 3
+@alarm Main.a0 Error a, b; c := (d)
+@alarm Main.a1 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm a2 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+=== alarms 52
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR a3 : Fault := (Delay := T#10ms, Class := IsError, Text := Say2); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 2 MOD 4 > 0, Ack := (n + id) / 2 MOD 3 = 0, Delay := T#10ms); a3(); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : Fault := (Class := IsInfo, NeedsAck := Two > 1, Text := Say0, Delay := T#10ms); END_VAR
+VAR a1 : Fault := (NeedsAck := NOT (TRUE), Delay := T#10ms, Text := Say0); END_VAR
+VAR a2 : Fault := (Class := AlarmClass.Info, NeedsAck := NOT (TRUE), Text := 'Too hot', Delay := T#10ms); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 2 MOD 3 > 3, Ack := (n + id) / 1 MOD 4 = 0); a0(); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 2 MOD 2 > 1, Ack := (n + id) / 1 MOD 5 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a2(Signal := (n + id) / 1 MOD 6 > 3, Ack := (n + id) / 1 MOD 6 = 0); a2(); END_IF;
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+@scans 6
+@then Main.one.h = 0
+@then Main.row[1].h = 0
+@then Main.h = 91
+@alarms 7
+@alarm Main.one.a0 Info No water
+@alarm Main.one.a1 Error No water
+@alarm Main.one.a2 Info Too hot
+@alarm Main.row[1].a0 Info No water
+@alarm Main.row[1].a1 Error No water
+@alarm Main.row[1].a2 Info Too hot
+@alarm Main.a3 Error Too hot
+
+=== alarms 53
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+VAR a5 : Fault := (NeedsAck := NOT (TRUE), Delay := T#10ms, Text := 'It isn$'t open'); END_VAR
+VAR a4 : alarm := (Delay := T#0ms, Class := AlarmClass#Error, Text := 'café'); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a1 : alarm := (Delay := T#5ms, Text := 'It isn$'t open', Class := AlarmClass.Warning); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a1(Signal := (n + id) / 1 MOD 3 > 0, Ack := (n + id) / 2 MOD 3 = 0, Delay := T#5ms); a1();
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 3 MOD 6 > 3, Ack := (n + id) / 1 MOD 4 = 0, Delay := T#5ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+a3(Signal := (n + id) / 2 MOD 2 > 3, Ack := (n + id) / 3 MOD 5 = 0);
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 1 MOD 2 > 3, Ack := (n + id) / 2 MOD 6 = 0);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+a5(Signal := (n + id) / 2 MOD 3 > 2, Ack := (n + id) / 3 MOD 4 = 0);
+h := h * 5 MOD 1000003; IF a5.Active THEN h := h + 1; END_IF; IF a5.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL a2 : alarm := (Delay := T#5ms, Text := 'It isn$'t open', Class := AlarmClass#Error); END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL a3 : ALARM := (NeedsAck := NOT (Two > 1), Text := 'No water', Class := IsInfo, Delay := T#10ms); END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (Text := 'a, b; c := (d)', Delay := T#15ms, NeedsAck := NOT (Two > 1), Class := AlarmClass#Error); END_VAR
+a0(Signal := (n + id) / 4 MOD 6 > 2, Ack := (n + id) / 3 MOD 5 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+@scans 38
+@then Main.one.h = 119282
+@then Main.row[-1].h = 445615
+@then Main.row[0].h = 228069
+@then Main.row[1].h = 140342
+@then Main.h = 396466
+@alarms 9
+@alarm Main.one.a0 Error a, b; c := (d)
+@alarm Main.row[-1].a0 Error a, b; c := (d)
+@alarm Main.row[0].a0 Error a, b; c := (d)
+@alarm Main.row[1].a0 Error a, b; c := (d)
+@alarm Main.a1 Warning It isn't open
+@alarm a2 Error It isn't open
+@alarm a3 Info No water
+@alarm Main.a4 Error café
+@alarm Main.a5 Error It isn't open
+
+=== alarms 54
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a2(Signal := (n + id) / 3 MOD 5 > 0, Ack := (n + id) / 2 MOD 7 = 0, Delay := T#30ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+TYPE Fault : ALARM; END_TYPE
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (NeedsAck := NOT (TRUE), Text := '100 %', Class := AlarmClass#Warning); END_VAR
+VAR a1 : alarm := (Delay := T#10ms, Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', Class := AlarmClass.Error); END_VAR
+a0(Signal := (n + id) / 2 MOD 5 > 2, Ack := (n + id) / 3 MOD 7 = 0, Delay := T#10ms); a0();
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 4 MOD 6 > 0, Ack := (n + id) / 3 MOD 4 = 0, Delay := T#10ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL a2 : Fault := (Text := 'Too hot', Class := AlarmClass#Error); END_VAR
+@scans 5
+@then Main.one.h = 3
+@then Main.row[1].h = 48828
+@then Main.h = 18
+@alarms 5
+@alarm Main.one.a0 Warning 100 %
+@alarm Main.one.a1 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[1].a0 Warning 100 %
+@alarm Main.row[1].a1 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm a2 Error Too hot
+
+=== alarms 55
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : Fault := (Class := AlarmClass#Error, NeedsAck := TRUE, Text := 'It isn$'t open', Delay := T#-20ms); END_VAR
+VAR a1 : ALARM := (NeedsAck := NOT (TRUE), Delay := T#5ms, Text := '100 %', Class := AlarmClass.Info); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 2 MOD 4 > 0, Ack := (n + id) / 2 MOD 7 = 0); a0(); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 4 MOD 6 > 0, Ack := (n + id) / 3 MOD 4 = 0, Delay := T#5ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[3..5] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 3 TO 5 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+@scans 5
+@then Main.one.h = 244141
+@then Main.row[3].h = 116518
+@then Main.row[4].h = 38523
+@then Main.row[5].h = 26041
+@then Main.h = 0
+@alarms 8
+@alarm Main.one.a0 Error It isn't open
+@alarm Main.one.a1 Info 100 %
+@alarm Main.row[3].a0 Error It isn't open
+@alarm Main.row[3].a1 Info 100 %
+@alarm Main.row[4].a0 Error It isn't open
+@alarm Main.row[4].a1 Info 100 %
+@alarm Main.row[5].a0 Error It isn't open
+@alarm Main.row[5].a1 Info 100 %
+
+=== alarms 56
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+PROGRAM Main
+VAR a4 : Fault := (Delay := T#30ms, Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', Class := IsWarning); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[3..5] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 3 TO 5 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 2 MOD 3 > 1, Ack := (n + id) / 1 MOD 6 = 0, Delay := T#15ms); a3(); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a4(Signal := (n + id) / 1 MOD 6 > 2, Ack := (n + id) / 1 MOD 6 = 0, Delay := T#30ms); END_IF;
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a5(Signal := (n + id) / 3 MOD 5 > 2, Ack := (n + id) / 1 MOD 6 = 0, Delay := T#10ms); a5(); END_IF;
+h := h * 5 MOD 1000003; IF a5.Active THEN h := h + 1; END_IF; IF a5.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (Class := AlarmClass#Info, NeedsAck := Two > 1, Text := 'No water', Delay := T#-20ms); END_VAR
+VAR a1 : ALARM := (Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', Delay := T#0ms, Class := IsWarning); END_VAR
+VAR a2 : Fault := (Text := '100 %', Class := AlarmClass#Error, Delay := T#0ms); END_VAR
+a0(Signal := (n + id) / 4 MOD 3 > 0, Ack := (n + id) / 2 MOD 6 = 0, Delay := T#-20ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 2 MOD 2 > 1, Ack := (n + id) / 2 MOD 7 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 2 MOD 6 > 1, Ack := (n + id) / 2 MOD 3 = 0, Delay := T#0ms); a2();
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL a3 : Fault := (Delay := T#15ms, Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL a5 : ALARM := (NeedsAck := NOT (Two > 1), Text := 'café', Delay := T#10ms); END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+@scans 7
+@then Main.one.h = 571617
+@then Main.row[3].h = 451988
+@then Main.row[4].h = 498408
+@then Main.row[5].h = 300890
+@then Main.h = 108763
+@alarms 15
+@alarm Main.one.a0 Info No water
+@alarm Main.one.a1 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.one.a2 Error 100 %
+@alarm Main.row[3].a0 Info No water
+@alarm Main.row[3].a1 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[3].a2 Error 100 %
+@alarm Main.row[4].a0 Info No water
+@alarm Main.row[4].a1 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[4].a2 Error 100 %
+@alarm Main.row[5].a0 Info No water
+@alarm Main.row[5].a1 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[5].a2 Error 100 %
+@alarm a3 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.a4 Warning xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm a5 Error café
+
+=== alarms 57
+PROGRAM Main
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+VAR a0 : Fault := (Text := Say2); END_VAR
+VAR a1 : ALARM := (Class := AlarmClass#Warning, Text := 'It isn$'t open', Delay := T#10ms, NeedsAck := NOT (Two > 1)); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 4 MOD 4 > 3, Ack := (n + id) / 3 MOD 5 = 0, Delay := T#15ms); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 4 MOD 6 > 2, Ack := (n + id) / 3 MOD 6 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+@scans 13
+@then Main.one.h = 0
+@then Main.row[-1].h = 0
+@then Main.row[0].h = 0
+@then Main.row[1].h = 0
+@then Main.h = 312389
+@alarms 2
+@alarm Main.a0 Error Too hot
+@alarm Main.a1 Warning It isn't open
+
+=== alarms 58
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL a3 : ALARM := (Delay := T#0ms, Class := AlarmClass#Error, Text := 'café'); END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL a2 : ALARM := (Text := Say2, Delay := T#-20ms); END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (Text := 'It isn$'t open', Class := AlarmClass.Error, Delay := T#0ms); END_VAR
+VAR a1 : ALARM := (Class := IsWarning, Text := '100 %'); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 4 MOD 5 > 2, Ack := (n + id) / 2 MOD 4 = 0); a0(); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 2 MOD 5 > 0, Ack := (n + id) / 2 MOD 6 = 0, Delay := T#0ms); a1(); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[3..5] OF B; END_VAR
+VAR a4 : Fault := (Text := 'Too hot', Class := AlarmClass.Warning, Delay := T#10ms); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a5 : ALARM := (Class := IsError, Delay := T#0ms, Text := 'Too hot', NeedsAck := NOT (TRUE)); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 3 TO 5 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a2(Signal := (n + id) / 2 MOD 4 > 0, Ack := (n + id) / 1 MOD 4 = 0, Delay := T#-20ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+a3(Signal := (n + id) / 4 MOD 3 > 1, Ack := (n + id) / 1 MOD 7 = 0);
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 3 MOD 6 > 2, Ack := (n + id) / 3 MOD 5 = 0, Delay := T#10ms);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a5(Signal := (n + id) / 2 MOD 5 > 0, Ack := (n + id) / 1 MOD 2 = 0, Delay := T#0ms); a5(); END_IF;
+h := h * 5 MOD 1000003; IF a5.Active THEN h := h + 1; END_IF; IF a5.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+@scans 25
+@then Main.one.h = 82089
+@then Main.row[3].h = 360220
+@then Main.row[4].h = 220356
+@then Main.row[5].h = 516286
+@then Main.h = 359307
+@alarms 12
+@alarm Main.one.a0 Error It isn't open
+@alarm Main.one.a1 Warning 100 %
+@alarm Main.row[3].a0 Error It isn't open
+@alarm Main.row[3].a1 Warning 100 %
+@alarm Main.row[4].a0 Error It isn't open
+@alarm Main.row[4].a1 Warning 100 %
+@alarm Main.row[5].a0 Error It isn't open
+@alarm Main.row[5].a1 Warning 100 %
+@alarm a2 Error Too hot
+@alarm a3 Error café
+@alarm Main.a4 Warning Too hot
+@alarm Main.a5 Error Too hot
+
+=== alarms 59
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+PROGRAM Main
+VAR a1 : ALARM := (Class := IsError, Text := 'Too hot', Delay := T#30ms, NeedsAck := Two > 1); END_VAR
+VAR a2 : Fault := (Text := 'No water', Delay := T#30ms); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a1(Signal := (n + id) / 1 MOD 2 > 2, Ack := (n + id) / 3 MOD 2 = 0);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 1 MOD 4 > 2, Ack := (n + id) / 1 MOD 7 = 0);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : Fault := (Text := 'No water', Class := AlarmClass.Info); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 1 MOD 6 > 0, Ack := (n + id) / 2 MOD 5 = 0, Delay := T#0ms); a0(); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+@scans 30
+@then Main.one.h = 163855
+@then Main.row[1].h = 670927
+@then Main.h = 0
+@alarms 4
+@alarm Main.one.a0 Info No water
+@alarm Main.row[1].a0 Info No water
+@alarm Main.a1 Error Too hot
+@alarm Main.a2 Error No water
+
+=== alarms 60
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[3..5] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a3 : alarm := (Text := 'It isn$'t open', Class := IsError, Delay := T#-20ms, NeedsAck := TRUE); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 3 TO 5 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a3(Signal := (n + id) / 2 MOD 6 > 0, Ack := (n + id) / 3 MOD 4 = 0); a3();
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+TYPE Fault : ALARM; END_TYPE
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (Class := AlarmClass#Error, Text := 'Too hot', NeedsAck := TRUE); END_VAR
+VAR a1 : Fault := (Text := Say3, Delay := T#30ms); END_VAR
+VAR a2 : Fault := (Text := 'café', Delay := T#5ms); END_VAR
+a0(Signal := (n + id) / 4 MOD 4 > 0, Ack := (n + id) / 1 MOD 7 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 4 MOD 3 > 1, Ack := (n + id) / 2 MOD 6 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 1 MOD 6 > 1, Ack := (n + id) / 2 MOD 3 = 0);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+@scans 10
+@then Main.one.h = 836828
+@then Main.row[3].h = 38192
+@then Main.row[4].h = 457617
+@then Main.row[5].h = 516136
+@then Main.h = 312947
+@alarms 13
+@alarm Main.one.a0 Error Too hot
+@alarm Main.one.a1 Error 100 %
+@alarm Main.one.a2 Error café
+@alarm Main.row[3].a0 Error Too hot
+@alarm Main.row[3].a1 Error 100 %
+@alarm Main.row[3].a2 Error café
+@alarm Main.row[4].a0 Error Too hot
+@alarm Main.row[4].a1 Error 100 %
+@alarm Main.row[4].a2 Error café
+@alarm Main.row[5].a0 Error Too hot
+@alarm Main.row[5].a1 Error 100 %
+@alarm Main.row[5].a2 Error café
+@alarm Main.a3 Error It isn't open
+
+=== alarms 61
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL a4 : Fault := (Class := AlarmClass#Info, Text := 'café'); END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR a1 : Fault := (NeedsAck := Two > 1, Class := AlarmClass#Error, Text := Say2, Delay := T#30ms); END_VAR
+VAR a3 : Fault := (Class := IsWarning, NeedsAck := NOT (Two > 1), Text := 'café', Delay := T#10ms); END_VAR
+VAR a2 : ALARM := (Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', Delay := T#5ms, NeedsAck := Two > 1, Class := AlarmClass#Info); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a0(Signal := (n + id) / 1 MOD 5 > 2, Ack := (n + id) / 2 MOD 2 = 0, Delay := T#5ms); a0();
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 1 MOD 3 > 2, Ack := (n + id) / 1 MOD 5 = 0);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a2(Signal := (n + id) / 3 MOD 5 > 2, Ack := (n + id) / 3 MOD 4 = 0, Delay := T#5ms); END_IF;
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+a3(Signal := (n + id) / 2 MOD 3 > 0, Ack := (n + id) / 3 MOD 4 = 0); a3();
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a4(Signal := (n + id) / 1 MOD 5 > 1, Ack := (n + id) / 1 MOD 5 = 0, Delay := T#-20ms); END_IF;
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+VAR_GLOBAL a0 : alarm := (Text := 'It isn$'t open', NeedsAck := TRUE, Class := AlarmClass.Error); END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+@scans 30
+@then Main.one.h = 0
+@then Main.row[1].h = 0
+@then Main.h = 927503
+@alarms 5
+@alarm a0 Error It isn't open
+@alarm Main.a1 Error Too hot
+@alarm Main.a2 Info xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.a3 Warning café
+@alarm a4 Info café
+
+=== alarms 62
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+
+END_PROGRAM
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (Text := Say1); END_VAR
+VAR a1 : alarm := (Text := 'It isn$'t open'); END_VAR
+VAR a2 : Fault := (Class := IsInfo, Text := Say4); END_VAR
+VAR a3 : alarm := (Class := AlarmClass.Info, Text := 'café', Delay := T#30ms); END_VAR
+VAR a4 : alarm := (Delay := T#0ms, Text := Say4, Class := AlarmClass.Error); END_VAR
+VAR a5 : ALARM := (NeedsAck := Two > 1, Class := AlarmClass.Error, Text := 'Too hot'); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 3 MOD 3 > 1, Ack := (n + id) / 1 MOD 2 = 0, Delay := T#10ms); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 1 MOD 4 > 1, Ack := (n + id) / 3 MOD 3 = 0, Delay := T#10ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 3 MOD 4 > 2, Ack := (n + id) / 2 MOD 2 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a3(Signal := (n + id) / 3 MOD 3 > 1, Ack := (n + id) / 3 MOD 7 = 0, Delay := T#30ms); END_IF;
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 2 MOD 2 > 2, Ack := (n + id) / 2 MOD 5 = 0);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a5(Signal := (n + id) / 4 MOD 4 > 3, Ack := (n + id) / 2 MOD 2 = 0, Delay := T#0ms); END_IF;
+h := h * 5 MOD 1000003; IF a5.Active THEN h := h + 1; END_IF; IF a5.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+@scans 38
+@then Main.one.h = 86050
+@then Main.row[1].h = 720831
+@then Main.h = 0
+@alarms 12
+@alarm Main.one.a0 Error It isn't open
+@alarm Main.one.a1 Error It isn't open
+@alarm Main.one.a2 Info café
+@alarm Main.one.a3 Info café
+@alarm Main.one.a4 Error café
+@alarm Main.one.a5 Error Too hot
+@alarm Main.row[1].a0 Error It isn't open
+@alarm Main.row[1].a1 Error It isn't open
+@alarm Main.row[1].a2 Info café
+@alarm Main.row[1].a3 Info café
+@alarm Main.row[1].a4 Error café
+@alarm Main.row[1].a5 Error Too hot
+
+=== alarms 63
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[3..5] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 3 TO 5 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a4(Signal := (n + id) / 3 MOD 5 > 0, Ack := (n + id) / 2 MOD 7 = 0);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL a4 : Fault := (Text := 'No water', Delay := T#5ms, Class := AlarmClass#Warning); END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : alarm := (Delay := T#10ms, Text := '100 %', NeedsAck := Two > 1, Class := IsWarning); END_VAR
+VAR a1 : alarm := (Class := AlarmClass.Warning, Text := Say0, Delay := T#0ms); END_VAR
+VAR a2 : ALARM := (Delay := T#-20ms, Class := AlarmClass.Error, Text := 'café'); END_VAR
+VAR a3 : ALARM := (Text := Say0, NeedsAck := TRUE); END_VAR
+a0(Signal := (n + id) / 1 MOD 5 > 0, Ack := (n + id) / 1 MOD 7 = 0, Delay := T#10ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 2 MOD 4 > 1, Ack := (n + id) / 2 MOD 6 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 4 MOD 5 > 2, Ack := (n + id) / 2 MOD 7 = 0, Delay := T#-20ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+a3(Signal := (n + id) / 1 MOD 2 > 1, Ack := (n + id) / 3 MOD 2 = 0, Delay := T#15ms); a3();
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+@scans 19
+@then Main.one.h = 49370
+@then Main.row[3].h = 74227
+@then Main.row[4].h = 854218
+@then Main.row[5].h = 347129
+@then Main.h = 518076
+@alarms 17
+@alarm Main.one.a0 Warning 100 %
+@alarm Main.one.a1 Warning No water
+@alarm Main.one.a2 Error café
+@alarm Main.one.a3 Error No water
+@alarm Main.row[3].a0 Warning 100 %
+@alarm Main.row[3].a1 Warning No water
+@alarm Main.row[3].a2 Error café
+@alarm Main.row[3].a3 Error No water
+@alarm Main.row[4].a0 Warning 100 %
+@alarm Main.row[4].a1 Warning No water
+@alarm Main.row[4].a2 Error café
+@alarm Main.row[4].a3 Error No water
+@alarm Main.row[5].a0 Warning 100 %
+@alarm Main.row[5].a1 Warning No water
+@alarm Main.row[5].a2 Error café
+@alarm Main.row[5].a3 Error No water
+@alarm a4 Warning No water
+
+=== alarms 64
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : Fault := (Class := IsInfo, Text := 'No water'); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 2 MOD 3 > 0, Ack := (n + id) / 2 MOD 5 = 0, Delay := T#0ms); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL a3 : Fault := (NeedsAck := TRUE, Class := IsWarning, Text := Say3); END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a2 : ALARM := (Delay := T#-20ms, Class := AlarmClass#Error, Text := Say4); END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a1(Signal := (n + id) / 1 MOD 3 > 0, Ack := (n + id) / 3 MOD 2 = 0);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a2(Signal := (n + id) / 4 MOD 5 > 1, Ack := (n + id) / 2 MOD 7 = 0); END_IF;
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+a3(Signal := (n + id) / 4 MOD 6 > 1, Ack := (n + id) / 1 MOD 2 = 0, Delay := T#30ms);
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 3 MOD 3 > 1, Ack := (n + id) / 1 MOD 7 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL a1 : alarm := (Text := 'No water', Delay := T#30ms, NeedsAck := NOT (Two > 1)); END_VAR
+VAR_GLOBAL a4 : alarm := (Delay := T#0ms, Class := AlarmClass.Error, Text := 'It isn$'t open'); END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+@scans 24
+@then Main.one.h = 126509
+@then Main.row[1].h = 472309
+@then Main.h = 83588
+@alarms 6
+@alarm Main.one.a0 Info No water
+@alarm Main.row[1].a0 Info No water
+@alarm a1 Error No water
+@alarm Main.a2 Error café
+@alarm a3 Warning 100 %
+@alarm a4 Error It isn't open
+
+=== alarms 65
+VAR_GLOBAL a1 : alarm := (NeedsAck := Two > 1, Delay := T#0ms, Class := AlarmClass#Info, Text := 'café'); END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a4 : ALARM := (Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', Class := AlarmClass#Info, Delay := T#5ms); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 4 MOD 6 > 0, Ack := (n + id) / 2 MOD 2 = 0, Delay := T#0ms); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+a2(Signal := (n + id) / 3 MOD 4 > 2, Ack := (n + id) / 3 MOD 3 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+a3(Signal := (n + id) / 1 MOD 4 > 2, Ack := (n + id) / 2 MOD 4 = 0);
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 1 MOD 3 > 1, Ack := (n + id) / 3 MOD 6 = 0, Delay := T#5ms); a4();
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (Text := 'Too hot', Class := IsWarning); END_VAR
+a0(Signal := (n + id) / 4 MOD 6 > 2, Ack := (n + id) / 3 MOD 5 = 0, Delay := T#10ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL a2 : ALARM := (Class := AlarmClass#Error, Delay := T#0ms, Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL a3 : Fault := (Text := '100 %', Class := IsInfo, Delay := T#30ms); END_VAR
+@scans 38
+@then Main.one.h = 82982
+@then Main.row[-1].h = 220809
+@then Main.row[0].h = 104042
+@then Main.row[1].h = 520210
+@then Main.h = 17727
+@alarms 8
+@alarm Main.one.a0 Warning Too hot
+@alarm Main.row[-1].a0 Warning Too hot
+@alarm Main.row[0].a0 Warning Too hot
+@alarm Main.row[1].a0 Warning Too hot
+@alarm a1 Info café
+@alarm a2 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm a3 Info 100 %
+@alarm Main.a4 Info xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+=== alarms 66
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a0 : Fault := (Class := IsInfo, Text := 'Too hot'); END_VAR
+VAR a1 : Fault := (Text := 'café', Class := IsError); END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a0(Signal := (n + id) / 3 MOD 4 > 0, Ack := (n + id) / 3 MOD 5 = 0, Delay := T#-20ms);
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a1(Signal := (n + id) / 2 MOD 5 > 3, Ack := (n + id) / 3 MOD 6 = 0, Delay := T#30ms); END_IF;
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+@scans 29
+@then Main.one.h = 0
+@then Main.row[1].h = 0
+@then Main.h = 401385
+@alarms 2
+@alarm Main.a0 Info Too hot
+@alarm Main.a1 Error café
+
+=== alarms 67
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : Fault := (NeedsAck := NOT (TRUE), Class := IsInfo, Text := 'No water'); END_VAR
+VAR a1 : Fault := (Class := AlarmClass.Warning, Text := Say1); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 4 MOD 5 > 2, Ack := (n + id) / 1 MOD 7 = 0, Delay := T#10ms); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 2 MOD 2 > 0, Ack := (n + id) / 2 MOD 4 = 0, Delay := T#0ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[-1..1] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := -1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+
+END_PROGRAM
+@scans 5
+@then Main.one.h = 16250
+@then Main.row[-1].h = 406381
+@then Main.row[0].h = 393906
+@then Main.row[1].h = 82030
+@then Main.h = 0
+@alarms 8
+@alarm Main.one.a0 Info No water
+@alarm Main.one.a1 Warning It isn't open
+@alarm Main.row[-1].a0 Info No water
+@alarm Main.row[-1].a1 Warning It isn't open
+@alarm Main.row[0].a0 Info No water
+@alarm Main.row[0].a1 Warning It isn't open
+@alarm Main.row[1].a0 Info No water
+@alarm Main.row[1].a1 Warning It isn't open
+
+=== alarms 68
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+PROGRAM Main
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR a3 : ALARM := (Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', Class := IsError, NeedsAck := Two > 1, Delay := T#0ms); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a3(Signal := (n + id) / 1 MOD 5 > 3, Ack := (n + id) / 3 MOD 7 = 0);
+h := h * 5 MOD 1000003; IF a3.Active THEN h := h + 1; END_IF; IF a3.Waiting THEN h := h + 2; END_IF;
+a4(Signal := (n + id) / 1 MOD 4 > 3, Ack := (n + id) / 1 MOD 7 = 0, Delay := T#10ms);
+h := h * 5 MOD 1000003; IF a4.Active THEN h := h + 1; END_IF; IF a4.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); END_VAR
+VAR a1 : Fault := (Text := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', Delay := T#15ms); END_VAR
+VAR a2 : alarm := (Class := AlarmClass.Error, Text := 'a, b; c := (d)'); END_VAR
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 3 MOD 4 > 3, Ack := (n + id) / 3 MOD 4 = 0, Delay := T#10ms); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 4 MOD 2 > 2, Ack := (n + id) / 1 MOD 2 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+IF n MOD 5 <> 0 THEN a2(Signal := (n + id) / 4 MOD 6 > 3, Ack := (n + id) / 3 MOD 3 = 0, Delay := T#15ms); END_IF;
+h := h * 5 MOD 1000003; IF a2.Active THEN h := h + 1; END_IF; IF a2.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+VAR_GLOBAL a4 : Fault := (NeedsAck := NOT (Two > 1), Class := AlarmClass#Info, Text := 'It isn$'t open'); END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+@scans 29
+@then Main.one.h = 814455
+@then Main.row[1].h = 569157
+@then Main.h = 976150
+@alarms 8
+@alarm Main.one.a0 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.one.a1 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.one.a2 Error a, b; c := (d)
+@alarm Main.row[1].a0 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[1].a1 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm Main.row[1].a2 Error a, b; c := (d)
+@alarm Main.a3 Error xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+@alarm a4 Info It isn't open
+
+=== alarms 69
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+PROGRAM Main
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+VAR a1 : ALARM := (Class := AlarmClass.Info, Text := 'Too hot'); END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+IF n MOD 5 <> 0 THEN a0(Signal := (n + id) / 3 MOD 6 > 3, Ack := (n + id) / 2 MOD 5 = 0, Delay := T#15ms); a0(); END_IF;
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+a1(Signal := (n + id) / 1 MOD 5 > 2, Ack := (n + id) / 1 MOD 3 = 0, Delay := T#10ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL a0 : alarm := (Class := IsError, Text := 'No water'); END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+
+END_FUNCTION_BLOCK
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+@scans 37
+@then Main.one.h = 0
+@then Main.row[1].h = 0
+@then Main.h = 215341
+@alarms 2
+@alarm a0 Error No water
+@alarm Main.a1 Info Too hot
+
+=== alarms 70
+VAR_GLOBAL CONSTANT Say3 : STRING := '100 %'; END_VAR
+VAR_GLOBAL CONSTANT IsWarning : AlarmClass := AlarmClass#Warning; END_VAR
+VAR_GLOBAL CONSTANT IsInfo : AlarmClass := AlarmClass#Info; END_VAR
+PROGRAM Main
+VAR a1 : ALARM := (Class := IsInfo, Text := 'It isn$'t open'); END_VAR
+VAR n, h : DINT; id : DINT := 7; i : INT; END_VAR
+VAR one : B; row : ARRAY[1..1] OF B; END_VAR
+n := n + 1;
+one(n := n, id := 0); FOR i := 1 TO 1 DO row[i](n := n, id := INT_TO_DINT(i) + 10); END_FOR;
+a1(Signal := (n + id) / 3 MOD 5 > 3, Ack := (n + id) / 1 MOD 2 = 0, Delay := T#15ms);
+h := h * 5 MOD 1000003; IF a1.Active THEN h := h + 1; END_IF; IF a1.Waiting THEN h := h + 2; END_IF;
+END_PROGRAM
+VAR_GLOBAL CONSTANT Two : INT := 2; END_VAR
+VAR_GLOBAL CONSTANT Say6 : STRING := 'a, b; c := (d)'; END_VAR
+VAR_GLOBAL CONSTANT IsError : AlarmClass := AlarmClass#Error; END_VAR
+VAR_GLOBAL CONSTANT Say1 : STRING := 'It isn$'t open'; END_VAR
+VAR_GLOBAL CONSTANT Say5 : STRING := 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; END_VAR
+VAR_GLOBAL CONSTANT Say2 : STRING := 'Too hot'; END_VAR
+VAR_GLOBAL CONSTANT Say4 : STRING := 'café'; END_VAR
+TYPE Fault : ALARM; END_TYPE
+VAR_GLOBAL CONSTANT Say0 : STRING := 'No water'; END_VAR
+FUNCTION_BLOCK B
+VAR_INPUT n, id : DINT; END_VAR VAR h : DINT; END_VAR
+VAR a0 : ALARM := (NeedsAck := NOT (TRUE), Text := Say2, Class := AlarmClass.Info); END_VAR
+a0(Signal := (n + id) / 1 MOD 3 > 1, Ack := (n + id) / 3 MOD 7 = 0, Delay := T#0ms); a0();
+h := h * 5 MOD 1000003; IF a0.Active THEN h := h + 1; END_IF; IF a0.Waiting THEN h := h + 2; END_IF;
+END_FUNCTION_BLOCK
+@scans 23
+@then Main.one.h = 112845
+@then Main.row[1].h = 422570
+@then Main.h = 432869
+@alarms 3
+@alarm Main.one.a0 Info Too hot
+@alarm Main.row[1].a0 Info Too hot
+@alarm Main.a1 Info It isn't open
