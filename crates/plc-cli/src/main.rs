@@ -8,6 +8,7 @@ mod diagnostic;
 mod output;
 mod project;
 mod remote;
+mod tags;
 mod testing;
 
 use std::process::ExitCode;

@@ -1,17 +1,17 @@
 //! `check` and `build`.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process;
 
 use plc_lang::{codes, compile, Limits, SourceFile};
-use plc_project::{Address, Problem, Project, SourceError, Tag};
+use plc_project::{Problem, Project, SourceError};
 use plc_vm::Artifact;
 
-use crate::diagnostic::{Diagnostic, Severity, PROJECT_FILE, SHARED_ADDRESS};
+use crate::diagnostic::{Diagnostic, PROJECT_FILE};
 use crate::output::Outcome;
+use crate::tags;
 
 /// A project that loaded and compiled.
 pub struct Checked {
@@ -67,38 +67,13 @@ fn load(dir: &Path) -> Result<Checked, Vec<Diagnostic>> {
         vec![Diagnostic::error(codes::INTERNAL, problem)]
     })?;
     let mut warnings = found;
-    warnings.extend(shared_addresses(&project.tags));
+    warnings.extend(tags::check(&project, &artifact.symbols));
     Ok(Checked {
         project,
         artifact,
         bytes,
         warnings,
     })
-}
-
-/// One warning for each tag whose address an earlier tag already has.
-fn shared_addresses(tags: &[Tag]) -> Vec<Diagnostic> {
-    let mut first: BTreeMap<Address, &str> = BTreeMap::new();
-    let mut warnings = Vec::new();
-    for tag in tags {
-        let Ok(address) = tag.address.parse::<Address>() else {
-            continue; // no address: `Project::load` refused every other bad text
-        };
-        if let Some(other) = first.get(&address) {
-            warnings.push(Diagnostic {
-                severity: Severity::Warning,
-                file: "tags.toml".to_string(),
-                line: None,
-                column: None,
-                help: None,
-                code: SHARED_ADDRESS,
-                message: format!("tags \"{other}\" and \"{}\" both use {address}", tag.name),
-            });
-        } else {
-            first.insert(address, &tag.name);
-        }
-    }
-    warnings
 }
 
 /// Adds the problems to the outcome, for people and for `--json`.

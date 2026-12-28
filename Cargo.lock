@@ -1428,6 +1428,7 @@ dependencies = [
  "plc-vm",
  "serde",
  "serde_json",
+ "toml",
  "ureq",
 ]
 

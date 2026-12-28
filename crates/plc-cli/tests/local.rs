@@ -93,20 +93,109 @@ fn a_shared_tag_address_is_a_warning() {
     let tag = |name: &str, address: &str| {
         format!("[[tags]]\nname = \"{name}\"\naddress = \"{address}\"\ntype = \"BOOL\"\n")
     };
-    project.write(
-        "tags.toml",
-        &(tag("A", "%IX0.0") + &tag("B", "ix0.0") + &tag("C", "")),
-    );
+    project.write("tags.toml", &(tag("A", "%IX0.0") + &tag("B", "ix0.0")));
     let run = plcctl(&["check", project.arg()]);
     assert_eq!(run.code, 0);
     assert_eq!(
         run.stderr,
-        "tags.toml: [W0001] warning: tags \"A\" and \"B\" both use %IX0.0\n"
+        "tags.toml:6: [W0001] warning: tags \"A\" and \"B\" both use %IX0.0\n"
     );
     let json = plcctl(&["check", project.arg(), "--json"]).json();
     assert_eq!(json["ok"], true);
     assert_eq!(json["problems"][0]["severity"], "warning");
-    assert_eq!(json["problems"][0]["line"], serde_json::Value::Null);
+    assert_eq!(json["problems"][0]["line"], 6);
+}
+
+#[test]
+fn a_tag_that_does_not_fit_its_variable_is_a_warning() {
+    let project = Folder::project();
+    let source = "TYPE Step : (Off, On); END_TYPE
+TYPE Motor : STRUCT Speed : REAL; END_STRUCT; END_TYPE
+PROGRAM Main
+VAR
+    Count : INT; Mode : Step; Name : STRING[9]; Pump : Motor; List : ARRAY[1..3] OF Motor;
+END_VAR
+    Count := 1;
+END_PROGRAM
+";
+    project.write("src/main.st", source);
+    for (name, ty, warning, help) in [
+        ("Main.Count", "INT", "", ""),
+        ("main.pump.speed", "REAL", "", ""),
+        ("Main.List[3].Speed", "REAL", "", ""),
+        ("Main.Mode", "STRING", "", ""),
+        ("Main.Name", "STRING", "", ""),
+        (
+            "Main.Count",
+            "DINT",
+            "is DINT, but the variable is INT",
+            "write type = \"INT\"",
+        ),
+        (
+            "Main.Pump",
+            "REAL",
+            "a variable of type Motor",
+            "only its parts have a value",
+        ),
+        (
+            "Main.Cuont",
+            "INT",
+            "there is no variable Main.Cuont",
+            "did you mean Main.Count?",
+        ),
+        (
+            "Count",
+            "INT",
+            "there is no variable Count",
+            "did you mean Main.Count?",
+        ),
+        (
+            "Main.Pumpe.Speed",
+            "REAL",
+            "no variable",
+            "did you mean Main.Pump.Speed?",
+        ),
+        (
+            "Main.List[2].Sped",
+            "REAL",
+            "no variable",
+            "did you mean Main.List[2].Speed?",
+        ),
+        (
+            "Pumpe.Speed",
+            "REAL",
+            "no variable",
+            "did you mean Main.Pump.Speed?",
+        ),
+        (
+            "Mian.Count",
+            "INT",
+            "no variable",
+            "did you mean Main.Count?",
+        ),
+        ("Main.List[4].Speed", "REAL", "no variable", ""),
+        ("Pressure", "REAL", "no variable", ""),
+    ] {
+        let tag = format!("# A comment\n\n[[tags]]\ntype = \"{ty}\"\nname = \"{name}\"\n");
+        project.write("tags.toml", &tag);
+        let run = plcctl(&["check", project.arg(), "--json"]);
+        assert_eq!(run.code, 0, "{name}: {}", run.stderr);
+        let problems = &run.json()["problems"];
+        if warning.is_empty() {
+            assert_eq!(*problems, serde_json::json!([]), "{name}");
+            continue;
+        }
+        let problem = &problems[0];
+        assert_eq!(problem["code"], "W0002");
+        assert_eq!(problem["severity"], "warning");
+        assert_eq!(
+            (&problem["file"], &problem["line"]),
+            (&"tags.toml".into(), &5.into())
+        );
+        let message = problem["message"].as_str().unwrap();
+        assert!(message.contains(warning), "{message}");
+        assert_eq!(problem["help"].as_str().unwrap_or(""), help, "{name}");
+    }
 }
 
 fn files_in(folder: &Path) -> Vec<String> {

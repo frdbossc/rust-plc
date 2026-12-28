@@ -11,6 +11,8 @@ pub const PROJECT_FILE: &str = "E0001";
 pub const SCENARIO_FILE: &str = "E0002";
 /// Two tags have the same address.
 pub const SHARED_ADDRESS: &str = "W0001";
+/// A tag without an address names no variable, or one of another type.
+pub const WRONG_TAG: &str = "W0002";
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
