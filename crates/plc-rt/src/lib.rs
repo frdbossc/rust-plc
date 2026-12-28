@@ -9,6 +9,7 @@ pub mod jitter;
 pub mod linux;
 pub mod pulse;
 pub mod spsc;
+mod sync;
 pub mod trace;
 pub mod triple_buffer;
 

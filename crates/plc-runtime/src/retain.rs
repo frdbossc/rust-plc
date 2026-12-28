@@ -68,6 +68,11 @@ fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
     Some(*head)
 }
 
+/// Checks whether `file` is a well-formed, CRC-verified retain snapshot (`PLCR` v3).
+pub fn check_bytes(file: &[u8]) -> Result<(), String> {
+    decode(file).map(|_| ())
+}
+
 /// The error is the end of a sentence that starts with the name of the file.
 fn decode(file: &[u8]) -> Result<Saved, String> {
     let damaged = || "is damaged".to_string();

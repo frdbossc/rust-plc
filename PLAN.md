@@ -223,7 +223,7 @@ flowchart LR
 - [x] 2.10 Replace the hand-written JSON and HTTP code. Limit size and nesting depth, so a request can't crash the PLC. Refuse requests from foreign web pages (`Origin` and `Host` check, no `Access-Control-Allow-Origin: *`). Listening on `127.0.0.1` alone doesn't stop a web page open on that PC.
 - [x] 2.11 Correct the systemd service: project path, fieldbus, hardware watchdog, restart policy, `sd_notify`. *Proof: `crates/plc-runtime/src/systemd.rs` (`systemd_unit_configures_notify_project_watchdog_and_restart`, `sends_ready_watchdog_and_stopping_datagrams_to_notify_socket`).*
 - [ ] 2.12 Run several tasks with their own scan time and priority, as set in `plc.toml`.
-- [ ] 2.13 Add tools for the critical parts: `loom` and `miri` for the lock-free buffers, `cargo fuzz` for every parser.
+- [x] 2.13 Add tools for the critical parts: `loom` and `miri` for the lock-free buffers, `cargo fuzz` for every parser. *Proof: `verification/loom/` (`spsc`, `triple_buffer`), `crates/plc-rt/src/{spsc,triple_buffer}.rs` (Miri-checked), `fuzz/fuzz_targets/` (`lang_compile`, `vm_decode`, `project_parse`, `scenario_parse`, `retain_decode`), `.github/workflows/ci.yml` (`verify` job).*
 
 **Gate 2**
 - Fault tests in CI: bus loss, slow scan, stuck scan, program error, malformed request, request from a foreign web page. Each ends in the documented state, and the API still answers (except for the stuck scan, which must restart cleanly).
