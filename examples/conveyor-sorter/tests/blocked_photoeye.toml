@@ -13,7 +13,7 @@ expect = { "%QX0.0" = true, "%QX0.2" = false, "Main.EyeAlarm.Active" = false }
 
 [[step]]
 run_ms = 50
-expect = { "%QX0.0" = false, "%QX0.2" = true, "Main.Alarm" = "EyeBlocked", "Main.EyeAlarm.Active" = true, "Main.EyeAlarm.Waiting" = true }
+expect = { "%QX0.0" = false, "%QX0.2" = true, "Main.EyeAlarm.Active" = true, "Main.EyeAlarm.Waiting" = true }
 
 [[step]]
 set = { "%IX0.1" = true, "%IX0.4" = true }

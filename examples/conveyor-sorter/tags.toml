@@ -63,11 +63,6 @@ comment = "On while the program runs"
 
 # Without an address a tag shows the variable with its name.
 [[tags]]
-name = "Main.Alarm"
-type = "STRING"
-comment = "Why the alarm lamp is on: PartLate or EyeBlocked"
-
-[[tags]]
 name = "Main.PartsSeen"
 type = "UDINT"
 comment = "Parts at the photoeye since the machine was built"

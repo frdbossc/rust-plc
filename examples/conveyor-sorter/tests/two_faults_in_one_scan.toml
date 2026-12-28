@@ -1,0 +1,36 @@
+name = "A late part and a jam in the same scan: both are in the list"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.1" = true, "%IX0.3" = true }
+
+[[step]]
+set = { "%IX0.2" = true }
+
+# The encoder stands still, so this part is late 10 s after it arrives, which is in scan 21.
+[[step]]
+set = { "%IX0.1" = false, "%IX0.2" = false }
+run_ms = 25
+
+[[step]]
+set = { "%IX0.1" = true }
+run_ms = 4975
+
+# Exactly 5 s after the first one, the next part stays in front of the photoeye.
+[[step]]
+set = { "%IX0.1" = false }
+run_ms = 5020
+expect = { "%QX0.0" = true, "%QX0.2" = false }
+
+[[step]]
+expect = { "%QX0.2" = true, "Main.LateAlarm.Active" = true, "Main.LateAlarm.Waiting" = true, "Main.EyeAlarm.Active" = true, "Main.EyeAlarm.Waiting" = true }
+
+# Both are over now, because the belt stands still. They stay until the reset.
+[[step]]
+set = { "%IX0.2" = true }
+run_ms = 100
+expect = { "%QX0.0" = false, "%QX0.2" = true, "Main.LateAlarm.Active" = true, "Main.EyeAlarm.Active" = true }
+
+# One reset is enough for both.
+[[step]]
+set = { "%IX0.1" = true, "%IX0.4" = true }
+expect = { "%QX0.0" = false, "%QX0.2" = false, "Main.LateAlarm.Active" = false, "Main.EyeAlarm.Active" = false }

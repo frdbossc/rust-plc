@@ -52,7 +52,7 @@ expect = { "%QX0.0" = false }
 [[step]]
 set = { "%IX0.2" = true }
 run_ms = 100
-expect = { "%QX0.0" = true, "Main.Alarm" = "None" }
+expect = { "%QX0.0" = true, "%QX0.2" = false }
 ```
 
 It runs in simulated time against your own compiled program. When a check fails, `plcctl` names the file, line, step and value, and exits with code 1, so CI can use it directly.

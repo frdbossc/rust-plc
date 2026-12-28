@@ -18,7 +18,7 @@ expect = { "%QX0.0" = true, "%QX0.2" = false }
 
 [[step]]
 run_ms = 100
-expect = { "%QX0.0" = false, "%QX0.1" = false, "%QX0.2" = true, "Main.Alarm" = "PartLate", "Main.Pusher.Step" = "Idle" }
+expect = { "%QX0.0" = false, "%QX0.1" = false, "%QX0.2" = true, "Main.Pusher.Step" = "Idle" }
 
 # The list of alarms has it, and it waits for somebody.
 [[step]]
@@ -33,7 +33,7 @@ expect = { "%QX0.0" = false, "%QX0.2" = true }
 [[step]]
 set = { "%IX0.2" = false, "%IX0.4" = true }
 run_ms = 100
-expect = { "%QX0.0" = false, "%QX0.2" = false, "Main.Alarm" = "None", "Main.LateAlarm.Active" = false, "Main.LateAlarm.Waiting" = false }
+expect = { "%QX0.0" = false, "%QX0.2" = false, "Main.LateAlarm.Active" = false, "Main.LateAlarm.Waiting" = false }
 
 # The reset button sticks. The alarm still comes the next time, and stays.
 [[step]]
