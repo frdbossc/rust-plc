@@ -11,14 +11,21 @@ const read = (name) => readFileSync(new URL(name, PAGE), "utf8");
 const page = createRequire(import.meta.url)("../../crates/plc-runtime/src/workbench/workbench.js");
 
 describe("pure functions of workbench.js", () => {
-  test("parseValue accepts each type and refuses the rest", () => {
+  test("parseValue accepts each IEC type and refuses the rest", () => {
     assert.deepEqual(page.parseValue("BOOL", " TRUE "), { ok: true, value: true });
     assert.deepEqual(page.parseValue("BOOL", "0"), { ok: true, value: false });
     assert.equal(page.parseValue("BOOL", "yes").ok, false);
-    assert.deepEqual(page.parseValue("INT", "-2147483648"), { ok: true, value: -2147483648 });
-    for (const bad of ["", "1.5", "2147483648", "0x10", "1e3"]) assert.equal(page.parseValue("INT", bad).ok, false, bad);
+    assert.deepEqual(page.parseValue("INT", "-32768"), { ok: true, value: -32768 });
+    assert.equal(page.parseValue("INT", "40000").ok, false);
+    assert.deepEqual(page.parseValue("DINT", "-2147483648"), { ok: true, value: -2147483648 });
+    for (const bad of ["", "1.5", "2147483648", "0x10", "1e3"]) assert.equal(page.parseValue("DINT", bad).ok, false, bad);
+    assert.deepEqual(page.parseValue("ULINT", "9007199254740993"), { ok: true, value: "9007199254740993" });
     assert.deepEqual(page.parseValue("REAL", "-1.5e2"), { ok: true, value: -150 });
     for (const bad of ["", " ", "NaN", "Infinity", "1,5", "1e999"]) assert.equal(page.parseValue("REAL", bad).ok, false, bad);
+    assert.deepEqual(page.parseValue("TIME", "T#150ms"), { ok: true, value: "T#150ms" });
+    assert.equal(page.parseValue("TIME", "150ms").ok, false);
+    assert.deepEqual(page.parseValue("STRING[80]", " hello "), { ok: true, value: " hello " });
+    assert.deepEqual(page.parseValue("MachineMode", "Auto"), { ok: true, value: "Auto" });
   });
 
   test("values, times and checksums are formatted", () => {
@@ -32,17 +39,21 @@ describe("pure functions of workbench.js", () => {
     assert.equal(page.formatCrc("abc"), "abc");
   });
 
-  test("commands follow the state, and nothing works offline", () => {
+  test("commands follow the state, recovery, and nothing works offline", () => {
     assert.deepEqual(page.commandsFor("STOP", true), { start: true, stop: false, reset: false });
     assert.deepEqual(page.commandsFor("RUN", true), { start: false, stop: true, reset: false });
+    assert.deepEqual(page.commandsFor("STARTING", true), { start: false, stop: true, reset: false });
     assert.deepEqual(page.commandsFor("FAULT", true), { start: false, stop: false, reset: true });
+    assert.deepEqual(page.commandsFor("FAULT", true, { then: "RUN", in_s: 3 }), { start: false, stop: true, reset: true });
     assert.deepEqual(page.commandsFor("RUN", false), { start: false, stop: false, reset: false });
   });
 
   test("addresses and bits", () => {
     assert.equal(page.pointAddress("di", 0), "IX0.0");
     assert.equal(page.pointAddress("dq", 63), "QX7.7");
-    assert.equal(page.pointAddress("encoders", 3), "ENC3");
+    assert.equal(page.pointAddress("ai", 0), "IW64");
+    assert.equal(page.pointAddress("aq", 1), "QW66");
+    assert.equal(page.pointAddress("encoders", 3), "ID92");
     assert.equal(page.normAddress("%qx1.2"), "QX1.2");
     assert.equal(page.bitOf([0, 4], 10), 1);
     assert.equal(page.ioValue({ di: [2] }, "di", 1), 1);
@@ -87,6 +98,42 @@ describe("pure functions of workbench.js", () => {
     assert.equal(page.themeName("slate-dark"), "slate-dark");
     assert.equal(page.themeName(null), "tia-light");
     assert.equal(page.themeName("x"), "tia-light");
+  });
+
+  test("rack validator mirrors runtime rules (safety terminals, unknown modules, capacity)", () => {
+    const ok = page.validateHardwareRack({ fieldbus: "ethercat", interface: "enp2s0" }, [
+      { slot: 0, module: "IPC-CPU" },
+      { slot: 1, module: "EK1100" },
+      { slot: 2, module: "EL1008" },
+      { slot: 3, module: "EL2008" },
+    ]);
+    assert.equal(ok.ok, true);
+    assert.equal(ok.used.di, 1);
+    assert.equal(ok.used.dq, 1);
+
+    const safeFail = page.validateHardwareRack({ fieldbus: "ethercat", interface: "enp2s0" }, [
+      { slot: 0, module: "IPC-CPU" },
+      { slot: 1, module: "EL1904" },
+    ]);
+    assert.equal(safeFail.ok, false);
+    assert.match(safeFail.problems[0].message, /safety/i);
+
+    const unkFail = page.validateHardwareRack({ fieldbus: "ethercat", interface: "enp2s0" }, [
+      { slot: 0, module: "IPC-CPU" },
+      { slot: 1, module: "UNKNOWN-99" },
+    ]);
+    assert.equal(unkFail.ok, false);
+  });
+
+  test("cross-reference finds reads, writes, alarms, and HMI bindings", () => {
+    const refs = page.buildCrossReference("%IX0.0", {
+      folders: [{ name: "01_Safety", blocks: [{ id: "b1", name: "FC1", code: "SafetyOk := %IX0.0;" }] }],
+      tags: [{ name: "EStop", address: "%IX0.0", type: "BOOL", safety: true }],
+      alarms: [{ id: 1001, trigger: "%IX0.0", area: "Safety", text: "Open" }],
+      watchTables: [{ name: "WT1", items: [{ kind: "io", ref: "IX0.0" }] }],
+      hmiScreens: [{ name: "Main", widgets: [{ id: "w1", type: "light", label: "OK", bind: "%IX0.0" }] }],
+    });
+    assert.equal(refs.length, 5);
   });
 });
 
@@ -201,12 +248,14 @@ describe("mock against the contract", () => {
 
   test("status, variables, io, tags, hardware, events and trace have the contract's fields", async () => {
     const status = await get("/api/status");
-    assert.deepEqual(keys(status), ["active_forces", "cycle", "fault", "fieldbus", "name", "outputs_off", "period_us", "program", "state", "timing", "uptime_s"]);
+    assert.deepEqual(keys(status), ["active_forces", "cycle", "fault", "fieldbus", "lost_frames", "name", "outputs_off", "period_us", "program", "recovery", "state", "timing", "uptime_s"]);
     assert.deepEqual(keys(status.program), ["crc", "layout_symbols", "ops"]);
     assert.deepEqual(keys(status.timing), ["avg_exec_us", "max_exec_us", "max_jitter_us", "overruns", "p99_jitter_us"]);
-    for (const v of await get("/api/variables")) {
+    const varsPage = await get("/api/variables");
+    assert.equal(typeof varsPage.total, "number");
+    assert.ok(Array.isArray(varsPage.variables));
+    for (const v of varsPage.variables) {
       assert.deepEqual(keys(v), ["name", "retain", "type", "value"]);
-      assert.ok(["BOOL", "INT", "REAL"].includes(v.type));
     }
     const io = await get("/api/io");
     assert.deepEqual(["di", "dq", "ai", "aq", "encoders"].map((k) => io[k].length), [8, 8, 8, 8, 4]);
@@ -231,12 +280,12 @@ describe("mock against the contract", () => {
   });
 
   test("writes a variable of the right type only", async () => {
-    assert.equal((await mock.call("PUT", "/api/variables/setpoint", { body: { value: 70 } })).status, 200);
-    assert.equal((await get("/api/variables")).find((v) => v.name === "Setpoint").value, 70);
-    refused(await mock.call("PUT", "/api/variables/SortedParts", { body: { value: 1.5 } }), 400);
-    refused(await mock.call("PUT", "/api/variables/Running", { body: { value: 1 } }), 400);
+    assert.equal((await mock.call("PUT", "/api/variables/Main.Setpoint", { body: { value: 70 } })).status, 200);
+    assert.equal((await get("/api/variables/Main.Setpoint")).value, 70);
+    refused(await mock.call("PUT", "/api/variables/Main.SortedParts", { body: { value: 1.5 } }), 400);
+    refused(await mock.call("PUT", "/api/variables/Main.Running", { body: { value: 1 } }), 400);
     refused(await mock.call("PUT", "/api/variables/Nothing", { body: { value: 1 } }), 404);
-    refused(await mock.call("PUT", "/api/variables/Running", { body: "{" }), 400);
+    refused(await mock.call("PUT", "/api/variables/Main.Running", { body: "{" }), 400);
   });
 
   test("commands follow STOP, RUN and FAULT", async () => {
@@ -269,30 +318,30 @@ describe("mock against the contract", () => {
   test("forces apply to inputs and outputs, but outputs stay off in STOP", async () => {
     const force = (address, value) => mock.call("PUT", "/api/forces/" + address, { body: { value } });
     assert.equal((await force("QX1.3", true)).status, 200);
-    assert.equal((await force("IW2", 123)).status, 200);
+    assert.equal((await force("IW68", 123)).status, 200);
     let io = await get("/api/io");
     assert.equal(io.dq[1], 8);
     assert.equal(io.ai[2], 123);
     assert.equal((await get("/api/status")).active_forces, 2);
-    assert.deepEqual(await get("/api/forces"), [{ address: "QX1.3", value: true }, { address: "IW2", value: 123 }]);
+    assert.deepEqual(await get("/api/forces"), [{ address: "QX1.3", value: true }, { address: "IW68", value: 123 }]);
     await mock.call("POST", "/api/command", { body: { command: "stop" } });
     io = await get("/api/io");
     assert.ok(io.dq.every((b) => b === 0) && io.aq.every((v) => v === 0));
     await mock.call("POST", "/api/command", { body: { command: "start" } });
-    assert.equal((await mock.call("DELETE", "/api/forces/IW2")).status, 200);
+    assert.equal((await mock.call("DELETE", "/api/forces/IW68")).status, 200);
     assert.equal((await get("/api/forces")).length, 1);
     assert.equal((await mock.call("DELETE", "/api/forces")).status, 200);
     assert.equal((await get("/api/status")).active_forces, 0);
-    refused(await force("IW9", 1), 404);
+    refused(await force("IW0", 1), 404);
     refused(await force("IX0.0", 1), 400);
   });
 
   test("sets simulator inputs, all or nothing", async () => {
     const set = (body) => mock.call("PUT", "/api/sim/inputs", { body });
-    assert.equal((await set({ "%IX1.1": true, "%IW1": 5, "%ENC1": 100 })).status, 200);
+    assert.equal((await set({ "%IX1.1": true, "%IW66": 5, "%ID84": 100 })).status, 200);
     const io = await get("/api/io");
     assert.deepEqual([io.di[1], io.ai[1], io.encoders[1]], [2, 5, 100]);
-    refused(await set({ "%IW1": 9, "%QX0.0": true }), 400);
+    refused(await set({ "%IW66": 9, "%QX0.0": true }), 400);
     assert.equal((await get("/api/io")).ai[1], 5);
   });
 
@@ -303,9 +352,15 @@ describe("mock against the contract", () => {
     assert.equal((await mock.call("POST", "/api/trace/rearm", { headers: own })).status, 200);
     refused(await mock.call("PUT", "/api/program", { body: Buffer.alloc(1024 * 1024 + 1) }), 413);
     refused(await mock.call("PUT", "/api/program", { body: "nonsense" }), 422);
-    // plcctl reads the status until the PLC reports the checksum of the file it sent.
+    // POST /api/program/plan returns change report without mutating CRC
     const file = Buffer.from("PLCB....\x01\x02\x03\x04", "latin1");
-    assert.equal((await mock.call("PUT", "/api/program", { body: file })).status, 200);
+    const plan = await mock.call("POST", "/api/program/plan", { body: file });
+    assert.equal(plan.status, 200);
+    assert.equal(plan.body.crc, 0x04030201);
+    assert.notEqual((await mock.call("GET", "/api/status")).body.program.crc, 0x04030201);
+    // PUT /api/program applies the change and returns the report
+    const applied = await mock.call("PUT", "/api/program", { body: file });
+    assert.equal(applied.status, 200);
     assert.equal((await mock.call("GET", "/api/status")).body.program.crc, 0x04030201);
     refused(await mock.call("GET", "/api/nothing"), 404);
   });
@@ -316,7 +371,7 @@ describe("mock against the contract", () => {
       refused(await other.call("PUT", "/api/sim/inputs", { body: { "%IX0.0": true } }), 409);
       const status = (await other.call("GET", "/api/status")).body;
       assert.match(status.name, /<img src=x onerror=/);
-      const name = (await other.call("GET", "/api/variables")).body.find((v) => v.name.startsWith("<img")).name;
+      const name = (await other.call("GET", "/api/variables")).body.variables.find((v) => v.name.startsWith("<img")).name;
       const put = await other.call("PUT", "/api/variables/" + encodeURIComponent(name), { body: { value: 7 } });
       assert.equal(put.status, 200, put.text);
     } finally {

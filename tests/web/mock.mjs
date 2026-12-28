@@ -27,34 +27,49 @@ class ApiError extends Error {
   }
 }
 
-/** "IX0.1" (with or without "%") -> { area, index, bit } or null. */
+/** "IX0.1", "IW64", "QW66", or "ID80" (with or without "%") -> { area, index, bit } or null. */
 export function parseAddress(text) {
   const a = String(text).replace(/^%/, "").toUpperCase();
   let m = /^([IQ])X([0-7])\.([0-7])$/.exec(a);
   if (m) return { area: m[1] === "I" ? "di" : "dq", index: Number(m[2]), bit: Number(m[3]), name: a };
-  m = /^([IQ])W([0-7])$/.exec(a);
-  if (m) return { area: m[1] === "I" ? "ai" : "aq", index: Number(m[2]), name: a };
-  m = /^ENC([0-3])$/.exec(a);
-  return m ? { area: "encoders", index: Number(m[1]), name: a } : null;
+  m = /^([IQ])W(\d+)$/.exec(a);
+  if (m) {
+    const byte = Number(m[2]);
+    if (byte >= 64 && byte <= 78 && byte % 2 === 0) {
+      return { area: m[1] === "I" ? "ai" : "aq", index: (byte - 64) / 2, name: a };
+    }
+    return null;
+  }
+  m = /^ID(\d+)$/.exec(a);
+  if (m) {
+    const byte = Number(m[1]);
+    if (byte >= 80 && byte <= 92 && byte % 4 === 0) {
+      return { area: "encoders", index: (byte - 80) / 4, name: a };
+    }
+  }
+  return null;
 }
 
 export function createPlc({ hostile = false, fieldbus = "sim", start = "RUN" } = {}) {
   const variables = [
-    { name: "Running", type: "BOOL", value: false, retain: false },
-    { name: "SortedParts", type: "INT", value: 0, retain: true },
-    { name: "Level", type: "REAL", value: 0, retain: false },
-    { name: "Setpoint", type: "REAL", value: 62.5, retain: true },
-    { name: "Enable", type: "BOOL", value: true, retain: false },
-    { name: "BatchSize", type: "INT", value: 12, retain: true },
+    { name: "Main.Running", type: "BOOL", value: false, retain: false },
+    { name: "Main.SortedParts", type: "UDINT", value: 0, retain: true },
+    { name: "Main.Level", type: "REAL", value: 0, retain: false },
+    { name: "Main.Setpoint", type: "REAL", value: 62.5, retain: true },
+    { name: "Main.Enable", type: "BOOL", value: true, retain: false },
+    { name: "Main.BatchSize", type: "INT", value: 12, retain: true },
+    { name: "Main.PushTime", type: "TIME", value: "T#150ms", retain: false },
+    { name: "Main.Mode", type: "MachineMode", value: "Auto", retain: false },
+    { name: "Main.TotalTicks", type: "ULINT", value: "9007199254740993", retain: false },
   ];
   const tags = [
     { name: "Safety.EStopHealthy", address: "%IX0.0", type: "BOOL", safety: true, comment: "Contact of the safety relay" },
     { name: "Operator.Start", address: "%IX0.1", type: "BOOL", safety: false, comment: "Start button" },
     { name: "Lamp.Run", address: "%QX0.0", type: "BOOL", safety: false, comment: "Green lamp" },
-    { name: "Tank.LevelRaw", address: "%IW0", type: "INT", safety: false, comment: "Level sensor" },
-    { name: "Valve.Command", address: "%QW0", type: "INT", safety: false, comment: "0..10 V valve" },
-    { name: "Drive.Position", address: "%ENC0", type: "INT", safety: false, comment: "" },
-    { name: "Setpoint", address: "", type: "REAL", safety: false, comment: "Not on the process image" },
+    { name: "Tank.LevelRaw", address: "%IW64", type: "INT", safety: false, comment: "Level sensor" },
+    { name: "Valve.Command", address: "%QW64", type: "INT", safety: false, comment: "0..10 V valve" },
+    { name: "Drive.Position", address: "%ID80", type: "DINT", safety: false, comment: "" },
+    { name: "Main.Setpoint", address: "", type: "REAL", safety: false, comment: "Not on the process image" },
   ];
   const hardware = [
     { slot: 0, module: "IPC-CPU", part_number: "Linux-RT-x64", role: "CPU", address_range: "", description: "Scan engine" },
@@ -80,6 +95,8 @@ export function createPlc({ hostile = false, fieldbus = "sim", start = "RUN" } =
   let samples = [];
   let plcState = start;
   let fault = null;
+  let recovery = null;
+  let lostFrames = 0;
   let cycle = 0;
   let overruns = 0;
   let trigger = null;
@@ -160,8 +177,14 @@ export function createPlc({ hostile = false, fieldbus = "sim", start = "RUN" } =
 
   function typed(type, value) {
     if (type === "BOOL") return typeof value === "boolean";
-    if (type === "INT") return Number.isInteger(value) && value >= -2147483648 && value <= 2147483647;
-    return typeof value === "number" && Number.isFinite(value);
+    if (type === "INT") return Number.isInteger(value) && value >= -32768 && value <= 32767;
+    if (type === "DINT") return Number.isInteger(value) && value >= -2147483648 && value <= 2147483647;
+    if (type === "UDINT") return Number.isInteger(value) && value >= 0 && value <= 4294967295;
+    if (type === "LINT" || type === "ULINT" || type === "LWORD" || type === "TIME" || type.startsWith("STRING")) {
+      return typeof value === "string";
+    }
+    if (type === "REAL" || type === "LREAL") return typeof value === "number" && Number.isFinite(value);
+    return typeof value === "string" && value.length > 0;
   }
 
   function point(text) {
@@ -171,7 +194,7 @@ export function createPlc({ hostile = false, fieldbus = "sim", start = "RUN" } =
   }
 
   function pointValue(a, value) {
-    const type = a.bit === undefined ? "INT" : "BOOL";
+    const type = a.bit === undefined ? (a.area === "encoders" ? "DINT" : "INT") : "BOOL";
     if (!typed(type, value)) throw new ApiError(400, `%${a.name} takes a ${type} value.`);
     return value;
   }
@@ -182,18 +205,40 @@ export function createPlc({ hostile = false, fieldbus = "sim", start = "RUN" } =
       state: plcState,
       fault,
       outputs_off: [...actual.dq, ...actual.aq].every((value) => value === 0),
+      recovery,
       cycle,
       period_us: PERIOD_US,
       fieldbus,
+      lost_frames: lostFrames,
       active_forces: forces.size,
       program: { crc, ops: 214, layout_symbols: variables.length },
       timing: { avg_exec_us: 19.6, max_exec_us: 41, p99_jitter_us: 22, max_jitter_us: 63, overruns },
       uptime_s: Math.floor((Date.now() - started) / 1000) + 93784,
     }),
-    variables: () => variables,
-    setProgram(body) {
+    variables(params) {
+      const prefix = (params && params.get("prefix")) || "";
+      const offset = Math.max(0, Number((params && params.get("offset")) || 0) || 0);
+      const limit = Math.min(10000, Math.max(1, Number((params && params.get("limit")) || 1000) || 1000));
+      const matched = prefix
+        ? variables.filter((v) => v.name.toLowerCase() === prefix.toLowerCase() || v.name.toLowerCase().startsWith(prefix.toLowerCase() + "."))
+        : variables;
+      if (prefix && !matched.length) throw new ApiError(404, `No variables under "${prefix}".`);
+      return { total: matched.length, variables: matched.slice(offset, offset + limit) };
+    },
+    variable(variableName) {
+      const variable = variables.find((v) => v.name.toLowerCase() === variableName.toLowerCase());
+      if (!variable) throw new ApiError(404, `No variable named "${variableName}".`);
+      return variable;
+    },
+    planProgram(body) {
       if (body.length < 8 || body.subarray(0, 4).toString() !== "PLCB") throw new ApiError(422, "Not a program file.");
-      crc = body.readUInt32LE(body.length - 4); // a program file ends with its checksum
+      const nextCrc = body.readUInt32LE(body.length - 4);
+      return { crc: nextCrc, kept: variables.length, new: [], lost: [], retyped: [], left_out: 0 };
+    },
+    setProgram(body) {
+      const report = api.planProgram(body);
+      crc = report.crc;
+      return report;
     },
     setVariable(variableName, body) {
       const variable = variables.find((v) => v.name.toLowerCase() === variableName.toLowerCase());
@@ -238,13 +283,17 @@ export function createPlc({ hostile = false, fieldbus = "sim", start = "RUN" } =
       scan();
     },
     command(body) {
-      const allowed = { start: "STOP", stop: "RUN", reset: "FAULT" };
-      if (!Object.hasOwn(allowed, body.command)) throw new ApiError(400, "Unknown command.");
-      if (plcState !== allowed[body.command]) {
+      if (!["start", "stop", "reset"].includes(body.command)) throw new ApiError(400, "Unknown command.");
+      const ok =
+        (body.command === "start" && plcState === "STOP") ||
+        (body.command === "stop" && (plcState === "RUN" || plcState === "STARTING" || (plcState === "FAULT" && recovery !== null))) ||
+        (body.command === "reset" && plcState === "FAULT");
+      if (!ok) {
         throw new ApiError(409, `Cannot ${body.command} while the PLC is in ${plcState}.`);
       }
       plcState = body.command === "start" ? "RUN" : "STOP";
-      if (body.command === "reset") fault = null;
+      if (body.command === "reset") { fault = null; recovery = null; }
+      if (body.command === "stop") recovery = null;
       log("INFO", "CPU", `${body.command}: now ${plcState}`);
       scan();
     },
@@ -309,7 +358,8 @@ function checkSender(request) {
 
 async function handle(plc, request, response) {
   checkSender(request);
-  const path = new URL(request.url, "http://mock").pathname;
+  const url = new URL(request.url, "http://mock");
+  const path = url.pathname;
   const method = request.method;
   const route = `${method} ${path}`;
   const { api } = plc;
@@ -320,9 +370,9 @@ async function handle(plc, request, response) {
   }
   const body = await readBody(request);
   const done = () => send(response, 200, {});
+  if (route === "GET /api/variables") return send(response, 200, api.variables(url.searchParams));
   const get = {
     "/api/status": api.status,
-    "/api/variables": api.variables,
     "/api/io": api.io,
     "/api/tags": api.tags,
     "/api/hardware": api.hardware,
@@ -337,6 +387,9 @@ async function handle(plc, request, response) {
   }
 
   let match = /^\/api\/variables\/([^/]+)$/.exec(path);
+  if (match && method === "GET") {
+    return send(response, 200, api.variable(decodeURIComponent(match[1])));
+  }
   if (match && method === "PUT") {
     api.setVariable(decodeURIComponent(match[1]), json(body));
     return done();
@@ -362,9 +415,11 @@ async function handle(plc, request, response) {
     api.command(json(body));
     return done();
   }
+  if (route === "POST /api/program/plan") {
+    return send(response, 200, api.planProgram(body));
+  }
   if (route === "PUT /api/program") {
-    api.setProgram(body);
-    return done();
+    return send(response, 200, api.setProgram(body));
   }
   if (route === "POST /api/trace/rearm") {
     api.rearm();
