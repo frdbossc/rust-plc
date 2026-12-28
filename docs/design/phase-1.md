@@ -285,7 +285,7 @@ For clients of before phase 3. Everything that isn't here is as it was.
 1. `GET /api/variables` gives an object, in parts of 1000 variables unless `limit` says otherwise. Show `total`, and use `prefix` and `offset` for the rest.
 
    ```json
-   {"total": 51, "variables": [
+   {"total": 53, "variables": [
      {"name": "Main.Pusher.PushTime", "type": "TIME", "value": "T#150ms", "retain": false},
      {"name": "Main.Pusher.Step", "type": "DiverterStep", "value": "Tracking", "retain": false},
      {"name": "Main.PartsSeen", "type": "UDINT", "value": 12, "retain": true}]}
