@@ -412,8 +412,8 @@ impl RetainFile {
                 "variables"
             };
             told.warn(format!(
-                "The program no longer retains {}, or with another type. The last saved values \
-                 are in the file. {kept}",
+                "No longer retained, or of another type: {}. The last saved values are in the \
+                 file. {kept}",
                 named(gone.len(), what, gone.iter())
             ));
         }

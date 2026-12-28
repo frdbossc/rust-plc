@@ -226,7 +226,17 @@ impl Desk {
         })
     }
 
-    /// Everything, for the file with the retained variables and for OPC UA.
+    /// Reads from the copy itself. `look` must not call the desk again.
+    pub fn look<R>(
+        &self,
+        scan: &dyn Scan,
+        look: impl FnOnce(&Artifact, &Snapshot) -> R,
+    ) -> Result<R> {
+        self.read(scan, |_, artifact, copy| look(artifact, copy))
+    }
+
+    /// Everything, for the file with the retained variables and for OPC UA. This is a copy of all
+    /// variables, so it is not for what clients ask.
     pub fn values(&self, scan: &dyn Scan) -> Result<Values> {
         self.read(scan, |generation, artifact, copy| Values {
             generation,

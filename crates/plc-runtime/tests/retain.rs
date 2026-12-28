@@ -201,7 +201,7 @@ fn a_change_saves_first_and_names_what_is_no_longer_retained() {
         .ok();
     let new = common::compile("VAR RETAIN Other : INT; END_VAR");
     plc.call("PUT", "/api/program", &new.encode()).ok();
-    let text = "no longer retains 1 variable (Main.Hours)";
+    let text = "No longer retained, or of another type: 1 variable (Main.Hours)";
     assert!(plc.has_event("WARN", text), "{}", plc.get("/api/events"));
     let names = retain_files(&project);
     assert_eq!(names.len(), 2, "{names:?}");

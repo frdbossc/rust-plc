@@ -221,7 +221,7 @@ On `127.0.0.1:8080` unless `--http HOST:PORT` or `--http off` is given. All bodi
 
 A change waits until a scan has taken it, so the next `GET` shows it (a trace only every 50 ms). When the scan doesn't answer within 3 periods and 1 s, the answer is 503; the change may still happen later. Reading variables and tags also needs an answer of the scan, so that no old value is shown as a new one, and gives 503 too. `/api/io` gives 503 when the newest scan is older than that. After the scan has ended, the last values can be read. `/api/status` always answers.
 
-To read variables, the scan makes a copy of all of them. All readers share it. While the bus runs, there is one in 10 ms at most, and copying takes at most a tenth of the time, so a PLC with 16 MiB of variables makes one in about 20 ms. A scan after one that was too late makes none. So reading can't stop the PLC, and an answer can take that long. A bug in one request gives 500, and the PLC goes on.
+To read variables, the scan makes a copy of all of them. All readers share it. While the bus runs, there is one in 10 ms at most, and copying takes about 2 % of the time at most, so a PLC with 16 MiB of variables makes one in about 100 ms. A scan after one that was too late makes none. So reading can't stop the PLC, and an answer can take that long. A bug in one request gives 500, and the PLC goes on.
 
 | Request | Result |
 |---|---|
@@ -271,6 +271,18 @@ Limits:
 - 16 answers of more than 64 KiB on their way at the same time, otherwise 503.
 - 64 connections. A new one always gets in: the PLC closes the one that has kept it waiting for the longest time. A connection without a request that is being worked on closes after 10 s.
 - 8 requests at the same time and 4 to `/mcp`; more wait. After 5 s the answer is 503. A `stop` doesn't wait for these.
+
+**Memory.** When the system has no memory left, it ends the process, and nothing turns the outputs off. So every limit above also counts for the memory. Counted together at their worst:
+
+| What | MiB |
+|---|---|
+| heads and bodies of 64 connections, 4 long MCP messages, and all of them as JSON | 50 |
+| answers that are being made: 8 requests and 4 MCP messages | 120 |
+| 16 large answers and 48 short ones on their way | 100 |
+| the running program: 6 times `memory_kib`, and its instructions, lines and names | 6 × M + 35 |
+| a new one: the same, the file, and the file taken apart | 9 × M + 75 |
+
+Together that is about 400 MiB with the default `memory_kib` of 1024, and 620 MiB with the highest of 16384. Measured with clients that do all of this at the same time: 89 and 381 MiB. `--opcua-port` adds up to 200 MiB for 16 clients on this computer. A PLC that nobody asks for anything takes 10 MiB, and 86 with 16 MiB of variables.
 
 A request with an `Origin` header that isn't this server is refused with 403, and so is a `Host` header that isn't an IP address, `localhost` or the host of `--http`. This counts for every path. No `Access-Control-Allow-*` headers.
 

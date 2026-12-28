@@ -1,7 +1,9 @@
 //! Variables, retained variables and the online change. The [`Desk`] does the work.
 
+use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread;
 use std::time::Instant;
 
 use plc_project::Tag;
@@ -41,6 +43,17 @@ impl Scan for Service {
     fn has_ended(&self) -> bool {
         self.scan_is_over.load(Ordering::Acquire)
     }
+}
+
+/// Runs `work` on a thread that has nothing else to do. The memory allocator keeps freed memory for
+/// the thread that had it, and a program would leave tens of megabytes behind in each thread of
+/// the web server.
+fn on_one_thread<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    let thread = thread::Builder::new().name("plc-program".to_string());
+    thread::scope(|scope| match thread.spawn_scoped(scope, work) {
+        Ok(thread) => thread.join().unwrap_or_else(|bug| resume_unwind(bug)),
+        Err(e) => panic!("cannot start a thread: {e}"), // as `thread::spawn` does
+    })
 }
 
 /// The right to send a program. There is one at a time, because a program can take a lot of
@@ -98,6 +111,10 @@ impl Service {
 
     /// Online change to the program in `plcb`, the content of a `.plcb` file.
     pub fn change_program(&self, _: &Upload, plcb: &[u8]) -> Result<ChangeView> {
+        on_one_thread(|| self.change_to(plcb))
+    }
+
+    fn change_to(&self, plcb: &[u8]) -> Result<ChangeView> {
         let new = self.decode(plcb)?;
         self.check_scan()?;
         // The new program may not have all of them.
@@ -149,9 +166,11 @@ impl Service {
 
     /// What [`Service::change_program`] would do with the variables. Nothing changes.
     pub fn plan_change(&self, _: &Upload, plcb: &[u8]) -> Result<ChangeView> {
-        let new = self.decode(plcb)?;
-        let report = self.desk.plan(self, &new)?;
-        Ok(ChangeView::new(&new, report))
+        on_one_thread(|| {
+            let new = self.decode(plcb)?;
+            let report = self.desk.plan(self, &new)?;
+            Ok(ChangeView::new(&new, report))
+        })
     }
 
     /// A program that can run here.

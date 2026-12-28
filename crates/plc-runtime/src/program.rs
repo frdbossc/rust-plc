@@ -23,9 +23,10 @@ pub const MAX_VALUE: usize = 255;
 /// Between two copies that somebody asked for. All readers share them, so more readers don't make
 /// more copies.
 const COPY_PAUSE_NS: u64 = 10_000_000;
-/// The pause is also this many times as long as the last copy took. So copying takes at most a
-/// tenth of the time, however many variables there are.
-const COPY_SHARE: u64 = 10;
+/// The pause is also this many times as long as the last copy took. So copying takes about 2 % of
+/// the time at most, however many variables there are: the time in the program stands still when
+/// a scan takes too long.
+const COPY_SHARE: u64 = 50;
 /// The copy may have taken long because something else had the CPU.
 const LONGEST_PAUSE_NS: u64 = 200_000_000;
 /// A scan that comes too late anyway makes no copy, but nobody waits longer than this.

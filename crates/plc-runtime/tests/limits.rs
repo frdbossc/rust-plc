@@ -97,9 +97,9 @@ fn many_large_requests_take_little_memory() {
 
     // Clients that ask for a lot and don't take it.
     let page = "/api/variables?limit=10000";
-    let clients: Vec<_> = (0..50).map(|_| begin(at, "GET", page, 0, 0)).collect();
+    let clients: Vec<_> = (0..60).map(|_| begin(at, "GET", page, 0, 0)).collect();
     std::thread::sleep(Duration::from_secs(1));
-    check("answers", 250);
+    check("answers", 110);
     drop(clients);
 }
 

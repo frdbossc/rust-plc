@@ -2,10 +2,9 @@
 
 use plc_project::{Address, Tag};
 use plc_sim::InputImage;
-use plc_vm::{Elementary, TypeDef, Value};
+use plc_vm::{Artifact, Elementary, TypeDef, Value};
 use serde_json::{Map, Value as Json};
 
-use crate::desk::Values;
 use crate::events::Severity;
 use crate::json::{from_json, to_json};
 use crate::{io, lock, Forces};
@@ -21,7 +20,10 @@ impl Service {
     }
 
     pub fn tags(&self) -> Result<Vec<TagView>> {
-        let values = self.tag_values(&self.values()?);
+        let forces = self.current_forces();
+        let values = self.desk.look(self, |artifact, copy| {
+            self.tag_values(artifact, &copy.data, copy.runs.then_some(&forces))
+        })?;
         let tags = self.tags.iter().zip(values);
         let view = |(tag, value): (&Tag, Option<(TypeDef, Value)>)| TagView {
             name: tag.name.clone(),
@@ -34,20 +36,27 @@ impl Service {
         Ok(tags.map(view).collect())
     }
 
+    pub(crate) fn current_forces(&self) -> Forces {
+        lock(&self.forces).0
+    }
+
     pub(crate) fn tag_list(&self) -> &[Tag] {
         &self.tags
     }
 
-    /// For each tag the value at its address, or of the variable with its name. All of them are
-    /// from one scan.
-    pub(crate) fn tag_values(&self, values: &Values) -> Vec<Option<(TypeDef, Value)>> {
-        let Values { artifact, data, .. } = values;
-        let forces = lock(&self.forces).0;
+    /// For each tag the value at its address in `data`, or of the variable with its name. `forces`
+    /// are for the outputs, when these are on. Forced inputs are in `data`, because the program
+    /// sees them.
+    pub(crate) fn tag_values(
+        &self,
+        artifact: &Artifact,
+        data: &[u8],
+        forces: Option<&Forces>,
+    ) -> Vec<Option<(TypeDef, Value)>> {
         let read = |tag: &Tag| match tag.address.parse::<Address>() {
             Ok(address) => {
-                // Forced inputs are in the data, because the program sees them.
-                let is_forced = values.runs && !address.is_input();
-                let forced = forced(&forces, address).filter(|_| is_forced);
+                let forces = forces.filter(|_| !address.is_input());
+                let forced = forces.and_then(|forces| forced(forces, address));
                 let value = forced.or_else(|| io::read(address, data))?;
                 Some((address_type(address), value))
             }

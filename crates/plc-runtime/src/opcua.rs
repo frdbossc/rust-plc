@@ -180,7 +180,10 @@ fn read(service: &Service) -> Option<Now> {
     }
     let left_out = symbols.count("") - (all.len() - before);
     // The tags of a project never change, and `tag_values` gives them in the same order.
-    let tags = service.tag_list().iter().zip(service.tag_values(&values));
+    let forces = service.current_forces();
+    let forces = values.runs.then_some(&forces);
+    let tags = service.tag_values(&values.artifact, &values.data, forces);
+    let tags = service.tag_list().iter().zip(tags);
     for (tag, value) in tags {
         if let Some((ty, value)) = value {
             all.push((format!("Tag.{}", tag.name), scalar(&ty, value)));
