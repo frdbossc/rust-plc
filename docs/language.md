@@ -799,16 +799,18 @@ END_FUNCTION_BLOCK
 
 | Name | Type | Without it |
 |---|---|---|
-| `Text` | STRING, 1 to 254 characters | refused (E0313) |
+| `Text` | STRING of 1 to 254 characters, without control characters such as `$N` (E0313) | refused (E0313) |
 | `Class` | `AlarmClass` | `AlarmClass#Error` |
 | `NeedsAck` | BOOL | TRUE when `Class` is `Error`, FALSE otherwise |
 
 - **R-9.10.4** A property belongs to the declaration. It is no variable and has no path. It can't be read, written or given in a call, and it can't stand in a start value in `TYPE` (E0313). After an online change the new properties count at once, while `Active`, `Waiting` and the delay go on (R-14.2.4). An alarm that is waiting stays so until somebody acknowledges it, also when `NeedsAck` is FALSE now.
-- **R-9.10.5** `ARRAY OF ALARM` is refused (E0305), because all of them would have the same text. Put the `ALARM` in a FUNCTION_BLOCK, and make an array of that. As `VAR_IN_OUT` it is refused too (E0305), because the block would not know the properties. A block with an `ALARM` inside can be passed.
+- **R-9.10.5** `ARRAY OF ALARM` is refused (E0305), because all of them would have the same text. Put the `ALARM` in a FUNCTION_BLOCK, and make an array of that. `a, b : ALARM := (Text := 'x');` is allowed, and gives two alarms with the same text. As `VAR_IN_OUT` an `ALARM` is refused too (E0305), because the block would not know the properties. A block with an `ALARM` inside can be passed.
 - **R-9.10.6** A call does this, in this order:
   1. A rising edge of `Ack` makes `Waiting` FALSE. Before the first call `Ack` counts as FALSE.
   2. `Active` becomes what `Q` of a `TON` would be, with `Signal` as `IN` and `Delay` as `PT` (9.2). So the alarm goes as soon as `Signal` is FALSE.
   3. When `Active` was FALSE before the call and is TRUE now, and `NeedsAck` is TRUE, `Waiting` becomes TRUE.
+
+Two calls in one scan work one after the other, as with each block. `Active` can then become TRUE and FALSE again in the same scan. The PLC looks at the alarms after the scan, so only `Waiting` tells that such an alarm came.
 
 A button that is held down acknowledges nothing that comes later, and an edge in the scan in which the alarm comes doesn't either. With `Delay := T#20ms`, 10 ms scans and `NeedsAck` TRUE:
 

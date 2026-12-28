@@ -3,6 +3,7 @@
 
 use std::sync::LazyLock;
 
+use plc_vm::alarms::is_text_char;
 use plc_vm::memory::MAX_TEXT;
 use plc_vm::{AlarmClass, Block};
 
@@ -140,9 +141,18 @@ impl<'a> Checker<'a, '_> {
                 let message = "the text of an ALARM can't be empty";
                 return Err(self.report(codes::BAD_PROPERTY, value.span, message));
             }
-            // A character of a string is one byte (R-1.6.2).
             Start::Value(Value::Text(text)) => {
-                properties.text = Some(text.iter().map(|b| char::from(*b)).collect());
+                // A character of a string is one byte (R-1.6.2).
+                let text: String = text.iter().map(|b| char::from(*b)).collect();
+                if let Some(wrong) = text.chars().find(|c| !is_text_char(*c)) {
+                    let message = format!(
+                        "the text of an ALARM is one line without control characters; this has \
+                         ${:02X}",
+                        u32::from(wrong)
+                    );
+                    return Err(self.report(codes::BAD_PROPERTY, value.span, message));
+                }
+                properties.text = Some(text);
             }
             Start::Value(Value::Bool(needs_ack)) => properties.needs_ack = Some(needs_ack),
             Start::Value(Value::Int(number)) => {

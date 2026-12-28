@@ -31,7 +31,7 @@ Chapter 9.10 of [language.md](../language.md) has the inputs, outputs and proper
 
 ## 2. What the PLC does with them
 
-- **A-2.1** The PLC looks at all alarms after each scan. An alarm **comes** when `Active` becomes TRUE, **goes** when it becomes FALSE, and is **acknowledged** when `Waiting` becomes FALSE, no matter who did it. So an alarm of one scan is never missed.
+- **A-2.1** The PLC looks at all alarms after each scan. An alarm **comes** when `Active` becomes TRUE, **goes** when it becomes FALSE, and is **acknowledged** when `Waiting` becomes FALSE, no matter who did it. So an alarm of one scan is never missed. Only when two calls in the same scan make `Active` TRUE and FALSE again, nobody sees it come; when it needs an acknowledgement, it is still in the list as waiting.
 - **A-2.2** The list has each alarm that is active or waiting. One that came and went is still there until somebody has seen it.
 - **A-2.3** Each alarm has the time of day and the scan in which it came the last time, and when it went. After an online change an alarm with the same path keeps them.
 - **A-2.4** Acknowledging from outside makes `Waiting` FALSE between two scans. It works in every state of the PLC. When the alarm isn't waiting, nothing changes and it is no error, because two people may press at the same time.

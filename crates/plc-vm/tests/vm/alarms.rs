@@ -105,6 +105,13 @@ fn alarms_that_are_refused() {
         ("a character that no string can have", |_, a| {
             a.0[0].text = Arc::from("5 €")
         }),
+        ("a second line", |_, a| a.0[0].text = Arc::from("a\nb")),
+        ("an escape for the screen", |_, a| {
+            a.0[0].text = Arc::from("\u{1b}[2J")
+        }),
+        ("a control character above U+007F", |_, a| {
+            a.0[0].text = Arc::from("a\u{85}b")
+        }),
         ("another size", |s, _| match alarm_type(s) {
             TypeDef::Structure { size, .. } => *size = 40,
             _ => unreachable!(),
