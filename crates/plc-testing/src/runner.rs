@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use plc_project::Address;
-use plc_vm::{Artifact, IoBytes, Machine, Value, VmFault};
+use plc_vm::{plan, Artifact, Filter, IoBytes, Machine, Value, VmFault};
 
 use super::report::{Failure, Reading, ScenarioResult};
-use super::scenario::{address_type, Expect, Scenario, Step, Target};
+use super::scenario::{address_type, Expect, Restart, Scenario, Step, Target};
 
 /// Scans that one step takes: `run_ms` in whole scan periods, at least one.
 pub fn scans(run_ms: u32, period_us: u64) -> u64 {
@@ -61,7 +61,27 @@ impl Plc<'_> {
         self.scans_done as f64 * self.period_us as f64 / 1000.0
     }
 
+    /// The outputs are off when the PLC isn't in RUN, and the program time stands still.
+    fn restart(&mut self, restart: Restart) {
+        self.io.outputs.fill(0);
+        if restart == Restart::Stop {
+            return;
+        }
+        let old = std::mem::replace(
+            &mut self.machine,
+            Machine::new(Arc::clone(&self.artifact.program)),
+        );
+        let symbols = &self.artifact.symbols;
+        // The plan for a start has no limit, so it is never too large.
+        if let Ok((plan, _)) = plan(symbols, symbols, Filter::Retained) {
+            self.machine.restore(old.data(), old.now_ns(), &plan);
+        }
+    }
+
     fn run_step(&mut self, step: &Step) -> Result<(), VmFault> {
+        if let Some(restart) = step.restart {
+            self.restart(restart);
+        }
         for (address, value) in &step.set {
             self.set(*address, value);
         }

@@ -143,8 +143,9 @@ fn every_rule_names_its_line() {
     refused("run_ms = 3600001", 3, "run_ms is 3600001");
     refused("run_ms = 1\ntolerance = -0.5", 4, "tolerance");
     refused("run_ms = 1.5", 3, "");
-    refused("", 2, "no set, run_ms or expect");
-    refused("tolerance = 1", 2, "no set, run_ms or expect");
+    refused("", 2, "no restart, set, run_ms or expect");
+    refused("tolerance = 1", 2, "no restart, set, run_ms or expect");
+    refused("restart = \"warm\"", 3, "warm");
     refused("run = 1", 3, "unknown field \"run\"");
     refused(
         "set = { \"%IX0.0\" = true, \"%ix0.0\" = true }",
@@ -300,6 +301,51 @@ expect = { "main.count" = 1, "%qw64" = 25 }
         let result = run(&scenario, &program(), 1000);
         assert!(result.passed, "{:?}", result.failures);
     }
+}
+
+#[test]
+fn a_restart_turns_the_outputs_off_and_keeps_what_the_plc_keeps() {
+    let artifact = compiled(
+        "PROGRAM Main
+VAR Lamp AT %QX0.0 : BOOL; WasOn : BOOL; Count : INT; Now : TIME; END_VAR
+VAR RETAIN Saved : INT; END_VAR
+    WasOn := Lamp;
+    Lamp := TRUE;
+    Count := Count + 1;
+    Saved := Saved + 1;
+    Now := TIME();
+END_PROGRAM",
+    );
+    let check = |restart: &str, count: u32, now: &str| {
+        let text = format!(
+            r#"name = "x"
+[[step]]
+run_ms = 5
+expect = {{ "Main.WasOn" = true, "Main.Count" = 5, "Main.Now" = "T#4ms" }}
+[[step]]
+restart = "{restart}"
+expect = {{ "Main.WasOn" = false, "Main.Count" = {count}, "Main.Saved" = 6, "Main.Now" = "{now}" }}
+"#
+        );
+        let scenario = parse("tests/a.toml", &text, &artifact).unwrap();
+        let result = run(&scenario, &artifact, 1000);
+        assert!(result.passed, "{:?}", result.failures);
+    };
+    check("stop", 6, "T#5ms");
+    check("power", 1, "T#4ms");
+}
+
+#[test]
+fn lines_are_right_with_every_line_end_and_quick_in_a_long_file() {
+    let step = "[[step]]\r\nexpect = { \"Main.Count\" = 0 }\n\n";
+    let steps = 30_000;
+    let mut text = format!("name = \"x\"\n{}", step.repeat(steps));
+    let scenario = scenario(&text);
+    let last = &scenario.steps[steps - 1].expect[0];
+    assert_eq!(last.line, 3 * steps);
+    text.push_str("[[step]]\nexpect = { \"Nope\" = 0 }");
+    let line = 3 * steps + 3;
+    assert!(problems(&text)[0].starts_with(&format!("{line}: ")));
 }
 
 #[test]

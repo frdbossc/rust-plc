@@ -285,16 +285,16 @@ For clients of before phase 3. Everything that isn't here is as it was.
 1. `GET /api/variables` gives an object, in parts of 1000 variables unless `limit` says otherwise. Show `total`, and use `prefix` and `offset` for the rest.
 
    ```json
-   {"total": 28, "variables": [
+   {"total": 51, "variables": [
      {"name": "Main.Pusher.PushTime", "type": "TIME", "value": "T#150ms", "retain": false},
      {"name": "Main.Pusher.Step", "type": "DiverterStep", "value": "Tracking", "retain": false},
-     {"name": "Main.SortedParts", "type": "UDINT", "value": 12, "retain": true}]}
+     {"name": "Main.PartsSeen", "type": "UDINT", "value": 12, "retain": true}]}
    ```
 
-2. Names are full paths: `Main.SortedParts`, no longer `SortedParts`. A path can have `.`, `[`, `]` and `,`. In a URL the last three may be percent-encoded.
+2. Names are full paths: `Main.PartsSeen`, no longer `PartsSeen`. A path can have `.`, `[`, `]` and `,`. In a URL the last three may be percent-encoded.
 3. `type` can be any type of the language: `BOOL`, `BYTE`, `WORD`, `DWORD`, `LWORD`, `SINT`, `USINT`, `INT`, `UINT`, `DINT`, `UDINT`, `LINT`, `ULINT`, `REAL`, `LREAL`, `TIME`, `STRING[80]`, and else it is the name of an enumeration. The names of its values aren't in the API; writing another one gives 400 with all names in the text.
 4. A value is `true` or `false`, a number, a text, or `null` for a REAL that isn't a number. It is a text for STRING, TIME (`"T#1m30s"`), an enumeration (`"Auto"`) and the 64-bit types LINT, ULINT and LWORD (`"9007199254740993"`). `PUT` takes the same forms.
-5. New: `GET /api/variables/{path}` gives one variable, `{"name": "Main.SortedParts", "type": "UDINT", "value": 12, "retain": true}`. `PUT` on a variable with an address gives 409, `{"error": "Main.BeltRun has an address. Use a force or a simulated input"}`.
+5. New: `GET /api/variables/{path}` gives one variable, `{"name": "Main.PartsSeen", "type": "UDINT", "value": 12, "retain": true}`. `PUT` on a variable with an address gives 409, `{"error": "Main.BeltRun has an address. Use a force or a simulated input"}`.
 6. `PUT /api/program` accepts other variables now. The answer has a body, and `POST /api/program/plan` gives the same body without doing it:
 
    ```json
@@ -316,19 +316,21 @@ name = "A part is counted once"
 [[step]]
 set = { "%IX0.0" = true, "%IX0.1" = true }
 run_ms = 25
-expect = { "%QX0.0" = true, "Main.SortedParts" = 1 }
+expect = { "%QX0.0" = true, "Main.Parts" = 1 }
 
 [[step]]
+restart = "stop"
 run_ms = 100
-expect = { "Main.SortedParts" = 1 }
+expect = { "Main.Parts" = 1 }
 ```
 
-A step sets inputs, runs, then checks. Keys are addresses or full paths of variables. `set` accepts inputs only. REAL values compare with `tolerance` (default 0.001). Inputs keep their value until they are set again.
+A step restarts the PLC when it says so, sets inputs, runs, then checks. Keys are addresses or full paths of variables. `set` accepts inputs only. REAL values compare with `tolerance` (default 0.001). Inputs keep their value until they are set again.
 
-- `name` and at least one `[[step]]` are required. A step has `set`, `run_ms`, `expect` (at least one of them) and `tolerance`, which counts for that step only and is 0 or more.
+- `name` and at least one `[[step]]` are required. A step has `restart`, `set`, `run_ms`, `expect` (at least one of them) and `tolerance`, which counts for that step only and is 0 or more.
 - At least one step of a file has `expect`: a file that checks nothing is an error. An empty `set` or `expect` table is an error too.
 - A key that starts with `%` is an address; any other key is the path of a variable, without regard to case. The same input or target twice in one table is an error.
 - Values have the forms of the API, see [language.md](language.md), section 10. A whole number is also good for REAL.
+- `restart = "stop"` is a STOP and a START of the PLC before the step: the outputs go off, and the variables keep their values. `restart = "power"` is a new start of the process: only retained variables keep their values. The program time stands still in between.
 - `run_ms` is a whole number from 0 to 3600000. The step takes `run_ms` divided by the scan period, rounded up, and at least one scan. Simulated time counts whole scans.
 - Each file starts from fresh state. After the first step with a failed check the scenario stops; all failed checks of that step are reported.
 - A file that can't be loaded counts as a failure; the other files still run.

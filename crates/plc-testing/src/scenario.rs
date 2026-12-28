@@ -24,8 +24,19 @@ pub struct Scenario {
     pub steps: Vec<Step>,
 }
 
+/// What happened to the PLC before a step. The outputs were off in between.
+#[derive(Copy, Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Restart {
+    /// STOP and then RUN again: the variables keep their values.
+    Stop,
+    /// The process stopped and started: only retained variables keep their values.
+    Power,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Step {
+    pub restart: Option<Restart>,
     /// Inputs to set before the step runs.
     pub set: Vec<(Address, Value)>,
     pub run_ms: u32,
@@ -62,6 +73,7 @@ type Entries = BTreeMap<Spanned<String>, Spanned<toml::Value>>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StepToml {
+    restart: Option<Restart>,
     set: Option<Spanned<Entries>>,
     run_ms: Option<Spanned<i64>>,
     expect: Option<Spanned<Entries>>,
@@ -142,14 +154,16 @@ pub fn load(project: &Path, file: &str, artifact: &Artifact) -> Result<Scenario,
 /// valid TOML, or has unknown keys, gives only the first one.
 pub fn parse(file: &str, text: &str, artifact: &Artifact) -> Result<Scenario, Vec<Problem>> {
     let parsed: FileToml = toml::from_str(text).map_err(|e| {
-        let line = e.span().map_or(1, |span| line_of(text, span.start));
+        let line = e
+            .span()
+            .map_or(1, |span| line_of(&line_starts(text), span.start));
         let message = e.message().replace('`', "\"");
         let message = message.lines().collect::<Vec<_>>().join("; ");
         vec![problem(file, line, message)]
     })?;
     let mut reader = Reader {
         file,
-        text,
+        lines: line_starts(text),
         artifact,
         problems: Vec::new(),
     };
@@ -181,10 +195,15 @@ fn problem(file: &str, line: usize, message: String) -> Problem {
     }
 }
 
+/// The byte positions where the lines after the first one start.
+fn line_starts(text: &str) -> Vec<usize> {
+    let ends = text.bytes().enumerate().filter(|(_, b)| *b == b'\n');
+    ends.map(|(position, _)| position + 1).collect()
+}
+
 /// The line that holds a byte position, from 1.
-fn line_of(text: &str, position: usize) -> usize {
-    let before = &text.as_bytes()[..position.min(text.len())];
-    1 + before.iter().filter(|&&b| b == b'\n').count()
+fn line_of(starts: &[usize], position: usize) -> usize {
+    1 + starts.partition_point(|start| *start <= position)
 }
 
 /// The entries of a `set` or `expect` table in the order of the file.
@@ -196,24 +215,28 @@ fn in_file_order(entries: Option<Entries>) -> Vec<(Spanned<String>, Spanned<toml
 
 struct Reader<'a> {
     file: &'a str,
-    text: &'a str,
+    /// Of [`line_starts`].
+    lines: Vec<usize>,
     artifact: &'a Artifact,
     problems: Vec<Problem>,
 }
 
 impl Reader<'_> {
     fn add(&mut self, position: usize, message: String) {
-        let line = line_of(self.text, position);
+        let line = line_of(&self.lines, position);
         self.problems.push(problem(self.file, line, message));
     }
 
     fn step(&mut self, step: Spanned<StepToml>) -> Step {
         let at = step.span().start;
         let step = step.into_inner();
-        if step.set.is_none() && step.run_ms.is_none() && step.expect.is_none() {
-            self.add(at, "the step has no set, run_ms or expect".to_string());
+        let is_empty = step.set.is_none() && step.run_ms.is_none() && step.expect.is_none();
+        if is_empty && step.restart.is_none() {
+            let message = "the step has no restart, set, run_ms or expect";
+            self.add(at, message.to_string());
         }
         Step {
+            restart: step.restart,
             run_ms: self.run_ms(step.run_ms),
             tolerance: self.tolerance(step.tolerance),
             set: {
@@ -335,7 +358,7 @@ impl Reader<'_> {
             seen.push(target);
             if let Some(value) = self.value(name, &ty, &value) {
                 expect.push(Expect {
-                    line: line_of(self.text, at),
+                    line: line_of(&self.lines, at),
                     name: name.clone(),
                     target,
                     ty,
