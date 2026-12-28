@@ -38,6 +38,15 @@ plcctl serve examples/conveyor-sorter --url http://127.0.0.1:8080
 
 This opens the project on <http://127.0.0.1:8090>, next to your editor and git: the web page of the PLC, and an API to read, change, check, test and deploy the files. The page doesn't use the files yet; agents and scripts can. It also works while the PLC is off. It listens on this computer only, because nobody has to log in. [docs/design/serve.md](docs/design/serve.md) has all requests.
 
+### On Windows
+
+`plcctl` also runs on Windows; the PLC itself needs Linux. Install Rust with [rustup](https://rustup.rs) and Microsoft's C++ build tools, which its installer offers. Then, in PowerShell:
+
+```powershell
+cargo build --release -p plc-cli
+.\target\release\plcctl.exe serve examples\conveyor-sorter --url http://ADDRESS-OF-THE-PLC:8080
+```
+
 ## A project
 
 ```text
@@ -104,7 +113,7 @@ After a crash, SIGKILL or a power failure, nothing here can turn an output off a
 | `crates/plc-fieldbus`, `crates/plc-sim` | EtherCAT and Modbus TCP; simulated I/O |
 | `deploy/` | systemd service and kernel settings |
 
-`cargo xtask ci` runs every check that CI runs; it needs Node 18 or newer for the web page tests. The design is in [docs/design/](docs/design/), and [AGENTS.md](AGENTS.md) has the rules for working here.
+`cargo xtask ci` runs what CI runs on Linux; it needs Node 18 or newer for the web page tests. The design is in [docs/design/](docs/design/), and [AGENTS.md](AGENTS.md) has the rules for working here.
 
 ## Licence
 

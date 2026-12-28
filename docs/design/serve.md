@@ -32,12 +32,12 @@ Each rule has a number, and a test names it.
 ## 2. Files
 
 - **S-2.1** The service reads and writes only these, below the project folder: `machine.toml`, `tags.toml`, `.st` files under `src/`, and `.toml` files under `tests/`. Every other path is refused, by its text and so in the same way on every system: `..`, absolute paths, other drives, names that Windows keeps for itself or changes, hidden files, and names with a character that Windows or a second decoding would read in another way (`\ : * ? " < > | %`). The name must be exactly that of the file, also in case. Links are not followed, wherever they lead: `src/x.st` could lead to `.git/config`.
-- **S-2.2** A file is read with its `hash`, the SHA-256 of its bytes, and written with the hash that the writer has seen. When the file has changed since, by an editor, git or an agent, the answer is 409 with the new hash (`null` when the file is gone), and nothing is written. A new file needs `"hash": null`, and gives 409 when it is there already. Folders are made when they are needed. The last look at the file is just before it is replaced; somebody who saves exactly in between isn't seen, because no system can lock out an editor.
-- **S-2.3** Writing replaces a file as a whole or not at all, also when the power fails. Only a new file can then be there and still be empty. Line endings and text are written as they came. A file that isn't UTF-8 isn't read, because writing it back would change it.
+- **S-2.2** A file is read with its `hash`, the SHA-256 of its bytes, and written with the hash that the writer has seen. When the file has changed since, by an editor, git or an agent, the answer is 409 with the new hash (`null` when the file is gone), and nothing is written. A new file needs `"hash": null`, and gives 409 when it is there already. Folders are made when they are needed. The last look at the file is just before it is replaced; somebody who saves exactly in between isn't seen, because no system can lock out an editor. A read-only file isn't changed, renamed or removed: 409.
+- **S-2.3** Writing replaces a file as a whole or not at all, also when the power fails. Only a new file can then be there and still be empty. Line endings and text are written as they came. A file that isn't UTF-8 isn't read, because writing it back would change it. On Windows a program can open a file so that nobody else may replace it; then the answer is 500 with what Windows says, and the file is as it was. A new file has the permissions of its folder; a file that is replaced keeps its own on Linux, and on Windows gets those of the folder. A service that is killed while it writes leaves a file `.program.NUMBER.tmp`, and the next start for this project removes it.
 - **S-2.4** Wrong contents may be saved: people save half a program. `check` tells what is wrong.
 - **S-2.5** The service keeps nothing: each request reads the folder again. So git, an editor and an agent can work in it at the same time.
 - **S-2.6** A rename never replaces a file that is there. Another case of the same name is a rename too, also on Windows.
-- **S-2.7** `closed` in the answer of `GET /api/project` lists what the compiler and the tests read, or try to, and this service doesn't, with the reason: links, names it refuses, files that are too long or no UTF-8. Without it a page would show a part of the program as if it were all of it.
+- **S-2.7** `closed` in the answer of `GET /api/project` lists what the compiler and the tests read, or try to, and this service doesn't, with the reason: links, names it refuses, files that are too long or no UTF-8, and on Windows `Src` or `Machine.toml`. Without it a page would show a part of the program as if it were all of it.
 
 ## 3. API
 
@@ -60,8 +60,9 @@ Each rule has a number, and a test names it.
 | 400 | a path that S-2.1 refuses, or a body with something missing, wrong or unknown in it |
 | 403 | another web page, S-1.5 |
 | 404 | there is no such file, or no such request |
-| 409 | the file has changed, is there already or is gone, or another command runs |
+| 409 | the file has changed, is there already, is gone or is read-only, or another command runs |
 | 413, 422 | the file or the body is too long; the file is no UTF-8 text |
+| 500 | the system refuses to read or write the file |
 | 502 | the PLC can't be reached |
 | 503 | too many requests at the same time |
 

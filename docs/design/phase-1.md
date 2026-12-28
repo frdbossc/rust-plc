@@ -25,7 +25,9 @@ The compiler never runs inside `plc-runtime`. The runtime loads only a `.plcb` f
 | `plc-runtime` | all except `plc-lang` and `plc-testing` | yes |
 | `plc-cli` | `plc-http`, `plc-lang`, `plc-project`, `plc-testing`, `plc-vm` | yes |
 
-`plc-runtime` uses `plc-lang` only as a dev-dependency, for its tests, and `plc-cli` uses `plc-runtime` in the same way.
+`plc-runtime` uses `plc-lang` only as a dev-dependency, for its tests, and `plc-cli` uses `plc-runtime` in the same way, on Linux only.
+
+`plcctl` and the crates it uses also run on Windows, where CI tests them. `plc-runtime` is for Linux.
 
 ## plc-vm
 
