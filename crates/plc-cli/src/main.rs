@@ -29,9 +29,17 @@ fn main() -> ExitCode {
         Command::Test { dir } => testing::test_command(&dir),
         Command::Deploy {
             dir,
+            other_machine,
+            plan: true,
+            plc,
+            ..
+        } => testing::plan_command(&dir, other_machine, &plc.url),
+        Command::Deploy {
+            dir,
             skip_tests,
             other_machine,
             plc,
+            ..
         } => testing::deploy_command(&dir, skip_tests, other_machine, &plc.url),
         Command::Remote(command) => remote::run(command),
     };

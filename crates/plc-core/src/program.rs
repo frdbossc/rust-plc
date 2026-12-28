@@ -44,4 +44,8 @@ pub trait PlcProgram<
 
     /// Called once when the engine ends by itself. The engine has turned the outputs off.
     fn on_engine_fault(&mut self, _error: PlcError) {}
+
+    /// Called once at the end of a run, whatever ended it, after `on_engine_fault` and before
+    /// others see the last scan. The outputs in `io` are off.
+    fn on_engine_end(&mut self, _io: &ProcessImage<DI, DO, AI, AO, AXES>) {}
 }

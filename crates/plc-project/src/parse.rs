@@ -4,24 +4,32 @@
 //! position of values that are checked here, so that errors can name a line.
 
 use std::collections::HashSet;
+use std::ops::RangeInclusive;
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use toml::Spanned;
 
 use crate::{
-    rack, Address, MachineConfig, PlcConfig, Problem, ProjectError, RackSlot, Tag, MACHINE_FILE,
-    TAGS_FILE,
+    rack, Address, AfterBusFault, Limits, MachineConfig, PlcConfig, Problem, ProjectError,
+    RackSlot, Tag, MACHINE_FILE, TAGS_FILE,
 };
 
 const DEFAULT_SCAN_PERIOD_US: u64 = 1000;
 const DEFAULT_FIELDBUS: &str = "sim";
 const FIELDBUSES: [&str; 3] = ["sim", "ethercat", "modbus"];
+/// Of a tag. An enumeration is a STRING here: its value is a name.
+const TAG_TYPES: [&str; 17] = [
+    "BOOL", "BYTE", "WORD", "DWORD", "LWORD", "SINT", "USINT", "INT", "UINT", "DINT", "UDINT",
+    "LINT", "ULINT", "REAL", "LREAL", "TIME", "STRING",
+];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MachineFile {
     plc: PlcFile,
+    #[serde(default)]
+    limits: LimitsFile,
     #[serde(default)]
     rack: RackFile,
 }
@@ -38,6 +46,14 @@ struct PlcFile {
     interface: String,
     #[serde(default)]
     dc_sync0: bool,
+    after_bus_fault: Option<Spanned<String>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsFile {
+    memory_kib: Option<Spanned<u32>>,
+    steps_per_scan: Option<Spanned<u32>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -173,6 +189,51 @@ pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
         }
     }
 
+    let after_bus_fault = match &plc.after_bus_fault {
+        None => AfterBusFault::default(),
+        Some(text) => match text.get_ref().as_str() {
+            "stay" => AfterBusFault::Stay,
+            "restart" => AfterBusFault::Restart,
+            other => {
+                let message =
+                    format!("after_bus_fault is {other:?}, expected \"stay\" or \"restart\"");
+                checks.add(text, message);
+                AfterBusFault::default()
+            }
+        },
+    };
+
+    let mut limit =
+        |name: &str, given: Option<Spanned<u32>>, default, range: RangeInclusive<u32>| {
+            let Some(given) = given else {
+                return default;
+            };
+            let value = *given.get_ref();
+            if !range.contains(&value) {
+                let (low, high) = range.into_inner();
+                checks.add(
+                    &given,
+                    format!("{name} is {value}, it must be {low} to {high}"),
+                );
+            }
+            value
+        };
+    let default = Limits::default();
+    let limits = Limits {
+        memory_kib: limit(
+            "memory_kib",
+            file.limits.memory_kib,
+            default.memory_kib,
+            64..=16_384,
+        ),
+        steps_per_scan: limit(
+            "steps_per_scan",
+            file.limits.steps_per_scan,
+            default.steps_per_scan,
+            1_000..=100_000_000,
+        ),
+    };
+
     // Where each slot is in the file: its number, and its module if it has one.
     let mut places = Vec::new();
     let mut slots = Vec::new();
@@ -208,7 +269,9 @@ pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
                 .map_or_else(|| DEFAULT_FIELDBUS.to_string(), Spanned::into_inner),
             interface: plc.interface,
             dc_sync0: plc.dc_sync0,
+            after_bus_fault,
         },
+        limits,
         slots,
     };
     checks.finish(config)
@@ -230,10 +293,12 @@ pub(crate) fn tags(text: &str) -> Result<Vec<Tag>, ProjectError> {
         }
 
         let data_type = tag.data_type.get_ref().as_str();
-        let known = matches!(data_type, "BOOL" | "INT" | "REAL");
+        let known = TAG_TYPES.contains(&data_type);
         if !known {
-            let message =
-                format!("tag {name:?}: unknown type {data_type:?}, expected BOOL, INT or REAL");
+            let message = format!(
+                "tag {name:?}: unknown type {data_type:?}, expected one of {}",
+                TAG_TYPES.join(", ")
+            );
             checks.add(&tag.data_type, message);
         }
 
@@ -241,9 +306,10 @@ pub(crate) fn tags(text: &str) -> Result<Vec<Tag>, ProjectError> {
             match address.get_ref().parse::<Address>() {
                 Err(e) => checks.add(address, format!("tag {name:?}: {e}")),
                 Ok(parsed) => {
-                    let holds = match parsed {
-                        Address::Di { .. } | Address::Dq { .. } => "BOOL",
-                        Address::Ai(_) | Address::Aq(_) | Address::Enc(_) => "INT",
+                    let holds = match parsed.size() {
+                        1 => "BOOL",
+                        2 => "INT",
+                        _ => "DINT",
                     };
                     if known && data_type != holds {
                         let message = format!(

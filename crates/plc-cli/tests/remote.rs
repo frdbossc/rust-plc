@@ -36,11 +36,18 @@ fn plc() -> impl Fn(&Request) -> (u16, String) + Send + 'static {
 
 fn answer(request: &Request) -> (u16, String) {
     let body = match (request.method.as_str(), request.path.as_str()) {
-        ("GET", "/api/variables") => json!([
-            {"name": "Enable", "type": "BOOL", "value": true, "retain": false},
-            {"name": "Count", "type": "INT", "value": 4, "retain": true},
-            {"name": "Level", "type": "REAL", "value": 1.5, "retain": false}
-        ]),
+        ("GET", "/api/variables?limit=10000&prefix=") => json!({ "total": 5, "variables": [
+            {"name": "Main.Enable", "type": "BOOL", "value": true, "retain": false},
+            {"name": "Main.Count", "type": "INT", "value": 4, "retain": true},
+        ] }),
+        ("GET", "/api/variables?limit=10000&prefix=Main.a%5B1%5D") => {
+            json!({ "total": 0, "variables": [] })
+        }
+        ("GET", path) if path.starts_with("/api/variables/") => return variable(path),
+        ("PUT", "/api/program") | ("POST", "/api/program/plan") => json!({
+            "crc": crc_of(&request.body), "kept": 7, "new": ["Main.x"], "lost": ["Main.y"],
+            "retyped": [{"name": "Main.z", "old": "INT", "new": "DINT"}], "left_out": 2
+        }),
         ("GET", "/api/io") => json!({
             "di": [5, 0, 0, 0, 0, 0, 0, 0], "dq": [0, 0, 0, 0, 0, 0, 0, 0],
             "ai": [7, 0, 0, 0, 0, 0, 0, 0], "aq": [0, 0, 0, 0, 0, 0, 0, 0],
@@ -57,6 +64,36 @@ fn answer(request: &Request) -> (u16, String) {
         _ => json!({}),
     };
     (200, body.to_string())
+}
+
+fn variable(path: &str) -> (u16, String) {
+    let types = [
+        ("Main.Enable", "BOOL"),
+        ("Main.Count", "INT"),
+        ("Main.Level", "REAL"),
+        ("Main.Big", "ULINT"),
+        ("Main.Flags", "WORD"),
+        ("Main.Pause", "TIME"),
+        ("Main.Name", "STRING[3]"),
+        ("Main.Step", "Step"),
+        ("Main.List[1,2]", "INT"),
+    ];
+    let name = path.rsplit('/').next().unwrap();
+    let name = name
+        .replace("%5B", "[")
+        .replace("%2C", ",")
+        .replace("%5D", "]");
+    let is_it = |(known, _): &&(&str, &str)| known.eq_ignore_ascii_case(&name);
+    match types.iter().find(is_it) {
+        Some((name, ty)) => (
+            200,
+            json!({"name": name, "type": ty, "value": null}).to_string(),
+        ),
+        None => (
+            404,
+            json!({"error": format!("no variable {name}")}).to_string(),
+        ),
+    }
 }
 
 fn refusing(request: &Request) -> (u16, String) {
@@ -78,7 +115,7 @@ fn reading_commands_show_the_answer() {
     let stub = Stub::start(plc());
     let cases: [(&str, &str); 5] = [
         ("status", "fault     3: too slow"),
-        ("vars", "Count                    INT   4  retain"),
+        ("vars", "Main.Count   INT   4  retain"),
         ("io", "inputs on    %IX0.0 %IX0.2"),
         ("events", "CPU: up [2J"),
         ("trace", "1 samples, frozen true, trigger cycle 8"),
@@ -92,6 +129,15 @@ fn reading_commands_show_the_answer() {
         assert!(!json["data"].is_null());
     }
     assert_eq!(stub.seen()[0], "GET /api/status");
+}
+
+#[test]
+fn a_part_of_the_variables() {
+    let stub = Stub::start(plc());
+    let run = call(&stub, &["vars"]);
+    assert!(run.stdout.contains("... 2 of 5."), "{}", run.stdout);
+    let run = call(&stub, &["vars", "Main.a[1]"]);
+    assert_eq!((run.code, run.stdout.as_str()), (0, "no variables\n"));
 }
 
 #[test]
@@ -124,11 +170,11 @@ fn actions_send_the_request_of_the_api() {
             r#"PUT /api/forces/QX1.2 {"value":false}"#,
         ),
         (
-            &["force", "QW1", "-100"],
-            r#"PUT /api/forces/QW1 {"value":-100}"#,
+            &["force", "QW66", "-100"],
+            r#"PUT /api/forces/QW66 {"value":-100}"#,
         ),
         (&["unforce", "%IX0.0"], "DELETE /api/forces/IX0.0"),
-        (&["unforce", "ENC0"], "DELETE /api/forces/ENC0"),
+        (&["unforce", "ID80"], "DELETE /api/forces/ID80"),
         (&["unforce", "--all"], "DELETE /api/forces"),
     ];
     for (index, (args, request)) in cases.into_iter().enumerate() {
@@ -142,32 +188,45 @@ fn actions_send_the_request_of_the_api() {
 #[test]
 fn set_asks_for_the_type_first() {
     let stub = Stub::start(plc());
-    for (name, value, body) in [
+    for (name, value, sent) in [
+        ("main.enable", "0", "false"),
+        ("Main.Count", "-5", "-5"),
+        ("Main.Level", "-2.5", "-2.5"),
+        ("Main.Level", "3", "3.0"),
+        ("Main.Flags", "65535", "65535"),
         (
-            "enable",
-            "0",
-            r#"PUT /api/variables/Enable {"value":false}"#,
+            "Main.Big",
+            "18446744073709551615",
+            r#""18446744073709551615""#,
         ),
-        ("Count", "-5", r#"PUT /api/variables/Count {"value":-5}"#),
-        (
-            "Level",
-            "-2.5",
-            r#"PUT /api/variables/Level {"value":-2.5}"#,
-        ),
-        ("Level", "3", r#"PUT /api/variables/Level {"value":3.0}"#),
+        ("Main.Pause", "t#90s", r#""T#1m30s""#),
+        ("Main.Name", "12é", r#""12é""#),
+        // The PLC knows the names.
+        ("Main.Step", "Busy", r#""Busy""#),
+        ("Main.List[1,2]", "7", "7"),
     ] {
         let before = stub.seen().len();
         let run = call(&stub, &["set", name, value]);
         assert_eq!(run.code, 0, "{}", run.stderr);
+        let path = name
+            .replace('[', "%5B")
+            .replace(',', "%2C")
+            .replace(']', "%5D");
         assert_eq!(
             stub.seen()[before..],
-            ["GET /api/status", "GET /api/variables", body]
+            [
+                "GET /api/status".to_string(),
+                format!("GET /api/variables/{path}"),
+                format!(r#"PUT /api/variables/{path} {{"value":{sent}}}"#),
+            ]
         );
     }
-    let json = call(&stub, &["set", "Count", "7", "--json"]).json();
+    let run = call(&stub, &["set", "Main.Pause", "T#90s"]);
+    assert_eq!(run.stdout, "Main.Pause = T#1m30s\n");
+    let json = call(&stub, &["set", "main.count", "7", "--json"]).json();
     assert_eq!(
         json["data"],
-        json!({"name": "Count", "type": "INT", "value": 7})
+        json!({"name": "Main.Count", "type": "INT", "value": 7})
     );
 }
 
@@ -175,12 +234,14 @@ fn set_asks_for_the_type_first() {
 fn set_refuses_a_wrong_value_without_sending_it() {
     let stub = Stub::start(plc());
     for (name, value, part) in [
-        ("Enable", "yes", "Enable is BOOL"),
-        ("Count", "1.5", "Count is INT"),
-        ("Count", "3000000000", "Count is INT"),
-        ("Level", "nan", "Level is REAL"),
-        ("Level", "inf", "Level is REAL"),
-        ("Nope", "1", "no variable \"Nope\""),
+        ("Main.Enable", "yes", "Main.Enable is BOOL"),
+        ("Main.Count", "1.5", "Main.Count is INT"),
+        ("Main.Count", "40000", "Main.Count is INT"),
+        ("Main.Level", "nan", "Main.Level is REAL"),
+        ("Main.Level", "inf", "Main.Level is REAL"),
+        ("Main.Pause", "5", "Main.Pause is TIME"),
+        ("Main.Name", "1234", "Main.Name is STRING[3]"),
+        ("Main.Nope", "1", "no variable Main.Nope"),
     ] {
         let run = call(&stub, &["set", name, value]);
         assert_eq!(run.code, 1, "{name} {value}");
@@ -192,7 +253,7 @@ fn set_refuses_a_wrong_value_without_sending_it() {
 #[test]
 fn a_wrong_force_value_is_wrong_usage() {
     let stub = Stub::start(plc());
-    for args in [["force", "IX0.0", "2"], ["force", "QW0", "true"]] {
+    for args in [["force", "IX0.0", "2"], ["force", "QW64", "true"]] {
         let run = call(&stub, &args);
         assert_eq!(run.code, 2, "{args:?}");
         assert!(run.stderr.contains("takes"), "{}", run.stderr);
@@ -255,23 +316,73 @@ fn deploy_sends_the_built_file() {
     let stub = Stub::start(plc());
     let run = call(&stub, &["deploy", project.arg()]);
     assert_eq!(run.code, 0, "{}", run.stderr);
-    assert!(run.stdout.contains("1 passed, 0 failed"));
-    assert!(run.stdout.contains("deployed "));
+    let report = "7 values
+  new      Main.x
+  lost     Main.y
+  changed  Main.z: INT is now DINT, starts again
+  and 2 more
+";
+    for part in [
+        "1 passed, 0 failed\n",
+        &format!("this change keeps {report}"),
+        "\nthe PLC has done exactly this\ndeployed ",
+    ] {
+        assert!(run.stdout.contains(part), "{part}: {}", run.stdout);
+    }
     let built = fs::read(project.path().join("build/program.plcb")).unwrap();
     assert_eq!(stub.program(), built);
     let seen = stub.seen();
-    assert_eq!(seen.len(), 3, "{seen:?}");
-    assert_eq!(
-        (&*seen[0], &*seen[2]),
-        ("GET /api/status", "GET /api/status")
-    );
-    assert!(seen[1].starts_with("PUT /api/program "));
+    let starts = [
+        "GET /api/status",
+        "POST /api/program/plan ",
+        "PUT /api/program ",
+        "GET /api/status",
+    ];
+    assert_eq!(seen.len(), starts.len());
+    for (seen, start) in seen.iter().zip(starts) {
+        assert!(seen.starts_with(start), "{seen}");
+    }
 
     let json = call(&stub, &["deploy", project.arg(), "--json"]).json();
     assert_eq!(json["ok"], true);
     assert_eq!(json["skipped_tests"], false);
     assert_eq!(json["url"], stub.url.as_str());
+    assert_eq!(json["change"]["retyped"][0]["name"], "Main.z");
     assert_eq!(json["scenarios"][0]["passed"], true);
+}
+
+#[test]
+fn deploy_shows_it_when_the_change_was_another_one_than_the_plan() {
+    let project = Folder::tested();
+    let good = plc();
+    let stub = Stub::start(move |request: &Request| {
+        let (status, answer) = good(request);
+        match request.method.as_str() {
+            "PUT" => (status, answer.replace("\"kept\":7", "\"kept\":1")),
+            _ => (status, answer),
+        }
+    });
+    let run = call(&stub, &["deploy", project.arg()]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    for part in ["this change keeps 7 values\n", "the PLC has kept 1 value\n"] {
+        assert!(run.stdout.contains(part), "{part}: {}", run.stdout);
+    }
+}
+
+#[test]
+fn a_plan_changes_nothing() {
+    let project = Folder::project();
+    let stub = Stub::start(plc());
+    let run = call(&stub, &["deploy", project.arg(), "--plan"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let text = "this change would keep 7 values\n  new      Main.x\n";
+    assert!(run.stdout.starts_with(text), "{}", run.stdout);
+    let seen = stub.seen();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[1].starts_with("POST /api/program/plan "));
+    assert!(!project.path().join("build").exists());
+    let json = call(&stub, &["deploy", project.arg(), "--plan", "--json"]).json();
+    assert_eq!(json["change"]["kept"], 7);
 }
 
 #[test]
@@ -284,7 +395,7 @@ fn deploy_stops_when_check_or_tests_fail() {
     let run = call(&stub, &["deploy", project.arg()]);
     assert_eq!(run.code, 1);
     assert!(run.stdout.contains("expected true"));
-    project.write("main.st", "oops");
+    project.write("src/main.st", "oops");
     assert_eq!(call(&stub, &["deploy", project.arg()]).code, 1);
     assert_eq!(
         call(&stub, &["deploy", project.arg(), "--skip-tests"]).code,
@@ -302,7 +413,7 @@ fn deploy_can_skip_the_tests_and_says_so() {
     assert_eq!(run.code, 0);
     assert!(run.stderr.contains("warning: the tests were skipped"));
     assert_eq!(run.json()["skipped_tests"], true);
-    assert_eq!(stub.seen().len(), 3);
+    assert_eq!(stub.seen().len(), 4);
 }
 
 #[test]
@@ -320,7 +431,7 @@ const CHANGES: [&[&str]; 8] = [
     &["start"],
     &["stop"],
     &["reset"],
-    &["set", "Count", "1"],
+    &["set", "Main.Count", "1"],
     &["force", "IX0.0", "1"],
     &["unforce", "IX0.0"],
     &["unforce", "--all"],
@@ -368,7 +479,7 @@ fn deploy_fails_when_the_plc_does_not_run_the_program() {
     let project = Folder::tested();
     let stub = Stub::start(|request: &Request| match request.method.as_str() {
         "GET" => status("Demo", 1000, 1),
-        _ => (200, "{}".to_string()),
+        _ => answer(request),
     });
     let run = call(&stub, &["deploy", project.arg(), "--json"]);
     assert_eq!(run.code, 1);
@@ -389,7 +500,7 @@ fn deploy_refuses_another_machine() {
             "GET" => status(name, period_us, crc.load(Ordering::Relaxed)),
             _ => {
                 crc.store(crc_of(&request.body), Ordering::Relaxed);
-                (200, "{}".to_string())
+                answer(request)
             }
         });
         let run = call(&stub, &["deploy", project.arg()]);
@@ -398,6 +509,11 @@ fn deploy_refuses_another_machine() {
             assert!(run.stderr.contains(part), "{part}: {}", run.stderr);
         }
         assert_eq!(stub.seen(), ["GET /api/status"]);
+        let run = call(&stub, &["deploy", project.arg(), "--plan"]);
+        assert_eq!(run.code, 1, "{name} {period_us}");
+        assert_eq!(stub.seen(), ["GET /api/status"; 2]);
+        let plan = ["deploy", project.arg(), "--plan", "--other-machine"];
+        assert_eq!(call(&stub, &plan).code, 0);
 
         let run = call(&stub, &["deploy", project.arg(), "--other-machine"]);
         assert_eq!(run.code, 0, "{}", run.stderr);

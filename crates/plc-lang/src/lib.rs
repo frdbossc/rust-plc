@@ -1,105 +1,150 @@
 #![forbid(unsafe_code)]
-//! Compiles Structured Text to bytecode for `plc-vm`.
-//!
-//! What it supports:
-//!
-//! - `VAR ... END_VAR` and `VAR RETAIN ... END_VAR` at the top, with `BOOL`, `INT` (also `DINT`,
-//!   32 bits) and `REAL` (also `LREAL`, 64 bits). Names ignore case.
-//! - Addresses `%IX0.0` to `%IX7.7`, `%QX0.0` to `%QX7.7`, `%IW0` to `%IW7`, `%QW0` to `%QW7`
-//!   and `%ENC0` to `%ENC3`. Outputs can also be read.
-//! - Assignments and `IF ... THEN ... ELSIF ... ELSE ... END_IF;`
-//! - `OR`, `XOR`, `AND`, `= <> < <= > >=`, `+ -`, `* /`, `NOT` and unary minus, from low to high
-//!   priority.
-//! - `TON(id, in, pt_ms)`, `TOF(id, in, pt_ms)`, `R_TRIG(id, clk)`, `F_TRIG(id, clk)` and
-//!   `PID(id, setpoint, value, kp, ki, kd)`, with an output from 0 to 100. The ID is a constant.
-//!   Each call needs its own ID within its kind of block.
-//! - Comments that start with `//`. CR, LF and CR LF end a line. Control characters other than
-//!   the tab, line separators, and invisible or direction-changing characters are refused,
-//!   also in comments. Between words only spaces and tabs are blank.
-//!
-//! INT becomes REAL where an expression needs it. REAL becomes INT only when it is assigned to an
-//! INT or `%QW`; it is rounded as `plc-vm` describes. BOOL never becomes a number.
-//!
-//! The compiler works in one pass and stops at the first error.
+//! Compiles Structured Text for `plc-vm`. The language is in `docs/language.md`, and the design
+//! of the compiler in `docs/design/language.md`.
 
-mod lexer;
-mod parser;
+pub mod ast;
+mod check;
+pub mod consts;
+pub mod diag;
+mod emit;
+mod layout;
+pub mod lexer;
+pub mod literal;
+pub mod names;
+pub mod parser;
+pub mod source;
+pub mod stdlib;
+pub mod tree;
+pub mod types;
 
-use std::fmt;
+use plc_vm::{source_hash, verify, Artifact};
 
-use plc_vm::Artifact;
+pub use check::check;
+pub use diag::{codes, Diagnostic, Severity};
+pub use parser::{parse, Parsed};
+pub use source::{FileId, LineIndex, Problem, Sources, Span};
+pub use tree::Checked;
 
-/// The stable codes in [`Diagnostic::code`].
-pub mod codes {
-    pub const UNEXPECTED_CHARACTER: &str = "E0101";
-    /// A number that is malformed or too large.
-    pub const BAD_NUMBER: &str = "E0102";
-    /// An address that is malformed.
-    pub const BAD_ADDRESS: &str = "E0103";
-    /// An address outside the process image.
-    pub const NO_SUCH_ADDRESS: &str = "E0104";
-
-    pub const SYNTAX: &str = "E0201";
-    /// `IF` or `VAR` without its end.
-    pub const NOT_CLOSED: &str = "E0202";
-    pub const NESTED_TOO_DEEP: &str = "E0203";
-
-    pub const UNDECLARED: &str = "E0301";
-    pub const DUPLICATE_NAME: &str = "E0302";
-    pub const RESERVED_NAME: &str = "E0303";
-    pub const TOO_MANY_VARIABLES: &str = "E0304";
-    pub const UNKNOWN_TYPE: &str = "E0305";
-    pub const NAME_TOO_LONG: &str = "E0306";
-
-    pub const TYPE_MISMATCH: &str = "E0401";
-    /// An assignment to something that can't be written, such as an input.
-    pub const NOT_WRITABLE: &str = "E0402";
-
-    pub const UNKNOWN_BLOCK: &str = "E0501";
-    pub const DUPLICATE_BLOCK_ID: &str = "E0502";
-    /// A block ID that is not a constant or is above the limit.
-    pub const BAD_BLOCK_ID: &str = "E0503";
-    /// A block parameter that is not a constant or is out of range.
-    pub const BAD_PARAMETER: &str = "E0504";
-
-    pub const PROGRAM_TOO_LARGE: &str = "E0601";
-    /// An expression that needs too much stack.
-    pub const EXPRESSION_TOO_COMPLEX: &str = "E0602";
-
-    /// A bug in the compiler: it made bytecode that `plc-vm` refuses.
-    pub const INTERNAL: &str = "E0901";
-}
-
-/// One error in the source.
+/// One `.st` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Diagnostic {
-    /// Stable, one of [`codes`].
-    pub code: &'static str,
-    /// Counts from 1.
-    pub line: u32,
-    pub message: String,
+pub struct SourceFile {
+    /// Relative to the project folder, with `/`, such as `src/pumps/main.st`.
+    pub path: String,
+    /// As in the file. The compiler reports text that isn't UTF-8.
+    pub text: Vec<u8>,
 }
 
-impl fmt::Display for Diagnostic {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "line {}: {} [{}]", self.line, self.message, self.code)
+/// The limits that a project can set (chapter 12.2 of `docs/language.md`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// In bytes, without the inputs and outputs.
+    pub memory: u32,
+    pub steps_per_scan: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            memory: 1024 * 1024,
+            steps_per_scan: 1_000_000,
+        }
     }
 }
 
-impl std::error::Error for Diagnostic {}
+/// Most errors in one [`Output`] (R-7.1.3).
+pub const MAX_ERRORS: usize = 100;
+/// Most levels inside each other in the source (R-12.1.1).
+pub const MAX_NESTING: usize = 64;
+/// Most constants that need each other (R-12.1.2). For types see `plc_vm`.
+pub const MAX_CONSTANT_DEPTH: usize = 32;
+/// Most bytes of one file (R-12.1.6).
+pub const MAX_FILE_BYTES: usize = 1024 * 1024;
+/// Most files, and most bytes of all files together (R-12.1.7).
+pub const MAX_FILES: usize = 1_000;
+pub const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Compiles the text of `main.st`. The program in the result has passed `VmProgram::verify`.
-pub fn compile(source: &str) -> Result<Artifact, Vec<Diagnostic>> {
-    lexer::tokenize(source)
-        .and_then(|tokens| parser::parse(tokens, source))
-        .map_err(|error| vec![error])
+/// What is known about a project before it becomes instructions.
+pub struct Analysis {
+    /// Complete only when no diagnostic is an error.
+    pub checked: Checked,
+    /// By file name and place.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
-/// Makes the `Err` side of a compile step.
-fn fail<T>(code: &'static str, line: u32, message: impl Into<String>) -> Result<T, Diagnostic> {
-    Err(Diagnostic {
-        code,
-        line,
-        message: message.into(),
-    })
+/// Reads and checks all files of a project.
+pub fn analyze(files: &[SourceFile]) -> Analysis {
+    let sources = Sources::new(files);
+    let parsed = sources.parse();
+    let (checked, found) = check(&sources, &parsed);
+    let mut problems: Vec<Problem> = parsed.into_iter().flat_map(|file| file.problems).collect();
+    problems.extend(found);
+    Analysis {
+        checked,
+        diagnostics: sources.diagnostics(problems),
+    }
+}
+
+/// Makes a program of the source files.
+pub fn compile(files: &[SourceFile], limits: &Limits) -> Output {
+    let (made, mut diagnostics) = make(files, limits);
+    let artifact = made.and_then(|artifact| {
+        // A program that doesn't pass is a mistake in the compiler, never in the source.
+        let refused = verify(&artifact.program).map_err(|e| {
+            let place = e.pc.and_then(|pc| artifact.lines.find(pc));
+            let place = place.map_or(String::new(), |(file, line)| format!(" ({file}:{line})"));
+            format!("{}{place}", e.reason)
+        });
+        match refused.and_then(|_| emit::check_symbols(&artifact)) {
+            Ok(()) => Some(artifact),
+            Err(why) => {
+                let sources = Sources::new(files);
+                diagnostics.extend(sources.diagnostics(vec![emit::internal(None, &why)]));
+                None
+            }
+        }
+    });
+    Output {
+        artifact,
+        diagnostics,
+    }
+}
+
+/// The instructions as text, also of a program that the verifier refuses (E0901). To look for
+/// mistakes in the compiler.
+pub fn listing(files: &[SourceFile], limits: &Limits) -> Option<String> {
+    let (made, _) = make(files, limits);
+    made.map(|artifact| artifact.program.to_string())
+}
+
+/// Everything except the checks of the result.
+fn make(files: &[SourceFile], limits: &Limits) -> (Option<Artifact>, Vec<Diagnostic>) {
+    let Analysis {
+        checked,
+        mut diagnostics,
+    } = analyze(files);
+    if diagnostics.iter().any(|d| d.severity() == Severity::Error) {
+        return (None, diagnostics);
+    }
+    let sources = Sources::new(files);
+    let texts: Vec<_> = files
+        .iter()
+        .map(|file| (file.path.clone(), file.text.clone()))
+        .collect();
+    match emit::emit(checked, &sources, limits, source_hash(&texts)) {
+        Ok(artifact) => (Some(artifact), diagnostics),
+        Err(problems) => {
+            diagnostics.extend(sources.diagnostics(problems));
+            diagnostics.sort_by(|a, b| (&a.file, a.span.start).cmp(&(&b.file, b.span.start)));
+            (None, diagnostics)
+        }
+    }
+}
+
+/// What the compiler gives back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    /// `None` when there is an error. A warning doesn't matter.
+    pub artifact: Option<Artifact>,
+    /// By file name and place.
+    pub diagnostics: Vec<Diagnostic>,
 }

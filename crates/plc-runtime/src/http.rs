@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body, Bytes};
-use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -24,11 +24,16 @@ use tokio::time::timeout;
 
 use self::connections::Lane;
 use crate::mcp;
-use crate::service::{Result, Service, ServiceError};
+use crate::service::{Result, Service, ServiceError, DEFAULT_PAGE};
 
 const BODY_LIMIT: usize = 1024 * 1024;
+/// A program with 1,000,000 instructions and 16 MiB of start values fits in this.
+const PROGRAM_LIMIT: usize = 64 * 1024 * 1024;
 /// For the body of a request to arrive.
 const BODY_TIMEOUT: Duration = Duration::from_secs(5);
+const PROGRAM_TIMEOUT: Duration = Duration::from_secs(30);
+/// Everything about a new program is at or below this path.
+const PROGRAM_PATH: &str = "/api/program";
 /// A command is much shorter than this. Longer bodies are not read to find out what they are.
 const SHORT_BODY: usize = 1024;
 
@@ -116,14 +121,14 @@ fn router(service: Arc<Service>, host: &str) -> Router {
             "/api/status",
             get(|State(s): Shared| read(s, Service::status)),
         )
-        .route(
-            "/api/variables",
-            get(|State(s): Shared| read(s, Service::variables)),
-        )
-        .route("/api/variables/{name}", put(put_variable))
+        .route("/api/variables", get(get_variables))
+        .route("/api/variables/{path}", get(get_variable).put(put_variable))
         .route("/api/io", get(|State(s): Shared| read(s, Service::io)))
         .route("/api/sim/inputs", put(put_inputs))
-        .route("/api/tags", get(|State(s): Shared| read(s, Service::tags)))
+        .route(
+            "/api/tags",
+            get(|State(s): Shared| read_or_fail(s, Service::tags)),
+        )
         .route(
             "/api/hardware",
             get(|State(s): Shared| read(s, |s| s.hardware().to_vec())),
@@ -138,7 +143,8 @@ fn router(service: Arc<Service>, host: &str) -> Router {
             put(put_force).merge(delete(delete_force)),
         )
         .route("/api/command", post(post_command))
-        .route("/api/program", put(put_program))
+        .route(PROGRAM_PATH, put(put_program))
+        .route("/api/program/plan", post(post_plan))
         .route(
             "/api/trace",
             get(|State(s): Shared| read(s, Service::trace)),
@@ -169,17 +175,21 @@ fn protect(router: Router, host: &str) -> Router {
     let guard = Arc::new(guard::Guard::new(host));
     router
         .layer(middleware::from_fn(receive))
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(guard, guard::check))
         .layer(middleware::from_fn(finish))
 }
 
 /// Takes the whole body before anything else happens, and not for ever.
-async fn receive(request: Request, next: Next) -> Response {
+async fn receive(mut request: Request, next: Next) -> Response {
     connections::request_begins();
+    let (limit, time) = match request.uri().path().starts_with(PROGRAM_PATH) {
+        true => (PROGRAM_LIMIT, PROGRAM_TIMEOUT),
+        false => (BODY_LIMIT, BODY_TIMEOUT),
+    };
+    DefaultBodyLimit::max(limit).apply(&mut request);
     let (parts, body) = request.into_parts();
     let whole = Bytes::from_request(Request::from_parts(parts.clone(), body), &());
-    match timeout(BODY_TIMEOUT, whole).await {
+    match timeout(time, whole).await {
         Ok(Ok(body)) => next.run(Request::from_parts(parts, body.into())).await,
         Ok(Err(e)) => e.into_response(),
         Err(_) => {
@@ -269,6 +279,20 @@ async fn read<T: serde::Serialize>(
     }
 }
 
+/// As [`read`], for what the PLC may refuse.
+async fn read_or_fail<T: serde::Serialize>(
+    service: Arc<Service>,
+    work: impl FnOnce(&Service) -> Result<T> + Send + 'static,
+) -> Response {
+    let work = |s: &Service| work(s).map(|value| serde_json::to_string(&value));
+    match run(service, Lane::Request, work).await {
+        Ok(Ok(Ok(body))) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+        Ok(Ok(Err(e))) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Ok(Err(e)) => error(status_of(&e), e.text()),
+        Err(response) => response,
+    }
+}
+
 async fn text(
     service: Arc<Service>,
     content_type: &'static str,
@@ -322,8 +346,35 @@ fn parse_value(body: &[u8]) -> Result<Json> {
         .ok_or_else(|| ServiceError::Invalid("the body has no \"value\"".to_string()))
 }
 
-async fn put_variable(State(s): Shared, Path(name): Path<String>, body: Bytes) -> Response {
-    change(s, move |s| s.write_variable(&name, &parse_value(&body)?)).await
+/// Which part of the list of variables.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Part {
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+fn default_limit() -> usize {
+    DEFAULT_PAGE
+}
+
+async fn get_variables(State(s): Shared, Query(part): Query<Part>) -> Response {
+    read_or_fail(s, move |s| {
+        s.variables(&part.prefix, part.offset, part.limit)
+    })
+    .await
+}
+
+async fn get_variable(State(s): Shared, Path(path): Path<String>) -> Response {
+    read_or_fail(s, move |s| s.variable(&path)).await
+}
+
+async fn put_variable(State(s): Shared, Path(path): Path<String>, body: Bytes) -> Response {
+    change(s, move |s| s.write_variable(&path, &parse_value(&body)?)).await
 }
 
 async fn put_inputs(State(s): Shared, body: Bytes) -> Response {
@@ -353,7 +404,11 @@ async fn post_command(State(s): Shared, body: Bytes) -> Response {
 }
 
 async fn put_program(State(s): Shared, body: Bytes) -> Response {
-    change(s, move |s| s.change_program(&body)).await
+    read_or_fail(s, move |s| s.change_program(&body)).await
+}
+
+async fn post_plan(State(s): Shared, body: Bytes) -> Response {
+    read_or_fail(s, move |s| s.plan_change(&body)).await
 }
 
 /// Sets the flag when the request is dropped, because its client has gone.

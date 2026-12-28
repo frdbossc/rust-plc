@@ -9,11 +9,10 @@ use plc_fieldbus::{BusStatus, EtherCatAdapter, ModbusTcpFieldbus, Terminal};
 use plc_project::MachineConfig;
 use plc_rt::RtConfig;
 use plc_sim::{SimInputs, SimulatedFieldbus};
-use plc_vm::{AI_CHANNELS, AQ_CHANNELS, DI_BYTES, DQ_BYTES};
 
 use crate::exclusive::Exclusive;
 use crate::rack::{EtherCatSettings, Rack};
-use crate::AXES;
+use crate::{AI_CHANNELS, AQ_CHANNELS, AXES, DI_BYTES, DQ_BYTES};
 
 pub type Bus =
     Box<dyn Fieldbus<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> + Send + 'static>;
@@ -113,7 +112,12 @@ pub fn open(
                 max_wkc_errors: options.max_bus_errors,
             })?;
             let lock = Exclusive::bus("EtherCAT interface", &line.interface)?;
-            let bus = EtherCatAdapter::new(line, terminals(config), scan.rt.clone());
+            let bus = EtherCatAdapter::new(
+                line,
+                terminals(config),
+                scan.rt.clone(),
+                scan.watchdog_timeout,
+            )?;
             OpenBus {
                 kind,
                 sim: None,

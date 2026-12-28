@@ -15,11 +15,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 pub const MACHINE: &str = "[plc]\nname = \"Demo\"\nscan_period_us = 1000\n";
-pub const SOURCE: &str = "VAR\n    Count : INT;\nEND_VAR\n%QX0.0 := %IX0.0;\n\
-                          IF R_TRIG(0, %IX0.0) THEN Count := Count + 1; END_IF;\n";
+pub const SOURCE: &str = "PROGRAM Main
+VAR
+    Count : INT;
+    Edge : R_TRIG;
+END_VAR
+    %QX0.0 := %IX0.0;
+    Edge(CLK := %IX0.0);
+    IF Edge.Q THEN Count := Count + 1; END_IF;
+END_PROGRAM
+";
 pub const PASSING: &str = "name = \"follows the input\"\n[[step]]\n\
                            set = { \"%IX0.0\" = true }\n\
-                           expect = { \"%QX0.0\" = true, \"Count\" = 1 }\n";
+                           expect = { \"%QX0.0\" = true, \"Main.Count\" = 1 }\n";
 pub const FAILING: &str = "name = \"wrong on purpose\"\n[[step]]\nrun_ms = 5\n\
                            expect = { \"%QX0.0\" = true }\n";
 
@@ -44,7 +52,7 @@ impl Folder {
     pub fn project() -> Folder {
         let folder = Folder::empty();
         folder.write("machine.toml", MACHINE);
-        folder.write("main.st", SOURCE);
+        folder.write("src/main.st", SOURCE);
         folder
     }
 

@@ -23,7 +23,7 @@ impl Service {
         });
         TraceView {
             // After a panic the scan had no chance to freeze it.
-            frozen: trace.frozen || self.has_ended(),
+            frozen: trace.frozen || self.died.get().is_some(),
             trigger_cycle: trace.trigger_cycle,
             samples: samples.collect(),
         }

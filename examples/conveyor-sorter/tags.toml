@@ -27,3 +27,16 @@ address = "%QX0.1"
 type = "BOOL"
 safety = false
 comment = "Pneumatic diverter solenoid"
+
+[[tags]]
+name = "Conveyor.BeltPosition"
+address = "%ID80"
+type = "DINT"
+safety = false
+comment = "Belt encoder, in counts"
+
+# Without an address a tag shows the variable with its name.
+[[tags]]
+name = "Main.SortedParts"
+type = "UDINT"
+comment = "Parts since the machine was built"

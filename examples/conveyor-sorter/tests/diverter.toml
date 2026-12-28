@@ -1,19 +1,27 @@
-name = "The diverter fires for a part from 10000 encoder counts"
+name = "The diverter pushes a part 10000 counts after the photoeye, for 150 ms"
 
+# Without a part the belt can move as far as it likes.
 [[step]]
-set = { "%IX0.0" = true, "%ENC0" = 20000 }
+set = { "%IX0.0" = true, "%ID80" = 20000 }
 run_ms = 50
-expect = { "%QX0.1" = false }
+expect = { "%QX0.1" = false, "Main.Pusher.Step" = "Idle" }
 
 [[step]]
-set = { "%IX0.1" = true, "%ENC0" = 9999 }
+set = { "%IX0.1" = true, "%ID80" = 20500 }
 run_ms = 25
-expect = { "PartDetected" = true, "%QX0.1" = false }
+expect = { "Main.Pusher.Step" = "Tracking", "%QX0.1" = false }
 
 [[step]]
-set = { "%ENC0" = 10000 }
+set = { "%IX0.1" = false, "%ID80" = 30499 }
+expect = { "Main.Pusher.Step" = "Tracking", "%QX0.1" = false }
+
+[[step]]
+set = { "%ID80" = 30500 }
+expect = { "Main.Pusher.Step" = "Pushing", "%QX0.1" = true, "%QX0.0" = true }
+
+[[step]]
+run_ms = 150
 expect = { "%QX0.1" = true }
 
 [[step]]
-set = { "%IX0.1" = false }
-expect = { "%QX0.1" = false, "%QX0.0" = true }
+expect = { "Main.Pusher.Step" = "Idle", "%QX0.1" = false }

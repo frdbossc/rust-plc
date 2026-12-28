@@ -21,14 +21,21 @@ fn check_accepts_a_good_project() {
 #[test]
 fn check_names_file_line_and_code() {
     let project = Folder::project();
-    project.write("main.st", "%QX0.0 := TRUE;\nNope := 1;\n");
+    project.write("src/main.st", "PROGRAM Main\n    Nope := 1;\nEND_PROGRAM\n");
+    // In another file, and the check goes on after an error.
+    project.write(
+        "src/pump.st",
+        "FUNCTION_BLOCK Pump\nVAR a : INT; END_VAR\n    a := TRUE;\nEND_FUNCTION_BLOCK\n",
+    );
     let run = plcctl(&["check", project.arg()]);
     assert_eq!((run.code, run.stdout.as_str()), (1, ""));
+    let lines: Vec<_> = run.stderr.lines().filter(|l| l.contains(": [E")).collect();
+    assert_eq!(lines.len(), 2, "{}", run.stderr);
     assert!(
-        run.stderr.starts_with("main.st:2: [E0301] "),
-        "{}",
-        run.stderr
+        lines[0].starts_with("src/main.st:2:5: [E0301] "),
+        "{lines:?}"
     );
+    assert!(lines[1].starts_with("src/pump.st:3:10: [E"), "{lines:?}");
 
     let run = plcctl(&["--json", "check", project.arg()]);
     assert_eq!(run.code, 1);
@@ -37,9 +44,29 @@ fn check_names_file_line_and_code() {
     assert!(json["error"].as_str().unwrap().contains("has errors"));
     let problem = &json["problems"][0];
     assert_eq!(problem["severity"], "error");
-    assert_eq!(problem["file"], "main.st");
+    assert_eq!(problem["file"], "src/main.st");
     assert_eq!(problem["line"], 2);
+    assert_eq!(problem["column"], 5);
     assert_eq!(problem["code"], "E0301");
+}
+
+#[test]
+fn check_gives_help_and_warnings() {
+    let project = Folder::project();
+    let source = SOURCE.replace("Count + 1", "Cuont + 1");
+    project.write("src/main.st", &source);
+    let run = plcctl(&["check", project.arg()]);
+    assert!(run.stderr.contains("\n    help: "), "{}", run.stderr);
+    let json = plcctl(&["check", project.arg(), "--json"]).json();
+    let help = json["problems"][0]["help"].as_str().unwrap();
+    assert!(help.contains("Count"), "{help}");
+
+    let source = SOURCE.replace("Count : INT;", "Count : INT; Spare : TON;");
+    project.write("src/main.st", &source);
+    let run = plcctl(&["check", project.arg()]);
+    assert_eq!(run.code, 0);
+    let text = "src/main.st:3:18: [W0102] warning: ";
+    assert!(run.stderr.starts_with(text), "{}", run.stderr);
 }
 
 #[test]
@@ -109,12 +136,12 @@ fn building_twice_gives_the_same_bytes() {
 #[test]
 fn a_failed_build_writes_nothing() {
     let project = Folder::project();
-    project.write("main.st", "oops");
+    project.write("src/main.st", "oops");
     assert_eq!(plcctl(&["build", project.arg()]).code, 1);
     assert!(!project.path().join("build").exists());
 
     // `build` is a file, so the folder can't be made.
-    project.write("main.st", SOURCE);
+    project.write("src/main.st", SOURCE);
     project.write("build", "");
     let run = plcctl(&["build", project.arg(), "--json"]);
     assert_eq!(run.code, 1);
@@ -147,7 +174,7 @@ fn test_shows_what_failed_and_runs_the_other_files() {
     project.write(
         "tests/b.toml",
         "name = \"x\"\n[[step]]\nrun_ms = -1\n\
-         expect = { \"Count\" = 0 }\n",
+         expect = { \"Main.Count\" = 0 }\n",
     );
     let run = plcctl(&["test", project.arg()]);
     assert_eq!(run.code, 1);
@@ -195,15 +222,15 @@ fn test_without_tests_fails() {
 #[test]
 fn test_stops_on_a_project_that_does_not_compile() {
     let project = Folder::tested();
-    project.write("main.st", "oops");
+    project.write("src/main.st", "oops");
     let run = plcctl(&["test", project.arg(), "--json"]);
     assert_eq!(run.code, 1);
-    assert_eq!(run.json()["problems"][0]["file"], "main.st");
+    assert_eq!(run.json()["problems"][0]["file"], "src/main.st");
 }
 
 #[test]
 fn wrong_usage_is_exit_code_2() {
-    let cases: [&[&str]; 9] = [
+    let cases: [&[&str]; 11] = [
         &[],
         &["nothing"],
         &["check"],
@@ -211,6 +238,8 @@ fn wrong_usage_is_exit_code_2() {
         &["unforce"],
         &["unforce", "IX0.0", "--all"],
         &["force", "IX9.0", "1"],
+        &["force", "IW1", "1"],
+        &["deploy", ".", "--plan", "--skip-tests"],
         &["trace", "--csv", "--rearm"],
         &["status", "--port", "1"],
     ];
@@ -243,9 +272,6 @@ fn the_examples_pass_their_tests() {
     let mut tested = 0;
     for entry in fs::read_dir(examples).unwrap() {
         let dir = entry.unwrap().path();
-        if !dir.join("main.st").is_file() {
-            continue;
-        }
         let run = plcctl(&["test", dir.to_str().unwrap()]);
         assert_eq!(
             run.code,
@@ -259,4 +285,127 @@ fn the_examples_pass_their_tests() {
         tested += 1;
     }
     assert!(tested >= 2);
+}
+
+// R-2.1.1
+#[test]
+fn all_files_in_src_are_one_program() {
+    let project = Folder::project();
+    let source = SOURCE.replace("Edge : R_TRIG;", "Edge : PartEdge;");
+    project.write("src/main.st", &source);
+    let run = plcctl(&["check", project.arg()]);
+    assert!(run.stderr.contains("PartEdge"), "{}", run.stderr);
+    // The type is in one more file, in a folder inside another one.
+    project.write(
+        "src/blocks/edges/part.ST",
+        "FUNCTION_BLOCK PartEdge VAR_INPUT CLK : BOOL; END_VAR VAR_OUTPUT Q : BOOL; END_VAR
+         VAR Inside : R_TRIG; END_VAR
+         Inside(CLK := CLK); Q := Inside.Q; END_FUNCTION_BLOCK",
+    );
+    // These don't belong to it.
+    for name in [
+        "src/notes.txt",
+        "src/old.st.bak",
+        "other/part.st",
+        "part.st",
+    ] {
+        project.write(name, "this is no program");
+    }
+    project.write("tests/a.toml", PASSING);
+    let run = plcctl(&["test", project.arg()]);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{}", run.stdout);
+}
+
+// R-2.1.4
+#[test]
+fn a_project_needs_a_program_in_src() {
+    let project = Folder::empty();
+    project.write("machine.toml", common::MACHINE);
+    project.write("src/notes.txt", "");
+    let run = plcctl(&["check", project.arg()]);
+    assert_eq!(run.code, 1);
+    let text = "src: [E0001] there is no .st file in this folder";
+    assert!(run.stderr.starts_with(text), "{}", run.stderr);
+    // As it was in phase 1.
+    project.write("main.st", "%QX0.0 := TRUE;");
+    let run = plcctl(&["check", project.arg()]);
+    assert_eq!(run.code, 1);
+    let text = "main.st: [E0001] the program belongs in the folder src now: move this file to \
+                src/main.st";
+    assert!(run.stderr.starts_with(text), "{}", run.stderr);
+}
+
+/// The code of the only problem, or nothing when all is well.
+fn code_of(project: &Folder) -> String {
+    let json = plcctl(&["check", project.arg(), "--json"]).json();
+    let problems = json["problems"].as_array().unwrap();
+    assert!(problems.len() < 2, "{json}");
+    problems.first().map_or(String::new(), |p| {
+        let line = p["line"].as_u64().unwrap();
+        format!("{} {line}", p["code"].as_str().unwrap())
+    })
+}
+
+// R-12.2.1
+#[test]
+fn the_memory_of_a_program_has_a_limit() {
+    let project = Folder::project();
+    let code = |limit: &str, kib: usize| {
+        project.write("machine.toml", &format!("{}{limit}", common::MACHINE));
+        // The other variables and the inputs and outputs stand in the last KiB.
+        let array = format!("Large : ARRAY[1..{}] OF BYTE;", kib * 1024 - 1024);
+        let source = SOURCE.replace("Edge : R_TRIG;", &format!("Edge : R_TRIG; {array}"));
+        project.write("src/main.st", &source);
+        code_of(&project)
+    };
+    for (limit, kib) in [("", 1_024), ("64", 64), ("16384", 16_384)] {
+        let line = match limit {
+            "" => String::new(),
+            limit => format!("[limits]\nmemory_kib = {limit}\n"),
+        };
+        assert_eq!(code(&line, kib), "", "{limit}");
+        assert!(code(&line, kib + 1).starts_with("E0603 "), "{limit}");
+    }
+    for limit in ["63", "16385"] {
+        let line = format!("[limits]\nmemory_kib = {limit}\n");
+        assert_eq!(code(&line, 64), "E0001 5", "{limit}");
+    }
+}
+
+// R-12.2.2
+#[test]
+fn a_scan_has_a_limit_of_steps() {
+    let project = Folder::project();
+    let run = |limit: &str, passes: u32| {
+        project.write("machine.toml", &format!("{}{limit}", common::MACHINE));
+        let source = "PROGRAM Main
+VAR i, Sum : DINT; END_VAR
+    FOR i := 1 TO PASSES DO Sum := Sum + i; END_FOR;
+END_PROGRAM";
+        project.write(
+            "src/main.st",
+            &source.replace("PASSES", &passes.to_string()),
+        );
+        let text = "name = \"one scan\"\n[[step]]\nexpect = { \"%QX0.0\" = false }\n";
+        project.write("tests/a.toml", text);
+        let run = plcctl(&["test", project.arg()]);
+        format!("{}{}", run.stdout, run.stderr)
+    };
+    let of = |steps: &str| format!("[limits]\nsteps_per_scan = {steps}\n");
+    let text = "F0004: the program took too many steps in one scan, at src/main.st:3 in Main";
+    // A pass takes some more steps than its 4 operations. How many isn't promised.
+    for (limit, few, many) in [
+        (String::new(), 50_000, 1_000_000),
+        (of("1000"), 50, 1_000),
+        (of("100000000"), 1_000_000, 100_000_000),
+    ] {
+        let good = run(&limit, few);
+        assert!(good.contains("1 passed, 0 failed"), "{limit}: {good}");
+        let bad = run(&limit, many);
+        assert!(bad.contains(text), "{limit}: {bad}");
+    }
+    for limit in ["999", "100000001"] {
+        let refused = run(&of(limit), 1);
+        assert!(refused.contains("machine.toml:5: [E0001] "), "{refused}");
+    }
 }

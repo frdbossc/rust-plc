@@ -10,7 +10,8 @@ use plc_fieldbus::{
 };
 use plc_project::rack::{self, Encoder, Module, Size};
 use plc_project::RackSlot;
-use plc_vm::{AI_CHANNELS, AQ_CHANNELS, DI_BYTES, DQ_BYTES, ENCODERS};
+
+use crate::{AI_CHANNELS, AQ_CHANNELS, DI_BYTES, DQ_BYTES, ENCODERS};
 
 use crate::AXES;
 

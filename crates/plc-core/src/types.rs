@@ -6,9 +6,20 @@ pub enum PlcError {
     FieldbusNotInitialized,
     FieldbusFault,
     CommunicationLost,
-    DriveFault { axis: usize, code: u16 },
-    WatchdogTimeout,
-    ScanOverrunLimit { consecutive: u32 },
+    DriveFault {
+        axis: usize,
+        code: u16,
+    },
+    /// So long after the end of the last scan did this one start.
+    ScanLate {
+        us: u32,
+    },
+    ScanTooLong {
+        us: u32,
+    },
+    ScanOverrunLimit {
+        consecutive: u32,
+    },
     InvalidState,
     InvalidConfig,
 }

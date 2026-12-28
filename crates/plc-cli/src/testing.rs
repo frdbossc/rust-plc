@@ -12,6 +12,7 @@ use crate::client::{Plc, Status};
 use crate::diagnostic::{Diagnostic, SCENARIO_FILE};
 use crate::output::Outcome;
 use crate::project::{check, report, write_atomically, Checked};
+use crate::remote::show;
 
 /// Time for the PLC to report the program it was sent.
 const RUNS_WITHIN: Duration = Duration::from_secs(5);
@@ -124,27 +125,65 @@ pub fn deploy_command(dir: &Path, skip_tests: bool, other_machine: bool, url: &s
     };
 
     // The bytes that were tested are the bytes that are written and sent.
-    let bytes = checked.artifact.encode();
+    let bytes = &checked.bytes;
+    let crc = checked.artifact.program.id;
     let path = checked.project.artifact_path();
-    if let Err(e) = write_atomically(&path, &bytes) {
+    if let Err(e) = write_atomically(&path, bytes) {
         return outcome.fail(format!("cannot write {}: {e}", path.display()));
     }
-    outcome = outcome
-        .field("skipped_tests", skip_tests)
-        .field("crc", checked.artifact.program.crc32);
+    outcome = outcome.field("skipped_tests", skip_tests).field("crc", crc);
     let plc = Plc::new(url);
-    let sent = plc.status().and_then(|status| {
-        if !other_machine {
-            same_machine(&plc, &status, &checked.project)?;
-        }
-        plc.put_program(&bytes)?;
-        wait_for_program(&plc, checked.artifact.program.crc32)
-    });
-    if let Err(e) = sent {
-        return outcome.fail(e);
-    }
+    // First what will happen, so that it is on the screen also when the change goes wrong.
+    let plan = match ready(&plc, &checked, other_machine).and_then(|()| plc.plan_program(bytes)) {
+        Ok(plan) => plan,
+        Err(e) => return outcome.fail(e),
+    };
+    outcome = outcome.text(show::change("this change keeps", &plan));
+    let sent = plc
+        .put_program(bytes)
+        .and_then(|change| wait_for_program(&plc, crc).map(|()| change));
+    let change = match sent {
+        Ok(change) => change,
+        Err(e) => return outcome.fail(e),
+    };
+    let done = match change == plan {
+        true => "the PLC has done exactly this".to_string(),
+        // Somebody else changed the program in between.
+        false => show::change("the PLC has kept", &change),
+    };
     let line = format!("deployed {} to {}", path.display(), plc.url());
-    outcome.field("url", plc.url()).text(line)
+    outcome
+        .field("url", plc.url())
+        .text(done)
+        .field("change", change)
+        .text(line)
+}
+
+/// `deploy --plan`: what the change would do. The PLC works it out, because it knows its own
+/// variables.
+pub fn plan_command(dir: &Path, other_machine: bool, url: &str) -> Outcome {
+    let checked = match check(dir) {
+        Ok(checked) => checked,
+        Err(outcome) => return outcome,
+    };
+    let outcome = report(Outcome::ok(), &checked.warnings);
+    let plc = Plc::new(url);
+    let plan = ready(&plc, &checked, other_machine).and_then(|()| plc.plan_program(&checked.bytes));
+    match plan {
+        Ok(plan) => outcome
+            .text(show::change("this change would keep", &plan))
+            .field("url", plc.url())
+            .field("change", plan),
+        Err(e) => outcome.fail(e),
+    }
+}
+
+fn ready(plc: &Plc, checked: &Checked, other_machine: bool) -> Result<(), String> {
+    let status = plc.status()?;
+    match other_machine {
+        true => Ok(()),
+        false => same_machine(plc, &status, &checked.project),
+    }
 }
 
 /// A program belongs to one machine: the PLC has to have the name and the scan period of the

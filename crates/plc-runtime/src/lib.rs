@@ -2,9 +2,10 @@
 //! Runs the compiled program of a project in a real-time scan, and shows it to people and tools.
 //!
 //! ```text
-//! scan thread:  bus -> forces -> ProgramHost (plc-vm) -> forces -> bus
-//!                 |  lock-free buffers: frames, trace, requests, forces, program
-//! service:      Service, the only way in
+//! scan thread:  bus -> forces -> ProgramHost -> forces -> bus
+//!                                `- ScanProgram: plc-vm, and the exchange of programs
+//!                 |  lock-free buffers: frames, trace, requests, forces, programs, values
+//! service:      Service, the only way in; Desk for all that is about the program
 //! front ends:   http, mcp, opcua
 //! ```
 //!
@@ -17,31 +18,43 @@ compile_error!("plc-runtime needs panic = \"unwind\"");
 
 pub mod args;
 pub mod bus;
+pub mod desk;
 pub mod events;
 pub mod exclusive;
 pub mod fault;
+pub mod hang;
 pub mod host;
 pub mod http;
+mod io;
+mod json;
 pub mod log;
 pub mod mcp;
 #[cfg(feature = "opcua")]
 pub mod opcua;
+pub mod program;
 mod program_file;
 pub mod rack;
 pub mod retain;
 mod runtime;
 mod scan;
 pub mod service;
-mod value;
+pub mod state;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use plc_core::{ForceTable, ProcessImage};
 use plc_rt::TraceCapture;
-use plc_vm::{AI_CHANNELS, AQ_CHANNELS, DI_BYTES, DQ_BYTES};
+use plc_vm::memory;
 
 pub use runtime::{Options, Runtime};
 
+/// Bytes of digital inputs in the process image.
+pub const DI_BYTES: usize = memory::DIGITAL_INPUTS.count as usize;
+/// Bytes of digital outputs.
+pub const DQ_BYTES: usize = memory::DIGITAL_OUTPUTS.count as usize;
+pub const AI_CHANNELS: usize = memory::ANALOG_INPUTS.count as usize;
+pub const AQ_CHANNELS: usize = memory::ANALOG_OUTPUTS.count as usize;
+pub const ENCODERS: usize = memory::ENCODERS.count as usize;
 /// Drives in the process image.
 pub const AXES: usize = 2;
 

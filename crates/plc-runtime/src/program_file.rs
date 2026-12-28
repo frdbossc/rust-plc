@@ -16,9 +16,11 @@ pub fn load(project: &Project) -> Result<Artifact, String> {
         _ => format!("cannot read {shown}: {e}"),
     })?;
     let artifact = Artifact::decode(&bytes).map_err(|e| format!("{shown}: {e}. {build}"))?;
-    let source = project.source().map_err(|e| e.to_string())?;
-    if artifact.source_hash != source_hash(source.as_bytes()) {
-        return Err(format!("{shown} is not made from this main.st. {build}"));
+    let sources = project.sources().map_err(|e| e.to_string())?;
+    if artifact.source_hash != source_hash(&sources) {
+        return Err(format!(
+            "{shown} is not made from the files in src. {build}"
+        ));
     }
     Ok(artifact)
 }

@@ -4,10 +4,11 @@ mod common;
 
 use std::fs;
 
-use common::{compile, endless, Plc, Project, OFF, SOURCE};
-use serde_json::json;
+use common::{compile, Plc, Project, ENDLESS, OFF, SOURCE};
+use plc_vm::Artifact;
+use serde_json::{json, Value as Json};
 
-fn put_program(plc: &Plc, artifact: &plc_vm::Artifact) -> common::Answer {
+fn put_program(plc: &Plc, artifact: &Artifact) -> common::Answer {
     plc.call("PUT", "/api/program", &artifact.encode())
 }
 
@@ -39,61 +40,125 @@ fn a_program_that_is_missing_old_or_damaged_does_not_start() {
         assert!(error.contains("plcctl build"), "{error}");
         error
     };
-    project.write("main.st", format!("{SOURCE} ").as_bytes());
-    assert!(error().contains("is not made from this main.st"));
-    project.write("main.st", SOURCE.as_bytes());
+    let whole = "is not made from the files in src";
+    project.write("src/main.st", format!("{SOURCE} ").as_bytes());
+    assert!(error().contains(whole));
+    project.write("src/main.st", SOURCE.as_bytes());
+    // Another file is another program too.
+    project.write("src/more.st", b"");
+    assert!(error().contains(whole));
+    fs::remove_file(project.path().join("src/more.st")).unwrap();
 
     let mut bytes = fs::read(&plcb).unwrap();
     bytes[50] ^= 1;
     fs::write(&plcb, bytes).unwrap();
     assert!(error().contains("damaged"));
+    // As phase 1 wrote it.
+    fs::write(&plcb, b"PLCB\x01\x00 and so on").unwrap();
+    assert!(error().contains("the file has format 1"));
     fs::remove_file(&plcb).unwrap();
     assert!(error().contains("does not exist"));
 }
 
+// R-14.2.8
 #[test]
-fn an_online_change_keeps_variables_and_timers() {
+fn an_online_change_keeps_what_is_the_same_and_tells_about_the_rest() {
     let project = Project::new(SOURCE);
     let plc = project.start();
     count_a_part(&plc);
     count_a_part(&plc);
-    assert_eq!(plc.variable("Count"), 2);
+    assert_eq!(plc.variable("Main.Count"), 2);
 
-    let changed = compile(&SOURCE.replace("Count + 1", "Count + 10"));
-    put_program(&plc, &changed).ok();
+    let changed = SOURCE
+        .replace("Count + 1", "Count + 10")
+        .replace("Half : REAL;", "Before, After : DINT; Half : LREAL;")
+        .replace("Enable : BOOL;", "");
+    let changed = compile(&changed);
+    let expected = json!({
+        "crc": changed.program.id,
+        "kept": 3,
+        "new": ["Main.Before", "Main.After"],
+        "lost": ["Main.Enable"],
+        "retyped": [{ "name": "Main.Half", "old": "REAL", "new": "LREAL" }],
+        "left_out": 0,
+    });
+    // The plan tells the same as the change, and changes nothing.
+    let before = plc.get("/api/status")["program"].clone();
+    let plan = plc.call("POST", "/api/program/plan", &changed.encode());
+    plan.ok();
+    assert_eq!(plan.json(), expected);
+    assert_eq!(plc.get("/api/status")["program"], before);
+
+    let answer = put_program(&plc, &changed);
+    answer.ok();
+    assert_eq!(answer.json(), expected);
     let status = plc.get("/api/status");
     assert_eq!(status["state"], "RUN");
-    assert_eq!(status["program"]["crc"], changed.program.crc32);
-    assert_eq!(plc.variable("Count"), 2);
+    assert_eq!(status["program"]["crc"], changed.program.id);
+    assert_eq!(plc.variable("Main.Count"), 2);
     count_a_part(&plc);
-    assert_eq!(plc.variable("Count"), 12);
-    assert!(plc.has_event("INFO", "Online change"));
+    assert_eq!(plc.variable("Main.Count"), 12);
+    let text = "3 values kept, 2 new (Main.Before, Main.After), 1 lost (Main.Enable), 1 with \
+                another type (Main.Half)";
+    assert!(plc.has_event("INFO", text));
     // The same program again changes nothing.
     put_program(&plc, &changed).ok();
-    assert_eq!(plc.variable("Count"), 12);
+    assert_eq!(plc.variable("Main.Count"), 12);
 }
 
 #[test]
-fn an_online_change_with_other_variables_is_refused() {
+fn a_file_that_is_no_program_is_refused() {
     let project = Project::new(SOURCE);
     let plc = project.start();
     let before = plc.get("/api/status")["program"].clone();
-    let other = compile(&SOURCE.replace("Enable : BOOL;", "Enable : BOOL; Extra : INT;"));
-    let text = put_program(&plc, &other).refused(409);
-    assert!(text.contains("Extra is new"), "{text}");
-
     let mut damaged = compile(SOURCE).encode();
     damaged[40] ^= 1;
-    plc.call("PUT", "/api/program", &damaged).refused(422);
-    plc.call("PUT", "/api/program", b"").refused(422);
+    for (method, path) in [("PUT", "/api/program"), ("POST", "/api/program/plan")] {
+        plc.call(method, path, &damaged).refused(422);
+        plc.call(method, path, b"").refused(422);
+        let text = plc.call(method, path, b"PLCB\x01\x00").refused(422);
+        assert!(text.contains("format 1"), "{text}");
+    }
     assert_eq!(plc.get("/api/status")["program"], before);
+}
+
+/// A timer runs, a counter counts each scan, and an output is on. New variables come in front of
+/// them.
+#[test]
+fn many_changes_of_a_running_plc() {
+    let source = |extra: usize| {
+        let more: String = (0..extra).map(|n| format!("x{n} : LINT; ")).collect();
+        format!(
+            "VAR {more} Scans : LINT; t : TON; Late : BOOL; END_VAR
+             Scans := Scans + 1; t(IN := TRUE, PT := T#1h); %QX0.0 := TRUE;
+             IF t.ET <> (Scans - 1) * T#5ms THEN Late := TRUE; END_IF;"
+        )
+    };
+    let programs: Vec<_> = (0..8).map(|n| compile(&source(n * 5 % 8))).collect();
+    let project = Project::new(&source(0));
+    let plc = project.start();
+    let scans = || -> i64 {
+        let value: Json = plc.variable("Main.Scans");
+        value.as_str().unwrap().parse().unwrap()
+    };
+    let mut last = 0;
+    for round in 0..200 {
+        put_program(&plc, &programs[round % 8]).ok();
+        let now = scans();
+        assert!(now > last, "{now} after {last}");
+        last = now;
+        assert_eq!(plc.variable("Main.Late"), false, "round {round}");
+        assert_eq!(plc.get("/api/io")["dq"][0], 1);
+    }
+    assert_eq!(plc.state(), "RUN");
+    assert!(plc.runtime.shutdown());
 }
 
 #[test]
 fn a_program_error_is_a_fault_with_outputs_off() {
-    let project = Project::with_artifact("// by hand", &endless());
+    let project = Project::new(ENDLESS);
     let mut options = project.options();
-    options.start = plc_runtime::host::State::Stop;
+    options.start = plc_runtime::state::State::Stop;
     let plc = Plc::start(options);
     plc.put("/api/forces/QX1.0", json!({ "value": true })).ok();
     plc.command("start").ok();
@@ -103,7 +168,8 @@ fn a_program_error_is_a_fault_with_outputs_off() {
     assert_eq!(status["state"], "FAULT");
     assert_eq!(status["fault"]["code"], 1);
     let message = status["fault"]["message"].as_str().unwrap();
-    assert!(message.contains("too many steps"), "{message}");
+    let place = "F0004: the program took too many steps in one scan, at src/main.st:2 in Main";
+    assert!(message.contains(place), "{message}");
     assert_eq!(plc.get("/api/io")["dq"], json!(OFF));
     assert!(plc.has_event("FAULT", "too many steps"));
 
@@ -127,7 +193,9 @@ fn a_program_error_is_a_fault_with_outputs_off() {
     let status = plc.get("/api/status");
     assert_eq!(status["state"], "FAULT");
     assert_eq!(status["fault"]["code"], 1);
-    assert_eq!(status["program"]["crc"], good.program.crc32);
+    assert_eq!(status["program"]["crc"], good.program.id);
+    // The text is still about the program that failed.
+    assert_eq!(status["fault"]["message"], message);
 
     plc.command("reset").ok();
     let status = plc.get("/api/status");

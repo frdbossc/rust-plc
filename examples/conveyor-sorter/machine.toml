@@ -43,5 +43,5 @@ slot = 4
 module = "EL5101"
 part_number = "Incremental Encoder / HSC"
 role = "Encoder / Counter"
-address_range = "Encoder0 (32-bit ABZ)"
+address_range = "%ID80"
 description = "Belt tracking encoder for diverter window"

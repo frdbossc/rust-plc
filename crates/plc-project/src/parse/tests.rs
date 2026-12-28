@@ -52,13 +52,13 @@ comment = "Contact é"
 
 [[tags]]
 name = "In.Level"
-address = "%IW0"
+address = "%IW64"
 type = "INT"
 
 [[tags]]
 name = "Count"
-address = "%ENC1"
-type = "INT"
+address = "%ID84"
+type = "DINT"
 
 [[tags]]
 name = "Setpoint"
@@ -99,6 +99,7 @@ fn fills_in_defaults() {
             fieldbus: "sim".into(),
             interface: String::new(),
             dc_sync0: false,
+            after_bus_fault: AfterBusFault::Stay,
         }
     );
     assert_eq!(config.slots[0].description, "");
@@ -196,6 +197,21 @@ fn fieldbus_names() {
     assert_eq!(
         machine_error(&plc("fieldbus = \"EtherCAT\"")),
         "machine.toml:3: unknown fieldbus \"EtherCAT\", expected sim, ethercat or modbus"
+    );
+}
+
+#[test]
+fn what_happens_after_a_bus_fault() {
+    for (text, expected) in [
+        ("stay", AfterBusFault::Stay),
+        ("restart", AfterBusFault::Restart),
+    ] {
+        let config = machine(&plc(&format!("after_bus_fault = \"{text}\""))).unwrap();
+        assert_eq!(config.plc.after_bus_fault, expected);
+    }
+    assert_eq!(
+        machine_error(&plc("after_bus_fault = \"retry\"")),
+        "machine.toml:3: after_bus_fault is \"retry\", expected \"stay\" or \"restart\""
     );
 }
 
@@ -390,16 +406,14 @@ fn tag_names_are_unique_and_not_empty() {
 
 #[test]
 fn tag_types() {
-    for data_type in ["BOOL", "INT", "REAL"] {
+    for data_type in TAG_TYPES {
         assert!(tags(&tag("A", "", data_type)).is_ok());
     }
-    for data_type in ["bool", "LREAL", ""] {
-        assert_eq!(
-            tags_error(&tag("A", "%IX0.0", data_type)),
-            format!(
-                "tags.toml:4: tag \"A\": unknown type {data_type:?}, expected BOOL, INT or REAL"
-            )
-        );
+    for data_type in ["bool", "LTIME", "Mode", ""] {
+        let error = tags_error(&tag("A", "%IX0.0", data_type));
+        let start =
+            format!("tags.toml:4: tag \"A\": unknown type {data_type:?}, expected one of BOOL, ");
+        assert!(error.starts_with(&start), "{error}");
     }
 }
 
@@ -408,9 +422,9 @@ fn tag_address_must_fit_the_type() {
     for (address, data_type) in [
         ("%IX7.7", "BOOL"),
         ("%QX0.0", "BOOL"),
-        ("%IW7", "INT"),
-        ("%QW0", "INT"),
-        ("%ENC3", "INT"),
+        ("%IW78", "INT"),
+        ("%QW64", "INT"),
+        ("%ID92", "DINT"),
     ] {
         assert!(tags(&tag("A", address, data_type)).is_ok(), "{address}");
     }
@@ -419,14 +433,14 @@ fn tag_address_must_fit_the_type() {
         "tags.toml:3: tag \"A\": address %IX0.0 is BOOL, but the type is INT"
     );
     assert_eq!(
-        tags_error(&tag("A", "%QW1", "REAL")),
-        "tags.toml:3: tag \"A\": address %QW1 is INT, but the type is REAL"
+        tags_error(&tag("A", "%QW66", "REAL")),
+        "tags.toml:3: tag \"A\": address %QW66 is INT, but the type is REAL"
     );
     assert_eq!(
-        tags_error(&tag("A", "%IW8", "INT")),
-        "tags.toml:3: tag \"A\": invalid address \"%IW8\": channel must be 0 to 7"
+        tags_error(&tag("A", "%ENC0", "INT")),
+        "tags.toml:3: tag \"A\": invalid address \"%ENC0\": encoder 0 is %ID80 now"
     );
-    for address in ["%MR0", "%IX8.0", "%ENC4", " "] {
+    for address in ["%MR0", "%IX8.0", "%IW8", "%ID81", " "] {
         let error = tags_error(&tag("A", address, "INT"));
         assert!(error.contains("invalid address"), "{error}");
     }
@@ -447,7 +461,7 @@ fn all_check_errors_of_a_file_are_reported() {
     );
     assert_eq!(error.to_string().lines().count(), 5);
 
-    let text = tag("", "%IX9.0", "WORD") + &tag("B", "%IW0", "BOOL");
+    let text = tag("", "%IX9.0", "WORDS") + &tag("B", "%IW64", "BOOL");
     assert_eq!(tags(&text).unwrap_err().problems.len(), 4);
 }
 
@@ -548,4 +562,36 @@ fn deep_nesting_is_an_error() {
     assert!(tags(&text).is_err());
     let text = format!("{}a = 1", "a.".repeat(100_000));
     assert!(machine(&text).is_err());
+}
+
+#[test]
+fn limits_of_the_program() {
+    let limits = |lines: &str| machine(&format!("{}[limits]\n{lines}\n", plc("")));
+    let of = |memory_kib, steps_per_scan| Limits {
+        memory_kib,
+        steps_per_scan,
+    };
+    assert_eq!(machine(&plc("")).unwrap().limits, of(1_024, 1_000_000));
+    assert_eq!(limits("").unwrap().limits, of(1_024, 1_000_000));
+    let found = limits("memory_kib = 64\nsteps_per_scan = 1_000").unwrap();
+    assert_eq!(found.limits, of(64, 1_000));
+    let found = limits("memory_kib = 16384\nsteps_per_scan = 100_000_000").unwrap();
+    assert_eq!(found.limits, of(16_384, 100_000_000));
+
+    let error = limits("memory_kib = 63\nsteps_per_scan = 999").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "machine.toml:5: memory_kib is 63, it must be 64 to 16384\n\
+         machine.toml:6: steps_per_scan is 999, it must be 1000 to 100000000"
+    );
+    for lines in [
+        "memory_kib = 16385",
+        "steps_per_scan = 100000001",
+        "memory_kib = -1",
+        "memory_kib = 1.5",
+        "stack = 5",
+    ] {
+        let error = limits(lines).unwrap_err().to_string();
+        assert!(error.starts_with("machine.toml:5: "), "{error}");
+    }
 }

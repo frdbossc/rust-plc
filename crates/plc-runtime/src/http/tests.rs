@@ -3,10 +3,11 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use super::*;
 use crate::bus::{BusKind, BusOptions};
-use crate::host::State as PlcState;
+use crate::state::State as PlcState;
 use crate::{Options, Runtime};
 
 fn get(server: &HttpServer, path: &str) -> String {
@@ -31,11 +32,12 @@ impl Drop for Folder {
 fn a_panic_in_a_request_leaves_scan_and_server_running() {
     let name = format!("plc-http-panic-{}", std::process::id());
     let folder = Folder(std::env::temp_dir().join(name));
-    let source = "%QX0.0 := TRUE;";
+    let source = "PROGRAM Main %QX0.0 := TRUE; END_PROGRAM";
     std::fs::create_dir_all(folder.0.join("build")).unwrap();
+    std::fs::create_dir_all(folder.0.join("src")).unwrap();
     std::fs::write(folder.0.join("machine.toml"), "[plc]\nname = \"P\"\n").unwrap();
-    std::fs::write(folder.0.join("main.st"), source).unwrap();
-    let artifact = plc_lang::compile(source).unwrap();
+    std::fs::write(folder.0.join("src/main.st"), source).unwrap();
+    let artifact = crate::service::testing::compile(source);
     std::fs::write(folder.0.join("build/program.plcb"), artifact.encode()).unwrap();
     let runtime = Runtime::start(Options {
         project: folder.0.clone(),
@@ -83,6 +85,16 @@ fn a_panic_in_a_request_leaves_scan_and_server_running() {
         )
         .with_state(Arc::clone(&service));
     let server = HttpServer::serve("127.0.0.1:0", protect(router, "127.0.0.1")).unwrap();
+
+    // On a busy PC the bus may still be starting, and then `start` is refused.
+    let start = Instant::now();
+    while service.frame().state != PlcState::Run {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "it doesn't start"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     let before = service.frame().cycle;
     let answer = get(&server, "/work");

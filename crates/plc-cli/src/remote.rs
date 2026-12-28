@@ -1,18 +1,22 @@
 //! The commands that talk to a PLC.
 
-mod show;
+pub mod show;
 
 use plc_project::Address;
+use plc_vm::{Elementary, Plain, TypeDef, Value as PlcValue};
 use serde_json::{json, Value};
 
 use crate::args::Remote;
 use crate::client::{segment, Plc};
 use crate::output::Outcome;
 
+/// Most variables in one answer of the PLC.
+const PAGE: usize = 10_000;
+
 pub fn run(command: Remote) -> Outcome {
     match command {
         Remote::Status(plc) => read(&Plc::new(&plc.url), "/api/status", show::status),
-        Remote::Vars(plc) => read(&Plc::new(&plc.url), "/api/variables", show::variables),
+        Remote::Vars { prefix, plc } => variables(&Plc::new(&plc.url), prefix.as_deref()),
         Remote::Io(plc) => read(&Plc::new(&plc.url), "/api/io", show::io),
         Remote::Events(plc) => read(&Plc::new(&plc.url), "/api/events", show::events),
         Remote::Set { name, value, plc } => set(&Plc::new(&plc.url), &name, &value),
@@ -49,41 +53,72 @@ fn mode(plc: &Plc, command: &str) -> Outcome {
     change(plc, send, format!("ok: {command}"))
 }
 
+/// All of them, or as many as the PLC gives at once.
+fn variables(plc: &Plc, prefix: Option<&str>) -> Outcome {
+    let prefix = segment(prefix.unwrap_or_default());
+    let path = format!("/api/variables?limit={PAGE}&prefix={prefix}");
+    read(plc, &path, show::variables)
+}
+
 fn set(plc: &Plc, name: &str, text: &str) -> Outcome {
-    let variables = match plc.status().and_then(|_| plc.get("/api/variables")) {
-        Ok(variables) => variables,
+    let path = format!("/api/variables/{}", segment(name));
+    let variable = match plc.status().and_then(|_| plc.get(&path)) {
+        Ok(variable) => variable,
         Err(e) => return Outcome::failed(e),
     };
-    let found = variables.as_array().into_iter().flatten().find_map(|v| {
-        let known = v["name"].as_str()?;
-        let ty = v["type"].as_str()?;
-        known.eq_ignore_ascii_case(name).then_some((known, ty))
-    });
-    let Some((name, ty)) = found else {
-        return Outcome::failed(format!("the PLC has no variable \"{name}\""));
+    let (Some(name), Some(ty)) = (variable["name"].as_str(), variable["type"].as_str()) else {
+        return Outcome::failed("the PLC did not answer with a variable");
     };
-    let value = match ty {
-        "BOOL" => boolean(text).map(Value::from),
-        "INT" => text.parse::<i32>().ok().map(Value::from),
-        // JSON has no NaN or infinity.
-        "REAL" => text
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .map(Value::from),
-        _ => None,
+    let value = match type_of(ty) {
+        Some(known) => match value_of(&known, text) {
+            Some(value) => value,
+            None => {
+                let wanted = known.wanted();
+                let message = format!("{name} is {ty} and takes {wanted}, not \"{text}\"");
+                return Outcome::failed(message);
+            }
+        },
+        // An enumeration. The PLC knows its values.
+        None => text.into(),
     };
-    let Some(value) = value else {
-        return Outcome::failed(format!("{name} is {ty}, \"{text}\" is not a {ty} value"));
-    };
-    let path = format!("/api/variables/{}", segment(name));
-    let result = plc.put_json(&path, &json!({ "value": value }));
-    match result {
+    match plc.put_json(&path, &json!({ "value": value })) {
         Ok(()) => Outcome::ok()
-            .text(format!("{name} = {value}"))
+            .text(format!("{name} = {}", show::word(&value)))
             .field("data", json!({ "name": name, "type": ty, "value": value })),
         Err(e) => Outcome::failed(e),
     }
+}
+
+/// The type with this name in the API. `None` for an enumeration.
+fn type_of(name: &str) -> Option<TypeDef> {
+    let is_it = |ty: &&Elementary| ty.name() == name;
+    let elementary = Elementary::ALL.iter().find(is_it);
+    let text = || {
+        let max = name.strip_prefix("STRING[")?.strip_suffix(']')?;
+        Some(TypeDef::Text {
+            max: max.parse().ok()?,
+        })
+    };
+    elementary.map(|ty| TypeDef::Elementary(*ty)).or_else(text)
+}
+
+/// What somebody typed as a value of this type, in the form of the API.
+fn value_of(ty: &TypeDef, text: &str) -> Option<Value> {
+    let plain = match ty {
+        TypeDef::Elementary(Elementary::Bool) => Plain::Bool(boolean(text)?),
+        TypeDef::Elementary(Elementary::Real | Elementary::Lreal) => {
+            Plain::Real(text.parse().ok()?)
+        }
+        TypeDef::Elementary(Elementary::Time) | TypeDef::Text { .. } => Plain::Text(text.into()),
+        _ => Plain::Integer(text.parse().ok()?),
+    };
+    Some(match PlcValue::from_plain(ty, &plain)?.to_plain(ty) {
+        Plain::Bool(value) => value.into(),
+        Plain::Integer(value) => i64::try_from(value).ok()?.into(),
+        Plain::Real(value) => value.into(),
+        Plain::Text(value) => value.into(),
+        Plain::Nothing => return None,
+    })
 }
 
 fn boolean(text: &str) -> Option<bool> {
@@ -101,18 +136,13 @@ fn force_path(address: Address) -> String {
 }
 
 fn force(plc: &Plc, address: Address, text: &str) -> Outcome {
-    let is_bit = matches!(address, Address::Di { .. } | Address::Dq { .. });
-    let value = if is_bit {
-        boolean(text).map(Value::from)
-    } else {
-        text.parse::<i32>().ok().map(Value::from)
-    };
-    let Some(value) = value else {
-        let wanted = if is_bit {
-            "true, false, 1 or 0"
-        } else {
-            "a whole number"
-        };
+    let ty = TypeDef::Elementary(match address.size() {
+        1 => Elementary::Bool,
+        2 => Elementary::Int,
+        _ => Elementary::Dint,
+    });
+    let Some(value) = value_of(&ty, text) else {
+        let wanted = ty.wanted();
         return Outcome::usage(format!("{address} takes {wanted}, not \"{text}\""));
     };
     let send = || plc.put_json(&force_path(address), &json!({ "value": value }));

@@ -38,6 +38,9 @@ pub enum Command {
         /// Send it although the PLC has another name or scan period than the project
         #[arg(long)]
         other_machine: bool,
+        /// Only show what would happen to the variables. Runs no tests, writes and sends nothing
+        #[arg(long, conflicts_with = "skip_tests")]
+        plan: bool,
         #[command(flatten)]
         plc: PlcArgs,
     },
@@ -58,11 +61,18 @@ pub enum Remote {
     /// State, fault and timing of the PLC
     Status(PlcArgs),
     /// Variables of the running program
-    Vars(PlcArgs),
+    Vars {
+        /// Only this one and what is inside it, such as Main.Pump
+        prefix: Option<String>,
+        #[command(flatten)]
+        plc: PlcArgs,
+    },
     /// Set a variable
     Set {
+        /// The full path, such as Main.Pump.Speed
         name: String,
-        /// true, false, 1 or 0 for BOOL; a number for INT and REAL
+        /// true, false, 1 or 0 for BOOL; a number; T#1m30s for TIME; text for STRING; the name
+        /// of the value for an enumeration
         #[arg(allow_negative_numbers = true)]
         value: String,
         #[command(flatten)]
@@ -74,11 +84,11 @@ pub enum Remote {
     Start(PlcArgs),
     /// Go to STOP
     Stop(PlcArgs),
-    /// Leave FAULT
+    /// Leave FAULT, and start the fieldbus again when it is stopped
     Reset(PlcArgs),
     /// Force an input or output
     Force {
-        /// Such as IX0.0 or QW1
+        /// Such as IX0.0, QW64 or ID80
         address: Address,
         /// true, false, 1 or 0 for a bit; a whole number otherwise
         #[arg(allow_negative_numbers = true)]

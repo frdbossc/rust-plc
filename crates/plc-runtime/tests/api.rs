@@ -21,7 +21,7 @@ fn keys(object: &Json) -> Vec<&str> {
 fn read_routes_have_the_fields_of_the_contract() {
     let project = Project::new(SOURCE);
     let plc = project.start();
-    plc.set_inputs(json!({ "%IX0.0": true, "%IW1": 7 }));
+    plc.set_inputs(json!({ "%IX0.0": true, "%IW66": 7 }));
 
     let status = plc.get("/api/status");
     assert_eq!(
@@ -31,10 +31,12 @@ fn read_routes_have_the_fields_of_the_contract() {
             "cycle",
             "fault",
             "fieldbus",
+            "lost_frames",
             "name",
             "outputs_off",
             "period_us",
             "program",
+            "recovery",
             "state",
             "timing",
             "uptime_s"
@@ -49,9 +51,9 @@ fn read_routes_have_the_fields_of_the_contract() {
     let program = &status["program"];
     assert_eq!(keys(program), ["crc", "layout_symbols", "ops"]);
     let artifact = compile(SOURCE);
-    assert_eq!(program["crc"], artifact.program.crc32);
-    assert_eq!(program["ops"], artifact.program.len);
-    assert_eq!(program["layout_symbols"], 3);
+    assert_eq!(program["crc"], artifact.program.id);
+    assert_eq!(program["ops"], artifact.program.code.len());
+    assert_eq!(program["layout_symbols"], 10);
     assert_eq!(
         keys(&status["timing"]),
         [
@@ -63,13 +65,21 @@ fn read_routes_have_the_fields_of_the_contract() {
         ]
     );
 
+    let variable = |name: &str, ty: &str, value: Json, retain: bool| json!({ "name": name, "type": ty, "value": value, "retain": retain });
     assert_eq!(
         plc.get("/api/variables"),
-        json!([
-            { "name": "Count", "type": "INT", "value": 0, "retain": true },
-            { "name": "Level", "type": "REAL", "value": 3.5, "retain": false },
-            { "name": "Enable", "type": "BOOL", "value": false, "retain": false },
-        ])
+        json!({ "total": 10, "variables": [
+            variable("Main.Lamp", "BOOL", json!(true), false),
+            variable("Main.Raw", "INT", json!(7), false),
+            variable("Main.Position", "DINT", json!(0), false),
+            variable("Main.Level", "INT", json!(8), false),
+            variable("Main.Follow", "INT", json!(0), false),
+            variable("Main.Count", "INT", json!(0), true),
+            variable("Main.Half", "REAL", json!(3.5), false),
+            variable("Main.Enable", "BOOL", json!(false), false),
+            variable("Main.Edge.CLK", "BOOL", json!(false), false),
+            variable("Main.Edge.Q", "BOOL", json!(false), false),
+        ] })
     );
     assert_eq!(
         plc.get("/api/io"),
@@ -87,7 +97,7 @@ fn read_routes_have_the_fields_of_the_contract() {
         json!([
             { "name": "Lamp.On", "address": "%QX0.0", "type": "BOOL", "safety": false,
               "comment": "A lamp", "value": true },
-            { "name": "count", "address": "", "type": "INT", "safety": false,
+            { "name": "main.count", "address": "", "type": "INT", "safety": false,
               "comment": "", "value": 0 },
             { "name": "Unused", "address": "", "type": "REAL", "safety": true,
               "comment": "", "value": null },
@@ -175,7 +185,7 @@ fn an_input_changes_an_output() {
     let plc = project.start();
     assert_eq!(plc.get("/api/io")["dq"][0], 0);
     // A change waits for the scan, so what follows sees it.
-    plc.set_inputs(json!({ "%IX0.0": true, "%ENC0": -100 }));
+    plc.set_inputs(json!({ "%IX0.0": true, "%ID80": -100 }));
     let io = plc.get("/api/io");
     assert_eq!(io["dq"][0], 1);
     assert_eq!(io["aq"][2], -100);
@@ -190,10 +200,13 @@ fn simulated_inputs_are_all_set_or_none() {
     let project = Project::new(SOURCE);
     let plc = project.start();
     let set = |body: Json| plc.put("/api/sim/inputs", body);
-    let text = set(json!({ "%IW1": 9, "%QX0.0": true })).refused(400);
+    let text = set(json!({ "%IW66": 9, "%QX0.0": true })).refused(400);
     assert!(text.contains("%QX0.0 is not an input"), "{text}");
-    set(json!({ "%IW1": 9, "%IX0.0": 1 })).refused(400);
-    set(json!({ "%IW1": 9, "%IW8": 1 })).refused(404);
+    set(json!({ "%IW66": 9, "%IX0.0": 1 })).refused(400);
+    let text = set(json!({ "%IW66": 9, "%IW64": 32768 })).refused(400);
+    assert!(text.contains("from -32768 to 32767"), "{text}");
+    let text = set(json!({ "%IW66": 9, "%IW1": 1 })).refused(404);
+    assert!(text.contains("channel 1 is %IW66 now"), "{text}");
     set(json!([1])).refused(400);
     assert_eq!(plc.get("/api/io")["ai"][1], 0);
 }
@@ -205,22 +218,131 @@ fn a_variable_takes_a_value_of_its_type_only() {
     let set = |name: &str, value: Json| {
         plc.put(&format!("/api/variables/{name}"), json!({ "value": value }))
     };
-    set("Enable", json!(true)).ok();
-    assert_eq!(plc.variable("Enable"), true);
-    set("COUNT", json!(41)).ok();
-    assert_eq!(plc.variable("Count"), 41);
+    set("Main.Enable", json!(true)).ok();
+    assert_eq!(plc.variable("Main.Enable"), true);
+    set("MAIN.COUNT", json!(41)).ok();
+    assert_eq!(plc.variable("main.count"), 41);
+    assert_eq!(
+        plc.get("/api/variables/main.count"),
+        json!({ "name": "Main.Count", "type": "INT", "value": 41, "retain": true })
+    );
     // The program writes this one in every scan.
-    set("Level", json!(3)).ok();
-    assert_eq!(plc.variable("Level"), 0.0);
+    set("Main.Half", json!(3)).ok();
+    assert_eq!(plc.variable("Main.Half"), 0.0);
 
-    set("Enable", json!(1)).refused(400);
-    set("Count", json!(1.5)).refused(400);
-    set("Count", json!(3_000_000_000u32)).refused(400);
-    set("Level", json!(null)).refused(400);
-    let text = set("Nothing", json!(1)).refused(404);
-    assert!(text.contains("\"Nothing\""), "{text}");
-    let text = plc.put("/api/variables/Count", json!({})).refused(400);
+    set("Main.Enable", json!(1)).refused(400);
+    set("Main.Count", json!(1.5)).refused(400);
+    set("Main.Count", json!(40_000)).refused(400);
+    set("Main.Half", json!(null)).refused(400);
+    set("Main.Edge", json!(1)).refused(400);
+    let text = set("Main.Level", json!(1)).refused(409);
+    assert!(text.contains("has an address"), "{text}");
+    let text = set("Count", json!(1)).refused(404);
+    assert!(text.contains("but there is Main.Count"), "{text}");
+    let text = plc.put("/api/variables/Main.Count", json!({})).refused(400);
     assert!(text.contains("\"value\""), "{text}");
+}
+
+#[test]
+fn the_list_of_variables_comes_in_parts() {
+    let source =
+        "VAR a : ARRAY[1..3, 0..1] OF INT; b : ARRAY[1..5000] OF TON; END_VAR a[2, 1] := 7;";
+    let project = Project::new(source);
+    let plc = project.start();
+    let get = |query: &str| plc.get(&format!("/api/variables{query}"));
+    let names = |page: &Json| -> Vec<String> {
+        let list = page["variables"].as_array().unwrap().iter();
+        list.map(|v| v["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let all = get("");
+    assert_eq!(all["total"], 20_006);
+    assert_eq!(names(&all).len(), 1_000);
+    assert_eq!(names(&get("?limit=10000")).len(), 10_000);
+    let page = get("?prefix=main.A&offset=2&limit=2");
+    assert_eq!(page["total"], 6);
+    assert_eq!(names(&page), ["Main.a[2,0]", "Main.a[2,1]"]);
+    assert_eq!(page["variables"][1]["value"], 7);
+    let last = get("?offset=20005");
+    assert_eq!(names(&last), ["Main.b[5000].ET"]);
+    assert_eq!(last["variables"][0]["value"], "T#0s");
+    // Brackets and commas may stand in a URL as they are, or encoded.
+    for path in ["Main.a[2,1]", "Main.a%5B2%2C1%5D"] {
+        assert_eq!(plc.variable(path), 7, "{path}");
+    }
+    for (query, status) in [
+        ("?limit=10001", 400),
+        ("?limit=-1", 400),
+        ("?count=5", 400),
+        ("?prefix=Main.c", 404),
+        ("/Main.a", 400),
+        ("/Main.a[4,0]", 404),
+    ] {
+        let path = format!("/api/variables{query}");
+        plc.call("GET", &path, b"").refused(status);
+    }
+}
+
+#[test]
+fn values_of_every_type_go_in_and_out() {
+    let source = "
+TYPE Step : (Idle, Busy := 5); END_TYPE
+PROGRAM Main
+VAR
+    Mode : Step;
+    Pause : TIME := T#1.5s;
+    Name : STRING[5] := 'é';
+    Big : ULINT := 18446744073709551615;
+    Flags : WORD := 16#FFFF;
+    Exact : LREAL := 0.1;
+    Short : REAL := 0.1;
+    Odd : REAL;
+END_VAR
+    IF Odd = 0.0 THEN Odd := 1.0 / Odd; END_IF;
+END_PROGRAM";
+    let project = Project::new(source);
+    let plc = project.start();
+    let expected = [
+        ("Mode", "Step", json!("Idle"), json!("busy"), json!("Busy")),
+        (
+            "Pause",
+            "TIME",
+            json!("T#1s500ms"),
+            json!("T#-90m"),
+            json!("T#-1h30m"),
+        ),
+        ("Name", "STRING[5]", json!("é"), json!("a'$"), json!("a'$")),
+        (
+            "Big",
+            "ULINT",
+            json!("18446744073709551615"),
+            json!(7),
+            json!("7"),
+        ),
+        ("Flags", "WORD", json!(65_535), json!(1), json!(1)),
+        ("Exact", "LREAL", json!(0.1), json!(1e300), json!(1e300)),
+        ("Short", "REAL", json!(0.1), json!(0.3), json!(0.3)),
+        ("Odd", "REAL", Json::Null, json!(2), json!(2.0)),
+    ];
+    for (name, ty, before, written, after) in expected {
+        let path = format!("/api/variables/Main.{name}");
+        let shown = plc.get(&path);
+        assert_eq!((&shown["type"], &shown["value"]), (&json!(ty), &before));
+        plc.put(&path, json!({ "value": written })).ok();
+        assert_eq!(plc.get(&path)["value"], after, "{name}");
+    }
+    let refused = |name: &str, value: Json| {
+        let path = format!("/api/variables/Main.{name}");
+        plc.put(&path, json!({ "value": value })).refused(400)
+    };
+    let text = refused("Mode", json!("Stopped"));
+    assert!(text.contains("one of Idle, Busy"), "{text}");
+    refused("Mode", json!(5));
+    refused("Pause", json!(5));
+    refused("Name", json!("123456"));
+    refused("Name", json!("€"));
+    refused("Flags", json!(65_536));
+    refused("Exact", Json::Null);
 }
 
 #[test]
@@ -228,7 +350,7 @@ fn commands_follow_the_state() {
     let project = Project::new(SOURCE);
     let plc = project.start();
     plc.set_inputs(json!({ "%IX0.0": true, "%IX0.1": true }));
-    assert_eq!(plc.variable("Count"), 1);
+    assert_eq!(plc.variable("Main.Count"), 1);
 
     let text = plc.command("start").refused(409);
     assert!(text.contains("RUN"), "{text}");
@@ -245,10 +367,10 @@ fn commands_follow_the_state() {
     // The program doesn't run in STOP, and variables keep their value.
     plc.set_inputs(json!({ "%IX0.1": false }));
     plc.set_inputs(json!({ "%IX0.1": true }));
-    assert_eq!(plc.variable("Count"), 1);
+    assert_eq!(plc.variable("Main.Count"), 1);
     plc.command("start").ok();
     assert_eq!(plc.state(), "RUN");
-    assert_eq!(plc.variable("Count"), 1);
+    assert_eq!(plc.variable("Main.Count"), 1);
     assert_eq!(plc.get("/api/io")["dq"][0], 1);
 
     plc.command("jump").refused(400);
@@ -261,7 +383,7 @@ fn commands_follow_the_state() {
 fn a_plc_can_start_in_stop() {
     let project = Project::new(SOURCE);
     let mut options = project.options();
-    options.start = plc_runtime::host::State::Stop;
+    options.start = plc_runtime::state::State::Stop;
     let plc = Plc::start(options);
     plc.set_inputs(json!({ "%IX0.0": true }));
     assert_eq!(plc.state(), "STOP");
@@ -279,17 +401,17 @@ fn forces_apply_in_run_and_leave_nothing_behind() {
     };
     force("IX0.0", json!(true)).ok();
     force("QX1.3", json!(true)).ok();
-    force("%25iw1", json!(-5)).ok(); // "%iw1" in a URL
-    force("QW1", json!(700)).ok();
-    force("ENC0", json!(12)).ok();
+    force("%25iw66", json!(-5)).ok(); // "%iw66" in a URL
+    force("QW66", json!(700)).ok();
+    force("ID80", json!(12)).ok();
     assert_eq!(
         plc.get("/api/forces"),
         json!([
             { "address": "IX0.0", "value": true },
             { "address": "QX1.3", "value": true },
-            { "address": "IW1", "value": -5 },
-            { "address": "QW1", "value": 700 },
-            { "address": "ENC0", "value": 12 },
+            { "address": "IW66", "value": -5 },
+            { "address": "QW66", "value": 700 },
+            { "address": "ID80", "value": 12 },
         ])
     );
     assert_eq!(plc.get("/api/status")["active_forces"], 5);
@@ -324,9 +446,11 @@ fn forces_apply_in_run_and_leave_nothing_behind() {
     assert_eq!(io["aq"], json!([0, 1, 0, 0, 0, 0, 0, 0]));
 
     force("IW9", json!(1)).refused(404);
+    force("IB0", json!(1)).refused(404);
     force("Count", json!(1)).refused(404);
     force("IX0.0", json!(1)).refused(400);
-    force("IW0", json!(true)).refused(400);
+    force("IW64", json!(true)).refused(400);
+    force("IW64", json!(40_000)).refused(400);
     plc.call("DELETE", "/api/forces/QX9.9", b"").refused(404);
     assert!(plc.has_event("WARN", "%QX1.3 is forced to true"));
 }
@@ -377,7 +501,8 @@ fn every_error_is_json() {
     plc.call("POST", "/api/forces/IX0.0", b"").refused(405);
     for body in [&b"{"[..], b"", b"[]", b"\"stop\"", b"\xff\xfe"] {
         plc.call("POST", "/api/command", body).refused(400);
-        plc.call("PUT", "/api/variables/Count", body).refused(400);
+        plc.call("PUT", "/api/variables/Main.Count", body)
+            .refused(400);
         plc.call("PUT", "/api/forces/IX0.0", body).refused(400);
         plc.call("PUT", "/api/sim/inputs", body).refused(400);
     }
@@ -392,14 +517,19 @@ fn every_error_is_json() {
 }
 
 #[test]
-fn a_body_has_at_most_one_mebibyte() {
+fn a_body_has_at_most_one_mebibyte_and_a_program_64() {
     let project = Project::new(SOURCE);
     let plc = project.start();
     const LIMIT: usize = 1024 * 1024;
-    plc.call("PUT", "/api/program", &vec![0; LIMIT])
-        .refused(422);
-    plc.call("PUT", "/api/program", &vec![0; LIMIT + 1])
+    let blanks = |len: usize| vec![b' '; len];
+    plc.call("PUT", "/api/sim/inputs", &blanks(LIMIT))
+        .refused(400);
+    plc.call("PUT", "/api/sim/inputs", &blanks(LIMIT + 1))
         .refused(413);
+    for (method, path) in [("PUT", "/api/program"), ("POST", "/api/program/plan")] {
+        plc.call(method, path, &blanks(64 * LIMIT)).refused(422);
+        plc.call(method, path, &blanks(64 * LIMIT + 1)).refused(413);
+    }
     assert_eq!(plc.state(), "RUN");
 }
 

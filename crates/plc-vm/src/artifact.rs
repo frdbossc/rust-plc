@@ -1,464 +1,432 @@
-//! The `.plcb` file.
+//! The `.plcb` file: everything that the compiler makes and the runtime needs.
 //!
-//! All numbers are little-endian.
-//!
-//! | Field | Size |
-//! |---|---|
-//! | magic `PLCB` | 4 |
-//! | format version | 2 |
-//! | SHA-256 of the source | 32 |
-//! | step budget per scan | 4 |
-//! | number of instructions | 4 |
-//! | instructions: opcode, then its operands | 1 + 0 to 21 each |
-//! | number of symbols | 4 |
-//! | symbols: type, index, retain, name length, name | 1 + 1 + 1 + 4 + length each |
-//! | CRC-32 of everything before it | 4 |
+//! `PLCB`, the version, the source hash, the parts of [`Program`], [`Symbols`] and [`Lines`] in
+//! the order of their fields, and a CRC-32 of everything before it. Numbers are little-endian,
+//! and every list starts with its number of items as 4 bytes. A change here needs a new
+//! [`FORMAT_VERSION`].
 
+use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
 use sha2::{Digest, Sha256};
 
-use crate::{Op, VarType, VmFault, VmProgram, MAX_VM_OPS};
+use super::check::SymbolError;
+use super::{
+    op, verify, CaseRange, CaseTable, Elementary, Flags, Function, IndexTable, Kind, LineEntry,
+    Lines, Op, Place, Program, Symbol, Symbols, TypeDef, TypeId, VerifyError,
+};
 
-const MAGIC: [u8; 4] = *b"PLCB";
-/// Version of the file format. `decode` accepts only this one.
-pub const FORMAT_VERSION: u16 = 1;
-/// Longest variable name, in bytes.
-pub const MAX_SYMBOL_NAME: usize = 128;
-
-/// SHA-256 of the bytes of `main.st`, as stored in [`Artifact::source_hash`].
-pub fn source_hash(source: &[u8]) -> [u8; 32] {
-    Sha256::digest(source).into()
-}
-
-/// Everything the runtime needs to run and show a program.
-#[derive(Clone, Debug, PartialEq)]
+/// What the compiler makes and the runtime needs. Copies are cheap.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Artifact {
-    pub program: VmProgram,
-    /// In declaration order.
-    pub symbols: Vec<Symbol>,
-    /// SHA-256 of `main.st`.
+    pub program: Arc<Program>,
+    pub symbols: Arc<Symbols>,
+    pub lines: Arc<Lines>,
+    /// See [`source_hash`].
     pub source_hash: [u8; 32],
 }
 
-/// A variable of the program and where it is stored.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Symbol {
-    pub name: String,
-    pub ty: VarType,
-    pub index: u8,
-    pub retain: bool,
+/// SHA-256 of all source files, given as path and text: for each file, by order of path, the
+/// length of the path as 8 bytes, the path, the length of the text as 8 bytes and the text.
+/// The order in `files` doesn't matter.
+pub fn source_hash(files: &[(String, Vec<u8>)]) -> [u8; 32] {
+    let mut files: Vec<_> = files.iter().collect();
+    files.sort();
+    let mut hash = Sha256::new();
+    for (path, text) in files {
+        for part in [path.as_bytes(), text] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part);
+        }
+    }
+    hash.finalize().into()
 }
 
-/// Why a `.plcb` file was refused.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub const FORMAT_VERSION: u16 = 2;
+const MAGIC: [u8; 4] = *b"PLCB";
+
+/// Why a file is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArtifactError {
-    /// The file doesn't start with the magic bytes.
-    NotAnArtifact,
-    UnsupportedVersion(u16),
-    BadChecksum,
-    /// The file ends too early.
-    Truncated,
-    /// There are bytes left after the last symbol.
-    TrailingBytes,
-    TooManyOps(u32),
-    TooManySymbols(u32),
-    /// Unknown opcode or operand of this instruction.
-    BadOp(u32),
-    /// Bad name, type or index of this symbol, or the same name or index as another one.
-    BadSymbol(u32),
-    /// The bytecode didn't pass `VmProgram::verify`.
-    Program(VmFault),
+    /// It doesn't start with `PLCB`.
+    NotPlcb,
+    /// Made by another version of the compiler.
+    Version(u16),
+    /// The CRC is wrong: the file is damaged or not complete.
+    Checksum,
+    /// The bytes have no meaning, although the CRC is right.
+    Malformed,
+    Program(VerifyError),
+    Symbols(SymbolError),
+    Lines,
 }
 
 impl fmt::Display for ArtifactError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotAnArtifact => f.write_str("this is not a .plcb file"),
-            Self::UnsupportedVersion(v) => write!(
+            Self::NotPlcb => f.write_str("this is not a .plcb file"),
+            Self::Version(version) => write!(
                 f,
-                "file format version {v} is not supported, only version {FORMAT_VERSION}"
+                "the file has format {version} and this PLC needs {FORMAT_VERSION}: build the \
+                 project again with the plcctl of this PLC"
             ),
-            Self::BadChecksum => f.write_str("the checksum is wrong, the file is damaged"),
-            Self::Truncated => f.write_str("the file ends too early"),
-            Self::TrailingBytes => f.write_str("the file has extra bytes at the end"),
-            Self::TooManyOps(n) => write!(f, "{n} instructions, the limit is {MAX_VM_OPS}"),
-            Self::TooManySymbols(n) => write!(f, "{n} variables, the limit is {MAX_SYMBOLS}"),
-            Self::BadOp(n) => write!(f, "instruction {n} is not valid"),
-            Self::BadSymbol(n) => write!(f, "variable {n} is not valid"),
-            Self::Program(fault) => write!(f, "the bytecode is not valid: {fault}"),
+            Self::Checksum => f.write_str("the file is damaged or not complete"),
+            Self::Malformed => f.write_str("the file has a part without a meaning"),
+            Self::Program(e) => write!(f, "the program is not valid: {e}"),
+            Self::Symbols(e) => write!(f, "the table of variables is not valid: {e}"),
+            Self::Lines => f.write_str("the table of lines is not valid"),
         }
     }
 }
 
 impl core::error::Error for ArtifactError {}
 
-const MAX_SYMBOLS: usize = VarType::Bool.slots() + VarType::Int.slots() + VarType::Real.slots();
-
 impl Artifact {
-    /// Puts the parts together and sets `program.crc32`.
-    pub fn new(program: VmProgram, symbols: Vec<Symbol>, source_hash: [u8; 32]) -> Self {
-        let mut artifact = Self {
-            program,
-            symbols,
-            source_hash,
-        };
-        artifact.program.crc32 = crc32(&artifact.encode_body());
-        artifact
-    }
-
+    /// The bytes of the file. `program.id` isn't in it; [`Artifact::decode`] sets it to the CRC.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = self.encode_body();
-        let crc = crc32(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
-        out
-    }
-
-    /// The file without its checksum.
-    fn encode_body(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC);
-        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.source_hash);
-        out.extend_from_slice(&self.program.max_steps_per_scan.to_le_bytes());
-        let code = &self.program.code[..self.program.len.min(MAX_VM_OPS)];
-        out.extend_from_slice(&(self.program.len as u32).to_le_bytes());
-        for op in code {
-            encode_op(*op, &mut out);
-        }
-        out.extend_from_slice(&(self.symbols.len() as u32).to_le_bytes());
-        for symbol in &self.symbols {
-            let ty = match symbol.ty {
-                VarType::Bool => 0,
-                VarType::Int => 1,
-                VarType::Real => 2,
-            };
-            out.extend_from_slice(&[ty, symbol.index, u8::from(symbol.retain)]);
-            out.extend_from_slice(&(symbol.name.len() as u32).to_le_bytes());
-            out.extend_from_slice(symbol.name.as_bytes());
-        }
+        FORMAT_VERSION.put(&mut out);
+        self.source_hash.put(&mut out);
+        self.program.put(&mut out);
+        self.symbols.put(&mut out);
+        self.lines.put(&mut out);
+        let crc = crc32(&out);
+        crc.put(&mut out);
         out
     }
 
-    /// Checks magic, format version, checksum, sizes, the bytecode (`VmProgram::verify`)
-    /// and every symbol. Never panics, whatever the input.
-    pub fn decode(bytes: &[u8]) -> Result<Artifact, ArtifactError> {
-        let mut r = Reader { bytes };
-        if r.array()? != MAGIC {
-            return Err(ArtifactError::NotAnArtifact);
-        }
-        let version = u16::from_le_bytes(r.array()?);
+    /// Reads a file and checks everything in it, so what comes out can run. The memory that it
+    /// needs grows with the length of the file, whatever numbers are in there.
+    pub fn decode(file: &[u8]) -> Result<Self, ArtifactError> {
+        let mut bytes = file.strip_prefix(&MAGIC).ok_or(ArtifactError::NotPlcb)?;
+        let version = u16::take(&mut bytes).ok_or(ArtifactError::Checksum)?;
         if version != FORMAT_VERSION {
-            return Err(ArtifactError::UnsupportedVersion(version));
+            return Err(ArtifactError::Version(version));
         }
-        let (body, crc) = r
-            .bytes
-            .split_last_chunk::<4>()
-            .ok_or(ArtifactError::Truncated)?;
-        let crc = u32::from_le_bytes(*crc);
-        if crc32(&bytes[..bytes.len() - 4]) != crc {
-            return Err(ArtifactError::BadChecksum);
+        let (parts, crc) = bytes.split_last_chunk().ok_or(ArtifactError::Checksum)?;
+        let id = u32::from_le_bytes(*crc);
+        if crc32(&file[..file.len() - crc.len()]) != id {
+            return Err(ArtifactError::Checksum);
         }
 
-        r.bytes = body;
-        let source_hash = r.array()?;
-        let mut program = VmProgram::empty();
-        program.crc32 = crc;
-        program.max_steps_per_scan = r.u32()?;
-        let ops = r.u32()?;
-        if ops as usize > MAX_VM_OPS {
-            return Err(ArtifactError::TooManyOps(ops));
+        let (source_hash, mut program, symbols, lines) =
+            read(parts).ok_or(ArtifactError::Malformed)?;
+        program.id = id;
+        verify(&program).map_err(ArtifactError::Program)?;
+        let checked = symbols.check(program.data_end);
+        checked.map_err(ArtifactError::Symbols)?;
+        if !lines.check(program.code.len()) {
+            return Err(ArtifactError::Lines);
         }
-        for n in 0..ops {
-            let op = decode_op(&mut r)?.ok_or(ArtifactError::BadOp(n))?;
-            program
-                .push(op)
-                .map_err(|_| ArtifactError::TooManyOps(ops))?;
-        }
-        program.verify().map_err(ArtifactError::Program)?;
-
-        let count = r.u32()?;
-        if count as usize > MAX_SYMBOLS {
-            return Err(ArtifactError::TooManySymbols(count));
-        }
-        let mut symbols: Vec<Symbol> = Vec::new();
-        for n in 0..count {
-            let symbol = decode_symbol(&mut r)?.ok_or(ArtifactError::BadSymbol(n))?;
-            let clash = symbols.iter().any(|s| {
-                s.name.eq_ignore_ascii_case(&symbol.name)
-                    || (s.ty == symbol.ty && s.index == symbol.index)
-            });
-            if clash {
-                return Err(ArtifactError::BadSymbol(n));
-            }
-            symbols.push(symbol);
-        }
-        if !r.bytes.is_empty() {
-            return Err(ArtifactError::TrailingBytes);
-        }
-        Ok(Artifact {
-            program,
-            symbols,
+        Ok(Self {
+            program: Arc::new(program),
+            symbols: Arc::new(symbols),
+            lines: Arc::new(lines),
             source_hash,
         })
     }
+}
 
-    /// Finds a variable by name. Upper and lower case are the same.
-    pub fn find(&self, name: &str) -> Option<&Symbol> {
-        self.symbols
+impl Symbols {
+    /// As they stand in a `.plcb` file, for the file with the retained variables.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.put(&mut out);
+        out
+    }
+
+    /// `None` when the bytes have no meaning. What comes out needs [`Symbols::check`].
+    pub fn decode(mut bytes: &[u8]) -> Option<Self> {
+        let symbols = Self::take(&mut bytes)?;
+        bytes.is_empty().then_some(symbols)
+    }
+}
+
+/// `None` also when something is left at the end.
+fn read(mut bytes: &[u8]) -> Option<([u8; 32], Program, Symbols, Lines)> {
+    let bytes = &mut bytes;
+    let parts = (
+        Part::take(bytes)?,
+        Part::take(bytes)?,
+        Part::take(bytes)?,
+        Part::take(bytes)?,
+    );
+    bytes.is_empty().then_some(parts)
+}
+
+/// Something in the file.
+pub(super) trait Part: Sized {
+    /// The fewest bytes that it can have, 1 or more.
+    const MIN: usize;
+    fn put(&self, out: &mut Vec<u8>);
+    /// Takes its bytes from the front. `None` when they are missing or have no meaning.
+    fn take(bytes: &mut &[u8]) -> Option<Self>;
+}
+
+/// What can be an operand of an instruction looks the same elsewhere.
+macro_rules! operands {
+    ($($ty:ty)*) => {$(
+        impl Part for $ty {
+            const MIN: usize = <$ty as op::Operand>::LEN;
+            fn put(&self, out: &mut Vec<u8>) {
+                op::Operand::put(*self, out);
+            }
+            fn take(bytes: &mut &[u8]) -> Option<Self> {
+                op::Operand::take(bytes)
+            }
+        }
+    )*};
+}
+operands!(bool u8 u16 u32 u64 i16 i32 i64 Elementary Kind);
+
+/// Bytes without their number in front.
+impl<const N: usize> Part for [u8; N] {
+    const MIN: usize = N;
+    fn put(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self);
+    }
+    fn take(bytes: &mut &[u8]) -> Option<Self> {
+        let (head, rest) = bytes.split_first_chunk()?;
+        *bytes = rest;
+        Some(*head)
+    }
+}
+
+impl<T: Part> Part for Vec<T> {
+    const MIN: usize = <u32 as Part>::MIN;
+    fn put(&self, out: &mut Vec<u8>) {
+        put_list(self, out);
+    }
+    fn take(bytes: &mut &[u8]) -> Option<Self> {
+        let count = u32::take(bytes)? as usize;
+        // Checked before the memory is reserved: a wrong number can't ask for more than some
+        // times the length of the file.
+        if count > bytes.len() / T::MIN {
+            return None;
+        }
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            items.push(T::take(bytes)?);
+        }
+        Some(items)
+    }
+}
+
+fn put_list<T: Part>(items: &[T], out: &mut Vec<u8>) {
+    (items.len() as u32).put(out);
+    items.iter().for_each(|item| item.put(out));
+}
+
+impl<T: Part> Part for Box<[T]> {
+    const MIN: usize = Vec::<T>::MIN;
+    fn put(&self, out: &mut Vec<u8>) {
+        put_list(self, out);
+    }
+    fn take(bytes: &mut &[u8]) -> Option<Self> {
+        Vec::take(bytes).map(Vec::into_boxed_slice)
+    }
+}
+
+impl Part for String {
+    const MIN: usize = Vec::<u8>::MIN;
+    fn put(&self, out: &mut Vec<u8>) {
+        put_list(self.as_bytes(), out);
+    }
+    fn take(bytes: &mut &[u8]) -> Option<Self> {
+        String::from_utf8(Vec::take(bytes)?).ok()
+    }
+}
+
+impl<A: Part, B: Part> Part for (A, B) {
+    const MIN: usize = A::MIN + B::MIN;
+    fn put(&self, out: &mut Vec<u8>) {
+        self.0.put(out);
+        self.1.put(out);
+    }
+    fn take(bytes: &mut &[u8]) -> Option<Self> {
+        Some((A::take(bytes)?, B::take(bytes)?))
+    }
+}
+
+/// The fields one after the other.
+macro_rules! fields {
+    ($($name:ident { $($field:tt: $ty:ty),* $(; $extra:ident: $value:expr)? })*) => {$(
+        impl Part for $name {
+            const MIN: usize = 0 $(+ <$ty as Part>::MIN)*;
+            fn put(&self, out: &mut Vec<u8>) {
+                $(self.$field.put(out);)*
+            }
+            fn take(bytes: &mut &[u8]) -> Option<Self> {
+                Some(Self { $($field: <$ty>::take(bytes)?,)* $($extra: $value)? })
+            }
+        }
+    )*};
+}
+fields! {
+    Program {
+        steps_per_scan: u32, memory_len: u32, data_end: u32, code: Box<[Op]>,
+        functions: Box<[Function]>, numbers: Box<[u64]>, indexes: Box<[IndexTable]>,
+        cases: Box<[CaseTable]>, refs: Box<[u32]>, image: Box<[u8]>, written: [u8; 80]; id: 0
+    }
+    Function { name: String, start: u32, end: u32, this_size: u32 }
+    IndexTable { low: i32, count: u32, stride: u32 }
+    CaseTable { unsigned: bool, ranges: Box<[CaseRange]>, other: u32 }
+    CaseRange { low: i64, high: i64, to: u32 }
+    Symbols { types: Vec<TypeDef>, roots: Vec<Symbol> }
+    Symbol { name: String, ty: TypeId, place: Place, flags: Flags }
+    TypeId { 0: u32 }
+    Lines { files: Vec<String>, entries: Vec<LineEntry> }
+    LineEntry { pc: u32, file: u16, line: u32 }
+}
+
+impl Part for Op {
+    const MIN: usize = 1;
+    fn put(&self, out: &mut Vec<u8>) {
+        self.encode(out);
+    }
+    fn take(bytes: &mut &[u8]) -> Option<Self> {
+        Op::decode(bytes)
+    }
+}
+
+impl Part for Place {
+    const MIN: usize = 5;
+    fn put(&self, out: &mut Vec<u8>) {
+        match *self {
+            Self::Byte(at) => (0u8, at).put(out),
+            Self::Bit(at, bit) => (1u8, (at, bit)).put(out),
+        }
+    }
+    fn take(bytes: &mut &[u8]) -> Option<Self> {
+        Some(match u8::take(bytes)? {
+            0 => Self::Byte(Part::take(bytes)?),
+            1 => Self::Bit(Part::take(bytes)?, Part::take(bytes)?),
+            _ => return None,
+        })
+    }
+}
+
+/// One bit for each flag.
+impl Part for Flags {
+    const MIN: usize = 1;
+    fn put(&self, out: &mut Vec<u8>) {
+        let flags = [
+            self.retain,
+            self.input,
+            self.output,
+            self.hidden,
+            self.clock,
+        ];
+        let bits = flags
             .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(name))
+            .rev()
+            .fold(0, |bits, on| bits << 1 | u8::from(*on));
+        bits.put(out);
     }
-
-    /// True when an online change keeps the meaning of every memory slot: the same names (ignoring
-    /// case), types, indexes, order and retain. Timers, edges and PIDs are not compared; they
-    /// keep their state by ID.
-    pub fn same_layout(&self, other: &Artifact) -> bool {
-        self.symbols.len() == other.symbols.len()
-            && self.symbols.iter().zip(&other.symbols).all(|(a, b)| {
-                a.name.eq_ignore_ascii_case(&b.name)
-                    && a.ty == b.ty
-                    && a.index == b.index
-                    && a.retain == b.retain
-            })
+    fn take(bytes: &mut &[u8]) -> Option<Self> {
+        let bits = u8::take(bytes)?;
+        let flag = |bit: u8| bits >> bit & 1 == 1;
+        (bits < 1 << 5).then(|| Self {
+            retain: flag(0),
+            input: flag(1),
+            output: flag(2),
+            hidden: flag(3),
+            clock: flag(4),
+        })
     }
 }
 
-/// `None` when the symbol is not valid.
-fn decode_symbol(r: &mut Reader<'_>) -> Result<Option<Symbol>, ArtifactError> {
-    let [ty, index, retain] = r.array()?;
-    let name_len = r.u32()? as usize;
-    let name = r.take(name_len)?;
-    let ty = match ty {
-        0 => VarType::Bool,
-        1 => VarType::Int,
-        2 => VarType::Real,
-        _ => return Ok(None),
-    };
-    let name_ok = name.len() <= MAX_SYMBOL_NAME
-        && name.first().is_some_and(|b| !b.is_ascii_digit())
-        && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_');
-    if !name_ok || usize::from(index) >= ty.slots() || retain > 1 {
-        return Ok(None);
-    }
-    Ok(Some(Symbol {
-        name: name.iter().copied().map(char::from).collect(),
-        ty,
-        index,
-        retain: retain == 1,
-    }))
-}
-
-fn encode_op(op: Op, out: &mut Vec<u8>) {
-    let mut put = |opcode: u8, operands: &[u8]| {
-        out.push(opcode);
-        out.extend_from_slice(operands);
-    };
-    match op {
-        Op::Halt => put(0, &[]),
-        Op::PushBool(v) => put(1, &[u8::from(v)]),
-        Op::PushInt(v) => put(2, &v.to_le_bytes()),
-        Op::PushReal(v) => put(3, &v.to_le_bytes()),
-        Op::LoadDi { byte, bit } => put(4, &[byte, bit]),
-        Op::LoadDq { byte, bit } => put(5, &[byte, bit]),
-        Op::StoreDq { byte, bit } => put(6, &[byte, bit]),
-        Op::LoadAi { ch } => put(7, &[ch]),
-        Op::LoadAq { ch } => put(8, &[ch]),
-        Op::StoreAq { ch } => put(9, &[ch]),
-        Op::LoadEncPos { ch } => put(10, &[ch]),
-        Op::LoadBool(n) => put(11, &[n]),
-        Op::StoreBool(n) => put(12, &[n]),
-        Op::LoadInt(n) => put(13, &[n]),
-        Op::StoreInt(n) => put(14, &[n]),
-        Op::LoadReal(n) => put(15, &[n]),
-        Op::StoreReal(n) => put(16, &[n]),
-        Op::Not => put(17, &[]),
-        Op::And => put(18, &[]),
-        Op::Or => put(19, &[]),
-        Op::Xor => put(20, &[]),
-        Op::AddInt => put(21, &[]),
-        Op::SubInt => put(22, &[]),
-        Op::MulInt => put(23, &[]),
-        Op::DivInt => put(24, &[]),
-        Op::NegInt => put(25, &[]),
-        Op::AddReal => put(26, &[]),
-        Op::SubReal => put(27, &[]),
-        Op::MulReal => put(28, &[]),
-        Op::DivReal => put(29, &[]),
-        Op::NegReal => put(30, &[]),
-        Op::IntToReal => put(31, &[]),
-        Op::RealToInt => put(32, &[]),
-        Op::EqInt => put(33, &[]),
-        Op::NeInt => put(34, &[]),
-        Op::LtInt => put(35, &[]),
-        Op::LeInt => put(36, &[]),
-        Op::GtInt => put(37, &[]),
-        Op::GeInt => put(38, &[]),
-        Op::EqReal => put(39, &[]),
-        Op::NeReal => put(40, &[]),
-        Op::LtReal => put(41, &[]),
-        Op::LeReal => put(42, &[]),
-        Op::GtReal => put(43, &[]),
-        Op::GeReal => put(44, &[]),
-        Op::Jump(target) => put(45, &target.to_le_bytes()),
-        Op::JumpIfFalse(target) => put(46, &target.to_le_bytes()),
-        Op::CallTon { id, pt_ms } => {
-            put(47, &[id]);
-            out.extend_from_slice(&pt_ms.to_le_bytes());
-        }
-        Op::CallTof { id, pt_ms } => {
-            put(48, &[id]);
-            out.extend_from_slice(&pt_ms.to_le_bytes());
-        }
-        Op::CallRTrig { id } => put(49, &[id]),
-        Op::CallFTrig { id } => put(50, &[id]),
-        Op::CallPid {
-            id,
-            kp,
-            ki,
-            kd,
-            out_min,
-            out_max,
-        } => {
-            put(51, &[id]);
-            for v in [kp, ki, kd, out_min, out_max] {
-                out.extend_from_slice(&v.to_le_bytes());
+impl Part for TypeDef {
+    const MIN: usize = 2;
+    fn put(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Elementary(elementary) => {
+                0u8.put(out);
+                elementary.put(out);
+            }
+            Self::Text { max } => {
+                1u8.put(out);
+                max.put(out);
+            }
+            Self::Enumeration { name, values } => {
+                2u8.put(out);
+                name.put(out);
+                values.put(out);
+            }
+            Self::Structure {
+                name,
+                kind,
+                size,
+                members,
+            } => {
+                3u8.put(out);
+                name.put(out);
+                kind.put(out);
+                size.put(out);
+                members.put(out);
+            }
+            Self::Array {
+                bounds,
+                element,
+                stride,
+            } => {
+                4u8.put(out);
+                bounds.put(out);
+                element.put(out);
+                stride.put(out);
             }
         }
     }
-}
-
-/// `None` when the opcode or a BOOL operand is unknown. `verify` checks the other operands.
-fn decode_op(r: &mut Reader<'_>) -> Result<Option<Op>, ArtifactError> {
-    Ok(Some(match r.u8()? {
-        0 => Op::Halt,
-        1 => match r.u8()? {
-            0 => Op::PushBool(false),
-            1 => Op::PushBool(true),
-            _ => return Ok(None),
-        },
-        2 => Op::PushInt(i32::from_le_bytes(r.array()?)),
-        3 => Op::PushReal(f64::from_le_bytes(r.array()?)),
-        4 => {
-            let [byte, bit] = r.array()?;
-            Op::LoadDi { byte, bit }
-        }
-        5 => {
-            let [byte, bit] = r.array()?;
-            Op::LoadDq { byte, bit }
-        }
-        6 => {
-            let [byte, bit] = r.array()?;
-            Op::StoreDq { byte, bit }
-        }
-        7 => Op::LoadAi { ch: r.u8()? },
-        8 => Op::LoadAq { ch: r.u8()? },
-        9 => Op::StoreAq { ch: r.u8()? },
-        10 => Op::LoadEncPos { ch: r.u8()? },
-        11 => Op::LoadBool(r.u8()?),
-        12 => Op::StoreBool(r.u8()?),
-        13 => Op::LoadInt(r.u8()?),
-        14 => Op::StoreInt(r.u8()?),
-        15 => Op::LoadReal(r.u8()?),
-        16 => Op::StoreReal(r.u8()?),
-        17 => Op::Not,
-        18 => Op::And,
-        19 => Op::Or,
-        20 => Op::Xor,
-        21 => Op::AddInt,
-        22 => Op::SubInt,
-        23 => Op::MulInt,
-        24 => Op::DivInt,
-        25 => Op::NegInt,
-        26 => Op::AddReal,
-        27 => Op::SubReal,
-        28 => Op::MulReal,
-        29 => Op::DivReal,
-        30 => Op::NegReal,
-        31 => Op::IntToReal,
-        32 => Op::RealToInt,
-        33 => Op::EqInt,
-        34 => Op::NeInt,
-        35 => Op::LtInt,
-        36 => Op::LeInt,
-        37 => Op::GtInt,
-        38 => Op::GeInt,
-        39 => Op::EqReal,
-        40 => Op::NeReal,
-        41 => Op::LtReal,
-        42 => Op::LeReal,
-        43 => Op::GtReal,
-        44 => Op::GeReal,
-        45 => Op::Jump(u16::from_le_bytes(r.array()?)),
-        46 => Op::JumpIfFalse(u16::from_le_bytes(r.array()?)),
-        47 => Op::CallTon {
-            id: r.u8()?,
-            pt_ms: r.u32()?,
-        },
-        48 => Op::CallTof {
-            id: r.u8()?,
-            pt_ms: r.u32()?,
-        },
-        49 => Op::CallRTrig { id: r.u8()? },
-        50 => Op::CallFTrig { id: r.u8()? },
-        51 => Op::CallPid {
-            id: r.u8()?,
-            kp: r.f32()?,
-            ki: r.f32()?,
-            kd: r.f32()?,
-            out_min: r.f32()?,
-            out_max: r.f32()?,
-        },
-        _ => return Ok(None),
-    }))
-}
-
-/// Reads from the front of a byte slice and never past its end.
-struct Reader<'a> {
-    bytes: &'a [u8],
-}
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, len: usize) -> Result<&'a [u8], ArtifactError> {
-        let (head, tail) = self
-            .bytes
-            .split_at_checked(len)
-            .ok_or(ArtifactError::Truncated)?;
-        self.bytes = tail;
-        Ok(head)
-    }
-
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], ArtifactError> {
-        let (head, tail) = self
-            .bytes
-            .split_first_chunk()
-            .ok_or(ArtifactError::Truncated)?;
-        self.bytes = tail;
-        Ok(*head)
-    }
-
-    fn u8(&mut self) -> Result<u8, ArtifactError> {
-        self.array().map(|[b]| b)
-    }
-
-    fn u32(&mut self) -> Result<u32, ArtifactError> {
-        self.array().map(u32::from_le_bytes)
-    }
-
-    fn f32(&mut self) -> Result<f32, ArtifactError> {
-        self.array().map(f32::from_le_bytes)
+    fn take(bytes: &mut &[u8]) -> Option<Self> {
+        Some(match u8::take(bytes)? {
+            0 => Self::Elementary(Part::take(bytes)?),
+            1 => Self::Text {
+                max: Part::take(bytes)?,
+            },
+            2 => Self::Enumeration {
+                name: Part::take(bytes)?,
+                values: Part::take(bytes)?,
+            },
+            3 => Self::Structure {
+                name: Part::take(bytes)?,
+                kind: Part::take(bytes)?,
+                size: Part::take(bytes)?,
+                members: Part::take(bytes)?,
+            },
+            4 => Self::Array {
+                bounds: Part::take(bytes)?,
+                element: Part::take(bytes)?,
+                stride: Part::take(bytes)?,
+            },
+            _ => return None,
+        })
     }
 }
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for byte in data {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
+/// For each value of a byte, what it does to the CRC.
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut crc = byte as u32;
+        let mut bit = 0;
+        while bit < 8 {
             crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+            bit += 1;
         }
+        table[byte] = crc;
+        byte += 1;
     }
-    !crc
+    table
+};
+
+/// CRC-32 as in zip and Ethernet.
+pub fn crc32(data: &[u8]) -> u32 {
+    !data.iter().fold(u32::MAX, |crc, byte| {
+        (crc >> 8) ^ CRC_TABLE[usize::from(crc as u8 ^ byte)]
+    })
 }

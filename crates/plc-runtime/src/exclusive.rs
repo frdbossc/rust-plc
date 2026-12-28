@@ -46,7 +46,7 @@ impl Exclusive {
     /// Locks a file in each folder that can be used. All of them, because another user may not be
     /// able to use the first one.
     fn in_folders(folders: &[PathBuf], what: &str, held: &str) -> Result<Self, String> {
-        let hash = plc_vm::source_hash(what.as_bytes());
+        let hash = plc_vm::source_hash(&[(what.to_string(), Vec::new())]);
         let hash: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
         let readable: String = what
             .chars()

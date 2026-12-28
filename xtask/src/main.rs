@@ -1,5 +1,7 @@
 //! Project tasks. CI runs the same steps: `cargo xtask <step>`.
 
+mod rules;
+
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -13,6 +15,7 @@ type Step = fn(&Path) -> Result<(), String>;
 const CI: &[(&str, Step)] = &[
     ("fmt", fmt),
     ("names", names),
+    ("rules", rules::check),
     ("clippy", clippy),
     ("test", test),
     ("ethercat", ethercat),
@@ -45,7 +48,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: cargo xtask <ci|fmt|names|clippy|test|ethercat|web|smoke>");
+    eprintln!("usage: cargo xtask <ci|fmt|names|rules|clippy|test|ethercat|web|smoke>");
     ExitCode::from(2)
 }
 

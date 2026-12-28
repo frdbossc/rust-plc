@@ -6,7 +6,8 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process;
 
-use plc_project::{Address, Problem, Project, Tag};
+use plc_lang::{codes, compile, Limits, SourceFile};
+use plc_project::{Address, Problem, Project, SourceError, Tag};
 use plc_vm::Artifact;
 
 use crate::diagnostic::{Diagnostic, Severity, PROJECT_FILE, SHARED_ADDRESS};
@@ -15,7 +16,10 @@ use crate::output::Outcome;
 /// A project that loaded and compiled.
 pub struct Checked {
     pub project: Project,
+    /// As it comes out of `bytes`. So what is tested is what is written and sent.
     pub artifact: Artifact,
+    /// The `.plcb` file.
+    pub bytes: Vec<u8>,
     pub warnings: Vec<Diagnostic>,
 }
 
@@ -36,23 +40,38 @@ fn load(dir: &Path) -> Result<Checked, Vec<Diagnostic>> {
             .collect()
     };
     let project = Project::load(dir).map_err(|e| project_problems(e.problems))?;
-    let source = project.source().map_err(|e| project_problems(e.problems))?;
-    let artifact = plc_lang::compile(&source).map_err(|errors| {
-        errors
-            .into_iter()
-            .map(|e| Diagnostic {
-                severity: Severity::Error,
-                file: "main.st".to_string(),
-                line: Some(e.line as usize),
-                code: e.code,
-                message: e.message,
-            })
-            .collect::<Vec<_>>()
+    let sources = project.sources().map_err(|e| match e {
+        SourceError::Project(e) => project_problems(e.problems),
+        SourceError::TooMuch(problem) => vec![Diagnostic::error(codes::SOURCE_TOO_LARGE, problem)],
     })?;
-    let warnings = shared_addresses(&project.tags);
+    let files: Vec<_> = sources
+        .into_iter()
+        .map(|(path, text)| SourceFile { path, text })
+        .collect();
+    let limits = Limits {
+        memory: project.config.limits.memory_kib * 1024,
+        steps_per_scan: project.config.limits.steps_per_scan,
+    };
+    let output = compile(&files, &limits);
+    let found: Vec<Diagnostic> = output.diagnostics.into_iter().map(From::from).collect();
+    let Some(artifact) = output.artifact else {
+        return Err(found);
+    };
+    let bytes = artifact.encode();
+    let artifact = Artifact::decode(&bytes).map_err(|e| {
+        let problem = Problem {
+            file: "src".to_string(),
+            line: None,
+            message: format!("the compiler made a program that can't run: {e}"),
+        };
+        vec![Diagnostic::error(codes::INTERNAL, problem)]
+    })?;
+    let mut warnings = found;
+    warnings.extend(shared_addresses(&project.tags));
     Ok(Checked {
         project,
         artifact,
+        bytes,
         warnings,
     })
 }
@@ -70,6 +89,8 @@ fn shared_addresses(tags: &[Tag]) -> Vec<Diagnostic> {
                 severity: Severity::Warning,
                 file: "tags.toml".to_string(),
                 line: None,
+                column: None,
+                help: None,
                 code: SHARED_ADDRESS,
                 message: format!("tags \"{other}\" and \"{}\" both use {address}", tag.name),
             });
@@ -96,8 +117,8 @@ pub fn check_command(dir: &Path) -> Outcome {
     let line = format!(
         "ok: {}: {} instructions, {} variables, {} warnings",
         checked.project.config.plc.name,
-        checked.artifact.program.len,
-        checked.artifact.symbols.len(),
+        checked.artifact.program.code.len(),
+        checked.artifact.symbols.count(""),
         checked.warnings.len(),
     );
     report(Outcome::ok(), &checked.warnings).text(line)
@@ -110,15 +131,15 @@ pub fn build_command(dir: &Path) -> Outcome {
     };
     let outcome = report(Outcome::ok(), &checked.warnings);
     let path = checked.project.artifact_path();
-    let bytes = checked.artifact.encode();
-    if let Err(e) = write_atomically(&path, &bytes) {
+    let bytes = &checked.bytes;
+    if let Err(e) = write_atomically(&path, bytes) {
         return outcome.fail(format!("cannot write {}: {e}", path.display()));
     }
     let line = format!("wrote {} ({} bytes)", path.display(), bytes.len());
     outcome
         .field("artifact", path.display().to_string())
         .field("bytes", bytes.len())
-        .field("crc", checked.artifact.program.crc32)
+        .field("crc", checked.artifact.program.id)
         .text(line)
 }
 
