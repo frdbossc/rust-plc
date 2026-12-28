@@ -2,7 +2,7 @@
 
 `plcctl serve PROJECT` opens a project folder for the Workbench and for agents. It runs on the engineering PC, next to the files and git. It checks, tests, builds and deploys with the same code as the commands of `plcctl`, and gives the same answers.
 
-The PLC itself still takes only compiled programs. So a wrong source, or a fault in this service, can't touch a running machine.
+The PLC itself still takes only compiled programs. So a source with mistakes never reaches a running machine. A deploy, and what the page sends to the PLC, does: everybody who can use this PC can do that, as with `plcctl`.
 
 ```text
 plcctl serve examples/conveyor-sorter --url http://192.168.1.10:8080
@@ -77,7 +77,7 @@ Each rule has a number, and a test names it.
 {"state": "same", "crc": 1782806805, "plc_crc": 1782806805, "reason": null}
 ```
 
-- **S-4.1** `same`: the PLC runs exactly this program. Only then may a page show live values next to the code.
+- **S-4.1** `same`: the PLC runs exactly this program. Only then may a page show live values next to the code, and only next to text with the `hash` that the file has now: `online` is about the files on disk, not about what a page still shows.
 - **S-4.2** `different`: it runs another one. Nobody can tell from here which files that came from.
 - **S-4.3** `unknown`: the files have mistakes, or the PLC can't be reached within 3 s. `reason` says which, and both numbers are null.
 - A change that doesn't change the compiled program, such as a comment, still counts as `different`: the hash of the sources is a part of the program.

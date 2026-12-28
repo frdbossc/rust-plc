@@ -316,12 +316,16 @@ fn a_plc_that_hangs_does_not_hold_up_the_project() {
     let service = Service::start(folder.path(), &url);
     let start = Instant::now();
     let request = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    // More than there are connections.
-    let mut waiting = Vec::new();
-    for _ in 0..80 {
+    // More than there are connections. One after the other, so that each gets as far as it can.
+    let (mut waiting, mut arrived) = (Vec::new(), Vec::new());
+    for i in 0..80 {
         let mut stream = service.connect();
         stream.write_all(request.as_bytes()).unwrap();
         waiting.push(stream);
+        if i < 32 {
+            arrived.push(silent.accept().unwrap());
+        }
+        assert_eq!(service.get("/api/project").status, 200);
     }
     for _ in 0..5 {
         let asked = Instant::now();
