@@ -99,6 +99,42 @@ describe("pure functions of workbench.js", () => {
     assert.equal(page.themeName(null), "tia-light");
     assert.equal(page.themeName("x"), "tia-light");
   });
+
+  test("rack validator mirrors runtime rules (safety terminals, unknown modules, capacity)", () => {
+    const ok = page.validateHardwareRack({ fieldbus: "ethercat", interface: "enp2s0" }, [
+      { slot: 0, module: "IPC-CPU" },
+      { slot: 1, module: "EK1100" },
+      { slot: 2, module: "EL1008" },
+      { slot: 3, module: "EL2008" },
+    ]);
+    assert.equal(ok.ok, true);
+    assert.equal(ok.used.di, 1);
+    assert.equal(ok.used.dq, 1);
+
+    const safeFail = page.validateHardwareRack({ fieldbus: "ethercat", interface: "enp2s0" }, [
+      { slot: 0, module: "IPC-CPU" },
+      { slot: 1, module: "EL1904" },
+    ]);
+    assert.equal(safeFail.ok, false);
+    assert.match(safeFail.problems[0].message, /safety/i);
+
+    const unkFail = page.validateHardwareRack({ fieldbus: "ethercat", interface: "enp2s0" }, [
+      { slot: 0, module: "IPC-CPU" },
+      { slot: 1, module: "UNKNOWN-99" },
+    ]);
+    assert.equal(unkFail.ok, false);
+  });
+
+  test("cross-reference finds reads, writes, alarms, and HMI bindings", () => {
+    const refs = page.buildCrossReference("%IX0.0", {
+      folders: [{ name: "01_Safety", blocks: [{ id: "b1", name: "FC1", code: "SafetyOk := %IX0.0;" }] }],
+      tags: [{ name: "EStop", address: "%IX0.0", type: "BOOL", safety: true }],
+      alarms: [{ id: 1001, trigger: "%IX0.0", area: "Safety", text: "Open" }],
+      watchTables: [{ name: "WT1", items: [{ kind: "io", ref: "IX0.0" }] }],
+      hmiScreens: [{ name: "Main", widgets: [{ id: "w1", type: "light", label: "OK", bind: "%IX0.0" }] }],
+    });
+    assert.equal(refs.length, 5);
+  });
 });
 
 describe("the three files", () => {

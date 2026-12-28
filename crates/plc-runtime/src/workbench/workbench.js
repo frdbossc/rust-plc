@@ -266,7 +266,7 @@ function linkProgramBlocks(folders) {
   return { ok: true, source: parts.join("\n\n") + "\n", blockCount: bodies.length };
 }
 
-/** Extracts simple boolean/assignment rungs from ST code for the read-only Ladder view. */
+/** Extracts boolean/assignment rungs and FB/timer calls from IEC 61131-3 ST code for the Ladder view. */
 function extractLadderNetworks(code) {
   const nets = [];
   const lines = String(code || "").split(/\r?\n/);
@@ -275,28 +275,209 @@ function extractLadderNetworks(code) {
   for (let i = 0; i < lines.length; i++) {
     const clean = lines[i].split("//")[0].trim();
     if (!clean) continue;
-    const ifM = clean.match(/^IF\s+(.+?)\s+THEN$/i);
+    const ifM = clean.match(/^(?:IF|ELSIF)\s+(.+?)\s+THEN$/i);
     if (ifM) { curCond = ifM[1].trim(); inElse = false; continue; }
     if (/^ELSE$/i.test(clean)) { inElse = true; continue; }
     if (/^END_IF;?$/i.test(clean)) { curCond = null; inElse = false; continue; }
-    const asg = clean.match(/^([%A-Za-z_][A-Za-z0-9_.]*)\s*:=\s*(.+?);?$/);
-    if (asg) {
-      const target = asg[1];
-      const rhs = asg[2].trim();
-      const contacts = [];
-      if (curCond) {
-        const parts = curCond.split(/\bAND\b/i);
-        for (const p of parts) {
-          const t = p.trim().replace(/^\(|\)$/g, "");
-          const neg = /^NOT\s+/i.test(t);
-          const sym = neg ? t.replace(/^NOT\s+/i, "").trim() : t;
-          contacts.push({ sym, nc: inElse ? !neg : neg });
-        }
+
+    const contacts = [];
+    if (curCond) {
+      for (const p of curCond.split(/\bAND\b/i)) {
+        const t = p.trim().replace(/^\(|\)$/g, "");
+        if (!t) continue;
+        const neg = /^NOT\s+/i.test(t);
+        const sym = neg ? t.replace(/^NOT\s+/i, "").trim() : t;
+        contacts.push({ sym, nc: inElse ? !neg : neg });
       }
-      nets.push({ line: i + 1, contacts, target, rhs });
+    }
+
+    const fbCall = clean.match(/^([A-Za-z_][A-Za-z0-9_.]*)\s*\((.*)\)\s*;?$/);
+    if (fbCall && !/^(IF|ELSIF|CASE|WHILE|FOR|RETURN|EXIT)$/i.test(fbCall[1])) {
+      nets.push({ line: i + 1, kind: "fb", contacts, target: fbCall[1], args: fbCall[2].trim() });
+      continue;
+    }
+
+    const asg = clean.match(/^([%A-Za-z_][A-Za-z0-9_.\[\],]*)\s*:=\s*(.+?);?$/);
+    if (asg) {
+      nets.push({ line: i + 1, kind: "coil", contacts, target: asg[1], rhs: asg[2].trim() });
     }
   }
   return nets;
+}
+
+/** Finds every Read, Write, Tag, Alarm, Watch, and HMI reference to a symbol or %I/%Q address. */
+function buildCrossReference(symbol, { folders, tags, alarms, watchTables, hmiScreens }) {
+  const query = String(symbol || "").trim();
+  if (!query) return [];
+  const normQ = query.startsWith("%") ? "%" + normAddress(query) : query.toLowerCase();
+  const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const wordRe = new RegExp(`(^|[^A-Za-z0-9_%.])${escaped}(?=$|[^A-Za-z0-9_.])`, "i");
+  const refs = [];
+
+  for (const folder of folders || []) {
+    for (const blk of folder.blocks || []) {
+      const lines = String(blk.code || "").split(/\r?\n/);
+      lines.forEach((raw, idx) => {
+        const code = raw.split("//")[0];
+        if (!wordRe.test(code)) return;
+        const asg = code.match(/^\s*([%A-Za-z_][A-Za-z0-9_.\[\],]*)\s*:=/);
+        const isWrite = Boolean(asg && asg[1].toLowerCase() === normQ.toLowerCase());
+        refs.push({
+          where: "Program",
+          location: `${folder.name} / ${blk.name} : L${idx + 1}`,
+          access: isWrite ? "Write" : "Read",
+          context: raw.trim(),
+          jump: { page: "program", blockId: blk.id },
+        });
+      });
+    }
+  }
+
+  for (const t of tags || []) {
+    const matchName = String(t.name || "").toLowerCase() === normQ.toLowerCase();
+    const matchAddr = t.address && ("%" + normAddress(t.address)).toLowerCase() === normQ.toLowerCase();
+    if (matchName || matchAddr) {
+      refs.push({
+        where: "PLC Tag",
+        location: `${t.name} (${t.address || "unmapped"})`,
+        access: t.safety ? "Safety Tag" : "Tag",
+        context: t.comment || `${t.type}`,
+        jump: { page: "tags", filter: t.name },
+      });
+    }
+  }
+
+  for (const a of alarms || []) {
+    const trig = String(a.trigger || "").trim();
+    const matchTrig = trig.toLowerCase() === normQ.toLowerCase() || (trig.startsWith("%") && ("%" + normAddress(trig)).toLowerCase() === normQ.toLowerCase());
+    if (matchTrig) {
+      refs.push({
+        where: "PLC Alarm",
+        location: `Alarm #${a.id} (${a.area || "General"})`,
+        access: "Trigger",
+        context: a.text || "",
+        jump: { page: "alarms" },
+      });
+    }
+  }
+
+  (watchTables || []).forEach((wt, idx) => {
+    for (const it of wt.items || []) {
+      const refStr = it.kind === "io" ? "%" + normAddress(it.ref) : String(it.ref || "");
+      if (refStr.toLowerCase() === normQ.toLowerCase()) {
+        refs.push({
+          where: "Watch Table",
+          location: wt.name,
+          access: "Monitor",
+          context: refStr,
+          jump: { page: "watch", watchIdx: idx },
+        });
+      }
+    }
+  });
+
+  (hmiScreens || []).forEach((scr, idx) => {
+    for (const w of scr.widgets || []) {
+      const bind = String(w.bind || "").trim();
+      const matchBind = bind.toLowerCase() === normQ.toLowerCase() || (bind.startsWith("%") && ("%" + normAddress(bind)).toLowerCase() === normQ.toLowerCase());
+      if (matchBind) {
+        const isWrite = w.type === "button" || w.type === "toggle" || w.type === "input";
+        refs.push({
+          where: "HMI_1",
+          location: `${scr.name} / ${w.label || w.type}`,
+          access: isWrite ? "Read / Write" : "Display",
+          context: `${w.type} bound to ${bind}`,
+          jump: { page: "hmi", hmiIdx: idx, widgetId: w.id },
+        });
+      }
+    }
+  });
+
+  return refs;
+}
+
+const RACK_COUPLERS = new Set(["EK1100", "EK1101", "EK1101-0080", "EK1110", "EK1122", "EK1521", "EK1541"]);
+const RACK_TERMINALS = {
+  EL1002: { di: 1 }, EL1004: { di: 1 }, EL1008: { di: 1 }, EL1012: { di: 1 }, EL1014: { di: 1 }, EL1018: { di: 1 },
+  EL1809: { di: 2 }, EL1819: { di: 2 },
+  EL2002: { dq: 1 }, EL2004: { dq: 1 }, EL2008: { dq: 1 }, EL2022: { dq: 1 }, EL2024: { dq: 1 },
+  EL2809: { dq: 2 },
+  EL3002: { ai: 2 }, EL3052: { ai: 2 }, EL3062: { ai: 2 }, EL3102: { ai: 2 }, EL3202: { ai: 2 },
+  EL3004: { ai: 4 }, EL3054: { ai: 4 }, EL3064: { ai: 4 }, EL3104: { ai: 4 }, EL3204: { ai: 4 },
+  EL3008: { ai: 8 }, EL3058: { ai: 8 }, EL3068: { ai: 8 },
+  EL4002: { aq: 2 }, EL4032: { aq: 2 }, EL4102: { aq: 2 },
+  EL4004: { aq: 4 }, EL4034: { aq: 4 }, EL4104: { aq: 4 },
+  EL4008: { aq: 8 }, EL4038: { aq: 8 },
+  EL5001: { enc: 1 }, EL5101: { enc: 1 },
+};
+
+/** Validates hardware rack slots against plc_project::rack and plc_runtime::rack rules. */
+function validateHardwareRack(plc, slots) {
+  const problems = [];
+  const used = { di: 0, dq: 0, ai: 0, aq: 0, enc: 0, drives: 0 };
+  if (!slots || !slots.length) {
+    return { ok: false, problems: [{ slot: 0, message: "Rack has no slots. Slot 0 must be the CPU." }], used };
+  }
+  let hasEthercat = false;
+  let modbusSlot = null;
+
+  slots.forEach((s, idx) => {
+    const slotNum = s.slot !== undefined ? Number(s.slot) : idx;
+    if (slotNum !== idx) {
+      problems.push({ slot: idx, message: `Slot ${slotNum}: slot numbers must be contiguous starting at 0 (expected ${idx}).` });
+    }
+    if (idx === 0) return; // Slot 0 is CPU
+    const name = String(s.module || "").trim();
+    const upper = name.toUpperCase();
+    if (!name) {
+      problems.push({ slot: idx, message: `Slot ${idx}: module name is empty.` });
+      return;
+    }
+    const words = upper.split(/[^A-Z0-9]+/);
+    if (words.some((w) => ["EK19", "EL19", "EL29", "EL69"].some((p) => w.startsWith(p)))) {
+      problems.push({ slot: idx, message: `Slot ${idx} (${name}): safety terminals (TwinSAFE/FSoE) are refused. Use an external certified safety relay.` });
+      return;
+    }
+    if (upper.includes("MODBUS")) {
+      if (modbusSlot !== null) {
+        problems.push({ slot: idx, message: `Slot ${idx} (${name}): only one Modbus TCP device is supported (already on slot ${modbusSlot}).` });
+      }
+      modbusSlot = idx;
+      const addr = String(s.address_range || "").trim();
+      if (!/^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$/.test(addr)) {
+        problems.push({ slot: idx, message: `Slot ${idx} (${name}): address_range "${addr}" must be IP:PORT (e.g. 192.168.1.50:502).` });
+      }
+      return;
+    }
+    hasEthercat = true;
+    if (RACK_COUPLERS.has(upper)) return;
+    if (upper.startsWith("CIA402")) {
+      used.drives++;
+      if (used.drives > 2) problems.push({ slot: idx, message: `Slot ${idx} (${name}): exceeds max 2 motion drives.` });
+      return;
+    }
+    const base = upper.includes("-") && /^\d+$/.test(upper.split("-")[1]) ? upper.split("-")[0] : upper;
+    const spec = RACK_TERMINALS[upper] || (RACK_TERMINALS[base] && !RACK_TERMINALS[base].ai && !RACK_TERMINALS[base].aq && !RACK_TERMINALS[base].enc ? RACK_TERMINALS[base] : null);
+    if (!spec) {
+      problems.push({ slot: idx, message: `Slot ${idx} (${name}): unknown module (ignoring it would shift downstream I/O addresses).` });
+      return;
+    }
+    if (spec.di) { used.di += spec.di; if (used.di > 8) problems.push({ slot: idx, message: `Slot ${idx} (${name}): exceeds 8 digital input bytes (${used.di} used).` }); }
+    if (spec.dq) { used.dq += spec.dq; if (used.dq > 8) problems.push({ slot: idx, message: `Slot ${idx} (${name}): exceeds 8 digital output bytes (${used.dq} used).` }); }
+    if (spec.ai) { used.ai += spec.ai; if (used.ai > 8) problems.push({ slot: idx, message: `Slot ${idx} (${name}): exceeds 8 analog input channels (${used.ai} used).` }); }
+    if (spec.aq) { used.aq += spec.aq; if (used.aq > 8) problems.push({ slot: idx, message: `Slot ${idx} (${name}): exceeds 8 analog output channels (${used.aq} used).` }); }
+    if (spec.enc) { used.enc += spec.enc; if (used.enc > 4) problems.push({ slot: idx, message: `Slot ${idx} (${name}): exceeds 4 encoder channels (${used.enc} used).` }); }
+  });
+
+  if (plc && plc.fieldbus === "ethercat") {
+    if (modbusSlot !== null) problems.push({ slot: modbusSlot, message: `Slot ${modbusSlot}: Modbus device cannot be used when fieldbus is ethercat.` });
+    if (!String(plc.interface || "").trim()) problems.push({ slot: 0, message: "Slot 0 (CPU): EtherCAT fieldbus requires a NIC interface name (e.g. enp2s0)." });
+  } else if (plc && plc.fieldbus === "modbus") {
+    if (hasEthercat) problems.push({ slot: 0, message: "Fieldbus is modbus, but rack contains EtherCAT modules." });
+    if (modbusSlot === null) problems.push({ slot: 0, message: "Fieldbus is modbus, but no Modbus TCP coupler is in the rack." });
+  }
+
+  return { ok: problems.length === 0, problems, used };
 }
 
 /** Line-by-line LCS diff for Online vs Offline ST comparison. */
@@ -1702,17 +1883,29 @@ function main() {
 
   // ---------- page: Program (Edit / Line-by-Line Online Monitor / SVG Ladder / Linked)
 
-  const ST_KEYWORDS = new Set(["VAR", "END_VAR", "IF", "THEN", "ELSIF", "ELSE", "END_IF", "AND", "OR", "XOR", "NOT", "TRUE", "FALSE", "BOOL", "INT", "DINT", "REAL", "LREAL", "TON", "TOF", "R_TRIG", "F_TRIG", "PID"]);
+  const ST_KEYWORDS = new Set([
+    "PROGRAM", "END_PROGRAM", "FUNCTION_BLOCK", "END_FUNCTION_BLOCK", "FUNCTION", "END_FUNCTION",
+    "VAR", "VAR_INPUT", "VAR_OUTPUT", "VAR_IN_OUT", "VAR_GLOBAL", "RETAIN", "CONSTANT", "END_VAR",
+    "TYPE", "STRUCT", "END_STRUCT", "END_TYPE", "AT",
+    "IF", "THEN", "ELSIF", "ELSE", "END_IF", "CASE", "OF", "END_CASE",
+    "FOR", "TO", "BY", "DO", "END_FOR", "WHILE", "END_WHILE", "REPEAT", "UNTIL", "END_REPEAT",
+    "EXIT", "RETURN", "AND", "OR", "XOR", "NOT", "MOD", "TRUE", "FALSE",
+    "BOOL", "SINT", "USINT", "BYTE", "INT", "UINT", "WORD", "DINT", "UDINT", "DWORD",
+    "LINT", "ULINT", "LWORD", "REAL", "LREAL", "TIME", "STRING",
+    "TON", "TOF", "TP", "R_TRIG", "F_TRIG", "CTU", "CTD", "CTUD", "SR", "RS", "PID",
+  ]);
 
   function buildHighlightedLine(lineText) {
     const frag = document.createDocumentFragment();
     const cmtIdx = lineText.indexOf("//");
     const codePart = cmtIdx >= 0 ? lineText.slice(0, cmtIdx) : lineText;
     const cmtPart = cmtIdx >= 0 ? lineText.slice(cmtIdx) : "";
-    const parts = codePart.split(/(%[A-Za-z0-9_.]+|\b[A-Za-z_][A-Za-z0-9_]*\b)/g);
+    const parts = codePart.split(/('(?:[^']|'')*'|\b(?:T|TIME)#[A-Za-z0-9_.]+\b|%[A-Za-z0-9_.]+|\b[A-Za-z_][A-Za-z0-9_]*\b)/gi);
     for (const part of parts) {
       if (!part) continue;
-      if (part.startsWith("%")) frag.append(el("span", { class: "tok-addr" }, part));
+      if (part.startsWith("'")) frag.append(el("span", { class: "tok-str" }, part));
+      else if (/^(T|TIME)#/i.test(part)) frag.append(el("span", { class: "tok-time" }, part));
+      else if (part.startsWith("%")) frag.append(el("span", { class: "tok-addr" }, part));
       else if (ST_KEYWORDS.has(part.toUpperCase())) frag.append(el("span", { class: "tok-kw" }, part));
       else frag.append(document.createTextNode(part));
     }
@@ -2096,8 +2289,8 @@ function main() {
           monCell,
         );
         wrap.append(row);
-        const tokens = (line.split("//")[0].match(/%[A-Za-z0-9_.]+|\b[A-Za-z_][A-Za-z0-9_]*\b/g) || [])
-          .filter((t) => !ST_KEYWORDS.has(t.toUpperCase()));
+        const tokens = (line.split("//")[0].match(/%[A-Za-z0-9_.]+|\b[A-Za-z_][A-Za-z0-9_.]*\b/g) || [])
+          .filter((t) => !ST_KEYWORDS.has(t.toUpperCase()) && !/^(T|TIME)#/i.test(t));
         if (tokens.length) monRefs.push({ row, monCell, tokens });
       });
       root.append(wrap, statusBanner);
@@ -2144,21 +2337,32 @@ function main() {
             elems.push({ type: "contact", sym: c.sym, nc: c.nc, svg, wire });
           }
           const wGrow = el("div", { class: "l-wire grow" });
-          const coilSvg = makeSvgElem("coil", false);
           const wEnd = el("div", { class: "l-wire" });
-          body.append(wGrow, el("div", { class: "l-elem" }, el("span", { class: "l-lbl mono" }, `${n.target} := ${n.rhs}`), coilSvg), wEnd);
+          let coilSvg = null;
+          let fbBox = null;
+          if (n.kind === "fb") {
+            fbBox = el("div", { class: "l-fb" },
+              el("div", { class: "l-fb-head mono" }, n.target),
+              el("div", { class: "l-fb-arg mono" }, n.args || "()"),
+            );
+            body.append(wGrow, fbBox, wEnd);
+          } else {
+            coilSvg = makeSvgElem("coil", false);
+            body.append(wGrow, el("div", { class: "l-elem" }, el("span", { class: "l-lbl mono" }, `${n.target} := ${n.rhs}`), coilSvg), wEnd);
+          }
           host.append(el("div", { class: "lad-net" },
             el("div", { class: "lad-head" }, el("span", null, `Network ${idx + 1} (Line ${n.line})`), el("span", { class: "mono muted" }, n.target)),
             body,
           ));
-          netRefs.push({ body, wStart, wGrow, wEnd, coilSvg, target: n.target, elems });
+          netRefs.push({ body, wStart, wGrow, wEnd, coilSvg, fbBox, target: n.target, elems });
         });
       }
       root.append(host, statusBanner);
       return {
-        paths: () => ({ variables: "/api/variables", io: "/api/io" }),
+        paths: () => ({ variables: "/api/variables?limit=1000", io: "/api/io" }),
         update({ variables, io }) {
-          const varMap = new Map((variables || []).map((v) => [v.name.toLowerCase(), v]));
+          const list = Array.isArray(variables) ? variables : extractVariables(variables).variables;
+          const varMap = new Map(list.map((v) => [v.name.toLowerCase(), v]));
           for (const nr of netRefs) {
             let power = true;
             for (const c of nr.elems) {
@@ -2175,7 +2379,8 @@ function main() {
             setClass(nr.wStart, "l-wire" + (power ? " on" : ""));
             setClass(nr.wGrow, "l-wire grow" + (power ? " on" : ""));
             setClass(nr.wEnd, "l-wire" + (coilOn ? " on" : ""));
-            nr.coilSvg.setAttribute("class", "l-svg" + (coilOn ? " on" : ""));
+            if (nr.coilSvg) nr.coilSvg.setAttribute("class", "l-svg" + (coilOn ? " on" : ""));
+            if (nr.fbBox) setClass(nr.fbBox, "l-fb" + (power ? " on" : ""));
           }
         },
       };
@@ -2428,7 +2633,7 @@ function main() {
   // ---------- page: Variables
 
   function variablesPage(root) {
-    const view = table("Variables", ["Name", "Type", "Value", "Retain"]);
+    const view = table("Variables", ["Name", "Type", "Value", "Retain", "Refs"]);
     const sync = keyed(view.body);
     const count = el("span", { class: "note", role: "status" });
     let shown = [];
@@ -2511,7 +2716,8 @@ function main() {
         valueCell.append(input);
       }
       const retain = el("td", { class: "nowrap" });
-      row.node.append(el("td", { class: "name mono" }, name), el("td", { class: "nowrap" }, type), valueCell, retain);
+      const refBtn = el("button", { type: "button", class: "xref-btn", title: "Find all usages in project", onclick: () => openCrossReference(name) }, "Refs");
+      row.node.append(el("td", { class: "name mono" }, name), el("td", { class: "nowrap" }, type), valueCell, retain, el("td", null, refBtn));
       row.retain = retain;
       return row;
     }
@@ -2643,11 +2849,12 @@ function main() {
           class: "sbtn",
           onclick: () => send("DELETE", "/api/forces/" + item.addr, undefined, `Released force on %${item.addr}`),
         }, "Release");
-        actWrap.append(relBtn);
+        actWrap.append(relBtn, el("button", { type: "button", class: "xref-btn", title: "Find all usages in project", onclick: () => openCrossReference("%" + item.addr) }, "Refs"));
         const node = el("tr", null, addrCell, tagCell, el("td", null, valPill), el("td", null, frcPill), el("td", null, actWrap));
         return { node, tagCell, valPill, frcPill, relBtn };
       }
-      const node = el("tr", null, addrCell, tagCell, el("td", null, valPill), el("td", null, frcPill), el("td", { class: "muted" }, "Read-only"));
+      const encRef = el("button", { type: "button", class: "xref-btn", title: "Find all usages in project", onclick: () => openCrossReference("%" + item.addr) }, "Refs");
+      const node = el("tr", null, addrCell, tagCell, el("td", null, valPill), el("td", null, frcPill), el("td", null, encRef));
       return { node, tagCell, valPill, frcPill, relBtn: null };
     }
 
@@ -3473,6 +3680,7 @@ function main() {
   function hardwarePage(root) {
     const fileInput = el("input", { type: "file", accept: ".toml,.txt", hidden: true });
     const dirtyBadge = el("span", { class: "pill pill-warn", hidden: !state.hwDirty }, "Unsaved changes");
+    const rackBanner = el("div", { class: "rack-check ok" }, "Checking hardware rack...");
     const dinSlots = el("div", { class: "din-slots" });
     const propsTitle = el("span", { class: "muted" }, "");
     const propsBody = el("div", { class: "hw-pane-body" });
@@ -3568,6 +3776,7 @@ function main() {
             }, "Reset to PLC"),
           ),
           el("div", { class: "din-wrap" }, el("div", { class: "din-bar" }), dinSlots),
+          rackBanner,
         ),
         splitH,
         propsPane,
@@ -3617,19 +3826,33 @@ function main() {
 
     function renderRail() {
       const slots = state.hwDraft || [];
+      const check = validateHardwareRack(state.hwPlc, slots);
+      const errSlots = new Set(check.problems.map((p) => p.slot));
+      rackBanner.replaceChildren();
+      if (check.ok) {
+        setClass(rackBanner, "rack-check ok");
+        const u = check.used;
+        rackBanner.append(el("div", null, `Rack valid \u2014 ${u.di}/8 DI bytes \u00b7 ${u.dq}/8 DQ bytes \u00b7 ${u.ai}/8 AI \u00b7 ${u.aq}/8 AQ \u00b7 ${u.enc}/4 encoders \u00b7 ${u.drives}/2 drives`));
+      } else {
+        setClass(rackBanner, "rack-check err");
+        rackBanner.append(el("strong", null, `Rack validation failed (${check.problems.length} issue${check.problems.length === 1 ? "" : "s"}):`));
+        for (const p of check.problems) rackBanner.append(el("div", null, "\u2022 " + p.message));
+      }
+
       dinSlots.replaceChildren();
       const okLed = state.status && state.status.state !== "FAULT";
       slots.forEach((m, i) => {
+        const isErr = errSlots.has(i);
         const card = el("button", {
           type: "button",
-          class: "slot-card" + (i === 0 ? " slot-cpu" : "") + (i === state.selectedSlot ? " sel" : ""),
+          class: "slot-card" + (i === 0 ? " slot-cpu" : "") + (i === state.selectedSlot ? " sel" : "") + (isErr ? " is-err" : ""),
           onclick: () => {
             state.selectedSlot = i;
             renderRail();
             renderProps();
           },
         },
-          el("div", { class: "slot-top" }, el("span", null, "Slot " + i), el("i", { class: "led" + (okLed ? " on-ok" : " on-err") })),
+          el("div", { class: "slot-top" }, el("span", null, "Slot " + i), el("i", { class: "led" + (isErr ? " on-err" : okLed ? " on-ok" : " on-err") })),
           el("div", null, el("div", { class: "slot-mod" }, m.module || "(unnamed)"), el("div", { class: "slot-part" }, m.part_number || "")),
           el("div", { class: "slot-addr mono" }, m.address_range || m.role || ""),
         );
@@ -4441,7 +4664,39 @@ function main() {
     };
   }
 
-  // ---------- bottom diagnostics drawer
+  // ---------- bottom inspector drawer (Diagnostics / Cross-Reference / Activity Log)
+
+  let xrefQuery = "%IX0.0";
+
+  function openCrossReference(symbol) {
+    xrefQuery = String(symbol || "").trim();
+    state.drawerTab = "xref";
+    $("dTabEvents").classList.remove("active");
+    $("dTabXref").classList.add("active");
+    $("dTabConsole").classList.remove("active");
+    setDrawerOpen(true);
+  }
+
+  function jumpToRef(j) {
+    if (!j) return;
+    if (j.page === "program" && j.blockId) {
+      state.activeBlockId = j.blockId;
+      state.stViewMode = "edit";
+      openPage("program", true);
+    } else if (j.page === "hmi") {
+      state.activeHmiIdx = j.hmiIdx || 0;
+      state.selectedWidgetId = j.widgetId || null;
+      openPage("hmi", true);
+    } else if (j.page === "watch") {
+      state.activeWatchIdx = j.watchIdx || 0;
+      openPage("watch", true);
+    } else if (j.page === "tags") {
+      if (j.filter) state.filters.tags = j.filter;
+      openPage("tags", true);
+    } else {
+      openPage(j.page, true);
+    }
+  }
 
   function renderDrawer() {
     const body = $("drawerBody");
@@ -4461,6 +4716,42 @@ function main() {
         ));
       }
       body.append(view.node);
+    } else if (state.drawerTab === "xref") {
+      const searchIn = el("input", {
+        type: "search",
+        class: "in-sm mono",
+        value: xrefQuery,
+        placeholder: "Symbol or address (e.g. %IX0.0, %QX0.0, Running, %IW64)...",
+        style: "width:300px;",
+      });
+      const refs = buildCrossReference(xrefQuery, {
+        folders: state.programFolders,
+        tags: state.tagsDraft || state.lastTags,
+        alarms: state.alarmConfig.alarms,
+        watchTables: state.watchTables,
+        hmiScreens: state.hmiScreens,
+      });
+      searchIn.addEventListener("change", () => { xrefQuery = searchIn.value.trim(); renderDrawer(); });
+      searchIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { xrefQuery = searchIn.value.trim(); renderDrawer(); } });
+
+      const view = table("Cross-reference", ["Where", "Location", "Access", "Context"]);
+      for (const r of refs) {
+        const accCls = r.access === "Write" || r.access === "Read / Write" ? "pill pill-warn" : r.access === "Safety Tag" || r.access === "Trigger" ? "pill pill-err" : "pill";
+        view.body.append(el("tr", null,
+          el("td", { class: "nowrap name" }, r.where),
+          el("td", null, el("button", { type: "button", class: "xref-btn mono", onclick: () => jumpToRef(r.jump) }, r.location)),
+          el("td", null, el("span", { class: accCls }, r.access)),
+          el("td", { class: "mono muted" }, r.context),
+        ));
+      }
+      body.append(
+        el("div", { class: "toolbar" },
+          el("label", null, "Cross-reference for", searchIn),
+          el("button", { type: "button", class: "sbtn", onclick: () => { xrefQuery = searchIn.value.trim(); renderDrawer(); } }, "Find usages"),
+          el("span", { class: "note" }, `${refs.length} reference${refs.length === 1 ? "" : "s"} found`),
+        ),
+        view.node,
+      );
     } else {
       const list = el("div", { class: "mono" });
       for (const line of state.consoleLogs) list.append(el("div", null, line));
@@ -4708,6 +4999,14 @@ function main() {
   $("dTabEvents").addEventListener("click", () => {
     state.drawerTab = "events";
     $("dTabEvents").classList.add("active");
+    $("dTabXref").classList.remove("active");
+    $("dTabConsole").classList.remove("active");
+    setDrawerOpen(true);
+  });
+  $("dTabXref").addEventListener("click", () => {
+    state.drawerTab = "xref";
+    $("dTabXref").classList.add("active");
+    $("dTabEvents").classList.remove("active");
     $("dTabConsole").classList.remove("active");
     setDrawerOpen(true);
   });
@@ -4715,6 +5014,7 @@ function main() {
     state.drawerTab = "console";
     $("dTabConsole").classList.add("active");
     $("dTabEvents").classList.remove("active");
+    $("dTabXref").classList.remove("active");
     setDrawerOpen(true);
   });
   $("btnDrawerToggle").addEventListener("click", () => setDrawerOpen(!state.drawerOpen));
@@ -4767,7 +5067,7 @@ if (typeof module !== "undefined" && module.exports) {
     commandsFor, matchesFilter, normAddress, pointAddress, bitOf, ioValue, eventRank,
     filterEvents, signalInfo, allSignalIds, signalValue, defaultSignals, laneRange, cyclePosition,
     linkProgramBlocks, extractLadderNetworks, diffLines, analyzeDiffImpact,
-    inferBlockKind, parseDbDeclarations, extractVariables,
+    inferBlockKind, parseDbDeclarations, extractVariables, buildCrossReference, validateHardwareRack,
   };
 }
 if (typeof document !== "undefined") main();

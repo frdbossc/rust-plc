@@ -599,6 +599,15 @@ tbody tr:hover { background: var(--subtle); }
 .tok-kw { color: var(--accent); font-weight: 700; }
 .tok-cmt { color: var(--ok); }
 .tok-addr { color: var(--warn); font-weight: 700; }
+.tok-time { color: var(--accent); font-weight: 600; }
+.tok-str { color: var(--ok); font-weight: 600; }
+.l-fb {
+  min-width: 146px; padding: 6px 10px; border: 2px solid var(--control-border); border-radius: 4px;
+  background: var(--subtle); display: flex; flex-direction: column; gap: 3px; flex-shrink: 0;
+}
+.l-fb.on { border-color: var(--ok); background: var(--ok-bg); }
+.l-fb-head { font-size: 11px; font-weight: 700; color: var(--accent); border-bottom: 1px solid var(--border); padding-bottom: 2px; }
+.l-fb-arg { font-size: 10.5px; color: var(--muted); }
 
 /* AUTO-GENERATED SVG LADDER VIEW */
 .lad-net { border: 1px solid var(--border); border-radius: 4px; margin-bottom: 12px; background: var(--surface); overflow: hidden; }
@@ -679,6 +688,18 @@ tbody tr:hover { background: var(--subtle); }
 }
 .slot-card.slot-cpu { border-top: 3px solid var(--accent); }
 .slot-card.sel { border-color: var(--accent); background: var(--accent-soft); }
+.slot-card.is-err { border-color: var(--err); background: var(--err-bg); }
+.rack-check {
+  padding: 8px 12px; margin-bottom: 10px; border-radius: 4px;
+  border: 1px solid var(--border); font-size: 12px; display: flex; flex-direction: column; gap: 4px;
+}
+.rack-check.ok { background: var(--ok-bg); color: var(--ok); border-color: var(--ok); }
+.rack-check.err { background: var(--err-bg); color: var(--err); border-color: var(--err); }
+.xref-btn {
+  border: none; background: transparent; color: var(--accent); cursor: pointer;
+  font-size: 11.5px; font-weight: 700; padding: 2px 5px; border-radius: 3px; text-decoration: underline;
+}
+.xref-btn:hover { background: var(--accent-soft); }
 .slot-top { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); }
 .slot-mod { font-weight: 700; font-size: 13px; margin-top: 4px; }
 .slot-part { font-size: 11px; color: var(--muted); }
