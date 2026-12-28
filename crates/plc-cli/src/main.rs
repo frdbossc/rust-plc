@@ -30,7 +30,7 @@ fn main() -> ExitCode {
     let outcome = match cli.command {
         Command::Check { dir } => project::check_command(&dir),
         Command::Build { dir } => project::build_command(&dir),
-        Command::Test { dir } => testing::test_command(&dir),
+        Command::Test { dir, junit } => testing::test_command(&dir, junit.as_deref()),
         Command::Explain { code } => explain::explain_command(&code),
         Command::Fmt { dir, check } => fmt::fmt_command(&dir, check),
         Command::Deploy {

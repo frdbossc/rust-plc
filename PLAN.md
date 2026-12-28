@@ -331,7 +331,7 @@ flowchart LR
 
 - [ ] 7.1 Extend the scenarios from 1.10 with rules that must always hold, fault injection and several tasks.
 - [ ] 7.2 Simple plant models in `sim/plant.toml`: cylinder with end switches, motor with feedback, first-order temperature, belt with sensor. More complex models can be written in ST.
-- [ ] 7.3 Results as JUnit XML, statement coverage and a trace of each failed test.
+- [x] 7.3 Results as JUnit XML, statement coverage and a trace of each failed test. *Proof: `crates/plc-vm/src/{run,machine}.rs` (`scan_with_coverage`), `crates/plc-testing/src/{report,runner,junit}.rs`, `crates/plc-cli/src/testing.rs` (`--junit`), `crates/plc-cli/tests/junit.rs`.*
 - [ ] 7.4 `plcctl build` gives the same package for the same source, with source, bytecode, git commit, hashes and test report.
 - [ ] 7.5 `plcctl deploy --plan` shows changes in logic, tags, hardware, addresses and retained values before anything happens.
 - [ ] 7.6 Online change **by name**, using 3.12: same variables keep their value, new ones get their start value, and anything that can't be kept is listed first. Swap between two scans.
