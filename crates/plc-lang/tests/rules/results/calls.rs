@@ -19,6 +19,37 @@ FUNCTION Defaults : INT VAR_INPUT a : INT := 5; b : INT; m : ARRAY[1..2] OF INT 
 FUNCTION_BLOCK Sum VAR_INPUT x : INT; first : INT := 3; END_VAR VAR_OUTPUT total : INT; calls : INT; END_VAR VAR old : INT; END_VAR
     IF calls = 0 THEN total := first; END_IF; calls := calls + 1; old := total; total := total + x; END_FUNCTION_BLOCK";
 
+// R-8.1.1
+#[test]
+fn an_array_of_instances_is_no_instance() {
+    let parts = "FUNCTION Twice : INT VAR_INPUT n : INT; END_VAR Twice := 2 * n; END_FUNCTION";
+    let mut plc = Plc::with(
+        parts,
+        "twice : ARRAY[1..2] OF TON; left : STRING := 'abc'; x : INT; Abs : TON;",
+        "x := Twice(4); left := LEFT(left, 1); twice[1](IN := TRUE); Abs(IN := TRUE);",
+    );
+    plc.scan();
+    let all = ["Main.x", "Main.left", "Main.twice[1].IN", "Main.Abs.IN"];
+    assert_eq!(plc.show_all(&all), "8 'a' TRUE TRUE");
+}
+
+// R-8.1.3
+#[test]
+fn values_without_names_go_in_the_order_of_declaration() {
+    let parts = "FUNCTION F : DINT
+        VAR_INPUT a : INT := 1; END_VAR VAR_OUTPUT o : INT; END_VAR VAR_IN_OUT b : INT; END_VAR VAR n : INT := 5; END_VAR VAR_INPUT c, d : INT := 2; END_VAR
+            F := a * 1000 + b * 100 + c * 10 + d; b := b + n; o := n; END_FUNCTION
+        FUNCTION G : INT VAR_INPUT a : INT := 3; b : INT := 4; END_VAR G := a * 10 + b; END_FUNCTION";
+    let mut plc = Plc::with(
+        parts,
+        "v : INT := 2; x, y : DINT; z, w : INT;",
+        "x := F(1, v, 3, 4); y := F(d := 1, c := 2, b := v, a := 3); z := G(); w := G(7, 8);",
+    );
+    plc.scan();
+    let all = ["Main.x", "Main.y", "Main.v", "Main.z", "Main.w"];
+    assert_eq!(plc.show_all(&all), "1234 3721 12 34 78");
+}
+
 // R-8.1.6
 #[test]
 fn outputs_are_copied_after_the_call() {

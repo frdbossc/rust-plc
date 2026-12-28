@@ -53,6 +53,14 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// As [`Emitter::max_of`], where nothing else than a string can stand.
+    pub fn length_of(&mut self, ty: TypeId) -> u8 {
+        self.max_of(ty).unwrap_or_else(|| {
+            self.broken();
+            1
+        })
+    }
+
     fn hidden_text(&mut self, max: u8) -> Text {
         let spot = self.temp(text_layout(max));
         Text { spot, max }
@@ -73,7 +81,7 @@ impl<'a> Emitter<'a> {
     /// Finds or makes a string. With `later`, a FUNCTION of the program runs before the string
     /// is used.
     pub fn text(&mut self, e: &'a Expression, later: bool) -> Text {
-        let max = self.max_of(e.ty).unwrap_or(1);
+        let max = self.length_of(e.ty);
         let found = match &e.kind {
             ExpressionKind::Const(Value::Text(text)) => {
                 let max = text.len().clamp(1, usize::from(MAX_TEXT)) as u8;
@@ -348,7 +356,7 @@ impl<'a> Emitter<'a> {
         let (mut made, mut least) = (value, max);
         while let ExpressionKind::Convert(inner) = &made.kind {
             made = inner;
-            least = least.min(self.max_of(made.ty).unwrap_or(1));
+            least = least.min(self.length_of(made.ty));
         }
         let is_made = match &made.kind {
             ExpressionKind::ConvertTo(_) => true,

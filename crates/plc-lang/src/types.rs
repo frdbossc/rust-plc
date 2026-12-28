@@ -8,6 +8,7 @@ use plc_vm::memory::align_up;
 use plc_vm::{Block, Elementary};
 
 use super::literal::Value;
+use super::reported::Reported;
 use super::tree::PouId;
 
 /// Two types are the same (R-4.6.1, R-4.6.2) exactly when their numbers are equal.
@@ -15,9 +16,8 @@ use super::tree::PouId;
 pub struct TypeId(u32);
 
 impl TypeId {
-    /// The type of something with an error. It fits everything, so that there is no second
-    /// error. A checked program without errors doesn't have it.
-    pub const UNKNOWN: TypeId = TypeId(0);
+    /// The number of [`Type::Unknown`].
+    const UNKNOWN: TypeId = TypeId(0);
     pub const BOOL: TypeId = TypeId::of(Elementary::Bool);
     pub const INT: TypeId = TypeId::of(Elementary::Int);
     pub const DINT: TypeId = TypeId::of(Elementary::Dint);
@@ -28,6 +28,16 @@ impl TypeId {
 
     pub const fn of(ty: Elementary) -> TypeId {
         TypeId(1 + ty as u32)
+    }
+
+    /// The type of something with an error. Everything that meets it stays silent, see
+    /// [`reported`](crate::reported). A checked program without errors doesn't have it.
+    pub fn unknown(_: Reported) -> TypeId {
+        Self::UNKNOWN
+    }
+
+    pub fn is_unknown(self) -> bool {
+        self == Self::UNKNOWN
     }
 
     pub fn index(self) -> usize {
@@ -283,12 +293,14 @@ impl TypeTable {
         self.layouts[id.index()] = Some(layout);
     }
 
-    /// `None` for a type with an error, and for a block of the program before `set_layout`.
+    /// A type with something unknown in it has no size, and gives the proof that there is an
+    /// error. `Err(None)` is for a block of the program before `set_layout`.
     /// Types are never deeper than the limit of R-12.1.2, so this doesn't recurse far.
-    pub fn layout(&mut self, id: TypeId) -> Option<Layout> {
+    pub fn layout(&mut self, id: TypeId) -> Result<Layout, Option<Reported>> {
         if let Some(layout) = self.layouts[id.index()] {
-            return Some(layout);
+            return Ok(layout);
         }
+        id.known()?;
         let layout = match self.get(id) {
             Type::Enumeration(_) => Layout {
                 size: 2,
@@ -312,10 +324,10 @@ impl TypeTable {
                 }
                 packer.finish()
             }
-            _ => return None,
+            _ => return Err(None),
         };
         self.layouts[id.index()] = Some(layout);
-        Some(layout)
+        Ok(layout)
     }
 
     /// Whether the type is a block or an array of blocks.
@@ -429,8 +441,8 @@ pub fn as_real(ty: Elementary) -> Option<Elementary> {
 mod tests {
     use super::*;
 
-    fn layout(size: u64, align: u32, depth: u32) -> Option<Layout> {
-        Some(Layout { size, align, depth })
+    fn layout(size: u64, align: u32, depth: u32) -> Result<Layout, Option<Reported>> {
+        Ok(Layout { size, align, depth })
     }
 
     fn structure(types: &mut TypeTable, members: &[TypeId]) -> TypeId {
@@ -473,9 +485,9 @@ mod tests {
         let mut types = TypeTable::default();
         let all = (i32::MIN, i32::MAX);
         let array = types.array(vec![all; 6], TypeId::LREAL);
-        assert_eq!(types.layout(array).map(|l| l.size), Some(u64::MAX));
+        assert_eq!(types.layout(array).map(|l| l.size), Ok(u64::MAX));
         let outer = structure(&mut types, &[array, TypeId::LREAL]);
-        assert_eq!(types.layout(outer).map(|l| l.size), Some(u64::MAX));
+        assert_eq!(types.layout(outer).map(|l| l.size), Ok(u64::MAX));
     }
 
     #[test]

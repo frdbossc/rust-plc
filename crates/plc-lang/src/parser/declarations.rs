@@ -6,14 +6,14 @@ use super::*;
 
 /// Address, type and start value of a declaration.
 type DeclarationParts = (
-    Option<Node<Option<Address>>>,
+    Option<Node<Outcome<Address>>>,
     Node<TypeExpr>,
     Option<Node<Start>>,
 );
 
 impl Parser<'_> {
     /// A name that is declared here.
-    pub(super) fn declared_name(&mut self) -> Parse<Name> {
+    pub(super) fn declared_name(&mut self) -> Outcome<Name> {
         let token = self.cur();
         if token.kind != TokenKind::Word {
             return Err(self.missing("a name"));
@@ -56,9 +56,20 @@ impl Parser<'_> {
         // `CONSTANT : INT;` is a declaration with a wrong name.
         while !self.starts_declaration() {
             let token = self.cur();
+            let word = match token.keyword {
+                Some(Keyword::Constant) => Some(&mut section.constant),
+                Some(Keyword::Retain) => Some(&mut section.retain),
+                _ => None,
+            };
+            if let Some(word) = word {
+                if word.replace(token.span).is_some() {
+                    let message = "this word is there twice";
+                    self.report(codes::BAD_SECTION, token.span, message);
+                }
+                self.advance();
+                continue;
+            }
             match token.keyword {
-                Some(Keyword::Constant) => section.constant = Some(token.span),
-                Some(Keyword::Retain) => section.retain = Some(token.span),
                 Some(Keyword::Unsupported(feature)) => {
                     self.unsupported(feature, token.span);
                 }
@@ -71,10 +82,8 @@ impl Parser<'_> {
                 break;
             }
             if self.leaves_section() {
-                if !self.is_known() {
-                    let message = format!("this {} has no END_VAR", kind.text());
-                    self.report(codes::NOT_CLOSED, keyword.span, message);
-                }
+                let message = format!("this {} has no END_VAR", kind.text());
+                self.no_end(keyword.span, message);
                 break;
             }
             section.declarations.extend(self.declaration());
@@ -143,10 +152,10 @@ impl Parser<'_> {
         let at_end = self.declaration_parts(&mut names);
         let (at, ty, value) = match at_end {
             Ok(parts) => parts,
-            Err(Failed) => {
+            Err(reported) => {
                 self.skip_declaration();
                 let bad = Node {
-                    value: TypeExpr::Bad,
+                    value: TypeExpr::Bad(reported),
                     span: start,
                 };
                 (None, bad, None)
@@ -164,7 +173,7 @@ impl Parser<'_> {
         })
     }
 
-    fn declaration_parts(&mut self, names: &mut Vec<Name>) -> Parse<DeclarationParts> {
+    fn declaration_parts(&mut self, names: &mut Vec<Name>) -> Outcome<DeclarationParts> {
         loop {
             names.push(self.declared_name()?);
             if !self.take_symbol(Sym::Comma) {
@@ -175,8 +184,10 @@ impl Parser<'_> {
         if self.take_keyword(Keyword::At) {
             let token = self.cur();
             let address = match token.kind {
-                TokenKind::Address => literal::address(self.slice(token.span)).ok(),
-                TokenKind::Bad => None,
+                TokenKind::Address => {
+                    literal::address(self.slice(token.span)).map_err(|_| self.bug(token.span))
+                }
+                TokenKind::Bad(reported) => Err(reported),
                 _ => return Err(self.missing("an address such as %IX0.0")),
             };
             self.advance();
@@ -215,8 +226,8 @@ impl Parser<'_> {
         }
     }
 
-    fn optional_start(&mut self) -> Parse<Option<Node<Start>>> {
-        if self.is_symbol(Sym::Equal) && !self.is_known() {
+    fn optional_start(&mut self) -> Outcome<Option<Node<Start>>> {
+        if self.is_symbol(Sym::Equal) && self.known().is_none() {
             self.fail("write := in front of a start value");
             self.advance();
         } else if !self.take_symbol(Sym::Assign) {
@@ -226,7 +237,7 @@ impl Parser<'_> {
     }
 
     /// The value behind `:=`.
-    fn start(&mut self) -> Parse<Node<Start>> {
+    fn start(&mut self) -> Outcome<Node<Start>> {
         let first = self.cur().span;
         let value = if self.is_symbol(Sym::OpenIndex) {
             self.nested(first, Self::start_list)?
@@ -244,7 +255,7 @@ impl Parser<'_> {
         })
     }
 
-    fn start_list(&mut self) -> Parse<Start> {
+    fn start_list(&mut self) -> Outcome<Start> {
         self.advance();
         let mut items = Vec::new();
         loop {
@@ -286,7 +297,7 @@ impl Parser<'_> {
         Ok(Start::List(items))
     }
 
-    fn start_members(&mut self) -> Parse<Start> {
+    fn start_members(&mut self) -> Outcome<Start> {
         self.advance();
         let mut members = Vec::new();
         loop {
@@ -307,38 +318,38 @@ impl Parser<'_> {
 
     // Types
 
-    /// `Bad` after an error. What belongs to the type is then skipped.
+    /// `Bad` with an error. What belongs to the type is then skipped.
     pub(super) fn type_expr(&mut self) -> Node<TypeExpr> {
         let first = self.cur().span;
-        let value = self.type_expr_value().unwrap_or(TypeExpr::Bad);
+        let value = self.type_expr_value().unwrap_or_else(TypeExpr::Bad);
         Node {
             value,
             span: first.to(self.last().span),
         }
     }
 
-    fn good_type(&mut self) -> Parse<Node<TypeExpr>> {
+    fn good_type(&mut self) -> Outcome<Node<TypeExpr>> {
         let ty = self.type_expr();
-        if ty.value == TypeExpr::Bad {
-            return Err(Failed);
+        if let TypeExpr::Bad(reported) = ty.value {
+            return Err(reported);
         }
         Ok(ty)
     }
 
-    fn type_expr_value(&mut self) -> Parse<TypeExpr> {
+    fn type_expr_value(&mut self) -> Outcome<TypeExpr> {
         let token = self.cur();
         if self.is_symbol(Sym::Open) {
             let message = "an enumeration needs a name: declare it in TYPE ... END_TYPE";
-            self.report(codes::NOT_SUPPORTED, token.span, message);
+            let reported = self.report(codes::NOT_SUPPORTED, token.span, message);
             self.skip_brackets();
-            return Err(Failed);
+            return Err(reported);
         }
         if token.kind != TokenKind::Word {
-            let failed = self.missing("a type");
-            if token.kind == TokenKind::Bad {
+            let reported = self.missing("a type");
+            if matches!(token.kind, TokenKind::Bad(_)) {
                 self.advance();
             }
-            return Err(failed);
+            return Err(reported);
         }
         if token.keyword.is_none() {
             self.advance();
@@ -349,12 +360,12 @@ impl Parser<'_> {
             Some(Keyword::String) => self.string_type(),
             Some(Keyword::Struct) => {
                 let message = "a structure needs a name: declare it in TYPE ... END_TYPE";
-                self.report(codes::NOT_SUPPORTED, token.span, message);
+                let reported = self.report(codes::NOT_SUPPORTED, token.span, message);
                 self.skip_to_end_of("STRUCT");
-                Err(Failed)
+                Err(reported)
             }
             Some(Keyword::Unsupported(feature)) => {
-                self.unsupported(feature, token.span);
+                let reported = self.unsupported(feature, token.span);
                 // `POINTER TO INT`
                 while !matches!(
                     self.cur().kind,
@@ -364,7 +375,7 @@ impl Parser<'_> {
                 {
                     self.advance();
                 }
-                Err(Failed)
+                Err(reported)
             }
             _ => match literal::elementary(self.slice(token.span)) {
                 Some(ty) => {
@@ -382,7 +393,7 @@ impl Parser<'_> {
         }
     }
 
-    fn string_type(&mut self) -> Parse<TypeExpr> {
+    fn string_type(&mut self) -> Outcome<TypeExpr> {
         self.advance();
         let round = self.is_symbol(Sym::Open);
         if round {
@@ -397,7 +408,7 @@ impl Parser<'_> {
         Ok(TypeExpr::Text(Some(Box::new(length))))
     }
 
-    fn array_type(&mut self) -> Parse<TypeExpr> {
+    fn array_type(&mut self) -> Outcome<TypeExpr> {
         self.advance();
         self.expect(Sym::OpenIndex)?;
         let mut bounds = Vec::new();
@@ -405,8 +416,7 @@ impl Parser<'_> {
             if self.is_symbol(Sym::Times) {
                 let span = self.advance().span;
                 let message = "ARRAY[*] is not supported; write the bounds, as in ARRAY[1..10]";
-                self.report(codes::NOT_SUPPORTED, span, message);
-                return Err(Failed);
+                return Err(self.report(codes::NOT_SUPPORTED, span, message));
             }
             let low = self.expression()?;
             if !self.take_symbol(Sym::Range) {
@@ -441,9 +451,7 @@ impl Parser<'_> {
                 && (self.cur().keyword.is_some_and(|k| !k.is_only_a_type())
                     || self.cur().kind == TokenKind::End);
             if leaves {
-                if !self.is_known() {
-                    self.report(codes::NOT_CLOSED, keyword, "this TYPE has no END_TYPE");
-                }
+                self.no_end(keyword, "this TYPE has no END_TYPE");
                 return types;
             }
             let start = self.cur().span;
@@ -454,9 +462,9 @@ impl Parser<'_> {
             };
             let body = match self.type_body() {
                 Ok(body) => body,
-                Err(Failed) => {
+                Err(reported) => {
                     self.skip_declaration();
-                    TypeBody::Bad
+                    TypeBody::Bad(reported)
                 }
             };
             types.push(TypeDecl {
@@ -468,7 +476,7 @@ impl Parser<'_> {
     }
 
     /// Everything behind the name, with the `;`.
-    fn type_body(&mut self) -> Parse<TypeBody> {
+    fn type_body(&mut self) -> Outcome<TypeBody> {
         if let Some(Keyword::Unsupported(feature)) = self.cur().keyword {
             // `Name EXTENDS Base : STRUCT`
             self.unsupported(feature, self.cur().span);
@@ -482,10 +490,10 @@ impl Parser<'_> {
         self.expect(Sym::Colon)?;
         let token = self.cur();
         if self.slice(token.span).eq_ignore_ascii_case("UNION") {
-            self.unsupported("UNION", token.span);
+            let reported = self.unsupported("UNION", token.span);
             self.skip_to_end_of("UNION");
             self.take_symbol(Sym::Semicolon);
-            return Ok(TypeBody::Bad);
+            return Ok(TypeBody::Bad(reported));
         }
         if self.is_symbol(Sym::Open) {
             return self.enumeration();
@@ -499,7 +507,7 @@ impl Parser<'_> {
         Ok(TypeBody::Alias { ty, start })
     }
 
-    fn enumeration(&mut self) -> Parse<TypeBody> {
+    fn enumeration(&mut self) -> Outcome<TypeBody> {
         self.advance();
         let mut values = Vec::new();
         loop {
@@ -538,7 +546,7 @@ impl Parser<'_> {
         Ok(TypeBody::Enumeration { values, start })
     }
 
-    fn structure(&mut self) -> Parse<TypeBody> {
+    fn structure(&mut self) -> Outcome<TypeBody> {
         let keyword = self.advance().span;
         let mut members = Vec::new();
         loop {
@@ -551,10 +559,8 @@ impl Parser<'_> {
                 && (token.kind == TokenKind::End
                     || token.keyword.is_some_and(|k| !k.is_only_a_type()));
             if leaves {
-                if !self.is_known() {
-                    let message = "this STRUCT has no END_STRUCT";
-                    self.report(codes::NOT_CLOSED, keyword, message);
-                }
+                let message = "this STRUCT has no END_STRUCT";
+                self.no_end(keyword, message);
                 return Ok(TypeBody::Structure { members });
             }
             members.extend(self.declaration());

@@ -48,7 +48,7 @@ impl OpenCall {
         let is_real = |operand: &Operand| match operand {
             Operand::Untyped(number) => matches!(number, Number::Real(_)),
             Operand::Open(call) => call.is_real(),
-            Operand::Typed(_) | Operand::Bad => false,
+            Operand::Typed(_) | Operand::Bad(_) => false,
         };
         self.signature.allowed == Allowed::AsReal
             || self.commons.iter().any(|(_, operand, _)| is_real(operand))
@@ -79,11 +79,11 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         call: &'a ast::Call,
         span: Span,
-    ) -> Option<tree::StatementKind> {
+    ) -> Outcome<tree::StatementKind> {
         match self.callee(call)? {
             Callee::Instance(place) => {
                 let (target, arguments, outputs) = self.instance_call(call, place)?;
-                Some(tree::StatementKind::Call(Call {
+                Ok(tree::StatementKind::Call(Call {
                     target,
                     arguments,
                     outputs,
@@ -92,7 +92,7 @@ impl<'a> Checker<'a, '_> {
             }
             Callee::Function(pou) => {
                 let call = self.function_call(call, pou, span)?;
-                Some(tree::StatementKind::Call(call))
+                Ok(tree::StatementKind::Call(call))
             }
             other => {
                 let operand = self.standard_value(call, other, span);
@@ -104,73 +104,73 @@ impl<'a> Checker<'a, '_> {
 
     /// A call in an expression.
     pub(super) fn call_value(&mut self, call: &'a ast::Call, span: Span) -> Operand {
-        let Some(callee) = self.callee(call) else {
-            return Operand::Bad;
+        let callee = match self.callee(call) {
+            Ok(callee) => callee,
+            Err(reported) => return Operand::Bad(reported),
         };
         match callee {
             Callee::Instance(place) => {
                 let name = self.types.name(place.ty);
                 let message = format!("a call of an instance of {name} has no value");
-                self.report(codes::TYPE_MISMATCH, span, message);
+                let reported = self.report(codes::TYPE_MISMATCH, span, message);
                 self.help("call it as a statement of its own, and then read an output");
                 self.mark_used(&place);
-                Operand::Bad
+                Operand::Bad(reported)
             }
             Callee::Function(pou) => {
                 let has_result = self.pous[pou].ast.result.is_some();
-                let ty = self.pous[pou].result;
                 let checked = self.function_call(call, pou, span);
                 if !has_result {
                     let name = &self.pous[pou].ast.name.text;
                     let message = format!("'{name}' has no result, so it can't be used as a value");
-                    self.report(codes::TYPE_MISMATCH, span, message);
-                    return Operand::Bad;
+                    return Operand::Bad(self.report(codes::TYPE_MISMATCH, span, message));
                 }
-                match checked {
-                    Some(call) if ty != TypeId::UNKNOWN => Operand::Typed(Expression {
-                        ty,
+                // The result is the first variable.
+                let ty = self.variable_type(VarRef::Local(pou, 0), span);
+                Operand::of(checked.and_then(|call| {
+                    Ok(Expression {
+                        ty: ty?,
                         kind: ExpressionKind::Call(Box::new(call)),
                         span,
-                    }),
-                    _ => Operand::Bad,
-                }
+                    })
+                }))
             }
             other => self.standard_value(call, other, span),
         }
     }
 
-    fn callee(&mut self, call: &'a ast::Call) -> Option<Callee> {
+    fn callee(&mut self, call: &'a ast::Call) -> Outcome<Callee> {
         let target = &call.target;
         let name = &target.name;
-        let var = self.find_variable(&name.text).ok()?;
-        let is_instance = var.is_some_and(|var| {
-            let ty = self.variable(var).ty;
-            self.types.has_block(ty)
-        });
+        let var = self.find_variable(&name.text)?;
+        let ty = match var {
+            Some(var) => Some(self.variable_type(var, name.span)?),
+            None => None,
+        };
+        let is_block = |ty| matches!(self.types.get(ty), Type::Block(..) | Type::StandardBlock(_));
         // Something with members or an index can only be an instance.
-        if is_instance || !target.steps.is_empty() {
-            if let Some(var) = var.filter(|_| is_instance) {
-                self.no_method(call, self.variable(var).ty)?;
+        if ty.is_some_and(is_block) || !target.steps.is_empty() {
+            if let Some(ty) = ty {
+                self.no_method(call, ty)?;
             }
             let found = self.place(target)?;
             if matches!(
                 self.types.get(found.place.ty),
                 Type::Block(..) | Type::StandardBlock(_)
             ) {
-                return Some(Callee::Instance(found.place));
+                return Ok(Callee::Instance(found.place));
             }
             let text = self.types.name(found.place.ty);
             let message = format!("{text} can't be called; only an instance or function can");
-            self.report(codes::NOT_CALLABLE, name.span, message);
+            let reported = self.report(codes::NOT_CALLABLE, name.span, message);
             if self.types.has_block(found.place.ty) {
                 self.help(format!("call one element: {}[i](...)", name.text));
             }
-            return None;
+            return Err(reported);
         }
-        if let Some(Item::Pou(pou)) = self.names.get(&NoCase(&name.text)) {
-            let pou = *pou;
+        if let Some(Item::Pou(pou)) = self.item(&name.text)? {
             let (message, help) = match self.pous[pou].ast.kind {
-                PouKind::Function => return Some(Callee::Function(pou)),
+                PouKind::Function => return Ok(Callee::Function(pou)),
                 PouKind::Program => (
                     format!(
                         "the PROGRAM '{}' runs by itself and can't be called",
@@ -186,49 +186,47 @@ impl<'a> Checker<'a, '_> {
                     format!("declare x : {}; and call x(...)", name.text),
                 ),
             };
-            self.report(codes::NOT_CALLABLE, name.span, message);
+            let reported = self.report(codes::NOT_CALLABLE, name.span, message);
             self.help(help);
-            return None;
+            return Err(reported);
         }
         if let Some(signature) = Signature::find(&name.text) {
-            return Some(Callee::Standard(signature));
+            return Ok(Callee::Standard(signature));
         }
         if let Some((from, to)) = conversion_sides(&name.text) {
             if conversion_exists(from, to) {
-                return Some(Callee::Conversion(from, to));
+                return Ok(Callee::Conversion(from, to));
             }
             let message = format!("there is no conversion {}", name.text.to_ascii_uppercase());
-            self.report(codes::NOT_CALLABLE, name.span, message);
+            let reported = self.report(codes::NOT_CALLABLE, name.span, message);
             self.missing_conversion_help(from, to);
-            return None;
+            return Err(reported);
         }
         if let Some((from, to)) = split_conversion(&name.text) {
-            if let Some(Item::Type(ty)) = self.names.get(&NoCase(from)) {
-                let ty = self.type_by_index(*ty, name.span);
+            if let Some(Item::Type(ty)) = self.item(from)? {
+                let ty = self.type_by_index(ty, name.span)?;
                 let is_enumeration = matches!(self.types.get(ty), Type::Enumeration(_));
                 if is_enumeration && to.eq_ignore_ascii_case("INT") {
-                    return Some(Callee::Enumeration(ty));
+                    return Ok(Callee::Enumeration(ty));
                 }
                 if is_enumeration {
                     let message = format!("an enumeration only converts to INT: {from}_TO_INT");
-                    self.report(codes::NOT_CALLABLE, name.span, message);
-                    return None;
+                    return Err(self.report(codes::NOT_CALLABLE, name.span, message));
                 }
             }
         }
-        self.not_callable(name, var);
-        None
+        Err(self.not_callable(name, ty))
     }
 
     /// Reports `t.TON(...)` and `t.IN()`, which TIA has for its own blocks.
-    fn no_method(&mut self, call: &'a ast::Call, ty: TypeId) -> Option<()> {
+    fn no_method(&mut self, call: &'a ast::Call, ty: TypeId) -> Outcome<()> {
         let [first] = &call.target.steps[..] else {
-            return Some(());
+            return Ok(());
         };
         let (ast::Step::Member(member), Type::StandardBlock(block)) =
             (&first.value, self.types.get(ty))
         else {
-            return Some(());
+            return Ok(());
         };
         let block = *block;
         let name = &call.target.name.text;
@@ -242,12 +240,12 @@ impl<'a> Checker<'a, '_> {
             block.name(),
             member.text
         );
-        self.report(codes::NOT_CALLABLE, member.span, message);
+        let reported = self.report(codes::NOT_CALLABLE, member.span, message);
         self.help(format!("call it as {name}({})", inputs.join(", ")));
         for argument in &call.arguments {
             self.check_only(&argument.value);
         }
-        None
+        Err(reported)
     }
 
     fn missing_conversion_help(&mut self, from: Side, to: Side) {
@@ -273,49 +271,55 @@ impl<'a> Checker<'a, '_> {
         self.help(help);
     }
 
-    fn not_callable(&mut self, name: &'a ast::Name, var: Option<VarRef>) {
+    /// `ty` is the type of the variable with this name, if there is one.
+    fn not_callable(&mut self, name: &'a ast::Name, ty: Option<TypeId>) -> Reported {
         if let Some(block) = Block::from_name(&name.text) {
             let block = block.name();
             let message = format!("{block} is a block: only its instances can be called");
-            self.report(codes::NOT_CALLABLE, name.span, message);
+            let reported = self.report(codes::NOT_CALLABLE, name.span, message);
             self.help(format!("declare t : {block}; and call t(...)"));
-            return;
+            return reported;
         }
-        if !name.text.is_ascii() {
-            return;
+        if let (Some(reported), false) = (name.wrong, name.text.is_ascii()) {
+            return reported;
         }
-        if let Some(var) = var {
-            let ty = self.variable(var).ty;
-            if ty != TypeId::UNKNOWN {
-                let ty = self.types.name(ty);
-                let message = format!(
-                    "'{}' is a variable of type {ty} and can't be called",
-                    name.text
-                );
-                self.report(codes::NOT_CALLABLE, name.span, message);
+        if let Some(ty) = ty {
+            let type_name = self.types.name(ty);
+            let message = format!(
+                "'{}' is a variable of type {type_name} and can't be called",
+                name.text
+            );
+            let reported = self.report(codes::NOT_CALLABLE, name.span, message);
+            if self.types.has_block(ty) {
+                self.help(format!("call one element: {}[i](...)", name.text));
             }
-            return;
+            return reported;
         }
-        if !self.undeclared.insert((self.pou, NoCase(&name.text))) {
-            return;
+        let key = (self.pou, NoCase(&name.text));
+        if let Some(reported) = self.undeclared.get(&key) {
+            return *reported;
         }
-        let mut functions: Vec<&'a str> = self
-            .pous
-            .iter()
-            .filter(|pou| pou.ast.kind == PouKind::Function)
-            .map(|pou| &*pou.ast.name.text)
-            .collect();
-        functions.extend(crate::stdlib::FUNCTIONS.iter().map(|f| f.name));
         let message = format!("there is no function or instance '{}'", name.text);
-        self.report(codes::NOT_CALLABLE, name.span, message);
+        let reported = self.report(codes::NOT_CALLABLE, name.span, message);
+        self.undeclared.insert(key, reported);
         let foreign = FOREIGN_FUNCTIONS
             .iter()
             .find(|(foreign, _)| foreign.eq_ignore_ascii_case(&name.text));
         if let Some((_, help)) = foreign {
             self.help(*help);
-        } else if let Some(like) = self.suggestion(&name.text, &functions) {
+            return reported;
+        }
+        let mut functions: Vec<&'a str> = Vec::new();
+        if self.suggestions > 0 {
+            let all = self.pous.iter().map(|pou| pou.ast);
+            let all = all.filter(|pou| pou.kind == PouKind::Function);
+            functions.extend(all.map(|pou| &*pou.name.text));
+            functions.extend(crate::stdlib::FUNCTIONS.iter().map(|f| f.name));
+        }
+        if let Some(like) = self.suggestion(&name.text, &functions) {
             self.help(format!("did you mean {like}?"));
         }
+        reported
     }
 
     fn mark_used(&mut self, place: &Place) {
@@ -338,10 +342,10 @@ impl<'a> Checker<'a, '_> {
 
     // POUs
 
-    fn function_call(&mut self, call: &'a ast::Call, pou: usize, span: Span) -> Option<Call> {
+    fn function_call(&mut self, call: &'a ast::Call, pou: usize, span: Span) -> Outcome<Call> {
         self.calls(pou, call.target.name.span);
         let (arguments, outputs) = self.arguments(call, Some(pou), None, true)?;
-        Some(Call {
+        Ok(Call {
             target: tree::Target::Function(PouId(pou as u32)),
             arguments,
             outputs,
@@ -353,7 +357,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         call: &'a ast::Call,
         place: Place,
-    ) -> Option<(tree::Target, Vec<Argument>, Vec<Output>)> {
+    ) -> Outcome<(tree::Target, Vec<Argument>, Vec<Output>)> {
         self.mark_used(&place);
         match self.types.get(place.ty) {
             Type::Block(pou, _) => {
@@ -361,25 +365,29 @@ impl<'a> Checker<'a, '_> {
                 let pou = id.0 as usize;
                 self.calls(pou, call.target.name.span);
                 let (arguments, outputs) = self.arguments(call, Some(pou), None, false)?;
-                Some((tree::Target::Block(id, place), arguments, outputs))
+                Ok((tree::Target::Block(id, place), arguments, outputs))
             }
             Type::StandardBlock(block) => {
                 let block = *block;
                 let (arguments, outputs) = self.arguments(call, None, Some(block), false)?;
-                Some((tree::Target::Standard(block, place), arguments, outputs))
+                Ok((tree::Target::Standard(block, place), arguments, outputs))
             }
-            _ => None,
+            _ => Err(self.bug(call.target.name.span, "a call of something else")),
         }
     }
 
     /// The parameter with this name.
-    fn parameter(&self, pou: Option<usize>, block: Option<Block>, name: &str) -> Option<Parameter> {
+    fn parameter(
+        &mut self,
+        pou: Option<usize>,
+        block: Option<Block>,
+        name: &ast::Name,
+    ) -> Outcome<Option<Parameter>> {
         if let Some(block) = block {
-            let mut members = block.members().iter();
-            let position =
-                members.position(|m| !m.flags.hidden && m.name.eq_ignore_ascii_case(name))?;
-            let member = &block.members()[position];
-            return Some(Parameter {
+            let members = block.members().iter().enumerate();
+            let mut seen = members.filter(|(_, m)| !m.flags.hidden);
+            let found = seen.find(|(_, m)| m.name.eq_ignore_ascii_case(&name.text));
+            return Ok(found.map(|(position, member)| Parameter {
                 position,
                 ty: TypeId::of(member.ty),
                 class: if member.flags.output {
@@ -387,19 +395,31 @@ impl<'a> Checker<'a, '_> {
                 } else {
                     Class::Input
                 },
-            });
+            }));
         }
-        let pou = &self.pous[pou?];
-        let Local::Variable(position) = *pou.names.get(&NoCase(name))? else {
-            return None;
+        let Some(pou) = pou else {
+            return Ok(None);
         };
-        let variable = &pou.variables[position];
-        let is_parameter = matches!(variable.class, Class::Input | Class::Output | Class::InOut);
-        is_parameter.then_some(Parameter {
+        let position = match self.pous[pou].names.get(&NoCase(&name.text)) {
+            Some(Local::Variable(position)) => *position,
+            Some(Local::Wrong(reported, _)) => return Err(*reported),
+            Some(Local::External(_)) | None => return Ok(None),
+        };
+        let class = self.pous[pou].variables[position].class;
+        let is_parameter = matches!(class, Class::Input | Class::Output | Class::InOut);
+        Ok(is_parameter.then(|| self.parameter_at(pou, position, name.span)))
+    }
+
+    /// An error in its type makes that unknown.
+    fn parameter_at(&mut self, pou: usize, position: usize, span: Span) -> Parameter {
+        let var = VarRef::Local(pou, position);
+        Parameter {
             position,
-            ty: variable.ty,
-            class: variable.class,
-        })
+            ty: self
+                .variable_type(var, span)
+                .unwrap_or_else(TypeId::unknown),
+            class: self.variable(var).class,
+        }
     }
 
     /// Names of the parameters, for a message.
@@ -432,20 +452,20 @@ impl<'a> Checker<'a, '_> {
         wanted.map(|v| v.name.text.to_string()).collect()
     }
 
-    /// Whether the call has names. `None` after an error (R-8.1.4).
-    fn has_names(&mut self, call: &'a ast::Call) -> Option<bool> {
+    /// Whether the call has names (R-8.1.4).
+    fn has_names(&mut self, call: &'a ast::Call) -> Outcome<bool> {
         let named = call.arguments.iter().filter(|a| a.name.is_some()).count();
-        if named != 0 && named != call.arguments.len() {
-            let first = call.arguments.iter().find(|a| a.name.is_none())?;
-            let message = "write all parameters with their names, or none";
-            self.report(codes::PARAMETER_NAMES, first.span, message);
-            // What is in them can be wrong too.
-            for argument in &call.arguments {
-                self.check_only(&argument.value);
-            }
-            return None;
+        let without = call.arguments.iter().find(|a| a.name.is_none());
+        let (Some(first), true) = (without, named != 0) else {
+            return Ok(named != 0);
+        };
+        let message = "write all parameters with their names, or none";
+        let reported = self.report(codes::PARAMETER_NAMES, first.span, message);
+        // What is in them can be wrong too.
+        for argument in &call.arguments {
+            self.check_only(&argument.value);
         }
-        Some(named != 0)
+        Err(reported)
     }
 
     /// The parameter in `IN = a`.
@@ -462,7 +482,7 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// Looks for errors in an argument that has no parameter.
-    fn check_only(&mut self, node: &'a Node<Expr>) {
+    pub(super) fn check_only(&mut self, node: &'a Node<Expr>) {
         match &node.value {
             Expr::Variable(_) => {
                 self.target(node);
@@ -480,17 +500,24 @@ impl<'a> Checker<'a, '_> {
         pou: Option<usize>,
         block: Option<Block>,
         is_function: bool,
-    ) -> Option<(Vec<Argument>, Vec<Output>)> {
+    ) -> Outcome<(Vec<Argument>, Vec<Output>)> {
         let callee = &call.target.name.text;
         let named = self.has_names(call)?;
         if !named && !call.arguments.is_empty() && !is_function {
-            let names = self.parameter_names(pou, block, false);
+            // A block can have many, and there can be many calls.
+            let names = match self.suggestions.checked_sub(1) {
+                Some(left) => {
+                    self.suggestions = left;
+                    self.parameter_names(pou, block, false)
+                }
+                None => Vec::new(),
+            };
             let message = "the parameters of an instance need their names";
-            self.report(codes::PARAMETER_NAMES, call.arguments[0].span, message);
+            let reported = self.report(codes::PARAMETER_NAMES, call.arguments[0].span, message);
             if let Some(name) = self.compared_parameter(&call.arguments[0].value, &names) {
                 // `t(IN = a)` is one mistake, and `IN` is no variable.
                 self.help(format!("write {name} := ... to give a value; = compares"));
-                return None;
+                return Err(reported);
             }
             if let Some(first) = names.first() {
                 self.help(format!("write {callee}({first} := ...)"));
@@ -498,27 +525,34 @@ impl<'a> Checker<'a, '_> {
             for argument in &call.arguments {
                 self.check_only(&argument.value);
             }
-            return None;
+            return Err(reported);
         }
         let mut arguments = Vec::with_capacity(call.arguments.len());
         let mut outputs = Vec::new();
         let mut seen = HashSet::new();
-        let mut complete = true;
+        let mut complete = Ok(());
+        // A name that isn't there can be meant as one that is missing.
+        let mut unknown = pou.and_then(|pou| self.pous[pou].wrong_parameters);
         if named {
             for argument in &call.arguments {
                 let Some(name) = &argument.name else {
+                    complete = Err(self.bug(argument.span, "a parameter without its name"));
                     continue;
                 };
-                let Some(parameter) = self.parameter(pou, block, &name.text) else {
-                    self.unknown_parameter(callee, name, pou, block);
-                    self.check_only(&argument.value);
-                    complete = false;
-                    continue;
+                let parameter = self.parameter(pou, block, name).and_then(|found| {
+                    found.ok_or_else(|| self.unknown_parameter(callee, name, pou, block))
+                });
+                let parameter = match parameter {
+                    Ok(parameter) => parameter,
+                    Err(reported) => {
+                        (complete, unknown) = (Err(reported), Some(reported));
+                        self.check_only(&argument.value);
+                        continue;
+                    }
                 };
                 if !seen.insert(parameter.position) {
                     let message = format!("'{}' is given twice", name.text);
-                    self.report(codes::TOO_MANY_PARAMETERS, name.span, message);
-                    complete = false;
+                    complete = Err(self.report(codes::TOO_MANY_PARAMETERS, name.span, message));
                 }
                 let is_output = parameter.class == Class::Output;
                 if is_output != argument.is_output {
@@ -527,28 +561,30 @@ impl<'a> Checker<'a, '_> {
                     } else {
                         format!("'{0}' is not an output: write {0} := value", name.text)
                     };
-                    self.report(codes::UNKNOWN_PARAMETER, name.span, message);
+                    complete = Err(self.report(codes::UNKNOWN_PARAMETER, name.span, message));
                     self.check_only(&argument.value);
-                    complete = false;
                     continue;
                 }
                 if is_output {
                     match self.output(&argument.value, &parameter) {
-                        Some(output) => outputs.push(output),
-                        None => complete = false,
+                        Ok(output) => outputs.push(output),
+                        Err(reported) => complete = Err(reported),
                     }
                 } else {
                     match self.argument(&argument.value, &parameter, &name.text) {
-                        Some(argument) => arguments.push(argument),
-                        None => complete = false,
+                        Ok(argument) => arguments.push(argument),
+                        Err(reported) => complete = Err(reported),
                     }
                 }
             }
         } else if let Some(pou) = pou {
-            complete &= self.positional(call, pou, &mut arguments, &mut seen)?;
+            self.positional(call, pou, &mut arguments, &mut seen)?;
+        }
+        if let Some(reported) = unknown {
+            return Err(reported);
         }
         self.missing_in_outs(call, pou, &seen)?;
-        complete.then_some((arguments, outputs))
+        complete.map(|()| (arguments, outputs))
     }
 
     /// Values without names fill the inputs and `VAR_IN_OUT` in their order (R-8.1.3).
@@ -558,63 +594,61 @@ impl<'a> Checker<'a, '_> {
         pou: usize,
         arguments: &mut Vec<Argument>,
         seen: &mut HashSet<usize>,
-    ) -> Option<bool> {
-        let given = call.arguments.len();
-        let variables = self.pous[pou].variables.iter().enumerate();
-        // One more than there are values: enough to see that some are missing.
-        let parameters: Vec<Parameter> = variables
-            .filter(|(_, v)| matches!(v.class, Class::Input | Class::InOut))
-            .take(given + 1)
-            .map(|(position, v)| Parameter {
-                position,
-                ty: v.ty,
-                class: v.class,
-            })
-            .collect();
-        let mut complete = true;
-        for (argument, parameter) in call.arguments.iter().zip(&parameters) {
-            seen.insert(parameter.position);
-            let name = self.pous[pou].variables[parameter.position]
-                .name
-                .text
-                .clone();
-            match self.argument(&argument.value, parameter, &name) {
-                Some(argument) => arguments.push(argument),
-                None => complete = false,
-            }
+    ) -> Outcome<()> {
+        let (given, needed) = (call.arguments.len(), self.pous[pou].inputs.len());
+        // `F()` gives nothing by name (R-8.1.3).
+        if given == 0 {
+            return Ok(());
         }
-        // A function without any value may be called with `F()`, when it needs none.
-        if given == parameters.len() || (given == 0 && self.pous[pou].in_outs.is_empty()) {
-            return Some(complete);
-        }
-        let callee = &call.target.name.text;
-        let names = self.parameter_names(Some(pou), None, false);
-        if given < parameters.len() {
-            let message = format!(
-                "{callee} needs {} values without names, not {given}: '{}' is missing",
-                names.len(),
-                names[given]
-            );
-            self.report(codes::MISSING_PARAMETER, call.close, message);
-            self.help(format!(
-                "with names, inputs can be left out: {callee}({} := ...)",
-                names[0]
-            ));
-        } else {
-            let message = format!("{callee} takes {} values, not {given}", names.len());
-            self.report(
-                codes::TOO_MANY_PARAMETERS,
-                call.arguments[names.len()].span,
-                message,
-            );
-            if let Some(output) = self.parameter_names(Some(pou), None, true).first() {
-                self.help(format!("an output needs its name: {output} => variable"));
-            }
-            for argument in &call.arguments[names.len()..] {
+        if let Some(reported) = self.pous[pou].wrong_parameters {
+            for argument in &call.arguments {
                 self.check_only(&argument.value);
             }
+            return Err(reported);
         }
-        None
+        let mut complete = Ok(());
+        for (i, argument) in call.arguments.iter().take(needed).enumerate() {
+            let position = self.pous[pou].inputs[i];
+            seen.insert(position);
+            let name = self.pous[pou].variables[position].name;
+            let parameter = self.parameter_at(pou, position, argument.span);
+            match self.argument(&argument.value, &parameter, &name.text) {
+                Ok(argument) => arguments.push(argument),
+                Err(reported) => complete = Err(reported),
+            }
+        }
+        if given == needed {
+            return complete;
+        }
+        let callee = &call.target.name.text;
+        let name = |c: &Self, i: usize| {
+            let position = c.pous[pou].inputs.get(i);
+            position.map_or("", |i| &c.pous[pou].variables[*i].name.text)
+        };
+        if given < needed {
+            let missing = name(self, given);
+            let message = format!(
+                "{callee} needs {needed} values without names, not {given}: '{missing}' is missing"
+            );
+            let reported = self.report(codes::MISSING_PARAMETER, call.close, message);
+            let first = name(self, 0);
+            self.help(format!(
+                "with names, inputs can be left out: {callee}({first} := ...)"
+            ));
+            return Err(reported);
+        }
+        let message = format!("{callee} takes {needed} values, not {given}");
+        let place = call.arguments[needed].span;
+        let reported = self.report(codes::TOO_MANY_PARAMETERS, place, message);
+        let mut outputs = self.pous[pou].variables.iter();
+        if let Some(output) = outputs.find(|v| v.class == Class::Output) {
+            let output = &output.name.text;
+            self.help(format!("an output needs its name: {output} => variable"));
+        }
+        for argument in &call.arguments[needed..] {
+            self.check_only(&argument.value);
+        }
+        Err(reported)
     }
 
     /// Every `VAR_IN_OUT` must be given (R-8.2.2).
@@ -623,9 +657,9 @@ impl<'a> Checker<'a, '_> {
         call: &'a ast::Call,
         pou: Option<usize>,
         seen: &HashSet<usize>,
-    ) -> Option<()> {
+    ) -> Outcome<()> {
         let Some(pou) = pou.map(|pou| &self.pous[pou]) else {
-            return Some(());
+            return Ok(());
         };
         let mut missing = pou.in_outs.iter().filter(|i| !seen.contains(i));
         let names: Vec<_> = missing
@@ -634,7 +668,7 @@ impl<'a> Checker<'a, '_> {
             .map(|i| format!("'{}'", pou.variables[*i].name.text))
             .collect();
         if names.is_empty() {
-            return Some(());
+            return Ok(());
         }
         let more = if missing.next().is_some() {
             " and others"
@@ -646,8 +680,7 @@ impl<'a> Checker<'a, '_> {
             call.target.name.text,
             names.join(", ")
         );
-        self.report(codes::MISSING_PARAMETER, call.close, message);
-        None
+        Err(self.report(codes::MISSING_PARAMETER, call.close, message))
     }
 
     fn unknown_parameter(
@@ -656,11 +689,11 @@ impl<'a> Checker<'a, '_> {
         name: &'a ast::Name,
         pou: Option<usize>,
         block: Option<Block>,
-    ) {
+    ) -> Reported {
         let message = format!("{callee} has no parameter '{}'", name.text);
-        self.report(codes::UNKNOWN_PARAMETER, name.span, message);
+        let reported = self.report(codes::UNKNOWN_PARAMETER, name.span, message);
         if self.suggestions == 0 {
-            return;
+            return reported;
         }
         self.suggestions -= 1;
         let mut names = self.parameter_names(pou, block, false);
@@ -672,6 +705,7 @@ impl<'a> Checker<'a, '_> {
         } else if names.len() <= 10 {
             self.help(format!("it has {}", names.join(", ")));
         }
+        reported
     }
 
     fn argument(
@@ -679,85 +713,77 @@ impl<'a> Checker<'a, '_> {
         node: &'a Node<Expr>,
         parameter: &Parameter,
         name: &str,
-    ) -> Option<Argument> {
+    ) -> Outcome<Argument> {
         let variable = parameter.position as u32;
         if parameter.class == Class::InOut {
             let place = self.in_out(node, parameter.ty, name)?;
-            return Some(Argument::InOut { variable, place });
+            return Ok(Argument::InOut { variable, place });
         }
         let operand = self.expression(node);
         let value = self.assigned(operand, parameter.ty, node.span)?;
-        Some(Argument::Input { variable, value })
+        Ok(Argument::Input { variable, value })
     }
 
     /// The variable for a `VAR_IN_OUT` (R-8.2.3, R-8.2.4).
-    fn in_out(&mut self, node: &'a Node<Expr>, ty: TypeId, name: &str) -> Option<Place> {
+    fn in_out(&mut self, node: &'a Node<Expr>, ty: TypeId, name: &str) -> Outcome<Place> {
         let found = match self.target(node) {
             Target::Found(found) => found,
-            Target::Bad => return None,
+            Target::Bad(reported) => return Err(reported),
             Target::NoPlace => {
                 let message = format!("'{name}' is a VAR_IN_OUT and needs a variable, not a value");
-                self.report(codes::BAD_IN_OUT, node.span, message);
-                return None;
+                return Err(self.report(codes::BAD_IN_OUT, node.span, message));
             }
         };
         if self.types.has_block(found.place.ty) {
             self.mark_used(&found.place);
         }
         if found.is_loop_variable {
-            self.check_writable(&found, node.span);
-            return None;
+            self.check_writable(&found, node.span)?;
         }
         if found.is_bit {
             let message = format!("'{name}' is a VAR_IN_OUT and can't take a single bit");
-            self.report(codes::BAD_IN_OUT, node.span, message);
+            let reported = self.report(codes::BAD_IN_OUT, node.span, message);
             self.help("use a BOOL variable, and copy it before and after the call");
-            return None;
+            return Err(reported);
         }
         if let Some(reason) = found.read_only {
             let text = self.reason_text(reason, self.source_text(node.span));
             let message =
                 format!("'{name}' is a VAR_IN_OUT and may change its variable, but {text}");
-            self.report(codes::BAD_IN_OUT, node.span, message);
-            return None;
+            return Err(self.report(codes::BAD_IN_OUT, node.span, message));
         }
-        if ty == TypeId::UNKNOWN {
-            return None;
-        }
+        let ty = ty.known()?;
         if found.place.ty != ty {
             let (its, needed) = (self.types.name(found.place.ty), self.types.name(ty));
             let message =
                 format!("'{name}' is a VAR_IN_OUT of type {needed}; {its} is another type");
-            self.report(codes::BAD_IN_OUT, node.span, message);
-            return None;
+            return Err(self.report(codes::BAD_IN_OUT, node.span, message));
         }
-        Some(found.place)
+        Ok(found.place)
     }
 
     /// `Q => variable` (R-8.1.6).
-    fn output(&mut self, node: &'a Node<Expr>, parameter: &Parameter) -> Option<Output> {
+    fn output(&mut self, node: &'a Node<Expr>, parameter: &Parameter) -> Outcome<Output> {
         let found = match self.target(node) {
             Target::Found(found) => found,
-            Target::Bad => return None,
+            Target::Bad(reported) => return Err(reported),
             Target::NoPlace => {
                 let message = "a variable must follow =>, not a value";
-                self.report(codes::NOT_WRITABLE, node.span, message);
-                return None;
+                return Err(self.report(codes::NOT_WRITABLE, node.span, message));
             }
         };
-        if !self.check_writable(&found, node.span) || parameter.ty == TypeId::UNKNOWN {
-            return None;
-        }
+        self.check_writable(&found, node.span)?;
+        parameter.ty.known()?;
         let to = Self::place_type(&found.place);
         if !self.types.converts(parameter.ty, to) || self.types.has_block(to) {
             let (from, name) = (self.types.name(parameter.ty), self.types.name(to));
             let message =
                 format!("this output is {from}, which doesn't convert to {name} by itself");
-            self.report(codes::TYPE_MISMATCH, node.span, message);
+            let reported = self.report(codes::TYPE_MISMATCH, node.span, message);
             self.help("read the output after the call, and convert it there");
-            return None;
+            return Err(reported);
         }
-        Some(Output {
+        Ok(Output {
             variable: parameter.position as u32,
             ty: parameter.ty,
             to: found.place,
@@ -782,7 +808,9 @@ impl<'a> Checker<'a, '_> {
                 self.conversion_call(call, from, to, span)
             }
             Callee::Enumeration(ty) => self.conversion_call(call, Some(ty), TypeId::INT, span),
-            Callee::Instance(_) | Callee::Function(_) => Operand::Bad,
+            Callee::Instance(_) | Callee::Function(_) => {
+                Operand::Bad(self.bug(span, "a call of the standard library that is none"))
+            }
         }
     }
 
@@ -794,43 +822,41 @@ impl<'a> Checker<'a, '_> {
         to: TypeId,
         span: Span,
     ) -> Operand {
-        let Some(values) = self.standard_arguments(call, 1, 1, &|_| "IN".to_string()) else {
-            return Operand::Bad;
-        };
-        let Some((_, node)) = values.first() else {
-            return Operand::Bad;
-        };
-        let operand = self.expression(node);
-        let value = match from {
-            Some(from) => self.assigned(operand, from, node.span),
-            None => self.text(operand, node.span),
-        };
-        match value {
-            Some(value) => Operand::Typed(Expression {
-                ty: to,
-                kind: ExpressionKind::ConvertTo(Box::new(value)),
-                span,
-            }),
-            None => Operand::Bad,
-        }
+        let values = self.standard_arguments(call, 1, 1, &|_| "IN".to_string());
+        let node = values.and_then(|values| match values.first() {
+            Some((_, node)) => Ok(*node),
+            None => Err(self.bug(span, "a conversion of nothing")),
+        });
+        let value = node.and_then(|node| {
+            let operand = self.expression(node);
+            match from {
+                Some(from) => self.assigned(operand, from, node.span),
+                None => self.text(operand, node.span),
+            }
+        });
+        Operand::of(value.map(|value| Expression {
+            ty: to,
+            kind: ExpressionKind::ConvertTo(Box::new(value)),
+            span,
+        }))
     }
 
     /// A string of any length.
-    fn text(&mut self, operand: Operand, span: Span) -> Option<Expression> {
+    fn text(&mut self, operand: Operand, span: Span) -> Outcome<Expression> {
         let name = match operand {
-            Operand::Bad => return None,
+            Operand::Bad(reported) => return Err(reported),
             Operand::Typed(value) if matches!(self.types.get(value.ty), Type::Text(_)) => {
-                return Some(value);
+                return Ok(value);
             }
             ref other => self.operand_name(other),
         };
         let message = format!("expected a STRING, got {name}");
-        self.report(codes::TYPE_MISMATCH, span, message);
+        let reported = self.report(codes::TYPE_MISMATCH, span, message);
         if let Operand::Typed(value) = &operand {
             let ty = self.types.text(24);
             self.conversion_help(value.ty, ty);
         }
-        None
+        Err(reported)
     }
 
     /// The arguments with the position of their parameter, in the order of the source. All
@@ -841,12 +867,12 @@ impl<'a> Checker<'a, '_> {
         least: usize,
         most: usize,
         name_of: &dyn Fn(usize) -> String,
-    ) -> Option<Vec<(usize, &'a Node<Expr>)>> {
+    ) -> Outcome<Vec<(usize, &'a Node<Expr>)>> {
         let callee = &call.target.name.text;
         let named = self.has_names(call)?;
         let given = call.arguments.len();
         let mut result: Vec<(usize, &'a Node<Expr>)> = Vec::with_capacity(given.min(most));
-        let mut complete = true;
+        let mut complete = Ok(());
         for (i, argument) in call.arguments.iter().enumerate() {
             let position = match &argument.name {
                 None => i,
@@ -858,20 +884,20 @@ impl<'a> Checker<'a, '_> {
                         Some(_) => {
                             let message =
                                 format!("'{0}' is an input: write {0} := value", name.text);
-                            self.report(codes::UNKNOWN_PARAMETER, name.span, message);
-                            complete = false;
+                            complete =
+                                Err(self.report(codes::UNKNOWN_PARAMETER, name.span, message));
                             continue;
                         }
                         None => {
                             let message = format!("{callee} has no parameter '{}'", name.text);
-                            self.report(codes::UNKNOWN_PARAMETER, name.span, message);
+                            complete =
+                                Err(self.report(codes::UNKNOWN_PARAMETER, name.span, message));
                             let names: Vec<_> = (0..most.min(4)).map(name_of).collect();
                             self.help(if names.is_empty() {
                                 "it has no parameters at all".to_string()
                             } else {
                                 format!("it has {}", names.join(", "))
                             });
-                            complete = false;
                             continue;
                         }
                     }
@@ -879,21 +905,17 @@ impl<'a> Checker<'a, '_> {
             };
             if position >= most {
                 let message = format!("{callee} takes at most {most} values, not {given}");
-                self.report(codes::TOO_MANY_PARAMETERS, argument.span, message);
-                complete = false;
+                complete = Err(self.report(codes::TOO_MANY_PARAMETERS, argument.span, message));
                 break;
             }
             if result.iter().any(|(other, _)| *other == position) {
                 let message = format!("'{}' is given twice", name_of(position));
-                self.report(codes::TOO_MANY_PARAMETERS, argument.span, message);
-                complete = false;
+                complete = Err(self.report(codes::TOO_MANY_PARAMETERS, argument.span, message));
                 continue;
             }
             result.push((position, &argument.value));
         }
-        if !complete {
-            return None;
-        }
+        complete?;
         // With names, `IN3` can't be left out when `IN4` is there.
         let highest = result.iter().map(|(position, _)| position + 1).max();
         let needed = highest.unwrap_or(0).max(least);
@@ -905,10 +927,9 @@ impl<'a> Checker<'a, '_> {
                 let names: Vec<_> = (0..least).map(name_of).collect();
                 format!("{callee} needs {} values: {}", least, names.join(", "))
             };
-            self.report(codes::MISSING_PARAMETER, call.close, message);
-            return None;
+            return Err(self.report(codes::MISSING_PARAMETER, call.close, message));
         }
-        Some(result)
+        Ok(result)
     }
 
     fn standard_function(
@@ -919,8 +940,9 @@ impl<'a> Checker<'a, '_> {
     ) -> Operand {
         let least = signature.parameters.len();
         let name_of = |position| signature.parameter_name(position);
-        let Some(given) = self.standard_arguments(call, least, signature.most(), &name_of) else {
-            return Operand::Bad;
+        let given = match self.standard_arguments(call, least, signature.most(), &name_of) {
+            Ok(given) => given,
+            Err(reported) => return Operand::Bad(reported),
         };
         // First every value by itself, in the order of the source.
         let mut open = OpenCall {
@@ -930,15 +952,17 @@ impl<'a> Checker<'a, '_> {
             evaluate: given.iter().map(|(position, _)| *position as u32).collect(),
             span,
         };
-        let mut complete = true;
+        let mut complete = Ok(());
         for (position, node) in &given {
             let operand = self.expression(node);
             let Some(parameter) = signature.parameter(*position) else {
-                return Operand::Bad;
+                return Operand::Bad(self.bug(node.span, "a parameter that isn't there"));
             };
             let value = match parameter.ty {
                 ParameterType::Common => {
-                    complete &= !matches!(operand, Operand::Bad);
+                    if let Operand::Bad(reported) = operand {
+                        complete = Err(reported);
+                    }
                     open.commons.push((*position, operand, node.span));
                     continue;
                 }
@@ -947,15 +971,16 @@ impl<'a> Checker<'a, '_> {
                 ParameterType::Text => self.text(operand, node.span),
             };
             match value {
-                Some(value) => open.values.push((*position, value)),
-                None => complete = false,
+                Ok(value) => open.values.push((*position, value)),
+                Err(reported) => complete = Err(reported),
             }
         }
-        if !complete {
-            return Operand::Bad;
+        if let Err(reported) = complete {
+            return Operand::Bad(reported);
         }
         let closed = if signature.allowed == Allowed::Nothing {
-            Some(self.finished(open, TypeId::UNKNOWN))
+            // No common type, so it doesn't matter.
+            Ok(self.finished(open, TypeId::DINT))
         } else {
             let typed = open.commons.iter();
             if typed
@@ -968,21 +993,21 @@ impl<'a> Checker<'a, '_> {
                     "{} needs a bit string; a number alone has no number of bits",
                     signature.name
                 );
-                self.report(codes::TYPE_MISMATCH, given[0].1.span, message);
+                let reported = self.report(codes::TYPE_MISMATCH, given[0].1.span, message);
                 self.help("give it a type, such as WORD#1");
-                None
+                Err(reported)
             } else if signature.result == ResultType::Common {
                 return Operand::Open(Box::new(open));
             } else {
                 self.close_alone(open)
             }
         };
-        closed.map_or(Operand::Bad, Operand::Typed)
+        Operand::of(closed)
     }
 
     /// The common type of the arguments that have one (R-9.5.8), or the real type in which
     /// they are calculated.
-    fn common_type(&mut self, call: &OpenCall) -> Option<TypeId> {
+    fn common_type(&mut self, call: &OpenCall) -> Outcome<TypeId> {
         let name = call.name();
         let mut all: Vec<TypeId> = Vec::new();
         let mut joined: Result<TypeId, Span> = Err(call.span);
@@ -1001,11 +1026,13 @@ impl<'a> Checker<'a, '_> {
                     "{name} can't join {}: no type holds all of them",
                     names.join(" and ")
                 );
-                self.report(codes::TYPE_MISMATCH, place, message);
-                return None;
+                return Err(self.report(codes::TYPE_MISMATCH, place, message));
             }
         };
-        let first = call.commons.first()?.2;
+        let first = call
+            .commons
+            .first()
+            .map_or(call.span, |(_, _, place)| *place);
         self.check_allowed(call.signature, ty, first)?;
         // An untyped real makes an integer type a real one, and some functions always do.
         match self.types.elementary(ty) {
@@ -1015,42 +1042,46 @@ impl<'a> Checker<'a, '_> {
                     let message = format!(
                         "{name} calculates in REAL or LREAL, and {number} doesn't fit in either"
                     );
-                    self.report(codes::TYPE_MISMATCH, first, message);
+                    let reported = self.report(codes::TYPE_MISMATCH, first, message);
                     self.help(format!("convert it: {number}_TO_LREAL"));
-                    return None;
+                    return Err(reported);
                 };
-                Some(TypeId::of(real))
+                Ok(TypeId::of(real))
             }
-            _ => Some(ty),
+            _ => Ok(ty),
         }
     }
 
     /// The call with this common type. Every number without a type must fit it.
-    pub(super) fn close(&mut self, mut call: OpenCall, ty: TypeId) -> Option<Expression> {
-        self.check_allowed(call.signature, ty, call.commons.first()?.2)?;
+    pub(super) fn close(&mut self, mut call: OpenCall, ty: TypeId) -> Outcome<Expression> {
+        let first = call
+            .commons
+            .first()
+            .map_or(call.span, |(_, _, place)| *place);
+        self.check_allowed(call.signature, ty, first)?;
         for (position, operand, place) in std::mem::take(&mut call.commons) {
             let value = self.assigned(operand, ty, place)?;
             call.values.push((position, value));
         }
-        Some(self.finished(call, ty))
+        Ok(self.finished(call, ty))
     }
 
     /// A call with only untyped arguments, at a place that doesn't need a type (R-6.2.11).
-    pub(super) fn close_alone(&mut self, call: OpenCall) -> Option<Expression> {
+    pub(super) fn close_alone(&mut self, call: OpenCall) -> Outcome<Expression> {
         if call.is_real() {
             return self.close(call, TypeId::LREAL);
         }
         let mut numbers = Vec::new();
         call.integers(&mut numbers);
-        let (low, high) = (*numbers.iter().min()?, *numbers.iter().max()?);
+        let low = numbers.iter().min().copied().unwrap_or(0);
+        let high = numbers.iter().max().copied().unwrap_or(0);
         let holds = |ty: &Elementary| {
             range(*ty).is_some_and(|(lowest, highest)| lowest <= low && high <= highest)
         };
         let mut types = [Elementary::Dint, Elementary::Lint, Elementary::Ulint].into_iter();
         let Some(ty) = types.find(holds) else {
             let message = format!("no type holds both {low} and {high}");
-            self.report(codes::TYPE_MISMATCH, call.span, message);
-            return None;
+            return Err(self.report(codes::TYPE_MISMATCH, call.span, message));
         };
         self.close(call, TypeId::of(ty))
     }
@@ -1094,7 +1125,7 @@ impl<'a> Checker<'a, '_> {
         common_of(&elementary.collect::<Option<Vec<_>>>()?).map(TypeId::of)
     }
 
-    fn check_allowed(&mut self, signature: &Signature, ty: TypeId, span: Span) -> Option<()> {
+    fn check_allowed(&mut self, signature: &Signature, ty: TypeId, span: Span) -> Outcome<()> {
         let elementary = self.types.elementary(ty);
         let is_time = elementary == Some(Elementary::Time);
         let number = elementary.is_some_and(is_number);
@@ -1116,15 +1147,14 @@ impl<'a> Checker<'a, '_> {
             ),
         };
         if fits {
-            return Some(());
+            return Ok(());
         }
         let message = format!(
             "{} needs {needs}, got {}",
             signature.name,
             self.types.name(ty)
         );
-        self.report(codes::TYPE_MISMATCH, span, message);
-        None
+        Err(self.report(codes::TYPE_MISMATCH, span, message))
     }
 }
 

@@ -54,7 +54,7 @@ impl Number {
     /// `op` is one of `+ - * / MOD **`. MOD needs integers.
     pub fn calculate(self, op: Operation, right: Number) -> Result<Number, Why> {
         if let (Self::Int(a), Self::Int(b), true) = (self, right, op != Operation::Power) {
-            let value = integer(op, a, b)?.ok_or(Why::OutOfRange)?;
+            let value = integer(op, a, b, true)?.ok_or(Why::OutOfRange)?;
             let (low, high) = UNTYPED;
             let fits = (low..=high).contains(&value);
             return if fits {
@@ -92,8 +92,10 @@ fn int_real(int: i128, real: f64) -> Ordering {
 }
 
 /// `None` when it doesn't even fit in 128 bits.
-fn integer(op: Operation, a: i128, b: i128) -> Result<Option<i128>, Why> {
+/// `None` when it doesn't even fit 128 bits. When not `exact`, the low bits are right.
+fn integer(op: Operation, a: i128, b: i128, exact: bool) -> Result<Option<i128>, Why> {
     Ok(match op {
+        Operation::Multiply if !exact => Some(a.wrapping_mul(b)),
         Operation::Add => a.checked_add(b),
         Operation::Subtract => a.checked_sub(b),
         Operation::Multiply => a.checked_mul(b),
@@ -127,30 +129,36 @@ fn real32(op: Operation, a: f32, b: f32) -> f32 {
     }
 }
 
-/// The value of an integer constant, or `None`. Doesn't report anything.
+/// The value that an integer expression has while the program runs, when that is always the
+/// same. Results wrap around as they do then, so `INT#32767 + INT#1` is -32768 (R-6.4.6).
 pub fn integer_value(types: &TypeTable, expression: &Expression) -> Option<i128> {
-    match evaluate(types, expression) {
+    match calculate(types, expression, false) {
         Ok(Value::Int(value)) => Some(value),
         _ => None,
     }
 }
 
-/// The value of a constant expression (R-3.2.2).
+/// The value of a constant expression (R-3.2.2). A result outside its type is an error
+/// (R-3.2.3).
 pub fn evaluate(types: &TypeTable, expression: &Expression) -> Result<Value, Failure> {
+    calculate(types, expression, true)
+}
+
+fn calculate(types: &TypeTable, expression: &Expression, exact: bool) -> Result<Value, Failure> {
     let span = expression.span;
     let not_constant = Err((Why::NotConstant, span));
     match &expression.kind {
         ExpressionKind::Const(value) => Ok(value.clone()),
         ExpressionKind::Negate(inner) => {
-            let value = match evaluate(types, inner)? {
+            let value = match calculate(types, inner, exact)? {
                 Value::Int(value) => Value::Int(-value),
                 Value::Real(value) => Value::Real(-value),
                 Value::Lreal(value) => Value::Lreal(-value),
                 _ => return not_constant,
             };
-            in_range(types, expression.ty, value, span)
+            in_range(types, expression.ty, value, span, exact)
         }
-        ExpressionKind::Not(inner) => match evaluate(types, inner)? {
+        ExpressionKind::Not(inner) => match calculate(types, inner, exact)? {
             Value::Bool(value) => Ok(Value::Bool(!value)),
             Value::Int(value) => {
                 let all = types
@@ -162,15 +170,15 @@ pub fn evaluate(types: &TypeTable, expression: &Expression) -> Result<Value, Fai
             _ => not_constant,
         },
         ExpressionKind::Convert(inner) => {
-            let value = evaluate(types, inner)?;
+            let value = calculate(types, inner, exact)?;
             Ok(convert(types, value, expression.ty))
         }
         ExpressionKind::Chain { first, rest } => {
-            let mut left = evaluate(types, first)?;
+            let mut left = calculate(types, first, exact)?;
             for link in rest {
-                let right = evaluate(types, &link.right)?;
-                let value = operate(link.op, left, right, link.right.span, link.span)?;
-                left = in_range(types, link.ty, value, link.span)?;
+                let right = calculate(types, &link.right, exact)?;
+                let value = operate(link.op, left, right, link.right.span, link.span, exact)?;
+                left = in_range(types, link.ty, value, link.span, exact)?;
             }
             Ok(left)
         }
@@ -181,14 +189,27 @@ pub fn evaluate(types: &TypeTable, expression: &Expression) -> Result<Value, Fai
     }
 }
 
-fn in_range(types: &TypeTable, ty: TypeId, value: Value, span: Span) -> Result<Value, Failure> {
+/// A result outside its type is an error when `exact`, and otherwise wraps around.
+fn in_range(
+    types: &TypeTable,
+    ty: TypeId,
+    value: Value,
+    span: Span,
+    exact: bool,
+) -> Result<Value, Failure> {
     let ok = match &value {
-        Value::Int(value) => types
-            .elementary(ty)
-            .and_then(range)
-            .is_none_or(|(low, high)| (low..=high).contains(value)),
-        Value::Real(value) => value.is_finite(),
-        Value::Lreal(value) => value.is_finite(),
+        Value::Int(value) => {
+            let limits = types.elementary(ty).and_then(range);
+            match limits {
+                Some((low, high)) if !(low..=high).contains(value) && !exact => {
+                    let size = high - low + 1;
+                    return Ok(Value::Int((value - low).rem_euclid(size) + low));
+                }
+                limits => limits.is_none_or(|(low, high)| (low..=high).contains(value)),
+            }
+        }
+        Value::Real(value) => value.is_finite() || !exact,
+        Value::Lreal(value) => value.is_finite() || !exact,
         Value::Bool(_) | Value::Text(_) => true,
     };
     if ok {
@@ -219,6 +240,7 @@ fn operate(
     right: Value,
     right_span: Span,
     span: Span,
+    exact: bool,
 ) -> Result<Value, Failure> {
     use Operation::*;
     let order = |order: Option<Ordering>| {
@@ -247,7 +269,7 @@ fn operate(
             And => a & b,
             Or => a | b,
             Xor => a ^ b,
-            _ => match integer(op, a, b) {
+            _ => match integer(op, a, b, exact) {
                 Ok(Some(value)) => value,
                 Ok(None) => return Err((Why::OutOfRange, span)),
                 Err(why) => return Err((why, right_span)),

@@ -118,6 +118,78 @@ fn a_case_runs_the_part_with_the_value() {
     assert_eq!(plc.show_all(&["Main.x", "Main.y"]), "2 3");
 }
 
+// R-7.4.3
+#[test]
+fn labels_are_constant_expressions() {
+    let parts = "TYPE Mode : (Off, Hand, Auto) := Hand; END_TYPE
+        VAR_GLOBAL CONSTANT K : INT := 10; Bits : WORD := 16#00F0; Most : Mode; Usual : Mode := Mode#Auto; END_VAR
+        FUNCTION F : INT VAR_INPUT a : INT; END_VAR END_FUNCTION";
+    let variables = "i, x, y, z : INT; w : WORD; m : Mode;";
+    let cases = "CASE i OF
+            K MOD 4: x := 1;
+            K * 2 + 1, -K..-(K - 2): x := 2;
+            (K + 5) .. K + 6: x := 3;
+            INT#7: x := 4;
+        ELSE x := 0; END_CASE;
+        CASE w OF
+            Bits AND 16#003C: y := 1;
+            Bits OR 16#000F, Bits XOR WORD#16#FFFF: y := 2;
+            NOT Bits & 16#000F: y := 3;
+        ELSE y := 0; END_CASE;
+        CASE m OF Most: z := 1; Usual: z := 2; Mode#Off: z := 3; END_CASE;";
+    let mut plc = Plc::with(parts, variables, cases);
+    for (i, x) in [
+        (2, 1),
+        (21, 2),
+        (-10, 2),
+        (-8, 2),
+        (-7, 0),
+        (15, 3),
+        (16, 3),
+        (17, 0),
+        (7, 4),
+        (0, 0),
+    ] {
+        assert_eq!(
+            plc.step("Main.i", Value::Int(i), &["Main.x"]),
+            x.to_string(),
+            "{i}"
+        );
+    }
+    // The last label is 16#000F, because `NOT` binds first.
+    for (w, y) in [(0x30, 1), (0xFF, 2), (0xFF0F, 2), (0x0F, 3), (0xF0, 0)] {
+        assert_eq!(
+            plc.step("Main.w", Value::Uint(w), &["Main.y"]),
+            y.to_string(),
+            "{w}"
+        );
+    }
+    for (m, z) in [(0, 3), (1, 1), (2, 2)] {
+        assert_eq!(
+            plc.step("Main.m", Value::Enumeration(m), &["Main.z"]),
+            z.to_string()
+        );
+    }
+    let refused = |code: &str, label: &str| {
+        let case = format!("CASE i OF {label}: x := 1; END_CASE;");
+        let text = format!("{parts}\n{}", crate::support::main_with(variables, &case));
+        let found = crate::support::errors(&text);
+        assert_eq!(found, [(code, 8)], "{label}");
+    };
+    refused("E0401", "1.5");
+    refused("E0401", "Bits");
+    refused("E0401", "Mode#Off");
+    refused("E0401", "K > 5");
+    refused("E0404", "40000");
+    refused("E0404", "1..40000");
+    refused("E0404", "INT#32767 + INT#1");
+    refused("E0403", "x");
+    refused("E0403", "K + x");
+    refused("E0403", "F(1)");
+    refused("E0403", "K, F(a := 1)");
+    refused("E0410", "K / 0");
+}
+
 // R-7.5.3
 #[test]
 fn the_parts_of_a_for_are_evaluated_once() {

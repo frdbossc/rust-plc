@@ -4,6 +4,7 @@
 
 pub mod ast;
 mod check;
+mod complete;
 pub mod consts;
 pub mod diag;
 mod emit;
@@ -12,11 +13,13 @@ pub mod lexer;
 pub mod literal;
 pub mod names;
 pub mod parser;
+pub mod reported;
 pub mod source;
 pub mod stdlib;
 pub mod tree;
 pub mod types;
 
+use diag::severity;
 use plc_vm::{source_hash, verify, Artifact};
 
 pub use check::check;
@@ -55,8 +58,6 @@ impl Default for Limits {
 pub const MAX_ERRORS: usize = 100;
 /// Most levels inside each other in the source (R-12.1.1).
 pub const MAX_NESTING: usize = 64;
-/// Most constants that need each other (R-12.1.2). For types see `plc_vm`.
-pub const MAX_CONSTANT_DEPTH: usize = 32;
 /// Most bytes of one file (R-12.1.6).
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 /// Most files, and most bytes of all files together (R-12.1.7).
@@ -76,8 +77,20 @@ pub fn analyze(files: &[SourceFile]) -> Analysis {
     let sources = Sources::new(files);
     let parsed = sources.parse();
     let (checked, found) = check(&sources, &parsed);
+    let is_error = |problem: &Problem| severity(problem.code) == Severity::Error;
+    let mut in_files = parsed.iter().flat_map(|file| &file.problems);
+    let has_error = in_files.any(is_error) || found.iter().any(is_error);
+    let lost = match has_error {
+        true => None,
+        false => complete::missing(&parsed, &checked),
+    };
     let mut problems: Vec<Problem> = parsed.into_iter().flat_map(|file| file.problems).collect();
     problems.extend(found);
+    problems.extend(lost.map(|(file, span, why)| Problem {
+        file,
+        span,
+        ..emit::internal(None, &why)
+    }));
     Analysis {
         checked,
         diagnostics: sources.diagnostics(problems),

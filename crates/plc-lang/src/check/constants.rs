@@ -2,98 +2,115 @@
 
 use std::sync::Arc;
 
+use plc_vm::memory::MAX_TYPE_DEPTH;
+
+use super::expressions::Operand;
 use super::*;
 use crate::ast::{Expr, StartItem, TypeExpr};
 use crate::consts::{evaluate, Failure, Why};
+use crate::tree::Expression;
 use crate::types::Type;
-use crate::MAX_CONSTANT_DEPTH;
 
 impl<'a> Checker<'a, '_> {
-    /// The value of a constant that is a single value. Reports its errors when it is needed for
-    /// the first time.
-    pub(super) fn constant(&mut self, var: VarRef) -> Option<Value> {
+    /// The value of a constant. Reports its errors when it is needed for the first time.
+    /// `span` is the place where it is needed.
+    pub(super) fn constant(&mut self, var: VarRef, span: Span) -> Outcome<Constant> {
         let info = self.variable(var);
-        let (file, declaration, ty) = (info.file, info.declaration?, info.ty);
+        let (file, name) = (info.file, info.name);
         match &info.value {
             Lazy::Done(value) => {
-                let value = value.clone();
-                self.constants_met = self.constants_met.max(self.variable(var).depth);
+                let (value, depth) = (value.clone(), info.depth);
+                self.met = self.met.max(depth);
                 return value;
             }
-            // The caller knows the place, and reports it.
-            Lazy::Busy => return None,
+            Lazy::Busy => {
+                let message = format!("the value of the constant '{}' needs itself", name.text);
+                let reported = self.report(codes::NEEDS_ITSELF, span, message);
+                // One circle is one mistake, also when it needs itself in two places.
+                self.variable_mut(var).value = Lazy::Done(Err(reported));
+                return Err(reported);
+            }
+            Lazy::NotYet if self.depth >= MAX_TYPE_DEPTH => return Err(self.too_deep(span)),
             Lazy::NotYet => {}
         }
-        // A constant can be needed before the types of the variables are known: in a type.
-        let ty = if ty == TypeId::UNKNOWN {
-            self.constant_type(var)
-        } else {
-            ty
-        };
         self.variable_mut(var).value = Lazy::Busy;
-        self.constant_depth += 1;
-        let met = std::mem::take(&mut self.constants_met);
         let pou = self.pou_of(var);
-        let start = self.elsewhere(file, pou, |c| {
-            if declaration.start.is_none() && !c.type_has_start(&declaration.ty) {
-                let name = c.variable(var).name;
-                let message = format!(
-                    "the constant '{}' has no value; add := and a value",
-                    name.text
-                );
-                c.report(codes::NOT_CONSTANT, name.span, message);
-                return Start::Default;
-            }
-            let start = c.declared_start(declaration, ty);
-            if c.constants_met + 1 > MAX_CONSTANT_DEPTH {
-                c.constants_too_deep(c.variable(var).name.span);
-                c.constants_met = 0;
-                return Start::Default;
-            }
-            start
+        let (value, depth) = self.elsewhere(file, pou, |c| {
+            c.deeper(name.span, |c| c.constant_value(var, name.span))
         });
-        self.constant_depth -= 1;
-        let depth = self.constants_met + 1;
-        self.constants_met = met.max(depth);
-        let value = match &start {
-            Start::Value(value) => Some(value.clone()),
-            _ => None,
-        };
         let info = self.variable_mut(var);
         info.depth = depth;
-        info.start = start;
         info.value = Lazy::Done(value.clone());
         value
     }
 
-    /// The type of a constant that is needed before the variables of its POU have types. Its
-    /// errors come when the variable gets its type.
-    pub(super) fn constant_type(&mut self, var: VarRef) -> TypeId {
+    /// Works out the type and the value of a constant, at its own place.
+    fn constant_value(&mut self, var: VarRef, span: Span) -> Outcome<Constant> {
+        let ty = self.variable_type(var, span)?;
+        if self.types.has_block(ty) {
+            // That it can't be a constant is an error of its declaration.
+            return Ok(Constant::Whole);
+        }
         let info = self.variable(var);
-        let (file, Some(declaration)) = (info.file, info.declaration) else {
-            return TypeId::UNKNOWN;
+        let (name, Some(declaration)) = (info.name, info.declaration) else {
+            return Err(self.bug(span, "a constant without a declaration"));
         };
-        let pou = self.pou_of(var);
-        let before = self.problems.len();
-        let ty = self.elsewhere(file, pou, |c| c.type_of(&declaration.ty));
-        self.problems.truncate(before);
-        ty
+        if declaration.start.is_none() && !self.type_has_start(&declaration.ty) {
+            let message = format!(
+                "the constant '{}' has no value; add := and a value",
+                name.text
+            );
+            return Err(self.report(codes::NOT_CONSTANT, name.span, message));
+        }
+        let start = self.declared_start(declaration, ty)?;
+        let value = match (self.types.get(ty), &start) {
+            (Type::Structure(_) | Type::Array { .. }, _) => Constant::Whole,
+            (_, Start::Value(value)) => Constant::Single(value.clone()),
+            // An enumeration keeps its start value in the type.
+            (Type::Enumeration(enumeration), Start::Default) => {
+                Constant::Single(Value::Int(enumeration.start.into()))
+            }
+            _ => return Err(self.bug(name.span, "a constant without a value")),
+        };
+        self.variable_mut(var).start = start;
+        Ok(value)
     }
 
-    fn pou_of(&self, var: VarRef) -> Option<usize> {
+    /// The type of a variable, worked out if needed. `span` is the place where it is needed.
+    pub(super) fn variable_type(&mut self, var: VarRef, span: Span) -> Outcome<TypeId> {
+        let info = self.variable(var);
+        match info.ty {
+            Lazy::Done(ty) => {
+                self.met = self.met.max(info.type_depth);
+                ty.known()
+            }
+            Lazy::Busy => {
+                let message = format!("the type of '{}' needs itself", info.name.text);
+                let reported = self.report(codes::NEEDS_ITSELF, span, message);
+                self.variable_mut(var).ty = Lazy::Done(TypeId::unknown(reported));
+                Err(reported)
+            }
+            // Together with its value, which counts how many constants need each other.
+            Lazy::NotYet if info.class == Class::Constant && matches!(info.value, Lazy::NotYet) => {
+                let value = self.constant(var, span);
+                match (self.variable(var).ty, value) {
+                    (Lazy::Done(ty), _) => ty.known(),
+                    (_, Err(reported)) => Err(reported),
+                    (_, Ok(_)) => Err(self.bug(span, "a constant without a type")),
+                }
+            }
+            Lazy::NotYet => self.work_out_type(var).known(),
+        }
+    }
+
+    pub(super) fn pou_of(&self, var: VarRef) -> Option<usize> {
         match var {
             VarRef::Global(_) => None,
             VarRef::Local(pou, _) => Some(pou),
         }
     }
 
-    pub(super) fn constants_too_deep(&mut self, span: Span) {
-        let message =
-            format!("more than {MAX_CONSTANT_DEPTH} constants that need each other in a row");
-        self.report(codes::NESTED_TOO_DEEP, span, message);
-    }
-
-    pub(super) fn report_constant(&mut self, (why, span): Failure, whole: Span) {
+    pub(super) fn report_constant(&mut self, (why, span): Failure, whole: Span) -> Reported {
         let (code, message) = match why {
             Why::NotConstant => (codes::NOT_CONSTANT, "this must be a constant"),
             Why::OutOfRange => (
@@ -103,22 +120,36 @@ impl<'a> Checker<'a, '_> {
             Why::DivisionByZero => (codes::DIVISION_BY_ZERO, "division by zero"),
         };
         let span = if span == Span::default() { whole } else { span };
-        self.report(code, span, message);
+        self.report(code, span, message)
+    }
+
+    /// An expression in which only constants are allowed.
+    fn constant_operand(&mut self, value: &'a Expr, span: Span) -> Operand {
+        let before = std::mem::replace(&mut self.in_constant, true);
+        let operand = self.expression_value(value, span);
+        self.in_constant = before;
+        operand
     }
 
     /// A constant integer of any type: a bound, a length, a number of an enumeration.
-    pub(super) fn constant_integer(&mut self, node: &'a Node<Expr>) -> Option<i128> {
-        let before = std::mem::replace(&mut self.in_constant, true);
-        let operand = self.expression(node);
-        self.in_constant = before;
+    pub(super) fn constant_integer(&mut self, node: &'a Node<Expr>) -> Outcome<i128> {
+        let operand = self.constant_operand(&node.value, node.span);
         let value = self.integer(operand, node.span)?;
-        match evaluate(&self.types, &value) {
-            Ok(Value::Int(value)) => Some(value),
-            Ok(_) => None,
-            Err(failure) => {
-                self.report_constant(failure, node.span);
-                None
-            }
+        self.constant_number(&value, node.span)
+    }
+
+    /// A constant that converts to `ty`, which has integers as its values.
+    pub(super) fn constant_of(&mut self, node: &'a Node<Expr>, ty: TypeId) -> Outcome<i128> {
+        let operand = self.constant_operand(&node.value, node.span);
+        let value = self.assigned(operand, ty, node.span)?;
+        self.constant_number(&value, node.span)
+    }
+
+    fn constant_number(&mut self, value: &Expression, span: Span) -> Outcome<i128> {
+        match evaluate(&self.types, value) {
+            Ok(Value::Int(value)) => Ok(value),
+            Ok(_) => Err(self.bug(span, "a constant that is no integer")),
+            Err(failure) => Err(self.report_constant(failure, span)),
         }
     }
 
@@ -128,47 +159,33 @@ impl<'a> Checker<'a, '_> {
         start: &'a Node<ast::Start>,
         ty: TypeId,
         node: &'a Node<TypeExpr>,
-    ) -> Start {
-        if ty == TypeId::UNKNOWN {
-            // Names in it can still be wrong, but nobody knows what they should be.
-            return Start::Default;
-        }
+    ) -> Outcome<Start> {
+        // Names in it can still be wrong, but nobody knows what they should be.
+        let ty = ty.known()?;
         match &start.value {
-            ast::Start::Bad => Start::Default,
+            ast::Start::Bad(reported) => Err(*reported),
             ast::Start::Value(value) => {
-                let is_single = matches!(
-                    self.types.get(ty),
-                    Type::Elementary(_) | Type::Text(_) | Type::Enumeration(_)
-                );
-                if !is_single {
-                    let form = match self.types.get(ty) {
-                        Type::Array { .. } => "an array has a list of values: [1, 2, 3(0)]",
-                        Type::Structure(_) => "a structure has names and values: (A := 1, B := 2)",
-                        _ => "an instance has names and values of inputs: (PT := T#5s)",
-                    };
-                    self.report(codes::BAD_START_VALUE, start.span, form);
-                    return Start::Default;
-                }
-                self.single_start(value, start.span, ty)
+                let form = match self.types.get(ty) {
+                    Type::Elementary(_) | Type::Text(_) | Type::Enumeration(_) => {
+                        return self.single_start(value, start.span, ty);
+                    }
+                    Type::Array { .. } => "an array has a list of values: [1, 2, 3(0)]",
+                    Type::Structure(_) => "a structure has names and values: (A := 1, B := 2)",
+                    _ => "an instance has names and values of inputs: (PT := T#5s)",
+                };
+                Err(self.report(codes::BAD_START_VALUE, start.span, form))
             }
             ast::Start::List(items) => self.start_list(start.span, items, ty, node),
             ast::Start::Members(members) => self.start_members(start.span, members, ty),
         }
     }
 
-    fn single_start(&mut self, value: &'a Expr, span: Span, ty: TypeId) -> Start {
-        let before = std::mem::replace(&mut self.in_constant, true);
-        let operand = self.expression_value(value, span);
-        self.in_constant = before;
-        let Some(value) = self.assigned(operand, ty, span) else {
-            return Start::Default;
-        };
+    fn single_start(&mut self, value: &'a Expr, span: Span, ty: TypeId) -> Outcome<Start> {
+        let operand = self.constant_operand(value, span);
+        let value = self.assigned(operand, ty, span)?;
         match evaluate(&self.types, &value) {
-            Ok(value) => Start::Value(value),
-            Err(failure) => {
-                self.report_constant(failure, span);
-                Start::Default
-            }
+            Ok(value) => Ok(Start::Value(value)),
+            Err(failure) => Err(self.report_constant(failure, span)),
         }
     }
 
@@ -179,30 +196,27 @@ impl<'a> Checker<'a, '_> {
         items: &'a [StartItem],
         ty: TypeId,
         node: &'a Node<TypeExpr>,
-    ) -> Start {
+    ) -> Outcome<Start> {
         let Type::Array { bounds, element } = self.types.get(ty) else {
             let message = format!("a list is for an array; this is {}", self.types.name(ty));
-            self.report(codes::BAD_START_VALUE, span, message);
-            return Start::Default;
+            return Err(self.report(codes::BAD_START_VALUE, span, message));
         };
         let (room, element) = (TypeTable::elements(bounds), *element);
         let Some(element_node) = self.element_type(node) else {
-            return Start::Default;
+            return Err(self.bug(span, "an array without the type of its elements"));
         };
         let mut used: u64 = 0;
         let mut result = Vec::with_capacity(items.len());
+        let mut complete = Ok(());
         for item in items {
             let count = match &item.count {
                 None => 1,
                 Some(count) => {
-                    let Some(value) = self.constant_integer(count) else {
-                        return Start::Default;
-                    };
+                    let value = self.constant_integer(count)?;
                     if value < 1 {
                         let message =
                             format!("a value can be repeated 1 time or more, not {value}");
-                        self.report(codes::OUT_OF_RANGE, count.span, message);
-                        return Start::Default;
+                        return Err(self.report(codes::OUT_OF_RANGE, count.span, message));
                     }
                     u64::try_from(value).unwrap_or(u64::MAX)
                 }
@@ -210,20 +224,22 @@ impl<'a> Checker<'a, '_> {
             used = used.saturating_add(count);
             if used > room {
                 let message = format!("the array has {room} elements; this list has more");
-                self.report(codes::BAD_START_VALUE, item.value.span, message);
-                return Start::Default;
+                return Err(self.report(codes::BAD_START_VALUE, item.value.span, message));
             }
-            let value = self.start_value(&item.value, element, element_node);
-            // It fits: `used` is at most the size of an array that fits in the memory.
-            result.push((count as u32, value));
+            match self.start_value(&item.value, element, element_node) {
+                // It fits: `used` is at most the size of an array that fits in the memory.
+                Ok(value) => result.push((count as u32, value)),
+                Err(reported) => complete = Err(reported),
+            }
         }
+        complete?;
         if used < room {
-            match self.default_start(element_node, element) {
+            match self.default_start(element_node, element)? {
                 Start::Default => {}
                 rest => result.push(((room - used) as u32, rest)),
             }
         }
-        Start::List(result.into())
+        Ok(Start::List(result.into()))
     }
 
     /// `(Run := TRUE)` for a structure (R-3.3.5) or an instance (R-3.3.6).
@@ -232,7 +248,7 @@ impl<'a> Checker<'a, '_> {
         span: Span,
         members: &'a [(ast::Name, Node<ast::Start>)],
         ty: TypeId,
-    ) -> Start {
+    ) -> Outcome<Start> {
         let is_known = matches!(
             self.types.get(ty),
             Type::Structure(_) | Type::Block(..) | Type::StandardBlock(_)
@@ -241,22 +257,24 @@ impl<'a> Checker<'a, '_> {
             let name = self.types.name(ty);
             let message =
                 format!("names and values are for a structure or instance; this is {name}");
-            self.report(codes::BAD_START_VALUE, span, message);
-            return Start::Default;
+            return Err(self.report(codes::BAD_START_VALUE, span, message));
         }
         let mut seen: HashSet<NoCase<'a>> = HashSet::new();
         let mut result = Vec::new();
+        let mut complete = Ok(());
         for (name, value) in members {
             if !seen.insert(NoCase(&name.text)) {
                 let message = format!("'{}' is given twice", name.text);
-                self.report(codes::BAD_START_VALUE, name.span, message);
+                complete = Err(self.report(codes::BAD_START_VALUE, name.span, message));
                 continue;
             }
-            if let Some((position, start)) = self.start_member(name, value, ty) {
-                result.push((position, start));
+            match self.start_member(name, value, ty) {
+                Ok(member) => result.push(member),
+                Err(reported) => complete = Err(reported),
             }
         }
-        Start::Members(Arc::from(result))
+        complete?;
+        Ok(Start::Members(Arc::from(result)))
     }
 
     fn start_member(
@@ -264,62 +282,68 @@ impl<'a> Checker<'a, '_> {
         name: &'a ast::Name,
         value: &'a Node<ast::Start>,
         ty: TypeId,
-    ) -> Option<(u32, Start)> {
+    ) -> Outcome<(u32, Start)> {
         let owner = self.types.name(ty);
         match self.types.get(ty) {
             Type::Structure(structure) => {
                 let Some(position) = structure.positions.find(&name.text) else {
-                    self.no_member(name, ty);
-                    return None;
+                    return Err(self.no_member(name, ty));
                 };
                 let member = structure.members[position].ty;
-                let node = self.member_types.get(&ty)?[position];
-                let start = self.start_value(value, member, node);
-                Some((position as u32, start))
+                let nodes = self.member_types.get(&ty);
+                let Some(node) = nodes.and_then(|nodes| nodes.get(position)).copied() else {
+                    return Err(self.bug(name.span, "a member without its declaration"));
+                };
+                let start = self.start_value(value, member, node)?;
+                Ok((position as u32, start))
             }
             Type::StandardBlock(block) => {
                 let mut members = block.members().iter();
                 let position =
                     members.position(|m| m.flags.input && m.name.eq_ignore_ascii_case(&name.text));
                 let Some(position) = position else {
-                    self.only_inputs(name, &owner);
-                    return None;
+                    return Err(self.only_inputs(name, &owner));
                 };
                 let member = TypeId::of(block.members()[position].ty);
-                let ast::Start::Value(expression) = &value.value else {
-                    let message = "this input has a single value";
-                    self.report(codes::BAD_START_VALUE, value.span, message);
-                    return None;
+                let expression = match &value.value {
+                    ast::Start::Value(expression) => expression,
+                    ast::Start::Bad(reported) => return Err(*reported),
+                    ast::Start::List(_) | ast::Start::Members(_) => {
+                        let message = "this input has a single value";
+                        return Err(self.report(codes::BAD_START_VALUE, value.span, message));
+                    }
                 };
-                Some((
-                    position as u32,
-                    self.single_start(expression, value.span, member),
-                ))
+                let start = self.single_start(expression, value.span, member)?;
+                Ok((position as u32, start))
             }
             Type::Block(pou, _) => {
                 let pou = pou.0 as usize;
                 let position = match self.pous[pou].names.get(&NoCase(&name.text)) {
                     Some(Local::Variable(i)) => Some(*i),
+                    Some(Local::Wrong(reported, _)) => return Err(*reported),
                     _ => None,
                 };
                 let input = position.filter(|i| self.pous[pou].variables[*i].class == Class::Input);
                 let Some(position) = input else {
-                    self.only_inputs(name, &owner);
-                    return None;
+                    return Err(self.only_inputs(name, &owner));
                 };
-                let input = &self.pous[pou].variables[position];
-                let (ty, node) = (input.ty, &input.declaration?.ty);
-                Some((position as u32, self.start_value(value, ty, node)))
+                let var = VarRef::Local(pou, position);
+                let ty = self.variable_type(var, name.span)?;
+                let Some(declaration) = self.variable(var).declaration else {
+                    return Err(self.bug(name.span, "an input without a declaration"));
+                };
+                let start = self.start_value(value, ty, &declaration.ty)?;
+                Ok((position as u32, start))
             }
-            _ => None,
+            _ => Err(self.bug(name.span, "a start value for a member of something else")),
         }
     }
 
-    fn only_inputs(&mut self, name: &ast::Name, owner: &str) {
+    fn only_inputs(&mut self, name: &ast::Name, owner: &str) -> Reported {
         let message = format!(
             "'{}' is not an input of {owner}; only inputs can have a start value here",
             name.text
         );
-        self.report(codes::NO_SUCH_MEMBER, name.span, message);
+        self.report(codes::NO_SUCH_MEMBER, name.span, message)
     }
 }

@@ -34,6 +34,8 @@ pub struct Layouts {
     /// For structures by member, for blocks by variable of the POU or by member. 0 for a
     /// variable that isn't in the instance.
     offsets: HashMap<TypeId, Vec<u32>>,
+    /// Every type has a size. Without an error in the program that is always so.
+    pub is_complete: bool,
 }
 
 impl Layouts {
@@ -44,13 +46,17 @@ impl Layouts {
             depth: 0,
         };
         let ids: Vec<TypeId> = checked.types.ids().collect();
-        let types: Vec<Layout> = ids
-            .iter()
-            .map(|id| checked.types.layout(*id).unwrap_or(none))
-            .collect();
+        let layout = |id: &TypeId| checked.types.layout(*id).ok();
+        let found: Vec<Option<Layout>> = ids.iter().map(layout).collect();
+        let mut both = ids.iter().zip(&found);
+        let is_complete = both.all(|(id, layout)| layout.is_some() || id.is_unknown());
         let mut layouts = Self {
-            types,
+            types: found
+                .into_iter()
+                .map(|layout| layout.unwrap_or(none))
+                .collect(),
             offsets: HashMap::new(),
+            is_complete,
         };
         for id in ids {
             let offsets = match checked.types.get(id) {
@@ -213,26 +219,18 @@ impl Starts<'_> {
                 write_value(types, ty, &Value::Int(enumeration.start.into()), out);
             }
             (Type::Structure(structure), _) => {
-                let members = structure.members.iter().map(|m| (m.ty, &m.start)).collect();
-                self.write_members(ty, members, start, out);
+                let members = structure.members.iter().map(|m| Some((m.ty, &m.start)));
+                self.write_members(ty, members.collect(), start, out);
             }
             (Type::Block(pou, _), _) => {
                 let variables = self.checked.pous[pou.0 as usize].variables.iter();
-                // What isn't in the instance has no start value here.
-                let members = variables
-                    .map(|v| match is_member(v) {
-                        true => (v.ty, &v.start),
-                        false => (TypeId::UNKNOWN, &Start::Default),
-                    })
-                    .collect();
-                self.write_members(ty, members, start, out);
+                let members = variables.map(|v| is_member(v).then_some((v.ty, &v.start)));
+                self.write_members(ty, members.collect(), start, out);
             }
             (Type::StandardBlock(block), _) => {
                 let members = block.members().iter();
-                let members = members
-                    .map(|m| (TypeId::of(m.ty), &Start::Default))
-                    .collect();
-                self.write_members(ty, members, start, out);
+                let members = members.map(|m| Some((TypeId::of(m.ty), &Start::Default)));
+                self.write_members(ty, members.collect(), start, out);
             }
             (Type::Array { element, .. }, _) => self.write_elements(*element, start, out),
             // Everything else starts with 0.
@@ -243,16 +241,20 @@ impl Starts<'_> {
     fn write_members<'s>(
         &self,
         ty: TypeId,
-        mut members: Vec<(TypeId, &'s Start)>,
+        mut members: Vec<Option<(TypeId, &'s Start)>>,
         start: &'s Start,
         out: &mut [u8],
     ) {
         if let Start::Members(given) = start {
             for (position, value) in given.iter() {
-                members[*position as usize].1 = value;
+                if let Some(member) = &mut members[*position as usize] {
+                    member.1 = value;
+                }
             }
         }
-        for (position, (member, start)) in members.into_iter().enumerate() {
+        // What isn't in an instance has no place in it.
+        let members = members.into_iter().enumerate();
+        for (position, (member, start)) in members.filter_map(|(i, m)| Some((i, m?))) {
             let offset = self.layouts.offset(ty, position) as usize;
             let len = self.layouts.size(member) as usize;
             self.write(member, start, &mut out[offset..offset + len]);

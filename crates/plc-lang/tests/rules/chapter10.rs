@@ -9,7 +9,7 @@ use crate::support::*;
 fn refused(code: &str, texts: &[&str]) {
     for text in texts {
         assert_eq!(lexer_errors(text), [(code, 1)], "{text}");
-        assert_eq!(tokens(text), [(TokenKind::Bad, *text)], "{text}");
+        assert_eq!(one_bad_token(text), *text);
     }
 }
 

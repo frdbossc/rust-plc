@@ -2,10 +2,11 @@
 //!
 //! The tokens together are exactly the text of the file, also when there are errors in it.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use super::literal::{self, elementary, hides_text};
 use super::names::{Keyword, NoCase};
+use super::reported::{Outcome, Reported, Reports};
 use super::source::{FileId, Problem, Span};
 use super::{codes, literal::Wrong};
 
@@ -32,8 +33,8 @@ pub enum TokenKind {
     /// CR, LF or CR LF.
     LineEnd,
     Comment,
-    /// Characters that don't belong here. The parser skips them; the error is already reported.
-    Unknown,
+    /// Characters that don't belong here. The parser skips them.
+    Unknown(Reported),
     /// A name or keyword. After an error also `#name`, `"name"` and names with other letters.
     Word,
     /// A number that [`literal::number`] accepts.
@@ -47,8 +48,8 @@ pub enum TokenKind {
     /// `%X3` after a point.
     Partial,
     Symbol(Sym),
-    /// A number, time, string or address with an error, which is already reported.
-    Bad,
+    /// A number, time, string or address with an error.
+    Bad(Reported),
     /// The end of the file. Always the last token, and empty.
     End,
 }
@@ -58,7 +59,7 @@ impl TokenKind {
     pub fn is_blank(self) -> bool {
         matches!(
             self,
-            Self::Blank | Self::LineEnd | Self::Comment | Self::Unknown
+            Self::Blank | Self::LineEnd | Self::Comment | Self::Unknown(_)
         )
     }
 }
@@ -96,9 +97,14 @@ const FOREIGN: &[(&str, Sym, &str)] = &[
 
 pub struct Lexed {
     pub tokens: Vec<Token>,
-    pub problems: Vec<Problem>,
+    pub problems: Reports,
+    /// The names that have an error themselves, by their first byte: with a foreign letter, or
+    /// written as in SCL.
+    pub wrong_names: HashMap<u32, Reported>,
     /// The last comment has no end, so everything behind it is missing.
-    pub open_comment: bool,
+    pub open_comment: Option<Reported>,
+    /// A string has no end, and there is a word such as `END_VAR` in it.
+    pub lost_end: Option<Reported>,
 }
 
 pub fn tokenize(file: FileId, text: &str) -> Lexed {
@@ -107,15 +113,20 @@ pub fn tokenize(file: FileId, text: &str) -> Lexed {
         text,
         pos: 0,
         tokens: Vec::with_capacity(text.len() / 3),
-        problems: Vec::new(),
-        reported: HashSet::new(),
-        open_comment: false,
+        problems: Reports::default(),
+        reported: HashMap::new(),
+        wrong_names: HashMap::new(),
+        no_brace: None,
+        open_comment: None,
+        lost_end: None,
     };
     lexer.run();
     Lexed {
         tokens: lexer.tokens,
         problems: lexer.problems,
+        wrong_names: lexer.wrong_names,
         open_comment: lexer.open_comment,
+        lost_end: lexer.lost_end,
     }
 }
 
@@ -124,14 +135,22 @@ struct Lexer<'a> {
     text: &'a str,
     pos: usize,
     tokens: Vec<Token>,
-    problems: Vec<Problem>,
+    problems: Reports,
     /// Wrong names that already have an error, so that each gives only one.
-    reported: HashSet<NoCase<'a>>,
-    open_comment: bool,
+    reported: HashMap<NoCase<'a>, Reported>,
+    wrong_names: HashMap<u32, Reported>,
+    /// No `}` follows from this byte on.
+    no_brace: Option<usize>,
+    open_comment: Option<Reported>,
+    lost_end: Option<Reported>,
 }
 
 fn is_name(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn is_letter(c: char) -> bool {
+    c.is_ascii_alphabetic()
 }
 
 /// How many signs stand here. More than one is an error, but still one literal.
@@ -151,8 +170,14 @@ impl<'a> Lexer<'a> {
         &self.text[self.pos..]
     }
 
-    fn report(&mut self, code: &'static str, start: usize, end: usize, message: impl Into<String>) {
-        self.problems.push(Problem {
+    fn report(
+        &mut self,
+        code: &'static str,
+        start: usize,
+        end: usize,
+        message: impl Into<String>,
+    ) -> Reported {
+        self.problems.error(Problem {
             code,
             file: self.file,
             span: Span {
@@ -161,7 +186,28 @@ impl<'a> Lexer<'a> {
             },
             message: message.into(),
             help: None,
-        });
+        })
+    }
+
+    /// Reports the next `len` bytes, which the parser then skips.
+    fn unknown(&mut self, code: &'static str, len: usize, message: impl Into<String>) {
+        let reported = self.report(code, self.pos, self.pos + len, message);
+        self.push(TokenKind::Unknown(reported), len);
+    }
+
+    /// Reports a wrong name, once for each name, and remembers it for its token.
+    fn wrong_name(&mut self, len: usize, code: &'static str, message: String) -> Reported {
+        let name = NoCase(&self.rest()[..len]);
+        let reported = match self.reported.get(&name) {
+            Some(reported) => *reported,
+            None => {
+                let reported = self.report(code, self.pos, self.pos + len, message);
+                self.reported.insert(name, reported);
+                reported
+            }
+        };
+        self.wrong_names.insert(self.pos as u32, reported);
+        reported
     }
 
     /// Adds the next `len` bytes as one token.
@@ -179,8 +225,7 @@ impl<'a> Lexer<'a> {
         let kind = match result {
             Ok(_) => kind,
             Err((code, message)) => {
-                self.report(code, self.pos, self.pos + len, message);
-                TokenKind::Bad
+                TokenKind::Bad(self.report(code, self.pos, self.pos + len, message))
             }
         };
         self.push(kind, len);
@@ -213,17 +258,20 @@ impl<'a> Lexer<'a> {
             '%' => self.address(),
             '#' => self.hash(),
             '{' => {
-                let len = rest
-                    .find('}')
-                    .map_or_else(|| run(|c| !matches!(c, '\r' | '\n')), |i| i + 1);
+                let end = match self.no_brace {
+                    Some(_) => None,
+                    None => rest.find('}'),
+                };
+                if end.is_none() {
+                    self.no_brace = Some(self.pos);
+                }
+                let len = end.map_or_else(|| run(|c| !matches!(c, '\r' | '\n')), |i| i + 1);
                 let message = "a pragma {...} is not supported; remove it";
-                self.report(codes::NOT_SUPPORTED, self.pos, self.pos + len, message);
-                self.push(TokenKind::Unknown, len);
+                self.unknown(codes::NOT_SUPPORTED, len, message);
             }
             '^' => {
                 let message = "^ is not supported: there are no pointers; use VAR_IN_OUT";
-                self.report(codes::NOT_SUPPORTED, self.pos, self.pos + 1, message);
-                self.push(TokenKind::Unknown, 1);
+                self.unknown(codes::NOT_SUPPORTED, 1, message);
             }
             _ if rest.starts_with("//") => {
                 let len = run(|c| !matches!(c, '\r' | '\n'));
@@ -233,8 +281,7 @@ impl<'a> Lexer<'a> {
             _ if rest.starts_with("/*") => self.block_comment("/*", "*/"),
             _ if rest.starts_with("*)") || rest.starts_with("*/") => {
                 let message = format!("this {} ends no comment", &rest[..2]);
-                self.report(codes::SYNTAX, self.pos, self.pos + 2, message);
-                self.push(TokenKind::Unknown, 2);
+                self.unknown(codes::SYNTAX, 2, message);
             }
             _ if first.is_ascii_digit() => self.number(),
             _ if is_name(first) || is_foreign(first) => self.word(),
@@ -243,7 +290,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Reports the first character of the next `len` bytes that is forbidden everywhere.
-    fn check_hidden(&mut self, len: usize) {
+    fn check_hidden(&mut self, len: usize) -> Outcome<()> {
         let text = &self.text[self.pos..self.pos + len];
         if let Some((at, c)) = text.char_indices().find(|(_, c)| hides_text(*c)) {
             let start = self.pos + at;
@@ -252,12 +299,14 @@ impl<'a> Lexer<'a> {
                  editor doesn't show it, or shows the text in another way than it is read",
                 u32::from(c)
             );
-            self.report(codes::BAD_CHARACTER, start, start + c.len_utf8(), message);
+            return Err(self.report(codes::BAD_CHARACTER, start, start + c.len_utf8(), message));
         }
+        Ok(())
     }
 
     fn comment_token(&mut self, len: usize) {
-        self.check_hidden(len);
+        // A comment stays one, whatever is in it.
+        let _ = self.check_hidden(len);
         self.push(TokenKind::Comment, len);
     }
 
@@ -272,8 +321,8 @@ impl<'a> Lexer<'a> {
                     "this comment has no end; write {} behind it",
                     String::from_utf8_lossy(close)
                 );
-                self.report(codes::NOT_CLOSED, self.pos, self.pos + 2, message);
-                self.open_comment = true;
+                let reported = self.report(codes::NOT_CLOSED, self.pos, self.pos + 2, message);
+                self.open_comment = Some(reported);
                 at = bytes.len();
                 break;
             };
@@ -314,9 +363,7 @@ impl<'a> Lexer<'a> {
             None
         };
         if let Some((code, message)) = wrong {
-            if self.reported.insert(NoCase(word)) {
-                self.report(code, self.pos, self.pos + len, message);
-            }
+            self.wrong_name(len, code, message);
         }
         self.push(TokenKind::Word, len);
     }
@@ -342,21 +389,25 @@ impl<'a> Lexer<'a> {
             let quote = rest[after..].starts_with('\'');
             let len = after + if quote { 0 } else { self.literal_len(after) };
             let message = format!("{}: this version doesn't support {feature}", &rest[..len]);
-            self.report(codes::NOT_SUPPORTED, self.pos, self.pos + len, message);
-            self.push(
-                if quote {
-                    TokenKind::Unknown
-                } else {
-                    TokenKind::Bad
-                },
-                len,
-            );
+            let reported = self.report(codes::NOT_SUPPORTED, self.pos, self.pos + len, message);
+            let kind = match quote {
+                true => TokenKind::Unknown(reported),
+                false => TokenKind::Bad(reported),
+            };
+            self.push(kind, len);
             return true;
         }
         if is_time {
             let sign = signs(&rest[after..]);
             let len = after + sign + self.literal_len(after + sign);
-            self.push_checked(TokenKind::Time, len, literal::time(&rest[..len]));
+            let mut time = literal::time(&rest[..len]);
+            if let (Err((_, message)), true) = (&mut time, rest[after..].starts_with(is_letter)) {
+                *message += &format!(
+                    ". {word}# always starts a time; if {word} is an enumeration, write {word}.{}",
+                    &rest[after..len]
+                );
+            }
+            self.push_checked(TokenKind::Time, len, time);
             return true;
         }
         let digit_or_minus = rest[after..].starts_with(|c: char| c.is_ascii_digit() || c == '-');
@@ -468,32 +519,37 @@ impl<'a> Lexer<'a> {
         while !rest.is_char_boundary(at) {
             at += 1;
         }
-        let before = self.problems.len();
-        self.check_hidden(at);
+        let kind = match self.check_string(at, closed, doubled) {
+            Ok(()) => TokenKind::Text,
+            Err(reported) => TokenKind::Bad(reported),
+        };
+        self.push(kind, at);
+    }
+
+    /// The next `len` bytes are a string with its quotes.
+    fn check_string(&mut self, len: usize, closed: bool, doubled: bool) -> Outcome<()> {
         let start = self.pos;
+        let hidden = self.check_hidden(len);
         if !closed {
             let message = "this string has no end; a string ends with ' on the same line";
-            self.report(codes::BAD_STRING, start, start + at, message);
-        } else if doubled {
-            let message = "write $' for a quote inside a string";
-            self.report(codes::BAD_STRING, start, start + at, message);
-        } else if self.problems.len() == before {
-            let inside = &rest[1..at - 1];
-            if let Err((wrong_at, (code, message))) = literal::string(inside) {
-                let c = inside[wrong_at..].chars().next().map_or(1, char::len_utf8);
-                let wrong_at = start + 1 + wrong_at;
-                self.report(code, wrong_at, wrong_at + c, message);
+            let reported = self.report(codes::BAD_STRING, start, start + len, message);
+            if self.rest()[..len].to_ascii_uppercase().contains("END_") {
+                self.lost_end = Some(reported);
             }
+            return Err(reported);
         }
-        let good = self.problems.len() == before;
-        self.push(
-            if good {
-                TokenKind::Text
-            } else {
-                TokenKind::Bad
-            },
-            at,
-        );
+        if doubled {
+            let message = "write $' for a quote inside a string";
+            return Err(self.report(codes::BAD_STRING, start, start + len, message));
+        }
+        hidden?;
+        let inside = &self.rest()[1..len - 1];
+        if let Err((wrong_at, (code, message))) = literal::string(inside) {
+            let c = inside[wrong_at..].chars().next().map_or(1, char::len_utf8);
+            let wrong_at = start + 1 + wrong_at;
+            return Err(self.report(code, wrong_at, wrong_at + c, message));
+        }
+        Ok(())
     }
 
     /// `"name"`, as in SCL.
@@ -502,8 +558,7 @@ impl<'a> Lexer<'a> {
         let end = rest[1..].find(['"', '\r', '\n']).map(|i| i + 1);
         let Some(end) = end.filter(|end| rest[*end..].starts_with('"')) else {
             let message = "\" is not used here; a string stands between single quotes: 'text'";
-            self.report(codes::BAD_STRING, self.pos, self.pos + 1, message);
-            self.push(TokenKind::Unknown, 1);
+            self.unknown(codes::BAD_STRING, 1, message);
             return;
         };
         let name = &rest[1..end];
@@ -511,27 +566,20 @@ impl<'a> Lexer<'a> {
         let simple = !name.is_empty()
             && name.chars().all(is_name)
             && !name.starts_with(|c: char| c.is_ascii_digit());
-        if self.reported.insert(NoCase(&rest[..len])) {
-            let message = if simple {
-                format!(
-                    "write {name} without quotes; a string stands between single quotes: '{name}'"
-                )
-            } else {
-                format!(
-                    "\"{name}\" is not a name here: use letters, digits and _, without quotes; \
-                     a string stands between single quotes"
-                )
-            };
-            self.report(codes::SCL_NAME, self.pos, self.pos + len, message);
-        }
-        self.push(
-            if simple {
-                TokenKind::Word
-            } else {
-                TokenKind::Bad
-            },
-            len,
-        );
+        let message = if simple {
+            format!("write {name} without quotes; a string stands between single quotes: '{name}'")
+        } else {
+            format!(
+                "\"{name}\" is not a name here: use letters, digits and _, without quotes; \
+                 a string stands between single quotes"
+            )
+        };
+        let reported = self.wrong_name(len, codes::SCL_NAME, message);
+        let kind = match simple {
+            true => TokenKind::Word,
+            false => TokenKind::Bad(reported),
+        };
+        self.push(kind, len);
     }
 
     fn hash(&mut self) {
@@ -542,15 +590,12 @@ impl<'a> Lexer<'a> {
         if self.last_kind() == Some(TokenKind::Word) && is_word {
             self.push(TokenKind::Symbol(Sym::Hash), 1);
         } else if is_word {
-            if self.reported.insert(NoCase(&rest[..1 + len])) {
-                let message = format!("write {name} without #");
-                self.report(codes::SCL_NAME, self.pos, self.pos + 1 + len, message);
-            }
+            let message = format!("write {name} without #");
+            self.wrong_name(1 + len, codes::SCL_NAME, message);
             self.push(TokenKind::Word, 1 + len);
         } else {
             let message = "# stands between a type and a value, without blanks, as in INT#5";
-            self.report(codes::BAD_CHARACTER, self.pos, self.pos + 1, message);
-            self.push(TokenKind::Unknown, 1);
+            self.unknown(codes::BAD_CHARACTER, 1, message);
         }
     }
 
@@ -563,8 +608,7 @@ impl<'a> Lexer<'a> {
         }
         if len == 1 {
             let message = "% starts an address, such as %IX0.0; write MOD for a remainder";
-            self.report(codes::BAD_ADDRESS, self.pos, self.pos + 1, message);
-            self.push(TokenKind::Unknown, 1);
+            self.unknown(codes::BAD_ADDRESS, 1, message);
             return;
         }
         if rest[len..].starts_with('*') && rest[1..len].bytes().all(|b| b.is_ascii_alphabetic()) {
@@ -587,9 +631,8 @@ impl<'a> Lexer<'a> {
             return;
         }
         let len = first.len_utf8();
-        if hides_text(first) {
-            self.check_hidden(len);
-        } else {
+        let reported = self.check_hidden(len).err();
+        let reported = reported.unwrap_or_else(|| {
             let message = match first {
                 '\u{a0}' => "this is a no-break space (U+00A0); write a normal space".to_string(),
                 '\u{2018}' | '\u{2019}' | '\u{201c}' | '\u{201d}' => {
@@ -600,8 +643,8 @@ impl<'a> Lexer<'a> {
                 '\u{2013}' | '\u{2212}' => format!("'{first}' is not a minus sign; write -"),
                 _ => format!("'{first}' is not used in the language"),
             };
-            self.report(codes::BAD_CHARACTER, self.pos, self.pos + len, message);
-        }
-        self.push(TokenKind::Unknown, len);
+            self.report(codes::BAD_CHARACTER, self.pos, self.pos + len, message)
+        });
+        self.push(TokenKind::Unknown(reported), len);
     }
 }

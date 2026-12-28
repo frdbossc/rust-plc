@@ -1,6 +1,7 @@
 //! Chapters 11 and 12.
 
-use plc_lang::{compile, Limits};
+use plc_lang::{compile, Limits, SourceFile};
+use plc_vm::Artifact;
 
 use crate::run::*;
 use crate::support::{main_with, short, source};
@@ -160,6 +161,148 @@ fn too_many_instructions() {
         assert_eq!(found, errors);
         assert_eq!(output.artifact.is_some(), errors.is_empty());
     }
+}
+
+// R-12.2.1
+#[test]
+fn constants_that_just_do_not_fit() {
+    // `b` needs 56 bytes at a place that divides by 8, so 64 bytes with `a`.
+    let text = "VAR_GLOBAL CONSTANT a : ARRAY[0..0] OF BYTE := [1]; b : ARRAY[0..6] OF LINT := [7(1)]; END_VAR
+        PROGRAM P %QB0 := a[BYTE_TO_INT(%IB0)]; %QX1.0 := b[BYTE_TO_INT(%IB1)] = 1; %QB2 := 1; END_PROGRAM";
+    for memory in 0..100 {
+        let limits = Limits {
+            memory,
+            ..Limits::default()
+        };
+        let output = compile(&[source("src/a.st", text)], &limits);
+        let codes: Vec<_> = output.diagnostics.iter().map(|d| d.code).collect();
+        let expected: &[&str] = if memory < 64 { &["E0603"] } else { &[] };
+        assert_eq!(codes, expected, "{memory}");
+    }
+}
+
+// R-12.1.9
+#[test]
+fn too_many_names() {
+    let files = |types: usize, names: usize, call: &str| {
+        let mut files = Vec::new();
+        for i in 0..types {
+            let names: Vec<_> = (0..names).map(|n| format!("m{n}")).collect();
+            let text = format!(
+                "TYPE T{i} : STRUCT {} : BOOL; END_STRUCT; END_TYPE",
+                names.join(", ")
+            );
+            files.push(source(&format!("src/t{i}.st"), &text));
+        }
+        let all: String = (0..types).map(|i| format!("v{i} : T{i};\n")).collect();
+        let main = format!(
+            "FUNCTION F VAR {all} END_VAR END_FUNCTION
+            FUNCTION_BLOCK B VAR {all} END_VAR END_FUNCTION_BLOCK
+            PROGRAM Main VAR {} END_VAR {call} END_PROGRAM",
+            if call.is_empty() { "b : B;" } else { "" }
+        );
+        files.push(source("src/a.st", &main));
+        files
+    };
+    let found = |files: &[SourceFile]| {
+        let output = compile(files, &Limits::default());
+        let mut codes: Vec<_> = output.diagnostics.iter().map(|d| d.code).collect();
+        codes.retain(|code| *code != "W0102");
+        if let Some(artifact) = output.artifact {
+            assert_eq!(Artifact::decode(&artifact.encode()).map(drop), Ok(()));
+        }
+        codes
+    };
+    // 50 types with their members, `B` with 50 variables, `Main` with its type and `b`: 249,954
+    // names, and then 50 more.
+    assert_eq!(found(&files(50, 4_997, "")), [""; 0]);
+    assert_eq!(found(&files(50, 4_998, "")), ["E0601"]);
+    // The variables of `F` have no path, so they don't count.
+    assert_eq!(found(&files(50, 4_998, "F();")), [""; 0]);
+}
+
+/// Files with 10,000 of `count` lines each, between a head and an end.
+fn in_files(count: usize, head: &str, line: &dyn Fn(usize) -> String, end: &str) -> Vec<String> {
+    let starts = (0..count).step_by(10_000);
+    let files = starts.map(|start| {
+        let lines = (start..count.min(start + 10_000)).map(line);
+        let head = head.replace("{n}", &start.to_string());
+        format!("{head}{}{end}", lines.collect::<String>())
+    });
+    files.collect()
+}
+
+/// The same with a FUNCTION for each file, and a PROGRAM that calls them.
+fn in_functions(count: usize, variables: &str, line: &dyn Fn(usize) -> String) -> Vec<String> {
+    let head = format!("FUNCTION Part{{n}} VAR {variables} END_VAR\n");
+    let mut files = in_files(count, &head, line, "END_FUNCTION");
+    let calls = (0..count).step_by(10_000).map(|n| format!("Part{n}();"));
+    files.push(format!(
+        "PROGRAM Main {} END_PROGRAM",
+        calls.collect::<String>()
+    ));
+    files
+}
+
+// R-12.1.10
+#[test]
+fn too_many_of_one_kind() {
+    let pous = |count: usize| {
+        // With the PROGRAM.
+        let function = |i: usize| format!("FUNCTION F{i} END_FUNCTION\n");
+        let mut files = in_files(count - 1, "", &function, "");
+        let calls: String = (0..count - 1).map(|i| format!("F{i}();\n")).collect();
+        files.push(format!("PROGRAM Main\n{calls}END_PROGRAM"));
+        files
+    };
+    let cases =
+        |count: usize| in_functions(count, "i : INT;", &|_| "CASE i OF 1: ; END_CASE\n".into());
+    let in_outs = |count: usize| {
+        // Two FUNCTIONs with half of them each.
+        let function = |name: &str, count: usize| {
+            let names: Vec<_> = (0..count).map(|i| format!("a{i}")).collect();
+            let given = vec!["x"; count].join(", ");
+            let names = names.join(", ");
+            let text = format!("FUNCTION {name} VAR_IN_OUT {names} : BOOL; END_VAR END_FUNCTION");
+            (text, format!("{name}({given});\n"))
+        };
+        let (first, call_first) = function("F", count / 2);
+        let (second, call_second) = function("G", count - count / 2);
+        let main = main_with("x : BOOL;", &(call_first + &call_second));
+        vec![first, second, main]
+    };
+    let indexes = |count: usize| {
+        // Two kinds in each array, because there are at most 65,536 types.
+        let is_single = |i: usize| 2 * i + 1 == count;
+        let array = |i: usize| match is_single(i) {
+            true => format!("a{i} : ARRAY[{i}..{i}] OF BOOL;\n"),
+            false => format!("a{i} : ARRAY[{i}..{i}, -{0}..-{0}] OF BOOL;\n", i + 1),
+        };
+        let one = |i: usize| match is_single(i) {
+            true => format!("a{i}[n] := TRUE;\n"),
+            false => format!("a{i}[n, n] := TRUE;\n"),
+        };
+        let mut files = in_files(count.div_ceil(2), "VAR_GLOBAL\n", &array, "END_VAR");
+        files.extend(in_functions(count.div_ceil(2), "n : DINT;", &one));
+        files
+    };
+    let kinds: [&(dyn Fn(usize) -> Vec<String> + Sync); 4] = [&pous, &cases, &in_outs, &indexes];
+    std::thread::scope(|scope| {
+        for (kind, texts) in kinds.into_iter().enumerate() {
+            scope.spawn(move || {
+                for (count, expected) in [(65_536, &[][..]), (65_537, &["E0601"])] {
+                    let texts = texts(count);
+                    let files = texts.iter().enumerate();
+                    let files: Vec<_> = files
+                        .map(|(i, text)| source(&format!("src/{i}.st"), text))
+                        .collect();
+                    let output = compile(&files, &Limits::default());
+                    let codes: Vec<_> = output.diagnostics.iter().map(|d| d.code).collect();
+                    assert_eq!(codes, expected, "kind {kind}, {count}");
+                }
+            });
+        }
+    });
 }
 
 // R-12.1.8

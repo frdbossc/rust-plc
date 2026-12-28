@@ -1,0 +1,325 @@
+# Constants, also in types, and start values: in every order, and with every kind of mistake.
+
+=== A enum constant with type start
+TYPE Mode : (Off, Auto) := Auto; END_TYPE
+PROGRAM Main
+VAR CONSTANT c : Mode; END_VAR
+VAR m : Mode := Mode#Off; n : INT; b : BOOL; END_VAR
+m := c;
+b := m = c;
+IF m = c THEN n := 1; ELSE n := 2; END_IF;
+END_PROGRAM
+@then Main.m = #1
+@then Main.b = TRUE
+@then Main.n = 1
+
+=== A alias
+TYPE Mode : (Off, Auto) := Auto; M2 : Mode; END_TYPE
+PROGRAM Main
+VAR CONSTANT c : M2; END_VAR
+VAR m : Mode := Mode#Off; n : INT; END_VAR
+m := c;
+CASE m OF c: n := 1; ELSE n := 2; END_CASE;
+END_PROGRAM
+@then Main.m = #1
+@then Main.n = 1
+
+=== A alias with own start
+TYPE Mode : (Off, Auto); M2 : Mode := Mode#Auto; END_TYPE
+PROGRAM Main
+VAR CONSTANT c : M2; END_VAR
+VAR m : Mode := Mode#Off; END_VAR
+m := c;
+END_PROGRAM
+@then Main.m = #1
+
+=== A case label only
+TYPE Mode : (Off, Auto) := Auto; END_TYPE
+PROGRAM Main
+VAR CONSTANT c : Mode; END_VAR
+VAR m : Mode := Mode#Auto; n : INT; END_VAR
+CASE m OF c: n := 1; ELSE n := 2; END_CASE;
+END_PROGRAM
+@then Main.n = 1
+
+=== A start value from constant
+TYPE Mode : (Off, Auto) := Auto; END_TYPE
+VAR_GLOBAL CONSTANT c : Mode; END_VAR
+PROGRAM Main
+VAR m : Mode := c; n : Mode#Off; END_VAR
+END_PROGRAM
+@errors E0201
+
+=== A start value from constant 2
+TYPE Mode : (Off, Auto) ; D : Mode := Mode#Auto; END_TYPE
+VAR_GLOBAL CONSTANT c : Mode := Mode#Auto; END_VAR
+PROGRAM Main
+VAR m : Mode := c; END_VAR
+END_PROGRAM
+@then Main.m = #1
+
+=== A start value from constant 3
+TYPE Mode : (Off, Auto, X) := Auto; END_TYPE
+VAR_GLOBAL CONSTANT c : Mode; END_VAR
+TYPE Mode2 : Mode := X; END_TYPE
+PROGRAM Main
+VAR m : Mode2 := c; END_VAR
+END_PROGRAM
+@errors E0301
+
+=== A start value from constant 4
+TYPE Mode : (Off, Auto, X) := Auto; END_TYPE
+VAR_GLOBAL CONSTANT c : Mode; END_VAR
+TYPE Mode2 : Mode := Mode#X; S : STRUCT a : Mode2 := c; END_STRUCT; END_TYPE
+PROGRAM Main
+VAR m : Mode2 := c; s : S; END_VAR
+END_PROGRAM
+@then Main.m = #1
+@then Main.s.a = #1
+
+=== B text constant hides error
+# The type of `C` is wrong because `N` is, so nothing is said about `ARRAY[1..C]` (R-13.1.2).
+TYPE A : ARRAY[1..C] OF INT; END_TYPE
+VAR_GLOBAL CONSTANT C : STRING[N] := 'x'; N : INT := INT#32767 + INT#1; END_VAR
+PROGRAM Main
+VAR y : INT; END_VAR
+y := N;
+END_PROGRAM
+@errors E0404
+
+=== B2 circle through array type
+TYPE A : ARRAY[1..C] OF INT; END_TYPE
+VAR_GLOBAL CONSTANT C : A := [1]; END_VAR
+PROGRAM Main
+VAR y : INT; END_VAR
+y := 5;
+END_PROGRAM
+@errors E0308
+
+=== B2b circle in temp
+TYPE A : ARRAY[1..C] OF INT; END_TYPE
+VAR_GLOBAL CONSTANT C : A := [1]; END_VAR
+PROGRAM Main
+VAR_TEMP t : A; END_VAR
+VAR y : INT; END_VAR
+y := 5;
+t[1] := 7;
+y := t[1];
+END_PROGRAM
+@errors E0308
+
+=== B3 unknown length name
+TYPE A : ARRAY[1..C] OF INT; END_TYPE
+VAR_GLOBAL CONSTANT C : STRING[Nope] := 'x'; END_VAR
+PROGRAM Main
+VAR y : INT; END_VAR
+y := 5;
+END_PROGRAM
+@errors E0301
+
+=== B4 local constant type
+PROGRAM Main
+VAR a : ARRAY[1..C] OF INT; END_VAR
+VAR CONSTANT C : T1 := 3; END_VAR
+a[1] := 5;
+END_PROGRAM
+TYPE T1 : STRING[N]; END_TYPE
+VAR_GLOBAL CONSTANT N : INT := INT#32767 + INT#1; END_VAR
+@errors E0404
+
+=== B5 good lazy
+PROGRAM Main
+VAR a : ARRAY[1..C] OF INT; END_VAR
+VAR CONSTANT C : T1 := N + 1; END_VAR
+a[C] := 5;
+END_PROGRAM
+TYPE T1 : INT; END_TYPE
+VAR_GLOBAL CONSTANT N : INT := 4; END_VAR
+@then Main.a[5] = 5
+
+=== lazy pool good
+@source ok TYPE A : ARRAY[LO..HI] OF Sp; Sp : INT := K; Q : STRUCT a : A := [2(HI)]; s : STRING[LN] := 'abcdef'; e : En := En#Y; END_STRUCT; En : (X := LO, Y := HI, Z) := Y; END_TYPE VAR_GLOBAL CONSTANT LO : Sp := HI - 3; HI : INT := 5; K : INT := LO * 2; LN : USINT := 4; CE : En := En#Z; CA : A := [K]; END_VAR VAR_GLOBAL g : Q; h : A; END_VAR PROGRAM Main VAR i : INT := 3; r : INT; e2 : En; END_VAR r := CA[i] + g.a[2] + h[5]; e2 := CE; END_PROGRAM
+@source ok TYPE A : ARRAY[1..N] OF INT; END_TYPE VAR_GLOBAL CONSTANT N : INT := 3; C1 : A := [N, 2(M)]; M : INT := N + 1; END_VAR PROGRAM Main VAR i : INT := 3; r : INT; END_VAR r := C1[i]; END_PROGRAM
+@source ok TYPE En : (X, Y) := Y; END_TYPE VAR_GLOBAL CONSTANT CE : En := En#X; CF : En := CE; END_VAR PROGRAM Main VAR e : En; END_VAR e := CF; CASE e OF CE: e := En#Y; END_CASE END_PROGRAM
+@source ok VAR_GLOBAL CONSTANT S1 : STRING[N] := S2; S2 : STRING[M] := 'abcdefgh'; N : INT := M - 1; M : INT := 5; END_VAR PROGRAM Main VAR x : STRING; END_VAR x := S1; END_PROGRAM
+
+=== lazy pool errors
+@source E0404 TYPE A : ARRAY[1..N] OF INT; END_TYPE VAR_GLOBAL CONSTANT N : INT := M; M : INT := INT#32767 + INT#1; END_VAR PROGRAM Main VAR y : INT; END_VAR y := N; END_PROGRAM
+@source E0404 TYPE A : ARRAY[1..N] OF INT; END_TYPE VAR_GLOBAL CONSTANT N : INT := M; M : INT := INT#32767 + INT#1; END_VAR PROGRAM Main VAR a1 : A; y : INT; END_VAR y := a1[1]; END_PROGRAM
+@source E0308 TYPE A : ARRAY[1..N] OF INT; END_TYPE VAR_GLOBAL CONSTANT N : INT := M; M : INT := N; END_VAR PROGRAM Main VAR a1 : A; y : INT; END_VAR y := a1[1]; END_PROGRAM
+# `C1` has its own value, so it doesn't need the start value of `D1`.
+@source ok TYPE A : STRUCT x : B; END_STRUCT; B : ARRAY[1..C1] OF INT; END_TYPE VAR_GLOBAL CONSTANT C1 : D1 := 5; END_VAR TYPE D1 : INT := C1; END_TYPE
+@source E0308 TYPE D1 : INT := C1; END_TYPE VAR_GLOBAL CONSTANT C1 : D1; END_VAR
+@source E0308 TYPE E1 : (A := C1); END_TYPE VAR_GLOBAL CONSTANT C1 : E1 := E1#A; END_VAR
+@source E0401 TYPE E1 : (A := C1); E2 : (B); END_TYPE VAR_GLOBAL CONSTANT C1 : E2 := E2#B; END_VAR
+@source E0403 VAR_GLOBAL CONSTANT C1 : STRING[N] := 'abc'; END_VAR VAR_GLOBAL N : INT; END_VAR
+@source E0401 VAR_GLOBAL CONSTANT C1 : STRING[C2] := 'abc'; C2 : STRING := 'a'; END_VAR
+@source E0301 VAR_GLOBAL CONSTANT C1 : STRING[Nope] := 'abc'; END_VAR
+@source E0301 VAR_GLOBAL CONSTANT C1 : INT := Nope; END_VAR
+@source E0301 VAR_GLOBAL CONSTANT C1 : INT := C2; C2 : INT := Nope; END_VAR TYPE A : ARRAY[1..C1] OF INT; END_TYPE
+@source E0405 TYPE A : ARRAY[1..C1] OF INT; END_TYPE VAR_GLOBAL CONSTANT C1 : INT := C2 - 5; C2 : INT := 2; END_VAR
+@source E0305 VAR_GLOBAL CONSTANT C1 : Integr := 5; END_VAR TYPE A : ARRAY[1..C1] OF INT; END_TYPE
+@source E0403 VAR_GLOBAL CONSTANT C1 : INT; END_VAR TYPE A : ARRAY[1..C1] OF INT; END_TYPE
+@source E0401 VAR_GLOBAL CONSTANT C1 : INT := 'a'; END_VAR TYPE A : ARRAY[1..C1] OF INT; END_TYPE
+@source E0404 PROGRAM Main VAR CONSTANT N : STRING[M] := 'a'; M : INT := INT#200 * INT#200; END_VAR VAR s : STRING; y : INT; END_VAR s := N; y := M; END_PROGRAM
+@source E0404 PROGRAM Main VAR a1 : ARRAY[1..N] OF INT; END_VAR VAR CONSTANT N : INT := INT#200 * INT#200; END_VAR a1[1] := 5; END_PROGRAM
+@source E0405 PROGRAM Main VAR CONSTANT N : STRING[M] := 'a'; M : INT := 300; END_VAR VAR s : STRING; END_VAR s := N; END_PROGRAM
+
+=== constant twice in types
+TYPE A : ARRAY[1..N] OF INT; B : ARRAY[1..N] OF INT; END_TYPE
+VAR_GLOBAL CONSTANT N : INT := 3; END_VAR
+PROGRAM Main
+VAR x : A; y : B; i : INT := 2; r : INT; END_VAR
+x[i] := 5; y[i] := 6; r := x[i] + y[i];
+END_PROGRAM
+@then Main.x[2] = 5
+@then Main.y[2] = 6
+@then Main.r = 11
+
+=== constant twice in one type
+TYPE A : ARRAY[1..N, 1..N] OF INT; END_TYPE
+VAR_GLOBAL CONSTANT N : INT := 3; END_VAR
+PROGRAM Main
+VAR x : A; i : INT := 2; r : INT; END_VAR
+x[i, i] := 5; r := x[i, i];
+END_PROGRAM
+@then Main.r = 5
+
+=== twice in temp
+TYPE A : ARRAY[1..N] OF INT; B : ARRAY[1..N] OF INT; END_TYPE
+VAR_GLOBAL CONSTANT N : INT := 3; END_VAR
+PROGRAM Main
+VAR_TEMP y : B; END_VAR
+VAR i : INT := 2; r : INT := 1; END_VAR
+r := 2; y[i] := 6; r := y[i];
+END_PROGRAM
+@then Main.r = 6
+
+=== twice in struct
+TYPE A : STRUCT s : STRING[N]; t : STRING[N]; n : ARRAY[1..N] OF INT; e : INT; END_STRUCT; END_TYPE
+VAR_GLOBAL CONSTANT N : INT := 3; END_VAR
+PROGRAM Main
+VAR x : A; r : INT := 1; END_VAR
+x.s := 'abc'; x.t := 'def'; x.n[3] := 4; r := x.n[3];
+END_PROGRAM
+@then Main.r = 4
+@then Main.x.t = 'def'
+
+=== twice in enum
+TYPE E : (X := N, Y := N + 1); END_TYPE
+VAR_GLOBAL CONSTANT N : INT := 3; END_VAR
+PROGRAM Main
+VAR x : E; r : INT := 1; END_VAR
+x := E#Y; r := E_TO_INT(x);
+END_PROGRAM
+@then Main.r = 4
+
+=== local constant twice
+PROGRAM Main
+VAR a : ARRAY[1..N] OF INT; b : ARRAY[1..N] OF INT; r : INT; i : INT := 3; END_VAR
+VAR CONSTANT N : INT := 3; END_VAR
+a[i] := 1; b[i] := 2; r := b[3];
+END_PROGRAM
+@then Main.r = 2
+
+=== used by constant and type
+TYPE A : ARRAY[1..M] OF INT; B : ARRAY[1..N] OF INT; END_TYPE
+VAR_GLOBAL CONSTANT N : INT := 3; M : INT := N * 2; END_VAR
+PROGRAM Main
+VAR x : A; y : B; i : INT := 2; r : INT; END_VAR
+x[i] := 5; y[i] := 6; r := x[i] + y[i];
+END_PROGRAM
+@then Main.r = 11
+
+=== silent function input
+TYPE A : ARRAY[1..N] OF INT; B : ARRAY[1..N] OF INT; END_TYPE
+VAR_GLOBAL CONSTANT N : INT := 3; END_VAR
+FUNCTION Sum : INT VAR_INPUT x : B; k : INT; END_VAR
+Sum := x[1] + x[2] + k;
+END_FUNCTION
+PROGRAM Main
+VAR y : A := [1, 2, 3]; r : INT := 77; END_VAR
+r := Sum(y, 4);
+END_PROGRAM
+@then Main.r = 7
+
+=== silent temp
+TYPE A : ARRAY[1..N] OF INT; B : ARRAY[1..N] OF INT; END_TYPE
+VAR_GLOBAL CONSTANT N : INT := 3; END_VAR
+PROGRAM Main
+VAR_TEMP y : B; z : INT; END_VAR
+VAR r : INT := 77; END_VAR
+z := 1;
+y[2] := 6; r := y[2] + z;
+END_PROGRAM
+@then Main.r = 7
+
+=== silent assignment in a function with a local array
+VAR_GLOBAL out : BOOL; END_VAR
+FUNCTION Check : BOOL
+VAR a : ARRAY[1..N] OF INT; b : ARRAY[1..N] OF INT; n1 : INT; END_VAR
+VAR CONSTANT N : INT := 3; END_VAR
+n1 := 5;
+b[1] := 5;
+IF b[1] = n1 THEN Check := TRUE; END_IF
+END_FUNCTION
+PROGRAM Main
+VAR r : BOOL; END_VAR
+r := Check();
+END_PROGRAM
+@then Main.r = TRUE
+
+=== silent enum value
+TYPE E1 : (A := N); E2 : (Off, On := N, Third); END_TYPE
+VAR_GLOBAL CONSTANT N : INT := 3; END_VAR
+PROGRAM Main
+VAR m : E2; END_VAR
+END_PROGRAM
+@then Main.m = #0
+
+=== repeat count and bound
+TYPE A : ARRAY[1..N] OF INT := [N(7)]; END_TYPE
+VAR_GLOBAL CONSTANT N : INT := 3; END_VAR
+PROGRAM Main
+VAR m : A; END_VAR
+END_PROGRAM
+@then Main.m[3] = 7
+
+=== same without constants twice
+TYPE A : ARRAY[1..N] OF INT; B : ARRAY[1..M] OF INT; END_TYPE
+VAR_GLOBAL CONSTANT N : INT := 3; M : INT := 3; END_VAR
+PROGRAM Main
+VAR m : A; n1 : B; END_VAR
+m[1] := 5; n1 := m;
+END_PROGRAM
+@then Main.n1[1] = 5
+
+=== s1 value
+VAR_GLOBAL CONSTANT S1 : STRING[N] := S2; S2 : STRING[M] := 'abcdefgh'; N : INT := M - 1; M : INT := 5; END_VAR
+PROGRAM Main VAR x : STRING; y : STRING; END_VAR x := S1; y := S2; END_PROGRAM
+@then Main.x = 'abcd'
+@then Main.y = 'abcde'
+
+=== s2 value
+VAR_GLOBAL CONSTANT S1 : STRING[N] := 'abcdefgh'; S2 : STRING[N] := 'abcdefgh'; N : INT := 5; END_VAR
+PROGRAM Main VAR x : STRING; y : STRING; END_VAR x := S1; y := S2; END_PROGRAM
+@then Main.x = 'abcde'
+@then Main.y = 'abcde'
+
+=== global arrays above their constant
+VAR_GLOBAL A1 : ARRAY[1..N] OF INT; A2 : ARRAY[1..N] OF INT; END_VAR
+VAR_GLOBAL CONSTANT N : INT := 5; END_VAR
+PROGRAM Main A2[2] := 5; END_PROGRAM
+@then A2[2] = 5
+
+=== o1
+@source E0308 VAR_GLOBAL CONSTANT C1 : STRING[C1] := 'abc'; END_VAR
+
+=== o2
+@source E0308 VAR_GLOBAL CONSTANT C1 : STRING[C2] := 'abc'; C2 : STRING[C1] := 'a'; END_VAR
+
+=== o3
+@source E0308 VAR_GLOBAL CONSTANT C1 : ARRAY[1..C1] OF INT := [1]; END_VAR
+
+=== o4
+@source E0308 PROGRAM Main VAR CONSTANT C1 : ARRAY[0..C2] OF INT := [1]; C2 : ARRAY[0..C1] OF INT := [1]; END_VAR END_PROGRAM

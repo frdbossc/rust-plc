@@ -1,0 +1,307 @@
+# Chapter 8: calls of functions and instances.
+
+=== block start values
+FUNCTION_BLOCK F VAR_INPUT a : INT := 3; s : STRING[4] := 'hey'; END_VAR VAR_OUTPUT q : INT := 9; END_VAR VAR v : INT := 11; t : TON := (PT := T#3s); END_VAR VAR_TEMP z : INT := 4; END_VAR
+q := q + z; z := 100; END_FUNCTION_BLOCK
+FUNCTION_BLOCK G VAR f : F := (a := 8); gg : ARRAY[1..2] OF F := [(s := 'x')]; END_VAR f(); END_FUNCTION_BLOCK
+PROGRAM Main VAR g : G; h : F := (a := 1); END_VAR g(); h(); END_PROGRAM
+@scans 2
+@then Main.g.f.a = 8
+@then Main.g.f.s = 'hey'
+@then Main.g.f.q = 17
+@then Main.g.f.v = 11
+@then Main.g.gg[1].s = 'x'
+@then Main.g.gg[1].a = 3
+@then Main.g.gg[2].s = 'hey'
+@then Main.h.a = 1
+@then Main.h.t.PT = 3000000000ns
+
+=== const lookups any order
+VAR_GLOBAL CONSTANT A : INT := B + 1; B : INT := C * 2; C : INT := 3; S : STRING[A] := 'abcdefghij'; R : REAL := A; M : ARRAY[1..A] OF INT := [A(B)]; END_VAR
+PROGRAM Main VAR x : INT; ss : STRING; rr : REAL; y : INT; z : ARRAY[C..A] OF INT; i : INT := 4; END_VAR
+x := A; ss := S; rr := R; y := M[i + 3]; z[7] := M[2];
+END_PROGRAM
+@then Main.x = 7
+@then Main.ss = 'abcdefg'
+@then Main.rr = 7.0
+@then Main.y = 6
+@then Main.z[7] = 6
+
+=== functions outputs and inout
+FUNCTION Div : BOOL VAR_INPUT a : INT; b : INT := 7; END_VAR VAR_OUTPUT q : INT; r : INT := 5; END_VAR VAR_IN_OUT n : INT; END_VAR VAR k : INT := 3; END_VAR
+IF a = 99 THEN RETURN; END_IF
+q := a / b; r := a MOD b; n := n + k; k := 0; Div := TRUE; END_FUNCTION
+PROGRAM Main VAR q : INT; r : DINT; n : INT := 10; ok : BOOL; ok2 : BOOL; q2 : INT := 1; r2 : INT; q3 : INT; END_VAR
+ok := Div(n := n, r => r, a := 17, q => q, b := 5);
+ok2 := Div(a := 99, n := n, q => q2, r => r2);
+Div(a := 21, n := n, q => q3);
+END_PROGRAM
+@then Main.ok = TRUE
+@then Main.q = 3
+@then Main.r = 2
+@then Main.ok2 = FALSE
+@then Main.q2 = 0
+@then Main.r2 = 5
+@then Main.q3 = 3
+@then Main.n = 16
+
+=== positional with inout order
+FUNCTION F : INT VAR_INPUT a : INT; END_VAR VAR_IN_OUT x : INT; END_VAR VAR_INPUT b : INT; END_VAR VAR_OUTPUT z : INT; END_VAR
+x := x + 1; F := a * 100 + b * 10 + x; END_FUNCTION
+PROGRAM Main VAR v : INT := 3; r : INT; s : INT; w : ARRAY[1..3] OF INT := [1,2,3]; i : INT := 2; END_VAR
+r := F(1, v, 2);
+s := F(v, w[i], v);
+END_PROGRAM
+@then Main.r = 124
+@then Main.v = 4
+@then Main.s = 443
+@then Main.w[2] = 3
+
+=== nested same function
+FUNCTION Add : INT VAR_INPUT a : INT := 1; b : INT := 2; END_VAR Add := a * 10 + b; END_FUNCTION
+FUNCTION Cat : STRING[20] VAR_INPUT a : STRING[20] := 'p'; b : STRING[20] := 'q'; END_VAR Cat := CONCAT(a, b); END_FUNCTION
+PROGRAM Main VAR r : INT; s : STRING; t : STRING; u : STRING[2]; q : INT; END_VAR
+r := Add(Add(1, 2), Add(b := Add(a := 3)));
+s := Cat(Cat('1', '2'), Cat(b := Cat(a := '3')));
+t := CONCAT(Cat('a', 'b'), Cat('c', 'd'), Cat('e','f'));
+u := Cat('xy', 'z');
+q := Add() + Add(5, 6) * Add(b := 0);
+END_PROGRAM
+@then Main.r = 162
+@then Main.s = '12p3q'
+@then Main.t = 'abcdef'
+@then Main.u = 'xy'
+@then Main.q = 572
+
+=== aliasing twice
+TYPE S : STRUCT a : INT; b : ARRAY[1..2] OF INT; END_STRUCT END_TYPE
+VAR_GLOBAL g : INT := 5; END_VAR
+FUNCTION Swap VAR_IN_OUT x : INT; y : INT; END_VAR VAR t : INT; END_VAR t := x; x := y; y := t; END_FUNCTION
+FUNCTION Same : INT VAR_IN_OUT x : INT; y : INT; END_VAR x := 1; y := y + 1; g := g + 10; Same := x; END_FUNCTION
+FUNCTION Sm : INT VAR_IN_OUT s : S; i : INT; END_VAR s.a := 2; i := 2; s.b[i] := 9; Sm := s.b[s.a]; END_FUNCTION
+FUNCTION Copy : S VAR_INPUT s : S; END_VAR Copy := s; Copy.a := Copy.a + 1; END_FUNCTION
+PROGRAM Main VAR a : INT; b : ARRAY[1..3] OF INT := [1,2,3]; i : INT := 1; r1 : INT; r2 : INT; r3 : INT; s : S := (a := 1); s2 : S; c : INT := 7; END_VAR
+Swap(b[i], b[3]);
+r1 := Same(c, c);
+r2 := Same(g, g);
+Swap(i, b[i]);
+r3 := Sm(s, s.a);
+s2 := Copy(s);
+END_PROGRAM
+@then Main.b[3] = 1
+@then Main.r1 = 2
+@then g = 12
+@then Main.r2 = 12
+@then Main.i = 3
+@then Main.b[1] = 1
+@then Main.r3 = 9
+@then Main.s.b[2] = 9
+@then Main.s2.a = 3
+@then Main.s2.b[2] = 9
+@then Main.s.a = 2
+
+=== inout index once
+FUNCTION Ch : INT VAR_IN_OUT x : INT; k : INT; END_VAR k := 3; x := 50; END_FUNCTION
+PROGRAM Main VAR a : ARRAY[1..3] OF INT; i : INT := 1; END_VAR
+Ch(a[i], i);
+END_PROGRAM
+@then Main.a[1] = 50
+@then Main.a[3] = 0
+
+=== output index evaluated after
+VAR_GLOBAL n : INT; END_VAR
+FUNCTION F : INT VAR_OUTPUT q : INT; r : INT; END_VAR n := n + 1; q := n * 10; r := n * 100; F := n; END_FUNCTION
+FUNCTION G : INT VAR t : INT; END_VAR t := F(); G := n; END_FUNCTION
+PROGRAM Main VAR a : ARRAY[1..5] OF INT; b : INT; x : INT; END_VAR
+x := F(q => a[G()], r => b);
+END_PROGRAM
+@then Main.x = 1
+@then Main.a[2] = 10
+@then Main.b = 100
+@then n = 2
+
+=== output index of output
+FUNCTION_BLOCK B VAR_OUTPUT i : INT; v : INT; END_VAR i := 3; v := 8; END_FUNCTION_BLOCK
+PROGRAM Main VAR b : B; k : INT := 1; a : ARRAY[1..3] OF INT; a2 : ARRAY[1..3] OF INT; k2 : INT := 1; END_VAR
+b(i => k, v => a[k]);
+b(v => a2[k2], i => k2);
+END_PROGRAM
+@then Main.a[3] = 8
+@then Main.a2[1] = 8
+
+=== instance semantics
+FUNCTION_BLOCK Cnt VAR_INPUT inc : INT := 1; r : BOOL; END_VAR VAR_OUTPUT v : INT; END_VAR
+IF r THEN v := 0; ELSE v := v + inc; END_IF END_FUNCTION_BLOCK
+PROGRAM Main VAR c : ARRAY[1..2] OF Cnt; i : INT := 1; o1 : INT; o2 : INT; p : INT; q : INT; END_VAR
+o1 := c[1].v; p := c[i].inc;
+c[i](inc := 5);
+c[i]();
+c[2].inc := 3; c[i + 1]();
+o2 := c[1].v * 100 + c[2].v;
+c[1](r := TRUE); c[1](); q := c[1].v;
+END_PROGRAM
+@then Main.o1 = 0
+@then Main.p = 1
+@then Main.o2 = 1003
+@then Main.q = 0
+
+=== instance args read self
+FUNCTION_BLOCK B VAR_INPUT p : INT; q : INT; s : STRING[5]; t : STRING[5]; END_VAR VAR_OUTPUT o : INT; END_VAR o := p * 10 + q; END_FUNCTION_BLOCK
+FUNCTION Sw : INT VAR_IN_OUT b : B; x : INT; END_VAR b(p := x, q := 4); Sw := b.o; b(p := b.q, q := b.p); END_FUNCTION
+PROGRAM Main VAR b : B := (p := 1, q := 2, s := 'S', t := 'T'); r1 : INT; r2 : INT; r3 : INT; END_VAR
+b(p := b.q, q := b.p, s := b.t, t := b.s);
+r1 := b.o;
+r2 := Sw(b, b.q);
+r3 := b.o;
+END_PROGRAM
+@then Main.r1 = 21
+@then Main.b.s = 'T'
+@then Main.b.t = 'S'
+@then Main.r2 = 14
+@then Main.r3 = 41
+
+=== alias of input through ref
+FUNCTION_BLOCK B VAR_INPUT p : INT; q : INT; END_VAR VAR_OUTPUT o : INT; END_VAR o := p * 10 + q; END_FUNCTION_BLOCK
+FUNCTION Sw : INT VAR_IN_OUT b : B; x : INT; END_VAR b(p := 7, q := x); Sw := b.o; END_FUNCTION
+PROGRAM Main VAR b : B := (p := 1, q := 2); r2 : INT; END_VAR
+r2 := Sw(b, b.p);
+END_PROGRAM
+@then Main.r2 = 71
+
+=== index evaluated before args
+VAR_GLOBAL g : INT := 1; END_VAR
+FUNCTION SetG : INT VAR_INPUT v : INT; END_VAR g := v; SetG := v; END_FUNCTION
+FUNCTION_BLOCK B VAR_INPUT p : INT; END_VAR END_FUNCTION_BLOCK
+PROGRAM Main VAR a : ARRAY[1..2] OF B; END_VAR
+a[g](p := SetG(2));
+END_PROGRAM
+@then Main.a[1].p = 2
+@then Main.a[2].p = 0
+
+=== strings alias in calls
+VAR_GLOBAL gs : STRING := 'old'; END_VAR
+FUNCTION G : STRING gs := 'new'; G := 'g'; END_FUNCTION
+FUNCTION H : STRING VAR_INPUT a : STRING; b : STRING; END_VAR H := CONCAT(a, '-', b); END_FUNCTION
+PROGRAM Main VAR a : STRING; b : BOOL; c : STRING; d : STRING; e : STRING[3]; f : STRING; h1 : STRING; END_VAR
+a := CONCAT(gs, G());
+gs := 'old'; b := gs = CONCAT('ol', RIGHT(G(), 0), 'd');
+gs := 'old'; c := H(gs, G());
+gs := 'old'; d := SEL(TRUE, G(), gs);
+gs := 'old'; d := SEL(FALSE, gs, G());
+e := 'abcdef'; f := CONCAT(e, e); e := CONCAT(e, 'x'); 
+gs := 'old'; h1 := REPLACE(gs, G(), 1, LEN(gs));
+END_PROGRAM
+@then Main.a = 'oldg'
+@then Main.b = TRUE
+@then Main.c = 'old-g'
+@then Main.d = 'old'
+@then Main.f = 'abcabc'
+@then Main.e = 'abc'
+@then Main.h1 = 'olg'
+
+=== refused calls
+@parts FUNCTION F : INT VAR_INPUT a : INT; b : INT; END_VAR VAR_OUTPUT q : INT; END_VAR END_FUNCTION
+@parts FUNCTION N VAR_INPUT a : INT; END_VAR END_FUNCTION
+@parts FUNCTION IO : INT VAR_IN_OUT x : INT; END_VAR END_FUNCTION
+@parts FUNCTION IOS : INT VAR_IN_OUT x : STRING[5]; END_VAR END_FUNCTION
+@parts FUNCTION IOW : INT VAR_IN_OUT x : WORD; END_VAR END_FUNCTION
+@parts FUNCTION IOB : INT VAR_IN_OUT x : BOOL; END_VAR END_FUNCTION
+@parts FUNCTION_BLOCK B VAR_INPUT p : INT; END_VAR VAR_OUTPUT o : INT; END_VAR VAR v : INT; END_VAR VAR_IN_OUT z : INT; END_VAR END_FUNCTION_BLOCK
+i : INT; j : INT; d : DINT; b : B; s : STRING[5]; s6 : STRING[6]; w : WORD; t : TON; u : BOOL; qw AT %QW0 : WORD; qb AT %QX0.0 : BOOL; iw AT %IW0 : WORD; si : SINT;
+@statement E0506 i := F(1);
+@statement E0507 i := F(1, 2, 3);
+@statement E0508 i := F(1, b := 2);
+@statement ok i := F(a := 1);
+@statement ok i := F(b := 1, q => j);
+@statement ok F(1, 2);
+@statement ok d := F(1, 2);
+@statement E0401 si := F(1, 2);
+@statement E0505 i := F(a := 1, c := 2);
+@statement E0507 i := F(a := 1, a := 2);
+@statement E0505 i := F(a => i);
+@statement E0505 i := F(q := 1);
+@statement E0402 F(a := 1, q => 5);
+@statement E0402 F(a := 1, q => iw);
+@statement E0401 F(a := 1, q => si);
+@statement ok F(a := 1, q => d);
+@statement E0401 i := N(1);
+@statement ok N(1);
+@statement E0509 IO(5);
+@statement E0509 IO(i + 1);
+@statement E0509 IO((i));
+@statement E0509 IO(d);
+@statement ok IO(i);
+@statement ok IO(x := i);
+@statement E0506 IO();
+@statement E0509 IOS(s6);
+@statement ok IOS(s);
+@statement E0509 IOB(w.3);
+@statement E0509 IOB(qb);
+@statement E0509 IOB(%QX0.0);
+@statement ok IOW(qw);
+@statement ok IOW(%QW0);
+@statement E0509 IOW(iw);
+@statement E0509 IOW(%IW0);
+@statement E0509 IOB(t.Q);
+@statement ok IOB(t.IN);
+@statement ok b(p := 1, z := i);
+@statement E0506 b(p := 1);
+@statement E0508 b(1, i);
+@statement E0401 i := b(p := 1, z := i);
+@statement E0412 i := b.v;
+@statement E0412 i := b.z;
+@statement ok i := b.o + b.p;
+@statement E0402 b.o := 1;
+@statement ok b.p := 1;
+@statement E0401 b := b;
+@statement E0401 i := b;
+@statement E0505 b(o := 1, z := i);
+@statement E0501 i();
+# `b` is the instance: upper and lower case are the same.
+@statement E0401 i := B(1);
+@statement E0501 Main();
+@statement E0201 i := F(1,2).x;
+@statement E0201 i := F(1,2)[1];
+@statement E0505 t(Q := u);
+@statement ok t(Q => u);
+@statement E0508 t(u, T#1s);
+@statement E0401 t(PT := 5);
+@statement E0402 t.ET := T#1s;
+@statement E0501 t.TON(IN := u);
+@statement ok i := F();
+@statement E0403 s := 'a'; i := F(a := 1); CASE i OF F(1,2): ; END_CASE
+
+=== own inputs
+FUNCTION F : INT VAR_INPUT a : INT; b : ARRAY[1..2] OF INT; END_VAR a := 1; END_FUNCTION
+FUNCTION G : INT VAR_INPUT b : ARRAY[1..2] OF INT; END_VAR b[1] := 1; END_FUNCTION
+FUNCTION_BLOCK H VAR_INPUT a : INT; END_VAR VAR t : INT; END_VAR FOR a := 1 TO 3 DO ; END_FOR END_FUNCTION_BLOCK
+PROGRAM Main END_PROGRAM
+@errors E0402 E0402 E0413
+
+=== recursion
+FUNCTION F : INT F := G(); END_FUNCTION
+FUNCTION G : INT G := F(); END_FUNCTION
+FUNCTION_BLOCK B VAR_IN_OUT x : B2; END_VAR x(); END_FUNCTION_BLOCK
+FUNCTION_BLOCK B2 VAR b : INT; END_VAR END_FUNCTION_BLOCK
+PROGRAM Main END_PROGRAM
+@errors E0312 E0312
+
+=== result variable
+FUNCTION F : INT VAR_INPUT a : INT; END_VAR F := a; F := F + 1; IF F > 5 THEN F := F * 2; END_IF END_FUNCTION
+FUNCTION Z : INT END_FUNCTION
+TYPE Sp : INT := 42; END_TYPE
+FUNCTION Y : Sp END_FUNCTION
+PROGRAM Main VAR a : INT; b : INT; c : INT; y1 : INT; END_VAR a := F(1); b := F(6); c := Z(); y1 := Y(); END_PROGRAM
+@then Main.a = 2
+@then Main.b = 14
+@then Main.c = 0
+@then Main.y1 = 42
+
+=== function local start each call
+FUNCTION F : INT VAR a : INT := 5; s : STRING := 'ab'; r : ARRAY[1..3] OF INT := [1, 2(7)]; END_VAR VAR_TEMP t : LREAL := 2.5; z : ARRAY[1..2] OF INT; b : BOOL := TRUE; END_VAR
+F := a + LEN(s) + r[3] + LREAL_TO_INT(t * 2.0) + z[2] + SEL(b, 100, 0);
+a := 0; s := ''; r[3] := 0; t := 0.0; z[2] := 50; b := FALSE; END_FUNCTION
+PROGRAM Main VAR a : INT; b : INT; END_VAR VAR_TEMP t : INT := 3; u : STRING := 'x'; END_VAR a := F(); b := F() + t; t := 9; u := 'yyyy'; b := b + LEN(u); END_PROGRAM
+@scans 2
+@then Main.a = 19
+@then Main.b = 26

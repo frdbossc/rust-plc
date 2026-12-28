@@ -31,7 +31,7 @@ fn binary(token: Seen) -> Option<(usize, BinaryOp)> {
 }
 
 impl Parser<'_> {
-    pub(super) fn expression(&mut self) -> Parse<Node<Expr>> {
+    pub(super) fn expression(&mut self) -> Outcome<Node<Expr>> {
         let expression = self.level(0)?;
         let token = self.cur();
         match token.keyword {
@@ -43,7 +43,7 @@ impl Parser<'_> {
         }
     }
 
-    fn level(&mut self, level: usize) -> Parse<Node<Expr>> {
+    fn level(&mut self, level: usize) -> Outcome<Node<Expr>> {
         if level == LEVELS {
             return self.power();
         }
@@ -58,7 +58,7 @@ impl Parser<'_> {
     }
 
     /// `a ** b`, which needs brackets next to another operator of its kind (R-6.1.3).
-    fn power(&mut self) -> Parse<Node<Expr>> {
+    fn power(&mut self) -> Outcome<Node<Expr>> {
         let first = self.unary()?;
         let mut rest = Vec::new();
         while self.is_symbol(Sym::Power) {
@@ -86,7 +86,7 @@ impl Parser<'_> {
         Ok(chain(first, rest))
     }
 
-    fn unary(&mut self) -> Parse<Node<Expr>> {
+    fn unary(&mut self) -> Outcome<Node<Expr>> {
         let token = self.cur();
         let op = match (token.kind, token.keyword) {
             (TokenKind::Symbol(Sym::Minus), _) => UnaryOp::Minus,
@@ -107,10 +107,10 @@ impl Parser<'_> {
         })
     }
 
-    pub(super) fn primary(&mut self) -> Parse<Node<Expr>> {
+    pub(super) fn primary(&mut self) -> Outcome<Node<Expr>> {
         let token = self.cur();
         let text = self.slice(token.span);
-        // The lexer has checked these, so `None` can't happen.
+        // The lexer has checked these with the same functions.
         let value = match token.kind {
             TokenKind::Number => literal::number(text).ok().map(Expr::Literal),
             TokenKind::Time => literal::time(text).ok().map(|ns| {
@@ -123,7 +123,7 @@ impl Parser<'_> {
                 bytes.map(|bytes| Expr::Literal(Literal::Text(bytes)))
             }
             TokenKind::Address => literal::address(text).ok().map(Expr::Address),
-            TokenKind::Bad => None,
+            TokenKind::Bad(reported) => Some(Expr::Bad(reported)),
             TokenKind::Word => return self.word_expression(token),
             TokenKind::Symbol(Sym::Open) => {
                 return self.nested(token.span, |p| {
@@ -146,18 +146,17 @@ impl Parser<'_> {
         };
         self.advance();
         Ok(Node {
-            value: value.unwrap_or(Expr::Bad),
+            value: value.unwrap_or_else(|| Expr::Bad(self.bug(token.span))),
             span: token.span,
         })
     }
 
-    fn list_outside_declaration(&mut self, span: Span) -> Failed {
+    fn list_outside_declaration(&mut self, span: Span) -> Reported {
         let message = "a list of values can only be used as a start value in a declaration";
-        self.report(codes::SYNTAX, span, message);
-        Failed
+        self.report(codes::SYNTAX, span, message)
     }
 
-    fn word_expression(&mut self, token: Seen) -> Parse<Node<Expr>> {
+    fn word_expression(&mut self, token: Seen) -> Outcome<Node<Expr>> {
         let node = |value| Node {
             value,
             span: token.span,
@@ -214,7 +213,7 @@ impl Parser<'_> {
     }
 
     /// The `#Auto` of `Mode#Auto`.
-    fn enum_value(&mut self, ty: &Variable) -> Parse<Option<Node<Expr>>> {
+    fn enum_value(&mut self, ty: &Variable) -> Outcome<Option<Node<Expr>>> {
         if !self.is_symbol(Sym::Hash) || !ty.steps.is_empty() {
             return Ok(None);
         }
@@ -228,7 +227,7 @@ impl Parser<'_> {
     }
 
     /// A name and what follows it: `.Member`, `[i]` and `.3`.
-    pub(super) fn variable(&mut self) -> Parse<Variable> {
+    pub(super) fn variable(&mut self) -> Outcome<Variable> {
         let token = self.advance();
         let name = self.name_of(token);
         let mut steps = Vec::new();
@@ -250,7 +249,7 @@ impl Parser<'_> {
     }
 
     /// Behind a point.
-    fn step(&mut self) -> Parse<Step> {
+    fn step(&mut self) -> Outcome<Step> {
         let token = self.cur();
         let text = self.slice(token.span);
         match token.kind {
@@ -267,8 +266,7 @@ impl Parser<'_> {
                     None => {
                         let message =
                             format!("'{text}': only a single bit can be reached, as in .%X3 or .3");
-                        self.report(codes::NOT_SUPPORTED, token.span, message);
-                        Err(Failed)
+                        Err(self.report(codes::NOT_SUPPORTED, token.span, message))
                     }
                 }
             }
@@ -276,15 +274,15 @@ impl Parser<'_> {
                 self.advance();
                 Ok(Step::Member(self.name_of(token)))
             }
-            TokenKind::Bad => {
+            TokenKind::Bad(reported) => {
                 self.advance();
-                Err(Failed)
+                Err(reported)
             }
             _ => Err(self.missing("a member or bit number")),
         }
     }
 
-    fn index(&mut self) -> Parse<Step> {
+    fn index(&mut self) -> Outcome<Step> {
         self.advance();
         let mut indexes = Vec::new();
         loop {
@@ -298,7 +296,7 @@ impl Parser<'_> {
     }
 
     /// Starts at the opening bracket.
-    pub(super) fn call(&mut self, target: Variable) -> Parse<Call> {
+    pub(super) fn call(&mut self, target: Variable) -> Outcome<Call> {
         let open = self.cur().span;
         self.nested(open, |p| {
             p.advance();
@@ -320,7 +318,7 @@ impl Parser<'_> {
         })
     }
 
-    fn argument(&mut self) -> Parse<Argument> {
+    fn argument(&mut self) -> Outcome<Argument> {
         let token = self.cur();
         let sign = self.at(1).kind;
         let is_output = sign == TokenKind::Symbol(Sym::Output);

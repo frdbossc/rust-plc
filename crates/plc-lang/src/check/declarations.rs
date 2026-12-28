@@ -61,27 +61,55 @@ impl<'a> Checker<'a, '_> {
                 }
             }
         }
-        // `Mode_TO_INT` belongs to the enumeration `Mode`.
-        for pou in 0..self.pous.len() {
-            let name = &self.pous[pou].ast.name;
-            let Some((from, _)) =
-                split_conversion(&name.text).filter(|(_, to)| to.eq_ignore_ascii_case("INT"))
-            else {
-                continue;
+        self.reserve_conversions();
+    }
+
+    /// `Mode_TO_INT` belongs to the enumeration `Mode`, and to every other name of it (R-1.3.6).
+    fn reserve_conversions(&mut self) {
+        let pous = self.pous.iter().map(|pou| (pou.file, &pou.ast.name));
+        let types = self
+            .type_infos
+            .iter()
+            .map(|ty| (ty.file, &ty.declaration.name));
+        let reserved: Vec<_> = pous
+            .chain(types)
+            .filter(|(_, name)| {
+                split_conversion(&name.text)
+                    .filter(|(_, to)| to.eq_ignore_ascii_case("INT"))
+                    .is_some_and(|(from, _)| self.names_enumeration(from))
+            })
+            .collect();
+        for (file, name) in reserved {
+            self.file = file;
+            let message = format!(
+                "'{}' is the conversion of the enumeration '{}'",
+                name.text,
+                &name.text[..name.text.len() - "_TO_INT".len()]
+            );
+            let reported = self.report(codes::RESERVED_NAME, name.span, message);
+            let wrong = Item::Wrong(reported, file, name.span);
+            self.names.insert(NoCase(&name.text), wrong);
+        }
+    }
+
+    /// Whether this is an enumeration or another name of one. Nothing is worked out yet.
+    fn names_enumeration(&self, name: &str) -> bool {
+        let mut name = name;
+        // As many names as there can be inside each other.
+        for _ in 0..=MAX_TYPE_DEPTH {
+            let Some(Item::Type(ty)) = self.names.get(&NoCase(name)) else {
+                return false;
             };
-            let Some(Item::Type(ty)) = self.names.get(&NoCase(from)) else {
-                continue;
-            };
-            let body = &self.type_infos[*ty].declaration.body;
-            if matches!(body, TypeBody::Enumeration { .. }) {
-                self.file = self.pous[pou].file;
-                let message = format!(
-                    "'{}' is the conversion of the enumeration '{from}'",
-                    name.text
-                );
-                self.report(codes::RESERVED_NAME, name.span, message);
+            match &self.type_infos[*ty].declaration.body {
+                TypeBody::Enumeration { .. } => return true,
+                TypeBody::Alias { ty, .. } => match &ty.value {
+                    TypeExpr::Name(next) => name = &next.text,
+                    _ => return false,
+                },
+                TypeBody::Structure { .. } | TypeBody::Bad(_) => return false,
             }
         }
+        false
     }
 
     /// Adds a name of the project (R-2.2.1).
@@ -94,7 +122,9 @@ impl<'a> Checker<'a, '_> {
                 "'{}' is a name of the standard library; only a variable can have it",
                 name.text
             );
-            self.report(codes::RESERVED_NAME, name.span, message);
+            let reported = self.report(codes::RESERVED_NAME, name.span, message);
+            let wrong = Item::Wrong(reported, self.file, name.span);
+            self.names.insert(NoCase(&name.text), wrong);
             return;
         }
         if let Some(first) = self.names.get(&NoCase(&name.text)) {
@@ -105,13 +135,17 @@ impl<'a> Checker<'a, '_> {
                     (info.file, info.declaration.name.span)
                 }
                 Item::Global(i) => (self.globals[i].file, self.globals[i].name.span),
+                Item::Wrong(_, file, span) => (file, span),
             };
             let place = self.place_text(file, span);
             let message = format!(
                 "'{}' is already declared on {place} (upper and lower case are the same)",
                 name.text
             );
-            self.report(codes::DUPLICATE_NAME, name.span, message);
+            let reported = self.report(codes::DUPLICATE_NAME, name.span, message);
+            // Nobody knows which one is meant where the name is used.
+            let wrong = Item::Wrong(reported, file, span);
+            self.names.insert(NoCase(&name.text), wrong);
             return;
         }
         self.names.insert(NoCase(&name.text), item);
@@ -128,10 +162,11 @@ impl<'a> Checker<'a, '_> {
             file: self.file,
             ast: pou,
             block,
-            result: TypeId::UNKNOWN,
             names: HashMap::new(),
             variables: Vec::new(),
             in_outs: Vec::new(),
+            inputs: Vec::new(),
+            wrong_parameters: None,
             calls: Vec::new(),
             body: Vec::new(),
         });
@@ -166,7 +201,8 @@ impl<'a> Checker<'a, '_> {
             file: self.file,
             name,
             declaration: Some(declaration),
-            ty: TypeId::UNKNOWN,
+            ty: Lazy::NotYet,
+            type_depth: 0,
             class,
             retain: section.retain.is_some(),
             start: Start::Default,
@@ -261,7 +297,8 @@ impl<'a> Checker<'a, '_> {
 
     pub(super) fn declare_variables(&mut self) {
         for ty in 0..self.type_infos.len() {
-            self.named_type(ty);
+            // Its error is there already.
+            let _ = self.named_type(ty);
         }
         self.global_types();
         for pou in 0..self.pous.len() {
@@ -280,28 +317,77 @@ impl<'a> Checker<'a, '_> {
     }
 
     fn global_types(&mut self) {
-        let mut i = 0;
-        while let Some(global) = self.globals.get(i) {
-            let (file, declaration) = (global.file, global.declaration);
-            let ty = declaration.map_or(TypeId::UNKNOWN, |declaration| {
-                self.elsewhere(file, None, |c| c.declared_type(declaration))
+        for i in 0..self.globals.len() {
+            let var = VarRef::Global(i);
+            // A type or constant can have needed it before. Its errors are there then.
+            if matches!(self.globals[i].ty, Lazy::NotYet) {
+                self.work_out_type(var);
+            }
+            self.check_variable_type(var);
+        }
+    }
+
+    /// Works out the type of a variable, for all names of its declaration: `a, b : INT` has one
+    /// type, and one error when it is wrong.
+    pub(super) fn work_out_type(&mut self, var: VarRef) -> TypeId {
+        let info = self.variable(var);
+        let (file, name, declaration) = (info.file, info.name, info.declaration);
+        let pou = self.pou_of(var);
+        let is_same = |other: &VarInfo<'a>| match (other.declaration, declaration) {
+            (Some(a), Some(b)) => std::ptr::eq(a, b),
+            // Only the result of a FUNCTION has none.
+            (None, None) => true,
+            _ => false,
+        };
+        let (all, at) = match var {
+            VarRef::Global(i) => (&self.globals, i),
+            VarRef::Local(pou, i) => (&self.pous[pou].variables, i),
+        };
+        let first = all[..at]
+            .iter()
+            .rposition(|v| !is_same(v))
+            .map_or(0, |i| i + 1);
+        let count = all[first..].iter().take_while(|v| is_same(v)).count();
+        let each = |c: &mut Self, set: &dyn Fn(&mut VarInfo<'a>)| {
+            let all = match var {
+                VarRef::Global(_) => &mut c.globals,
+                VarRef::Local(pou, _) => &mut c.pous[pou].variables,
+            };
+            all[first..first + count].iter_mut().for_each(set);
+        };
+
+        each(self, &|info| info.ty = Lazy::Busy);
+        let before = std::mem::take(&mut self.met);
+        let ty = self.elsewhere(file, pou, |c| match declaration {
+            Some(declaration) => c.declared_type(declaration),
+            None => match pou.and_then(|pou| c.pous[pou].ast.result.as_ref()) {
+                Some(result) => c.type_of(result),
+                None => TypeId::unknown(c.bug(name.span, "a variable without a declaration")),
+            },
+        });
+        let depth = self.met;
+        self.met = before.max(depth);
+        each(self, &|info| {
+            info.ty = Lazy::Done(ty);
+            info.type_depth = depth;
+        });
+        ty
+    }
+
+    /// Whether a variable of its kind can have its type.
+    fn check_variable_type(&mut self, var: VarRef) {
+        let info = self.variable(var);
+        let Lazy::Done(ty) = info.ty else {
+            return;
+        };
+        let (file, class, pou) = (info.file, info.class, self.pou_of(var));
+        let result = || pou.and_then(|pou| self.pous[pou].ast.result.as_ref());
+        let node = info.declaration.map(|d| &d.ty).or_else(result);
+        let kind = pou.map(|pou| self.pous[pou].ast.kind);
+        if let Some(node) = node {
+            self.elsewhere(file, pou, |c| {
+                c.check_block_place(ty, class, kind, node.span)
             });
-            // `a, b : INT` has one type, and one error when it is wrong.
-            while let Some(global) = self.globals.get_mut(i) {
-                let same = match (global.declaration, declaration) {
-                    (Some(a), Some(b)) => std::ptr::eq(a, b),
-                    _ => false,
-                };
-                if !same {
-                    break;
-                }
-                global.ty = ty;
-                i += 1;
-            }
-            let (class, name) = (self.globals[i - 1].class, declaration.map(|d| d.ty.span));
-            if let Some(span) = name {
-                self.elsewhere(file, None, |c| c.check_block_place(ty, class, None, span));
-            }
         }
     }
 
@@ -309,7 +395,7 @@ impl<'a> Checker<'a, '_> {
     fn declared_type(&mut self, declaration: &'a Declaration) -> TypeId {
         let ty = self.type_of(&declaration.ty);
         let Some(Node {
-            value: Some(address),
+            value: Ok(address),
             span,
         }) = &declaration.at
         else {
@@ -320,18 +406,15 @@ impl<'a> Checker<'a, '_> {
             .types
             .elementary(ty)
             .is_some_and(|ty| types.contains(&ty));
-        if !fits && ty != TypeId::UNKNOWN {
+        if !fits && !ty.is_unknown() {
             let names: Vec<_> = types.iter().map(|ty| ty.name()).collect();
             let message = format!(
                 "{} doesn't fit this address, which can be {}",
                 self.types.name(ty),
                 names.join(", ")
             );
-            self.report(
-                codes::BAD_AT,
-                declaration.ty.span.to(*span).to(declaration.ty.span),
-                message,
-            );
+            let place = declaration.ty.span.to(*span).to(declaration.ty.span);
+            self.report(codes::BAD_AT, place, message);
         }
         ty
     }
@@ -348,7 +431,8 @@ impl<'a> Checker<'a, '_> {
                     file: self.file,
                     name: &ast.name,
                     declaration: None,
-                    ty: TypeId::UNKNOWN,
+                    ty: Lazy::NotYet,
+                    type_depth: 0,
                     class: Class::Result,
                     retain: false,
                     start: Start::Default,
@@ -363,41 +447,35 @@ impl<'a> Checker<'a, '_> {
             }
         }
         // First all names: a length of an array may be a constant that stands below it.
-        let mut ranges = Vec::new();
+        let mut externals = Vec::new();
         for section in &ast.sections {
             self.check_section(section, Some(kind));
             for declaration in &section.declarations {
-                let first = self.pous[index].variables.len();
                 for name in &declaration.names {
                     self.local_name(index, section, declaration, name);
                 }
-                ranges.push((
-                    section,
-                    declaration,
-                    first..self.pous[index].variables.len(),
-                ));
-            }
-        }
-        if let Some(result) = &ast.result {
-            let ty = self.type_of(result);
-            self.pous[index].variables[0].ty = ty;
-            self.pous[index].result = ty;
-            self.check_block_place(ty, Class::Result, Some(kind), result.span);
-        }
-        for (section, declaration, range) in ranges {
-            let ty = self.declared_type(declaration);
-            if section.kind == SectionKind::External {
-                self.check_external(section, declaration, ty);
-                continue;
-            }
-            for i in range {
-                self.pous[index].variables[i].ty = ty;
-                let class = self.pous[index].variables[i].class;
-                self.check_block_place(ty, class, Some(kind), declaration.ty.span);
-                if class == Class::InOut {
-                    self.pous[index].in_outs.push(i);
+                if section.kind == SectionKind::External {
+                    externals.push((section, declaration));
                 }
             }
+        }
+        for i in 0..self.pous[index].variables.len() {
+            let var = VarRef::Local(index, i);
+            if matches!(self.variable(var).ty, Lazy::NotYet) {
+                self.work_out_type(var);
+            }
+            self.check_variable_type(var);
+            let class = self.variable(var).class;
+            if class == Class::InOut {
+                self.pous[index].in_outs.push(i);
+            }
+            if matches!(class, Class::Input | Class::InOut) {
+                self.pous[index].inputs.push(i);
+            }
+        }
+        for (section, declaration) in externals {
+            let ty = self.declared_type(declaration);
+            self.check_external(section, declaration, ty);
         }
     }
 
@@ -410,8 +488,9 @@ impl<'a> Checker<'a, '_> {
         name: &'a ast::Name,
     ) {
         let external = section.kind == SectionKind::External;
-        let global = match self.names.get(&NoCase(&name.text)) {
-            Some(Item::Global(i)) => Some(*i),
+        let global = match self.item(&name.text) {
+            Ok(Some(Item::Global(i))) => Some(Ok(i)),
+            Err(reported) => Some(Err(reported)),
             _ => None,
         };
         let pou = &self.pous[index];
@@ -419,6 +498,7 @@ impl<'a> Checker<'a, '_> {
         if is_pou || pou.names.contains_key(&NoCase(&name.text)) {
             let first = match pou.names.get(&NoCase(&name.text)) {
                 Some(Local::Variable(i)) if !is_pou => pou.variables[*i].name.span,
+                Some(Local::Wrong(_, first)) => *first,
                 _ => pou.ast.name.span,
             };
             let place = self.place_text(self.file, first);
@@ -426,27 +506,38 @@ impl<'a> Checker<'a, '_> {
                 "'{}' is already declared on {place} (upper and lower case are the same)",
                 name.text
             );
-            self.report(codes::DUPLICATE_NAME, name.span, message);
+            let reported = self.report(codes::DUPLICATE_NAME, name.span, message);
             // It still has a type and a start value to check.
             if !external {
                 let info = self.new_variable(section, declaration, name);
                 self.pous[index].variables.push(info);
             }
+            let pou = &mut self.pous[index];
+            let wrong = Local::Wrong(reported, first);
+            let before = pou.names.insert(NoCase(&name.text), wrong);
+            let is_parameter = |i: usize| {
+                let class = pou.variables[i].class;
+                matches!(class, Class::Input | Class::Output | Class::InOut)
+            };
+            let was_parameter = matches!(before, Some(Local::Variable(i)) if is_parameter(i));
+            if was_parameter || !external && is_parameter(pou.variables.len() - 1) {
+                pou.wrong_parameters = Some(reported);
+            }
             return;
         }
         let local = if external {
-            if global.is_none() {
+            Local::External(global.unwrap_or_else(|| {
                 let message = format!("there is no global variable '{}'", name.text);
-                self.report(codes::EXTERNAL_MISMATCH, name.span, message);
+                let reported = self.report(codes::EXTERNAL_MISMATCH, name.span, message);
                 self.help("declare it in VAR_GLOBAL");
-            }
-            Local::External(global)
+                Err(reported)
+            }))
         } else {
-            if let Some(global) = global {
+            if let Some(Ok(global)) = global {
                 let (file, span) = (self.globals[global].file, self.globals[global].name.span);
                 let place = self.place_text(file, span);
                 let message = format!("'{}' hides the global variable on {place}", name.text);
-                self.report(codes::HIDES_GLOBAL, name.span, message);
+                self.warn(codes::HIDES_GLOBAL, name.span, message);
             }
             let info = self.new_variable(section, declaration, name);
             self.pous[index].variables.push(info);
@@ -458,11 +549,14 @@ impl<'a> Checker<'a, '_> {
     /// R-3.1.6.
     fn check_external(&mut self, section: &Section, declaration: &'a Declaration, ty: TypeId) {
         for name in &declaration.names {
-            let Some(Item::Global(global)) = self.names.get(&NoCase(&name.text)) else {
+            // Without one, or with two, it has an error already.
+            let Ok(Some(Item::Global(global))) = self.item(&name.text) else {
                 continue;
             };
-            let global = &self.globals[*global];
-            let (is_constant, its) = (global.class == Class::Constant, global.ty);
+            let var = VarRef::Global(global);
+            let is_constant = self.variable(var).class == Class::Constant;
+            // An error in one of the types is there already.
+            let types = (self.variable_type(var, name.span), ty.known());
             if section.constant.is_some() != is_constant {
                 let message = if is_constant {
                     format!(
@@ -473,7 +567,10 @@ impl<'a> Checker<'a, '_> {
                     format!("the global variable '{}' isn't CONSTANT", name.text)
                 };
                 self.report(codes::EXTERNAL_MISMATCH, name.span, message);
-            } else if its != ty && its != TypeId::UNKNOWN && ty != TypeId::UNKNOWN {
+            } else if let (Ok(its), Ok(ty)) = types {
+                if its == ty {
+                    continue;
+                }
                 let message = format!(
                     "the global variable '{}' is {}, not {}",
                     name.text,
@@ -507,21 +604,22 @@ impl<'a> Checker<'a, '_> {
 
     /// The type that an expression stands for. After an error it is unknown.
     pub(super) fn type_of(&mut self, node: &'a Node<TypeExpr>) -> TypeId {
+        self.good_type(node).unwrap_or_else(TypeId::unknown)
+    }
+
+    fn good_type(&mut self, node: &'a Node<TypeExpr>) -> Outcome<TypeId> {
         match &node.value {
-            TypeExpr::Bad => TypeId::UNKNOWN,
-            TypeExpr::Elementary(ty) => TypeId::of(*ty),
-            TypeExpr::Text(None) => self.types.text(80),
+            TypeExpr::Bad(reported) => Err(*reported),
+            TypeExpr::Elementary(ty) => Ok(TypeId::of(*ty)),
+            TypeExpr::Text(None) => Ok(self.types.text(80)),
             TypeExpr::Text(Some(length)) => {
-                let Some(value) = self.constant_integer(length) else {
-                    return TypeId::UNKNOWN;
-                };
+                let value = self.constant_integer(length)?;
                 match u8::try_from(value) {
-                    Ok(length) if (1..=MAX_TEXT).contains(&length) => self.types.text(length),
+                    Ok(length) if (1..=MAX_TEXT).contains(&length) => Ok(self.types.text(length)),
                     _ => {
                         let message =
                             format!("a STRING has a length from 1 to {MAX_TEXT}, not {value}");
-                        self.report(codes::BAD_BOUNDS, length.span, message);
-                        TypeId::UNKNOWN
+                        Err(self.report(codes::BAD_BOUNDS, length.span, message))
                     }
                 }
             }
@@ -535,19 +633,16 @@ impl<'a> Checker<'a, '_> {
         span: Span,
         bounds: &'a [(Node<ast::Expr>, Node<ast::Expr>)],
         element: &'a Node<TypeExpr>,
-    ) -> TypeId {
-        let element = self.type_of(element);
+    ) -> Outcome<TypeId> {
+        let element = self.good_type(element);
         let mut values = Vec::new();
         for (low, high) in bounds {
             let place = low.span.to(high.span);
             let (low, high) = (self.array_bound(low), self.array_bound(high));
-            let (Some(low), Some(high)) = (low, high) else {
-                return TypeId::UNKNOWN;
-            };
+            let (low, high) = (low?, high?);
             if low > high {
                 let message = format!("the lowest index {low} is above the highest {high}");
-                self.report(codes::BAD_BOUNDS, place, message);
-                return TypeId::UNKNOWN;
+                return Err(self.report(codes::BAD_BOUNDS, place, message));
             }
             values.push((low, high));
         }
@@ -556,62 +651,56 @@ impl<'a> Checker<'a, '_> {
                 "an array has at most {MAX_DIMENSIONS} dimensions, not {}",
                 values.len()
             );
-            self.report(codes::BAD_BOUNDS, span, message);
-            return TypeId::UNKNOWN;
+            return Err(self.report(codes::BAD_BOUNDS, span, message));
         }
-        if element == TypeId::UNKNOWN {
-            return TypeId::UNKNOWN;
-        }
-        self.types.array(values, element)
+        Ok(self.types.array(values, element?))
     }
 
-    fn array_bound(&mut self, node: &'a Node<ast::Expr>) -> Option<i32> {
+    fn array_bound(&mut self, node: &'a Node<ast::Expr>) -> Outcome<i32> {
         let value = self.constant_integer(node)?;
-        let bound = i32::try_from(value).ok();
-        if bound.is_none() {
+        i32::try_from(value).map_err(|_| {
             let message = format!("{value} is too large for an index, which must fit DINT");
-            self.report(codes::BAD_BOUNDS, node.span, message);
-        }
-        bound
+            self.report(codes::BAD_BOUNDS, node.span, message)
+        })
     }
 
     /// A type of `TYPE`, worked out if needed. `span` is where it is used.
-    pub(super) fn type_by_index(&mut self, index: usize, span: Span) -> TypeId {
+    pub(super) fn type_by_index(&mut self, index: usize, span: Span) -> Outcome<TypeId> {
         let info = &self.type_infos[index];
         match info.ty {
             Lazy::Done(ty) => {
-                self.types_met = self.types_met.max(info.depth);
-                ty
+                self.met = self.met.max(info.depth);
+                ty.known()
             }
             Lazy::Busy => {
-                let message = format!("the type '{}' contains itself", info.declaration.name.text);
-                self.report(codes::NEEDS_ITSELF, span, message);
-                TypeId::UNKNOWN
+                let message = format!("the type '{}' needs itself", info.declaration.name.text);
+                let reported = self.report(codes::NEEDS_ITSELF, span, message);
+                self.type_infos[index].ty = Lazy::Done(TypeId::unknown(reported));
+                Err(reported)
             }
-            Lazy::NotYet if self.type_depth >= MAX_TYPE_DEPTH => {
-                self.types_too_deep(span);
-                TypeId::UNKNOWN
-            }
+            Lazy::NotYet if self.depth >= MAX_TYPE_DEPTH => Err(self.too_deep(span)),
             Lazy::NotYet => self.named_type(index),
         }
     }
 
-    fn type_with_name(&mut self, name: &'a ast::Name) -> TypeId {
+    fn type_with_name(&mut self, name: &'a ast::Name) -> Outcome<TypeId> {
+        let item = self.item(&name.text)?;
         if let Some(block) = Block::from_name(&name.text) {
-            return self.types.standard_block(block);
+            return Ok(self.types.standard_block(block));
         }
-        let what = match self.names.get(&NoCase(&name.text)) {
-            Some(Item::Type(i)) => return self.type_by_index(*i, name.span),
+        let what = match item {
+            Some(Item::Type(i)) => return self.type_by_index(i, name.span),
             Some(Item::Pou(i)) => {
-                if let Some(block) = self.pous[*i].block {
-                    return block;
+                if let Some(block) = self.pous[i].block {
+                    return Ok(block);
                 }
-                format!("'{}' is a {}", name.text, self.pous[*i].ast.kind.text())
+                format!("'{}' is a {}", name.text, self.pous[i].ast.kind.text())
             }
             Some(Item::Global(_)) => format!("'{}' is a variable", name.text),
+            Some(Item::Wrong(reported, ..)) => return Err(reported),
             None => {
                 let message = format!("there is no type '{}'", name.text);
-                self.report(codes::BAD_TYPE, name.span, message);
+                let reported = self.report(codes::BAD_TYPE, name.span, message);
                 let foreign = FOREIGN_TYPES
                     .iter()
                     .find(|(foreign, _)| foreign.eq_ignore_ascii_case(&name.text));
@@ -620,11 +709,10 @@ impl<'a> Checker<'a, '_> {
                 } else if let Some(like) = self.type_like(&name.text) {
                     self.help(format!("did you mean {like}?"));
                 }
-                return TypeId::UNKNOWN;
+                return Err(reported);
             }
         };
-        self.report(codes::BAD_TYPE, name.span, format!("{what}, not a type"));
-        TypeId::UNKNOWN
+        Err(self.report(codes::BAD_TYPE, name.span, format!("{what}, not a type")))
     }
 
     fn type_like(&mut self, wrong: &str) -> Option<String> {
@@ -632,7 +720,7 @@ impl<'a> Checker<'a, '_> {
         let declared = self.names.iter().filter_map(|(name, item)| match item {
             Item::Type(_) => Some(name.0),
             Item::Pou(i) => self.pous[*i].block.map(|_| name.0),
-            Item::Global(_) => None,
+            Item::Global(_) | Item::Wrong(..) => None,
         });
         let elementary = plc_vm::Elementary::ALL.iter().map(|ty| ty.name());
         let blocks = Block::ALL.iter().map(|block| block.name());
@@ -642,68 +730,57 @@ impl<'a> Checker<'a, '_> {
         similar(wrong, names.into_iter()).map(str::to_string)
     }
 
-    fn types_too_deep(&mut self, span: Span) {
-        let message = format!("more than {MAX_TYPE_DEPTH} types inside each other");
-        self.report(codes::NESTED_TOO_DEEP, span, message);
-    }
-
     /// Works out a type of `TYPE`. It must not be busy.
-    fn named_type(&mut self, index: usize) -> TypeId {
+    fn named_type(&mut self, index: usize) -> Outcome<TypeId> {
         let info = &mut self.type_infos[index];
         if let Lazy::Done(ty) = info.ty {
-            return ty;
+            return ty.known();
         }
         info.ty = Lazy::Busy;
         let (file, declaration) = (info.file, info.declaration);
-        // The depth is counted from below, so that it doesn't depend on the order in the files.
-        self.type_depth += 1;
-        let met = std::mem::take(&mut self.types_met);
-        let ty = self.elsewhere(file, None, |c| {
-            let ty = c.type_body(declaration);
-            let layout = c.types.layout(ty);
-            let depth = layout.map_or(0, |layout| layout.depth as usize);
-            if depth.max(c.types_met + 1) > MAX_TYPE_DEPTH {
-                c.types_too_deep(declaration.name.span);
-                c.types_met = 0;
-                return TypeId::UNKNOWN;
-            }
-            c.types_met += 1;
-            ty
+        let place = declaration.name.span;
+        let (ty, depth) = self.elsewhere(file, None, |c| {
+            c.deeper(place, |c| {
+                let ty = c.type_body(declaration)?;
+                // Arrays without a name count too.
+                let layout = c.types.layout(ty);
+                let depth = layout.map_or(0, |layout| layout.depth as usize);
+                c.met = c.met.max(depth.saturating_sub(1));
+                Ok(ty)
+            })
         });
-        self.type_depth -= 1;
-        self.type_infos[index].depth = self.types_met;
-        self.types_met = self.types_met.max(met);
-        self.type_infos[index].ty = Lazy::Done(ty);
+        self.type_infos[index].depth = depth;
+        self.type_infos[index].ty = Lazy::Done(ty.unwrap_or_else(TypeId::unknown));
         ty
     }
 
-    fn type_body(&mut self, declaration: &'a ast::TypeDecl) -> TypeId {
+    fn type_body(&mut self, declaration: &'a ast::TypeDecl) -> Outcome<TypeId> {
         let name = declaration.name.text.to_string();
         match &declaration.body {
-            TypeBody::Bad => TypeId::UNKNOWN,
-            TypeBody::Alias { ty, .. } => self.type_of(ty),
+            TypeBody::Bad(reported) => Err(*reported),
+            TypeBody::Alias { ty, .. } => self.good_type(ty),
             TypeBody::Enumeration { values, start } => {
-                let values = self.enumeration_values(values);
-                let start = match start {
-                    None => values.first().map_or(0, |(_, number)| *number),
-                    Some(start) => {
-                        let found = values
-                            .iter()
-                            .find(|(value, _)| value.eq_ignore_ascii_case(&start.text));
-                        if found.is_none() {
-                            let message =
-                                format!("'{}' is not in the list of '{name}'", start.text);
-                            self.report(codes::UNDECLARED, start.span, message);
-                        }
-                        found.map_or(0, |(_, number)| *number)
-                    }
+                let list = self.enumeration_values(values);
+                let start_name = start.as_ref().or(values.first().map(|value| &value.name));
+                let Some(start_name) = start_name else {
+                    return Err(self.bug(declaration.name.span, "an enumeration without values"));
                 };
-                self.types.add(Type::Enumeration(Enumeration {
+                let is_start = |name: &str| name.eq_ignore_ascii_case(&start_name.text);
+                if !values.iter().any(|value| is_start(&value.name.text)) {
+                    let message = format!("'{}' is not in the list of '{name}'", start_name.text);
+                    return Err(self.report(codes::UNDECLARED, start_name.span, message));
+                }
+                let values = list?;
+                let start = values.iter().find(|(name, _)| is_start(name));
+                let Some((_, start)) = start.cloned() else {
+                    return Err(self.bug(start_name.span, "a value without a number"));
+                };
+                Ok(self.types.add(Type::Enumeration(Enumeration {
                     name,
                     positions: Positions::new(values.iter().map(|(name, _)| name.as_str())),
                     values,
                     start,
-                }))
+                })))
             }
             TypeBody::Structure { members } => {
                 let (members, nodes) = self.structure_members(declaration, members);
@@ -713,17 +790,19 @@ impl<'a> Checker<'a, '_> {
                     members,
                 }));
                 self.member_types.insert(ty, nodes);
-                ty
+                Ok(ty)
             }
         }
     }
 
-    /// R-4.3.1 and R-4.3.2.
-    fn enumeration_values(&mut self, values: &'a [ast::EnumValue]) -> Vec<(String, i16)> {
+    /// R-4.3.1 and R-4.3.2. With an error in one value there is no enumeration at all, so that
+    /// uses of this value give no second error.
+    fn enumeration_values(&mut self, values: &'a [ast::EnumValue]) -> Outcome<Vec<(String, i16)>> {
         let mut names: HashMap<NoCase<'a>, Span> = HashMap::new();
         let mut numbers: HashMap<i16, &'a str> = HashMap::new();
         let mut result = Vec::new();
-        let mut next: Option<i128> = Some(0);
+        let mut complete = Ok(());
+        let mut next: Outcome<i128> = Ok(0);
         for value in values {
             let name = &value.name;
             let number = match &value.number {
@@ -734,27 +813,34 @@ impl<'a> Checker<'a, '_> {
             if let Some(first) = names.insert(NoCase(&name.text), name.span) {
                 let place = self.place_text(self.file, first);
                 let message = format!("'{}' is already in this list, on {place}", name.text);
-                self.report(codes::DUPLICATE_NAME, name.span, message);
+                let reported = self.report(codes::DUPLICATE_NAME, name.span, message);
+                // Without this value, the ones behind it would have other numbers.
+                (next, complete) = (Err(reported), Err(reported));
                 continue;
             }
-            let Some(number) = number else {
-                continue;
+            let number = match number {
+                Ok(number) => number,
+                Err(reported) => {
+                    complete = Err(reported);
+                    continue;
+                }
             };
             let Ok(number) = i16::try_from(number) else {
                 let span = value.number.as_ref().map_or(name.span, |n| n.span);
                 let message = format!("'{}' would be {number}, which doesn't fit INT", name.text);
-                self.report(codes::OUT_OF_RANGE, span, message);
-                next = None;
+                let reported = self.report(codes::OUT_OF_RANGE, span, message);
+                (next, complete) = (Err(reported), Err(reported));
                 continue;
             };
             if let Some(other) = numbers.insert(number, &name.text) {
                 let message = format!("'{}' and '{other}' are both {number}", name.text);
-                self.report(codes::DUPLICATE_NAME, name.span, message);
+                let reported = self.report(codes::DUPLICATE_NAME, name.span, message);
+                (next, complete) = (Err(reported), Err(reported));
                 continue;
             }
             result.push((name.text.to_string(), number));
         }
-        result
+        complete.map(|()| result)
     }
 
     fn structure_members(
@@ -766,25 +852,29 @@ impl<'a> Checker<'a, '_> {
             let message = format!("the structure '{}' has no members", declaration.name.text);
             self.report(codes::SYNTAX, declaration.name.span, message);
         }
-        let mut names: HashMap<NoCase<'a>, Span> = HashMap::new();
-        let (mut result, mut nodes) = (Vec::new(), Vec::new());
+        let mut names: HashMap<NoCase<'a>, (Span, usize)> = HashMap::new();
+        let (mut result, mut nodes): (Vec<Member>, _) = (Vec::new(), Vec::new());
         for member in members {
             if let Some(at) = &member.at {
                 let message = "a member of a structure can't have an address";
                 self.report(codes::BAD_AT, at.span, message);
             }
-            let ty = self.type_of(&member.ty);
+            let mut ty = self.type_of(&member.ty);
             if self.types.has_block(ty) {
                 let message = "a structure can't hold an instance; use a FUNCTION_BLOCK";
-                self.report(codes::BAD_TYPE, member.ty.span, message);
+                // A block of the program has no size yet, so nothing can be made of it.
+                ty = TypeId::unknown(self.report(codes::BAD_TYPE, member.ty.span, message));
             }
             for name in &member.names {
-                if let Some(first) = names.insert(NoCase(&name.text), name.span) {
+                if let Some((first, position)) = names.get(&NoCase(&name.text)).copied() {
                     let place = self.place_text(self.file, first);
                     let message = format!("the member '{}' is already on {place}", name.text);
-                    self.report(codes::DUPLICATE_NAME, name.span, message);
+                    let reported = self.report(codes::DUPLICATE_NAME, name.span, message);
+                    // Nobody knows which one is meant where the name is used.
+                    result[position].ty = TypeId::unknown(reported);
                     continue;
                 }
+                names.insert(NoCase(&name.text), (name.span, result.len()));
                 result.push(Member {
                     name: name.text.to_string(),
                     ty,
@@ -800,17 +890,21 @@ impl<'a> Checker<'a, '_> {
 
     /// Which block contains which: circles, depth and size.
     fn block_layouts(&mut self) {
+        let contained = |v: &VarInfo| match v.ty {
+            Lazy::Done(ty) if is_in_instance(v.class) => self.block_in(ty),
+            _ => None,
+        };
         let edges: Vec<Vec<usize>> = self
             .pous
             .iter()
             .map(|pou| {
-                let contained = pou.variables.iter().filter(|v| is_in_instance(v.class));
-                let mut blocks: Vec<usize> =
-                    contained.filter_map(|v| self.block_in(v.ty)).collect();
+                let mut blocks: Vec<usize> = pou.variables.iter().filter_map(contained).collect();
                 blocks.dedup();
                 blocks
             })
             .collect();
+        // Why a block has no size.
+        let mut wrong: HashMap<usize, Reported> = HashMap::new();
         let graph::Components { of, order } = graph::components(&edges);
         for index in order {
             let pou = &self.pous[index];
@@ -819,45 +913,53 @@ impl<'a> Checker<'a, '_> {
                 continue;
             };
             let mut packer = Packer::default();
-            let mut complete = true;
-            let mut circles = Vec::new();
+            let mut complete = Ok(());
             for i in 0..self.pous[index].variables.len() {
                 let variable = &self.pous[index].variables[i];
                 if !is_in_instance(variable.class) {
                     continue;
                 }
-                let inner = self.block_in(variable.ty);
-                if inner.is_some_and(|inner| of[inner] == of[index]) {
-                    circles.push(i);
-                    continue;
-                }
-                match self.types.layout(self.pous[index].variables[i].ty) {
-                    Some(layout) => {
-                        packer.add(layout);
-                    }
-                    None => complete = false,
-                }
-            }
-            for i in circles {
-                let variable = &mut self.pous[index].variables[i];
-                variable.ty = TypeId::UNKNOWN;
-                let span = variable
+                let place = variable
                     .declaration
                     .map_or(variable.name.span, |d| d.ty.span);
-                let message = format!(
-                    "'{}' would contain itself: an instance can't be inside its own block",
-                    self.pous[index].ast.name.text
-                );
-                self.report(codes::NEEDS_ITSELF, span, message);
-                complete = false;
+                let ty = match self.variable_type(VarRef::Local(index, i), place) {
+                    Ok(ty) => ty,
+                    Err(reported) => {
+                        complete = Err(reported);
+                        continue;
+                    }
+                };
+                let inner = self.block_in(ty);
+                if inner.is_some_and(|inner| of[inner] == of[index]) {
+                    let message = format!(
+                        "'{}' would contain itself: an instance can't be inside its own block",
+                        self.pous[index].ast.name.text
+                    );
+                    let reported = self.report(codes::NEEDS_ITSELF, place, message);
+                    self.pous[index].variables[i].ty = Lazy::Done(TypeId::unknown(reported));
+                    complete = Err(reported);
+                    continue;
+                }
+                match (
+                    self.types.layout(ty),
+                    inner.and_then(|inner| wrong.get(&inner)),
+                ) {
+                    (Ok(layout), _) => {
+                        packer.add(layout);
+                    }
+                    (Err(Some(reported)), _) => complete = Err(reported),
+                    (Err(None), Some(reported)) => complete = Err(*reported),
+                    (Err(None), None) => complete = Err(self.bug(place, "a type without a size")),
+                }
             }
-            if !complete {
+            if let Err(reported) = complete {
+                wrong.insert(index, reported);
                 continue;
             }
             let mut layout = packer.finish();
             if layout.depth as usize > MAX_TYPE_DEPTH {
                 // Once: what contains this one starts to count again.
-                self.types_too_deep(self.pous[index].ast.name.span);
+                self.too_deep(self.pous[index].ast.name.span);
                 layout.depth = 0;
             }
             layout.size = layout.size.max(1);
@@ -877,37 +979,38 @@ impl<'a> Checker<'a, '_> {
     /// A single variable that is larger than any memory. The sum of all is checked when the
     /// memory is laid out.
     fn check_size(&mut self, var: VarRef) {
-        let ty = self.variable(var).ty;
-        let Some(Layout { size, depth, .. }) = self.types.layout(ty) else {
+        let variable = self.variable(var);
+        let Lazy::Done(ty) = variable.ty else {
             return;
         };
-        if depth as usize > MAX_TYPE_DEPTH {
-            self.variable_mut(var).ty = TypeId::UNKNOWN;
-            let variable = self.variable(var);
-            let name = variable.name.span;
-            let span = variable.declaration.map_or(name, |d| d.ty.span);
-            self.file = variable.file;
-            self.types_too_deep(span);
+        let (name, class) = (variable.name, variable.class);
+        let place = variable.declaration.map_or(name.span, |d| d.ty.span);
+        self.file = variable.file;
+        // Without a size it has an error already.
+        let Ok(Layout { size, depth, .. }) = self.types.layout(ty) else {
             return;
-        }
-        if size > MAX_MEMORY.into() && self.variable(var).class != Class::InOut {
-            let variable = self.variable_mut(var);
-            variable.ty = TypeId::UNKNOWN;
-            let (file, name) = (variable.file, variable.name);
-            self.file = file;
+        };
+        let reported = if depth as usize > MAX_TYPE_DEPTH {
+            self.too_deep(place)
+        } else if size > MAX_MEMORY.into() && class != Class::InOut {
             let message = format!(
                 "'{}' needs {size} bytes; a program has at most {MAX_MEMORY}",
                 name.text
             );
-            self.report(codes::TOO_MUCH_MEMORY, name.span, message);
-        }
+            self.report(codes::TOO_MUCH_MEMORY, name.span, message)
+        } else {
+            return;
+        };
+        self.variable_mut(var).ty = Lazy::Done(TypeId::unknown(reported));
     }
 
     // Step 4: start values
 
     pub(super) fn start_values(&mut self) {
         for ty in 0..self.type_infos.len() {
-            self.type_start(ty);
+            let place = self.type_infos[ty].declaration.name.span;
+            // An error is there already, and nobody needs the value here.
+            let _ = self.type_start(ty, place);
             self.member_starts(ty);
         }
         for global in 0..self.globals.len() {
@@ -948,7 +1051,13 @@ impl<'a> Checker<'a, '_> {
                         continue;
                     }
                     let member_type = structure.members[position].ty;
-                    let start = start.get_or_insert_with(|| c.declared_start(member, member_type));
+                    let start = start.get_or_insert_with(|| {
+                        let start = member_type
+                            .known()
+                            .and_then(|ty| c.declared_start(member, ty));
+                        // With an error there will be no program.
+                        start.unwrap_or_default()
+                    });
                     let start = start.clone();
                     c.types.set_start(ty, position, start);
                 }
@@ -958,20 +1067,24 @@ impl<'a> Checker<'a, '_> {
 
     fn variable_start(&mut self, var: VarRef) {
         let info = self.variable(var);
-        let (file, ty, class) = (info.file, info.ty, info.class);
-        let Some(declaration) = info.declaration else {
-            // The result of a FUNCTION.
-            if let VarRef::Local(pou, _) = var {
-                if let Some(result) = &self.pous[pou].ast.result {
-                    let start = self.elsewhere(file, Some(pou), |c| c.default_start(result, ty));
-                    self.variable_mut(var).start = start;
-                }
-            }
+        let (file, name, class) = (info.file, info.name.span, info.class);
+        if class == Class::Constant {
+            // An error is there already, and nobody needs the value here.
+            let _ = self.constant(var, name);
+            return;
+        }
+        let (pou, declaration) = (self.pou_of(var), info.declaration);
+        // With an error in the type there is nothing to compare a start value with.
+        let Ok(ty) = self.variable_type(var, name) else {
             return;
         };
-        let pou = match var {
-            VarRef::Global(_) => None,
-            VarRef::Local(pou, _) => Some(pou),
+        let Some(declaration) = declaration else {
+            // The result of a FUNCTION.
+            if let Some(result) = pou.and_then(|pou| self.pous[pou].ast.result.as_ref()) {
+                let start = self.elsewhere(file, pou, |c| c.default_start(result, ty));
+                self.variable_mut(var).start = start.unwrap_or_default();
+            }
+            return;
         };
         // `a, b : T := ...`: the first one has worked it out.
         let before = match var {
@@ -982,25 +1095,25 @@ impl<'a> Checker<'a, '_> {
             let same = before
                 .declaration
                 .is_some_and(|d| std::ptr::eq(d, declaration));
-            if same && class != Class::Constant {
+            if same {
                 let start = before.start.clone();
                 self.variable_mut(var).start = start;
                 return;
             }
         }
-        if class == Class::Constant && !self.types.has_block(ty) {
-            self.constant(var);
-            return;
-        }
         if class == Class::InOut || declaration.at.is_some() {
             return;
         }
         let start = self.elsewhere(file, pou, |c| c.declared_start(declaration, ty));
-        self.variable_mut(var).start = start;
+        self.variable_mut(var).start = start.unwrap_or_default();
     }
 
     /// The start value of a declaration, or else of its type.
-    pub(super) fn declared_start(&mut self, declaration: &'a Declaration, ty: TypeId) -> Start {
+    pub(super) fn declared_start(
+        &mut self,
+        declaration: &'a Declaration,
+        ty: TypeId,
+    ) -> Outcome<Start> {
         match &declaration.start {
             Some(start) => self.start_value(start, ty, &declaration.ty),
             None => self.default_start(&declaration.ty, ty),
@@ -1008,10 +1121,12 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// The start value that a type gives by itself (R-3.3.1).
-    pub(super) fn default_start(&mut self, node: &'a Node<TypeExpr>, ty: TypeId) -> Start {
-        match &node.value {
+    pub(super) fn default_start(&mut self, node: &'a Node<TypeExpr>, ty: TypeId) -> Outcome<Start> {
+        let ty = ty.known()?;
+        Ok(match &node.value {
             TypeExpr::Name(name) => match self.names.get(&NoCase(&name.text)) {
-                Some(Item::Type(i)) => self.type_start(*i),
+                Some(Item::Type(i)) => self.type_start(*i, name.span)?,
+                // A block has the start values of its variables.
                 _ => Start::Default,
             },
             TypeExpr::Array { element, .. } => {
@@ -1020,43 +1135,50 @@ impl<'a> Checker<'a, '_> {
                     element: inner,
                 } = self.types.get(ty)
                 else {
-                    return Start::Default;
+                    return Err(self.bug(node.span, "an array that is something else"));
                 };
                 let count = u32::try_from(TypeTable::elements(bounds)).unwrap_or(u32::MAX);
-                match self.default_start(element, *inner) {
+                match self.default_start(element, *inner)? {
                     Start::Default => Start::Default,
                     start => Start::List(Arc::new([(count, start)])),
                 }
             }
-            _ => Start::Default,
-        }
+            TypeExpr::Bad(reported) => return Err(*reported),
+            TypeExpr::Elementary(_) | TypeExpr::Text(_) => Start::Default,
+        })
     }
 
     /// The start value of an alias. `Default` for the other types.
-    fn type_start(&mut self, index: usize) -> Start {
+    fn type_start(&mut self, index: usize, span: Span) -> Outcome<Start> {
         let info = &mut self.type_infos[index];
         let (file, declaration) = (info.file, info.declaration);
         match &info.start {
             Lazy::Done(start) => return start.clone(),
             Lazy::Busy => {
-                self.elsewhere(file, None, |c| {
+                let reported = self.elsewhere(file, None, |c| {
                     let name = &declaration.name;
                     let message = format!("the start value of '{}' needs itself", name.text);
-                    c.report(codes::NEEDS_ITSELF, name.span, message);
+                    c.report(codes::NEEDS_ITSELF, name.span, message)
                 });
-                return Start::Default;
+                self.type_infos[index].start = Lazy::Done(Err(reported));
+                return Err(reported);
             }
             Lazy::NotYet => info.start = Lazy::Busy,
         }
-        let start = match (&declaration.body, &info.ty) {
-            (TypeBody::Alias { ty, start }, Lazy::Done(id)) if *id != TypeId::UNKNOWN => {
-                let id = *id;
+        let id = self.type_by_index(index, span);
+        let start = match (&declaration.body, id) {
+            (_, Err(reported)) => Err(reported),
+            (TypeBody::Alias { ty, start }, Ok(id)) => {
                 self.elsewhere(file, None, |c| match start {
                     Some(start) => c.start_value(start, id, ty),
                     None => c.default_start(ty, id),
                 })
             }
-            _ => Start::Default,
+            // They have it in the type.
+            (TypeBody::Enumeration { .. } | TypeBody::Structure { .. }, Ok(_)) => {
+                Ok(Start::Default)
+            }
+            (TypeBody::Bad(reported), Ok(_)) => Err(*reported),
         };
         self.type_infos[index].start = Lazy::Done(start.clone());
         start

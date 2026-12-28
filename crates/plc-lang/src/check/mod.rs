@@ -4,8 +4,9 @@
 //! which POU calls which. Types and constants are worked out when something first needs them,
 //! because they may stand in any order and need each other.
 //!
-//! Something with an error gets [`TypeId::UNKNOWN`] or `None`. That is silent: everything that
-//! meets it stays silent too, so one mistake gives one error.
+//! After an error the result is a [`Reported`], or something that holds one. Everything that
+//! meets it stays silent, so one mistake gives one error. "Not worked out yet" is another thing,
+//! see [`Lazy`].
 
 mod calls;
 mod constants;
@@ -17,13 +18,14 @@ mod statements;
 
 use std::collections::{HashMap, HashSet};
 
-use plc_vm::memory::MAX_CALLS;
+use plc_vm::memory::{MAX_CALLS, MAX_TYPE_DEPTH};
 
 use super::ast::{self, Node, PouKind, SectionKind};
 use super::codes;
 use super::diag::{severity, Severity};
 use super::literal::Value;
 use super::names::{similar, NoCase};
+use super::reported::{Outcome, Reported, Reports};
 use super::source::{FileId, Problem, Span};
 use super::tree::{self, Checked, Class, PouId};
 use super::types::{Start, TypeId, TypeTable};
@@ -46,14 +48,18 @@ enum Item {
     Pou(usize),
     Type(usize),
     Global(usize),
+    /// It has an error, such as two declarations. The place is that of the first one.
+    Wrong(Reported, FileId, Span),
 }
 
 /// What a name in a POU is, before the names of the project.
 #[derive(Copy, Clone)]
 enum Local {
     Variable(usize),
-    /// `VAR_EXTERNAL`: the global variable. `None` when there is none.
-    External(Option<usize>),
+    /// `VAR_EXTERNAL`: the global variable.
+    External(Outcome<usize>),
+    /// It is declared twice. The place is that of the first one.
+    Wrong(Reported, Span),
 }
 
 /// A variable of the project or of a POU.
@@ -64,7 +70,7 @@ enum VarRef {
 }
 
 /// Something that is worked out when it is first needed.
-#[derive(Clone)]
+#[derive(Copy, Clone)]
 enum Lazy<T> {
     NotYet,
     /// Being worked out now. Needing it again is a circle.
@@ -76,23 +82,33 @@ struct TypeInfo<'a> {
     file: FileId,
     declaration: &'a ast::TypeDecl,
     ty: Lazy<TypeId>,
-    /// Most named types inside each other, with this one.
+    /// Most types and constants that need each other in a row, with this one.
     depth: usize,
     /// The start value of an alias.
-    start: Lazy<Start>,
+    start: Lazy<Outcome<Start>>,
+}
+
+/// The value of a constant.
+#[derive(Clone)]
+enum Constant {
+    Single(Value),
+    /// A structure or array. Its value is the start value of the variable.
+    Whole,
 }
 
 struct VarInfo<'a> {
     file: FileId,
     name: &'a ast::Name,
     declaration: Option<&'a ast::Declaration>,
-    ty: TypeId,
+    ty: Lazy<TypeId>,
+    /// Most constants and types in a row that the type needs.
+    type_depth: usize,
     class: Class,
     retain: bool,
     start: Start,
-    /// The value of a constant. `None` inside when it is a structure or array, or has an error.
-    value: Lazy<Option<Value>>,
-    /// Most constants inside each other, with this one.
+    /// The value of a constant.
+    value: Lazy<Outcome<Constant>>,
+    /// Most constants and types that need each other in a row, with this constant.
     depth: usize,
     /// An instance that is called or passed on.
     used: bool,
@@ -102,11 +118,13 @@ struct PouInfo<'a> {
     file: FileId,
     ast: &'a ast::Pou,
     block: Option<TypeId>,
-    result: TypeId,
     names: HashMap<NoCase<'a>, Local>,
     variables: Vec<VarInfo<'a>>,
-    /// Positions of the `VAR_IN_OUT`.
+    /// Positions of the `VAR_IN_OUT`, and of these and the inputs.
     in_outs: Vec<usize>,
+    inputs: Vec<usize>,
+    /// A parameter is declared twice, so nobody knows how many there are.
+    wrong_parameters: Option<Reported>,
     /// The POUs it calls, with the place of the first call of each.
     calls: Vec<(usize, Span)>,
     body: Vec<tree::Statement>,
@@ -114,7 +132,7 @@ struct PouInfo<'a> {
 
 struct Checker<'a, 's> {
     sources: &'s Sources<'s>,
-    problems: Vec<Problem>,
+    problems: Reports,
     types: TypeTable,
     /// How the members of each structure are declared.
     member_types: HashMap<TypeId, Vec<&'a Node<ast::TypeExpr>>>,
@@ -129,11 +147,9 @@ struct Checker<'a, 's> {
     /// Only constants are allowed here.
     in_constant: bool,
     /// Types and constants that are being worked out inside each other.
-    type_depth: usize,
-    constant_depth: usize,
+    depth: usize,
     /// The highest depth of the types and constants that the current one has met.
-    types_met: usize,
-    constants_met: usize,
+    met: usize,
     /// Variables of the FOR statements around this place.
     loop_variables: Vec<usize>,
     loops: usize,
@@ -141,7 +157,7 @@ struct Checker<'a, 's> {
     /// Which POU calls which, to have each pair once.
     called: HashSet<(usize, usize)>,
     /// Names without a declaration that have an error already, by POU.
-    undeclared: HashSet<(Option<usize>, NoCase<'a>)>,
+    undeclared: HashMap<(Option<usize>, NoCase<'a>), Reported>,
     /// The result of `call_order`.
     order: Vec<PouId>,
     /// "Did you mean" is a search over all names, so not for each of a thousand errors.
@@ -154,7 +170,7 @@ impl<'a, 's> Checker<'a, 's> {
     fn new(sources: &'s Sources<'s>) -> Self {
         Self {
             sources,
-            problems: Vec::new(),
+            problems: Reports::default(),
             types: TypeTable::default(),
             member_types: HashMap::new(),
             names: HashMap::new(),
@@ -164,14 +180,12 @@ impl<'a, 's> Checker<'a, 's> {
             file: FileId(0),
             pou: None,
             in_constant: false,
-            type_depth: 0,
-            constant_depth: 0,
-            types_met: 0,
-            constants_met: 0,
+            depth: 0,
+            met: 0,
             loop_variables: Vec::new(),
             loops: 0,
             called: HashSet::new(),
-            undeclared: HashSet::new(),
+            undeclared: HashMap::new(),
             order: Vec::new(),
             suggestions: MAX_SUGGESTIONS,
         }
@@ -179,21 +193,39 @@ impl<'a, 's> Checker<'a, 's> {
 
     // Reporting
 
-    fn report(&mut self, code: &'static str, span: Span, message: impl Into<String>) {
-        self.problems.push(Problem {
+    fn problem(&self, code: &'static str, span: Span, message: String) -> Problem {
+        Problem {
             code,
             file: self.file,
             span,
-            message: message.into(),
+            message,
             help: None,
-        });
+        }
+    }
+
+    fn report(&mut self, code: &'static str, span: Span, message: impl Into<String>) -> Reported {
+        let problem = self.problem(code, span, message.into());
+        self.problems.error(problem)
+    }
+
+    fn warn(&mut self, code: &'static str, span: Span, message: String) {
+        let problem = self.problem(code, span, message);
+        self.problems.warning(problem);
+    }
+
+    /// Something that can't happen. When it does, the user must know that this part of the
+    /// program is missing.
+    fn bug(&mut self, span: Span, why: &str) -> Reported {
+        self.report(
+            codes::INTERNAL,
+            span,
+            format!("a bug in the compiler: {why}"),
+        )
     }
 
     /// Adds what to do to the last problem.
     fn help(&mut self, help: impl Into<String>) {
-        if let Some(problem) = self.problems.last_mut() {
-            problem.help = Some(help.into());
-        }
+        self.problems.help(help);
     }
 
     /// `src/a.st:12`, for a message about another place.
@@ -222,19 +254,27 @@ impl<'a, 's> Checker<'a, 's> {
         }
     }
 
-    /// The local variable with this name, or else the global one. `Err` when it is a
-    /// `VAR_EXTERNAL` with an error.
-    fn find_variable(&self, name: &str) -> Result<Option<VarRef>, ()> {
+    /// What the project has with this name.
+    fn item(&self, name: &str) -> Outcome<Option<Item>> {
+        match self.names.get(&NoCase(name)) {
+            Some(Item::Wrong(reported, ..)) => Err(*reported),
+            item => Ok(item.copied()),
+        }
+    }
+
+    /// The local variable with this name, or else the global one. An error when it is a wrong
+    /// `VAR_EXTERNAL`.
+    fn find_variable(&self, name: &str) -> Outcome<Option<VarRef>> {
         if let Some(pou) = self.pou {
             match self.pous[pou].names.get(&NoCase(name)) {
                 Some(Local::Variable(i)) => return Ok(Some(VarRef::Local(pou, *i))),
-                Some(Local::External(Some(i))) => return Ok(Some(VarRef::Global(*i))),
-                Some(Local::External(None)) => return Err(()),
+                Some(Local::External(global)) => return Ok(Some(VarRef::Global((*global)?))),
+                Some(Local::Wrong(reported, _)) => return Err(*reported),
                 None => {}
             }
         }
-        Ok(match self.names.get(&NoCase(name)) {
-            Some(Item::Global(i)) => Some(VarRef::Global(*i)),
+        Ok(match self.item(name)? {
+            Some(Item::Global(i)) => Some(VarRef::Global(i)),
             _ => None,
         })
     }
@@ -272,6 +312,35 @@ impl<'a, 's> Checker<'a, 's> {
         let result = inner(self);
         (self.file, self.pou) = before;
         result
+    }
+
+    /// Works out a type or constant that others need. Gives its depth too: how many of them need
+    /// each other in a row. That is counted from below, so it doesn't depend on the order in
+    /// the files.
+    fn deeper<T>(
+        &mut self,
+        place: Span,
+        inner: impl FnOnce(&mut Self) -> Outcome<T>,
+    ) -> (Outcome<T>, usize) {
+        self.depth += 1;
+        let before = std::mem::take(&mut self.met);
+        let mut result = inner(self);
+        if self.met >= MAX_TYPE_DEPTH {
+            result = Err(self.too_deep(place));
+            // Whatever needs this one starts to count again, or it has the same error.
+            self.met = 0;
+        }
+        self.depth -= 1;
+        let depth = self.met + 1;
+        self.met = before.max(depth);
+        (result, depth)
+    }
+
+    fn too_deep(&mut self, span: Span) -> Reported {
+        let message = format!(
+            "more than {MAX_TYPE_DEPTH} types inside each other, or constants that need each other"
+        );
+        self.report(codes::NESTED_TOO_DEEP, span, message)
     }
 
     // The end
@@ -349,19 +418,25 @@ impl<'a, 's> Checker<'a, 's> {
         if !has_errors {
             self.unused_instances();
         }
+        self.check_types();
         let variables = |infos: Vec<VarInfo<'_>>| -> Vec<tree::Variable> {
             infos
                 .into_iter()
                 .map(|info| tree::Variable {
                     name: info.name.text.to_string(),
-                    ty: info.ty,
+                    ty: match info.ty {
+                        Lazy::Done(ty) => ty,
+                        // `check_types` has reported it.
+                        Lazy::NotYet | Lazy::Busy => TypeId::BOOL,
+                    },
                     class: info.class,
                     retain: info.retain,
                     start: info.start,
                     at: info
                         .declaration
                         .and_then(|d| d.at.as_ref())
-                        .and_then(|at| at.value),
+                        // A wrong address has its error.
+                        .and_then(|at| at.value.ok()),
                     file: info.file,
                     span: info.name.span,
                 })
@@ -383,7 +458,19 @@ impl<'a, 's> Checker<'a, 's> {
             types: self.types,
             order: self.order,
         };
-        (checked, self.problems)
+        (checked, self.problems.into_vec())
+    }
+
+    /// Every variable has been looked at, also when something is wrong.
+    fn check_types(&mut self) {
+        let locals = self.pous.iter().flat_map(|pou| &pou.variables);
+        let all = self.globals.iter().chain(locals);
+        let is_open = |v: &&VarInfo| !matches!(v.ty, Lazy::Done(_));
+        let open: Vec<_> = all.filter(is_open).map(|v| (v.file, v.name.span)).collect();
+        for (file, span) in open {
+            self.file = file;
+            self.bug(span, "this variable has no type");
+        }
     }
 
     /// Instances that nothing calls (R-8.4.9). Only without errors: a call may be in a
@@ -394,13 +481,16 @@ impl<'a, 's> Checker<'a, 's> {
             .globals
             .iter()
             .chain(locals)
-            .filter(|v| !v.used && v.class == Class::Var && self.types.has_block(v.ty))
+            .filter(|v| {
+                let is_instance = matches!(v.ty, Lazy::Done(ty) if self.types.has_block(ty));
+                !v.used && v.class == Class::Var && is_instance
+            })
             .map(|v| (v.file, v.name.span, v.name.text.clone()))
             .collect();
         for (file, span, name) in unused {
             self.file = file;
             let message = format!("'{name}' is never called, so it does nothing");
-            self.report(codes::NEVER_CALLED, span, message);
+            self.warn(codes::NEVER_CALLED, span, message);
         }
     }
 }

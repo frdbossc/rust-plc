@@ -18,6 +18,8 @@ mod texts;
 mod values;
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 
 use plc_vm::memory::{DATA_START, MAX_MEMORY, MAX_STEPS_PER_SCAN, MAX_TABLE, OUTPUT_BYTES};
 use plc_vm::{Artifact, Elementary, Function, Lines, Op, Program};
@@ -37,7 +39,19 @@ use super::{codes, Limits, Problem, Sources};
 #[derive(Default)]
 struct Constants {
     bytes: Vec<u8>,
-    known: HashMap<Vec<u8>, u32>,
+    /// Where each one is, by a hash of its bytes. Another copy of the bytes would cost as much
+    /// memory again.
+    known: HashMap<u64, u32>,
+    /// The most bytes that fit in the memory limit.
+    room: u64,
+    /// Bytes that didn't fit. The program is refused then.
+    lost: u64,
+}
+
+impl Constants {
+    fn wanted(&self) -> u64 {
+        self.bytes.len() as u64 + self.lost
+    }
 }
 
 /// Where the loop around a statement goes on and where it ends.
@@ -77,6 +91,8 @@ struct Emitter<'a> {
     constants_start: u32,
     /// Where the start value of an input of a FUNCTION is that calls leave out.
     inputs: HashMap<(usize, usize), StartSource>,
+    /// The inputs of the FUNCTIONs that are called, by the position of the POU.
+    input_lists: HashMap<usize, Rc<[usize]>>,
     /// The constant structures and arrays that have an address.
     placed: HashMap<(Option<usize>, u32), u32>,
     /// The hidden temporary variables that are in use, from the start of the work area.
@@ -112,6 +128,9 @@ pub fn emit(
     let Some(main) = checked.order.last().map(|id| &checked.pous[id.0 as usize]) else {
         return Err(vec![internal(None, "there is no PROGRAM")]);
     };
+    if !layouts.is_complete {
+        return Err(vec![internal(Some(main), "a type has no size")]);
+    }
     let is_used = used(checked);
     let homes = Homes::new(checked, &layouts, &is_used);
     let order = checked.order.iter().map(|id| id.0 as usize);
@@ -135,8 +154,12 @@ pub fn emit(
     };
     let needs = |bytes: u64| {
         let limit = limits.memory.min(MAX_MEMORY);
+        // Asked after each POU, so not more work than this when it fits.
+        if bytes <= u64::from(limit) {
+            return None;
+        }
         let message = format!(
-            "the program needs {} KiB of memory and the limit is {} KiB",
+            "the program needs at least {} KiB of memory and the limit is {} KiB",
             bytes.div_ceil(1024),
             limit / 1024
         );
@@ -147,7 +170,7 @@ pub fn emit(
                 u64::from(size).div_ceil(1024)
             )
         });
-        (bytes > u64::from(limit)).then(|| at_main(codes::TOO_MUCH_MEMORY, message, help))
+        Some(at_main(codes::TOO_MUCH_MEMORY, message, help))
     };
     if let Some(problem) = needs(homes.data.saturating_add(homes.work.end)) {
         return Err(vec![problem]);
@@ -172,9 +195,13 @@ pub fn emit(
         homes: &homes,
         starts,
         code: Code::default(),
-        constants: Constants::default(),
+        constants: Constants {
+            room: u64::from(limits.memory.min(MAX_MEMORY)),
+            ..Constants::default()
+        },
         constants_start: data_end.next_multiple_of(8),
         inputs: HashMap::new(),
+        input_lists: HashMap::new(),
         placed: HashMap::new(),
         temps: homes.work,
         work_end: homes.work.end,
@@ -202,9 +229,14 @@ pub fn emit(
         if emitter.code.is_too_large || emitter.refs.len() > MAX_TABLE {
             return Err(vec![too_large()]);
         }
-        let constants = emitter.constants.bytes.len() as u64;
+        let constants = emitter.constants.wanted();
         if let Some(problem) = needs(homes.data + constants + emitter.work_end) {
             return Err(vec![problem]);
+        }
+        // The rest of this POU was left out, so there must be an error.
+        if emitter.constants.lost > 0 {
+            let why = "constants that fit were left out";
+            return Err(vec![internal(Some(main), why)]);
         }
     }
     if emitter.is_broken {
@@ -245,6 +277,17 @@ pub fn emit(
     if let Some(problem) = needs(memory_len - u64::from(DATA_START)) {
         return Err(vec![problem]);
     }
+    let symbols = symbols::symbols(checked, &layouts, &homes);
+    if symbols.is_too_large() {
+        let message = "the program is too large: more than 65,536 types, or more than 250,000 \
+                       names of types, variables, members and values";
+        let help = "use an array for variables that are the same";
+        return Err(vec![at_main(
+            codes::PROGRAM_TOO_LARGE,
+            message.to_string(),
+            Some(help.to_string()),
+        )]);
+    }
     let code = emitter.code;
     Ok(Artifact {
         program: Program {
@@ -262,7 +305,7 @@ pub fn emit(
             written: emitter.written,
         }
         .into(),
-        symbols: symbols::symbols(checked, &layouts, &homes).into(),
+        symbols: symbols.into(),
         lines: Lines {
             files: sources.paths().map(str::to_string).collect(),
             entries: code.lines,
@@ -365,15 +408,24 @@ impl<'a> Emitter<'a> {
     /// The address of these bytes among the constants.
     fn constant(&mut self, bytes: Vec<u8>, align: usize) -> u32 {
         let constants = &mut self.constants;
-        if let Some(at) = constants.known.get(&bytes) {
-            if (*at as usize).is_multiple_of(align) {
+        let mut hash = DefaultHasher::new();
+        bytes.hash(&mut hash);
+        let hash = hash.finish();
+        if let Some(at) = constants.known.get(&hash) {
+            let found = constants.bytes.get(*at as usize..).unwrap_or_default();
+            if found.starts_with(&bytes) && (*at as usize).is_multiple_of(align) {
                 return self.constants_start + at;
             }
         }
         let at = constants.bytes.len().next_multiple_of(align);
+        if (at + bytes.len()) as u64 > constants.room {
+            // With the gap in front, or the sum could seem to fit.
+            constants.lost += (at - constants.bytes.len() + bytes.len()) as u64;
+            return self.constants_start;
+        }
         constants.bytes.resize(at, 0);
         constants.bytes.extend_from_slice(&bytes);
-        constants.known.insert(bytes, at as u32);
+        constants.known.insert(hash, at as u32);
         self.constants_start + at as u32
     }
 
@@ -410,7 +462,7 @@ impl<'a> Emitter<'a> {
         let mut has_zeros = false;
         for (variable, home) in variables.filter(|(v, _)| is_new(v)) {
             let Home::Memory(at) = *home else {
-                continue;
+                return self.broken();
             };
             let end = at + self.layouts.size(variable.ty);
             // They stand one after the other.
@@ -456,7 +508,8 @@ impl<'a> Emitter<'a> {
                     (_, Type::Elementary(Elementary::Bool)) => Value::Bool(false),
                     (_, Type::Elementary(Elementary::Real)) => Value::Real(0.0),
                     (_, Type::Elementary(Elementary::Lreal)) => Value::Lreal(0.0),
-                    _ => Value::Int(0),
+                    (_, Type::Elementary(_)) => Value::Int(0),
+                    _ => return self.broken(),
                 };
                 self.push_value(&value);
                 self.store(to, ty);
@@ -478,8 +531,9 @@ impl<'a> Emitter<'a> {
     fn statements(&mut self, statements: &'a [Statement]) {
         for statement in statements {
             // What can't be reached is left out as a whole, or its tables would stay. After too
-            // many instructions the rest doesn't matter.
-            if !self.code.reachable || self.code.is_too_large {
+            // many instructions or constants the rest doesn't matter.
+            let is_full = self.code.is_too_large || self.constants.lost > 0;
+            if !self.code.reachable || is_full {
                 return;
             }
             let mark = self.mark();

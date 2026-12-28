@@ -1,6 +1,11 @@
 //! Random and damaged text: the compiler never panics, always comes to an end, and loses
 //! nothing of the text. What it accepts passes the verifier.
 
+#[path = "shared/attributes.rs"]
+mod attributes;
+#[path = "shared/printer.rs"]
+mod printer;
+
 use std::time::Instant;
 
 use plc_lang::lexer::{tokenize, TokenKind};
@@ -52,11 +57,11 @@ fn check_tokens(text: &str) {
     let last = lexed.tokens.last().map(|token| token.kind);
     assert_eq!(last, Some(TokenKind::End));
     // What is wrong always has an error.
-    let wrong = |kind| matches!(kind, TokenKind::Unknown | TokenKind::Bad);
+    let wrong = |kind| matches!(kind, TokenKind::Unknown(_) | TokenKind::Bad(_));
     if lexed.tokens.iter().any(|token| wrong(token.kind)) {
         assert!(!lexed.problems.is_empty(), "{text:?}");
     }
-    for problem in &lexed.problems {
+    for problem in lexed.problems.iter() {
         assert!(problem.span.end as usize <= text.len(), "{text:?}");
         assert!(
             text.is_char_boundary(problem.span.start as usize),
@@ -177,6 +182,9 @@ fn check_parser(text: &str) {
     let parsed = parse(FileId(0), text);
     let starts = parsed.problems.iter().map(|p| p.span.start);
     assert!(starts.max().unwrap_or(0) as usize <= text.len(), "{text:?}");
+    if let Some(different) = printer::difference(text) {
+        panic!("{different}\n{text}");
+    }
     // Text that isn't read has an error.
     let words = parsed.tokens.iter().filter(|t| !t.kind.is_blank()).count();
     if parsed.parts.is_empty() && words > 1 {
@@ -205,6 +213,8 @@ fn check_all(text: &str) {
     let files = [file];
     let analysis = analyze(&files);
     let found = &analysis.diagnostics;
+    // Not even next to an error of the source.
+    assert!(found.iter().all(|d| d.code != "E0901"), "{found:?}\n{text}");
     if found.iter().any(|d| d.severity() == Severity::Error) {
         return;
     }
@@ -212,6 +222,9 @@ fn check_all(text: &str) {
     // The type of something with an error.
     assert!(!shown.contains("TypeId(0)"), "{text}");
     assert_eq!(analysis.checked.order.len(), analysis.checked.pous.len());
+    if let Some(different) = attributes::difference(&files) {
+        panic!("{different}\n{text}");
+    }
     compiles(&files);
 }
 
@@ -233,18 +246,30 @@ fn compiles(files: &[SourceFile]) -> Option<&'static str> {
     error.map(|e| e.code)
 }
 
-/// A valid program with every kind of part and statement.
-const VALID: &str = include_str!("programs/all_statements.st");
+/// Valid programs: with every kind of part and statement, and with constants and types that need
+/// each other.
+const VALID: [&str; 2] = [
+    include_str!("programs/all_statements.st"),
+    include_str!("programs/constants.st"),
+];
 
 #[test]
 fn damaged_programs_are_read_to_the_end() {
-    assert_eq!(parse(FileId(0), VALID).problems, []);
+    std::thread::scope(|scope| {
+        for valid in VALID {
+            scope.spawn(|| damage(valid));
+        }
+    });
+}
+
+fn damage(valid: &str) {
+    assert_eq!(parse(FileId(0), valid).problems, []);
     let mut rng = Rng(3);
-    let bounds: Vec<usize> = (0..=VALID.len())
-        .filter(|i| VALID.is_char_boundary(*i))
+    let bounds: Vec<usize> = (0..=valid.len())
+        .filter(|i| valid.is_char_boundary(*i))
         .collect();
     for _ in 0..20_000 {
-        let mut text = VALID.to_string();
+        let mut text = valid.to_string();
         let (a, b) = (
             bounds[rng.below(bounds.len())],
             bounds[rng.below(bounds.len())],
@@ -258,12 +283,57 @@ fn damaged_programs_are_read_to_the_end() {
             }
             2 => text.insert_str(a, WORDS[rng.below(WORDS.len())]),
             _ => {
-                let piece = VALID[a.min(b)..a.max(b)].to_string();
+                let piece = valid[a.min(b)..a.max(b)].to_string();
                 text.insert_str(a, &piece[..piece.floor_char_boundary(200)]);
             }
         }
         check_parser(&text);
         check_all(&text);
+    }
+}
+
+/// The syntax tree without the places in the source.
+fn tree_of(text: &str) -> Option<String> {
+    let parsed = parse(FileId(0), text);
+    if !parsed.problems.is_empty() {
+        return None;
+    }
+    // A span is shown as `12..15`.
+    let shown = format!("{:?}", parsed.parts);
+    let words = shown
+        .split("span: ")
+        .map(|part| match part.find([',', ' ', '}']) {
+            Some(end) => &part[end..],
+            None => part,
+        });
+    Some(words.collect())
+}
+
+/// The parser must not pass over a word without a message. So a program with one word less, or
+/// with one word twice, has an error or another tree.
+#[test]
+fn every_word_counts() {
+    for valid in VALID {
+        let tokens = tokenize(FileId(0), valid).tokens;
+        let words: Vec<_> = tokens
+            .iter()
+            .filter(|t| !t.kind.is_blank() && t.kind != TokenKind::End)
+            .map(|t| t.span().range())
+            .collect();
+        let expected = tree_of(valid);
+        assert!(expected.is_some() && words.len() > 500);
+        for word in &words {
+            let once = &valid[word.clone()];
+            for text in [String::new(), format!("{once} {once}")] {
+                let mut changed = valid.to_string();
+                changed.replace_range(word.clone(), &text);
+                // Behind END_STRUCT, END_CASE and the like a `;` may be left out.
+                let start = word.start.saturating_sub(40);
+                let is_free = once == ";" && valid[start..word.start].contains("END_");
+                let is_same = tree_of(&changed) == expected;
+                assert!(!is_same || is_free, "{:?}", &changed[start..word.end + 10]);
+            }
+        }
     }
 }
 
@@ -323,6 +393,19 @@ fn long_text_of_any_kind_is_read_in_bounded_time() {
         "UNTIL ",
         "EXTENDS ",
         "a AT ",
+        "IF b THEN ; END_IF; ",
+        "FOR a := 1 TO 2 DO ",
+        "{\n",
+        "a(b :=\n",
+        "a(b, ",
+        "a(1): ",
+        "1..",
+        "a AND ",
+        "VAR END_VAR ",
+        "VAR END_VAR; ",
+        "TYPE END_TYPE; ",
+        "/* ",
+        "'$",
     ] {
         for front in [
             "",
@@ -345,7 +428,15 @@ fn long_text_of_any_kind_is_read_in_bounded_time() {
 /// be read, so this reaches the checker.
 #[test]
 fn programs_with_exchanged_words_are_checked_to_the_end() {
-    let tokens = tokenize(FileId(0), VALID).tokens;
+    std::thread::scope(|scope| {
+        for valid in VALID {
+            scope.spawn(|| exchange_words(valid));
+        }
+    });
+}
+
+fn exchange_words(valid: &str) {
+    let tokens = tokenize(FileId(0), valid).tokens;
     let words: Vec<_> = tokens
         .iter()
         .filter(|t| !t.kind.is_blank())
@@ -358,8 +449,8 @@ fn programs_with_exchanged_words_are_checked_to_the_end() {
             words[rng.below(words.len())].clone(),
             words[rng.below(words.len())].clone(),
         );
-        let mut text = VALID.to_string();
-        text.replace_range(at, &VALID[other]);
+        let mut text = valid.to_string();
+        text.replace_range(at, &valid[other]);
         check_all(&text);
         without_errors += usize::from(parse(FileId(0), &text).problems.is_empty());
     }
@@ -530,6 +621,69 @@ fn a_file_at_its_limit_is_checked_in_bounded_time() {
                 end,
             ),
         ),
+        ("calls with many local variables", {
+            let locals: String = (0..40_000).map(|i| format!("v{i} : INT; ")).collect();
+            let front = format!("FUNCTION F VAR_INPUT a : INT; END_VAR VAR {locals} END_VAR END_FUNCTION PROGRAM P\n");
+            lines(&front, &|i| format!("F();F(a:={i});\n"), end)
+        }),
+        ("calls without their VAR_IN_OUT", {
+            let names: String = (0..20_000).map(|i| format!("v{i} : INT; ")).collect();
+            let front = format!("FUNCTION F VAR_IN_OUT {names} END_VAR END_FUNCTION PROGRAM P\n");
+            lines(&front, &|_| "F();\n".into(), end)
+        }),
+        ("calls of an instance without names", {
+            let names: String = (0..20_000).map(|i| format!("v{i} : INT; ")).collect();
+            let front = format!("FUNCTION_BLOCK F VAR_INPUT {names} END_VAR END_FUNCTION_BLOCK PROGRAM P VAR f : F; END_VAR\n");
+            lines(&front, &|_| "f(1);\n".into(), end)
+        }),
+        ("many constant arrays", {
+            let all = |part: &dyn Fn(usize) -> String| (0..9_000).map(part).collect::<String>();
+            let constants = all(&|i| format!("c{i} : ARRAY[1..15000000] OF BYTE := [{}, {}];\n", i % 250, i / 250));
+            let uses = all(&|i| format!("b := c{i}[n];\n"));
+            format!("VAR_GLOBAL CONSTANT\n{constants}END_VAR PROGRAM P VAR b : BYTE; n : INT; END_VAR\n{uses}{end}")
+        }),
+        ("many functions with a call", {
+            let all = |part: &dyn Fn(usize) -> String| (0..11_000).map(part).collect::<String>();
+            let functions = all(&|i| format!("FUNCTION F{i} VAR_INPUT a : INT; END_VAR END_FUNCTION\n"));
+            let calls = all(&|i| format!("F{i}(a := {i});\n"));
+            format!("{functions}PROGRAM P\n{calls}{end}")
+        }),
+        (
+            "one declaration with many names",
+            lines("PROGRAM P VAR v", &|i| format!(", v{i}"), " : INT := 5; END_VAR END_PROGRAM"),
+        ),
+        (
+            "a long row of constants",
+            lines(
+                "VAR_GLOBAL CONSTANT\n",
+                &|i| format!("c{i} : INT := c{};\n", i + 1),
+                "END_VAR PROGRAM P END_PROGRAM",
+            ),
+        ),
+        (
+            "a long row of constants and types",
+            lines(
+                "",
+                &|i| format!("TYPE T{i} : ARRAY[1..c{i}] OF INT; END_TYPE VAR_GLOBAL CONSTANT c{i} : INT := 1; d{i} : T{i} := [d{}]; END_VAR\n", i + 1),
+                "PROGRAM P END_PROGRAM",
+            ),
+        ),
+        ("double labels of an enumeration", {
+            let values: Vec<_> = (0..30_000).map(|i| format!("e{i}")).collect();
+            let front = format!(
+                "TYPE M : ({}); END_TYPE PROGRAM P VAR m : M; END_VAR CASE m OF\n",
+                values.join(", ")
+            );
+            lines(&front, &|_| "M#e29999: ;\n".into(), "END_CASE; END_PROGRAM")
+        }),
+        ("variables of other files", {
+            let globals: String = (0..25_000).map(|i| format!("g{i} : INT;\n")).collect();
+            lines(
+                &format!("VAR_GLOBAL\n{globals}END_VAR PROGRAM P VAR_EXTERNAL\n"),
+                &|i| format!("g{i} : INT;\n"),
+                "END_VAR END_PROGRAM",
+            )
+        }),
         (
             "a normal program",
             lines(

@@ -68,7 +68,7 @@ pub fn analyze(files: &[SourceFile]) -> Analysis;                   // all of it
 
 ```rust
 pub struct Token { pub kind: TokenKind, pub start: u32, pub len: u32 }   // text comes from the file
-pub enum TokenKind { Blank, LineEnd, Comment, Unknown, Word, Number, Time, Text, Address, Partial, Symbol(Sym), Bad, End }
+pub enum TokenKind { Blank, LineEnd, Comment, Unknown(Reported), Word, Number, Time, Text, Address, Partial, Symbol(Sym), Bad(Reported), End }
 
 pub struct Node<T> { pub value: T, pub span: Span }                      // bytes in the file
 pub enum Expr {
@@ -76,9 +76,9 @@ pub enum Expr {
     Variable { name: Name, steps: Vec<Node<Step>> },                    // Step: Member(Name), Bit(u8), Index(Vec<Node<Expr>>)
     Unary(UnaryOp, Box<Node<Expr>>),
     Chain { first: Box<Node<Expr>>, rest: Vec<(BinaryOp, Node<Expr>)> },   // one priority, from left to right
-    Brackets(Box<Node<Expr>>), Call(Call), Bad,
+    Brackets(Box<Node<Expr>>), Call(Call), Bad(Reported),
 }
-pub enum Stmt { Assign, Call, If, Case, For, While, Repeat, Exit, Continue, Return, Empty, Bad }  // each with its parts
+pub enum Stmt { Assign, Call, If, Case, For, While, Repeat, Exit, Continue, Return, Empty, Bad(Reported) }  // each with its parts
 ```
 
 - The tokens together are exactly the text of the file. Nothing is thrown away, so the formatter can write everything back. A comment belongs to the tree node whose span is around it.
@@ -118,8 +118,18 @@ pub enum Step { Member(u32), Index(Vec<Expression>) }                           
 - Both sides of an operation have the same type. Only TIME with a number has operations of its own.
 - A constant with a single value is a `Const`, so it needs no memory. Structures and arrays that are constant are loaded from the constants.
 - `TypeId`s are equal exactly when R-4.6.1 and R-4.6.2 call the types the same. An own start value of a type (R-2.5.1) isn't in the `TypeId`, but in the `Start` of each variable.
-- Something with an error has the type `TypeId::UNKNOWN` and stays silent from then on. When there is no error, it doesn't occur.
+- After an error the checker goes on with something in the place of what is wrong, see below.
 - `analyze(files)` does everything up to here. `compile` starts from its result when there is no error.
+
+### Nothing gets lost without an error
+
+A statement with an error is left out of the checked tree, because there will be no program anyway. When there is no error in that place, the PLC would run a program that isn't the one in the source, and nobody would know. Three things keep that from happening.
+
+1. **Proof.** `reported::Reported` is a value without content that nobody can make, except `Reports::error`, which adds an error to the list. Everything that stands for "wrong, and already reported" holds one: the `Bad` nodes of the syntax tree, bad tokens, `Operand::Bad`, an unknown type (`TypeId::unknown(reported)`), and every `Err` of the checker (`Outcome<T>` is `Result<T, Reported>`). So a silent one doesn't compile. A function that finds something impossible calls `bug`, which reports E0901 and so also gives the proof. Nobody can take a problem out of `Reports`. It keeps at most 10,000 errors and 10,000 warnings, counted on their own, so the first error is always there.
+2. **"Not yet" isn't "wrong".** A type or constant that nobody has worked out yet is `Lazy::NotYet`. Whoever needs it works it out at that moment, at its own place in the source, and reports its errors there. `Lazy::Busy` is a circle.
+3. **A second look.** When there is no error, `complete::missing` counts the variables, statements and CASE labels of the syntax tree and of the checked tree, and looks for unknown types. A difference is E0901.
+
+Types and constants need each other in any order. `Checker::deeper` counts how many are in a row, for R-12.1.2, and limits the recursion with that.
 
 ### Emitter
 
@@ -407,7 +417,7 @@ A `Program` can be printed: one instruction on each line, with what it means.
 
 Little-endian. `PLCB`, version (2 bytes), source hash (32), then the parts of `Program`, `Symbols` and `Lines` in the order above, each list with its number of items (4 bytes) first, and a CRC-32 of everything before it at the end.
 
-`decode` first checks the magic, version and CRC. It checks each number of items against the bytes that are left before it allocates, so what it allocates is limited by the length of the file. Only the memory of the `Machine` is larger, with its own limit of 16 MiB. It checks everything in section 6 before it returns, and it never panics. Bytes that are left at the end are refused too, so a file has one form. The source hash is the SHA-256 of, for each file in order of path: the length of the path and the path, the length of the text and the text. Lengths have 8 bytes.
+`decode` first checks the magic, version and CRC. It checks each number of items against the bytes that are left, and a list grows with what is really there. What has few bytes in the file and many in memory has its own limit: 1,000,000 instructions, 65,536 types, 250,000 names in the symbols (R-12.1.9), and 65,536 entries in each table. So the largest file that the HTTP API takes, 64 MiB, needs a few times its length and not more, whatever is in it. Only the memory of the `Machine` is larger, with its own limit of 16 MiB. It checks everything in section 6 before it returns, and it never panics. Bytes that are left at the end are refused too, so a file has one form. The source hash is the SHA-256 of, for each file in order of path: the length of the path and the path, the length of the text and the text. Lengths have 8 bytes.
 
 ## 6. Verification
 
@@ -702,6 +712,9 @@ fn a_product_wraps_in_the_type_of_its_operands() {
 - The step only finds a missing test, not a bad one. A review compares the test with the text of the rule.
 - Rule tests that compile and run are in `crates/plc-lang/tests/rules/`, one file for each chapter. A helper compiles a text, runs scans with given inputs and gives values by path. Rules about the runtime (R-3.5.1, R-9.1.3, R-11.1.1, chapter 14) are tested in `plc-runtime` or `plc-vm`, those about files in `plc-project` or `plc-cli`.
 - The results in language.md, in tables and examples, are in the tests exactly as they stand there.
+- `tests/compare/constants.rs` makes random programs of constants and types that need each other. It knows itself what every statement must give, and which one error a program with one mistake must have, in several orders and files. The comparison with the second interpreter can't find what the checker loses, because both read the checked tree.
+- `tests/front_end_random.rs` leaves out and doubles every word of two programs: that must give an error or another syntax tree, so the parser passes over nothing.
+- `crates/plc-lang/tests/tables/` has more than a thousand results that people worked out by hand from language.md, most of them from an independent review. The form is explained in its `main.rs`. When one of them differs, first read the rule: change the table only when the rule says so, not because the compiler does. `generated` has programs with the results that generators in Python worked out on their own; `main.rs` tells how to make more. Every source there is also written back from its syntax tree, and must have the same tokens. Every program there also runs with its parts and declarations in other orders, and random constant expressions are compared with the running program.
 - **A second interpreter.** `crates/plc-lang/tests/compare/` makes random valid programs with every kind of statement, expression, call and type, and runs them in two ways: compiled in the VM, and by walking the checked tree with a simple interpreter that knows no addresses and uses nothing of the VM. Each statement runs alone in a scan. After each scan all variables, the outputs and the message of an error must be equal.
   - A test counts what the interpreter did and compares it with lists that follow from the tables of the language: every operator with every type, every conversion, every function. Every instruction must occur too.
   - Functions with a result change what the expression around them reads. Without them, the comparison missed mistakes in the order of evaluation that were put into the emitter on purpose.

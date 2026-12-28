@@ -1,5 +1,7 @@
 //! Calls of POUs and standard blocks.
 
+use std::collections::HashSet;
+
 use plc_vm::Op;
 
 use super::places::Spot;
@@ -85,7 +87,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn parameter_type(&self, callee: Callee, variable: u32) -> TypeId {
+    fn parameter_type(&mut self, callee: Callee, variable: u32) -> TypeId {
         let i = variable as usize;
         match callee {
             Callee::Function(pou) | Callee::Instance(_, _, Some(pou)) => {
@@ -93,7 +95,10 @@ impl<'a> Emitter<'a> {
             }
             Callee::Instance(_, ty, None) => match self.checked.types.get(ty) {
                 crate::types::Type::StandardBlock(block) => TypeId::of(block.members()[i].ty),
-                _ => TypeId::UNKNOWN,
+                _ => {
+                    self.broken();
+                    TypeId::BOOL
+                }
             },
         }
     }
@@ -176,7 +181,7 @@ impl<'a> Emitter<'a> {
             Pending::Single(to, ty) => self.store(to, ty),
             Pending::Text(to, ty, src) => {
                 self.push(to);
-                let dst = self.max_of(ty).unwrap_or(1);
+                let dst = self.length_of(ty);
                 self.code.op(Op::StrCopy { dst, src });
             }
             Pending::Whole(to, ty) => {
@@ -228,29 +233,36 @@ impl<'a> Emitter<'a> {
     /// The inputs of a FUNCTION that the call leaves out (R-8.3.2).
     fn missing_inputs(&mut self, pou: usize, arguments: &[Argument]) {
         let variables = &self.checked.pous[pou].variables;
-        let mut is_given = vec![false; variables.len()];
-        for argument in arguments {
-            if let Argument::Input { variable, .. } = argument {
-                is_given[*variable as usize] = true;
-            }
-        }
-        for (position, variable) in variables.iter().enumerate() {
-            if variable.class != Class::Input || is_given[position] {
-                continue;
-            }
-            if let Home::Memory(at) = self.homes.pous[pou][position] {
-                let key = (pou, position);
-                let source = match self.inputs.get(&key) {
-                    Some(source) => *source,
-                    None => {
-                        let bytes = self.starts.bytes(variable.ty, &variable.start);
-                        let source = self.start_source(variable, bytes);
-                        self.inputs.insert(key, source);
-                        source
-                    }
-                };
-                self.start_value(Spot::at(at), variable, source);
-            }
+        // A FUNCTION can have many more variables than inputs, and many calls.
+        let inputs = self.input_lists.entry(pou).or_insert_with(|| {
+            let all = variables.iter().enumerate();
+            let inputs = all.filter(|(_, v)| v.class == Class::Input);
+            inputs.map(|(position, _)| position).collect()
+        });
+        let inputs = inputs.clone();
+        let given: HashSet<usize> = arguments
+            .iter()
+            .filter_map(|argument| match argument {
+                Argument::Input { variable, .. } => Some(*variable as usize),
+                Argument::InOut { .. } => None,
+            })
+            .collect();
+        for position in inputs.iter().copied().filter(|i| !given.contains(i)) {
+            let variable = &variables[position];
+            let Home::Memory(at) = self.homes.pous[pou][position] else {
+                return self.broken();
+            };
+            let key = (pou, position);
+            let source = match self.inputs.get(&key) {
+                Some(source) => *source,
+                None => {
+                    let bytes = self.starts.bytes(variable.ty, &variable.start);
+                    let source = self.start_source(variable, bytes);
+                    self.inputs.insert(key, source);
+                    source
+                }
+            };
+            self.start_value(Spot::at(at), variable, source);
         }
     }
 
@@ -272,7 +284,10 @@ impl<'a> Emitter<'a> {
         for output in &call.outputs {
             let spot = self.parameter(callee, output.variable);
             let spot = match is_changed {
-                true => self.kept(spot, self.parameter_type(callee, output.variable)),
+                true => {
+                    let ty = self.parameter_type(callee, output.variable);
+                    self.kept(spot, ty)
+                }
                 false => spot,
             };
             from.push(spot);

@@ -107,6 +107,74 @@ fn a_file_goes_out_and_in_unchanged() {
     }
 }
 
+/// A file of which one list has `count` times these bytes. The lists have the order of the file:
+/// code, functions, numbers, indexes, cases, refs, image, types, roots, files and lines.
+fn file_with(list: usize, count: usize, item: &[u8]) -> Vec<u8> {
+    let mut file = b"PLCB\x02\x00".to_vec();
+    file.extend([0; 32 + 4 * 4]);
+    for i in 0..11 {
+        if i == 7 {
+            file.extend([0; 80]);
+        }
+        let count = if i == list { count } else { 0 };
+        file.extend((count as u32).to_le_bytes());
+        file.extend(item.repeat(count));
+    }
+    sealed(file)
+}
+
+/// What is small in the file and large in memory: the first is refused by a check of the whole,
+/// the second because a list is too long.
+#[test]
+fn the_memory_for_a_file_is_a_few_times_its_length() {
+    const LEN: usize = 32 * 1024 * 1024;
+    let enumeration = |n: usize| {
+        // A type `a` with `n` values without a name.
+        let mut item = vec![2, 1, 0, 0, 0, b'a'];
+        item.extend((n as u32).to_le_bytes());
+        item.extend([0; 6].repeat(n));
+        item
+    };
+    let (many, one) = (enumeration(1_000), enumeration(LEN / 6));
+    let cases: [(usize, &[u8]); 14] = [
+        (0, &[0]),
+        (1, &[0; 16]),
+        (2, &[0; 8]),
+        (3, &[0; 12]),
+        (4, &[0; 9]),
+        (5, &[0; 4]),
+        (6, &[0]),
+        (7, &[0, 0]),
+        (7, &[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        (7, &many),
+        (7, &one),
+        (8, &[0; 14]),
+        (9, &[0; 4]),
+        (10, &[0; 10]),
+    ];
+    for (list, item) in cases {
+        let file = file_with(list, (LEN / item.len()).max(1), item);
+        let mut result = None;
+        let used = measure(|| result = Some(Artifact::decode(&file).map(drop)));
+        assert!(result.unwrap().is_err(), "list {list}");
+        // A list that grows is there twice for a moment.
+        let most = 4 * file.len() as u64;
+        assert!(
+            used.bytes_max < most,
+            "list {list}: {} bytes",
+            used.bytes_max
+        );
+    }
+    // A number of items that aren't there.
+    for list in 0..11 {
+        let mut file = without_crc(&file_with(list, 0, &[]));
+        let end = file.len() - 4;
+        file[end..].copy_from_slice(&u32::MAX.to_le_bytes());
+        let used = measure(|| assert!(Artifact::decode(&sealed(file.clone())).is_err()));
+        assert!(used.bytes_max < 10_000);
+    }
+}
+
 /// These bytes are in files. They may only change together with the version.
 #[test]
 fn the_bytes_of_a_small_file() {
