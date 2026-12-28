@@ -82,6 +82,9 @@ pub struct Args {
     /// at least 500 ms between two scans
     #[arg(long)]
     pub no_rt: bool,
+    /// Refuse RUN when any requested real-time setting fails at startup
+    #[arg(long, conflicts_with = "no_rt")]
+    pub require_rt: bool,
     /// Don't lock the memory
     #[arg(long)]
     pub no_mlock: bool,
@@ -112,6 +115,7 @@ impl Args {
                 lock_memory: !self.no_rt && !self.no_mlock,
                 ..RtConfig::default()
             },
+            require_rt: self.require_rt,
             hw_watchdog: self.watchdog.clone(),
             min_watchdog_timeout: if self.no_rt {
                 NO_RT_WATCHDOG
@@ -208,5 +212,17 @@ mod tests {
         ] {
             assert!(parse(&format!("--project p {args}")).is_err(), "{args}");
         }
+    }
+
+    #[test]
+    fn require_rt_is_parsed_and_conflicts_with_no_rt() {
+        assert!(!parse("--project p").unwrap().options().require_rt);
+        assert!(
+            parse("--project p --require-rt")
+                .unwrap()
+                .options()
+                .require_rt
+        );
+        assert!(parse("--project p --require-rt --no-rt").is_err());
     }
 }

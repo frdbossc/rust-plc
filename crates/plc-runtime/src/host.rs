@@ -148,6 +148,11 @@ impl ProgramHost {
         self.machine.state()
     }
 
+    /// Prevents entering RUN (used when `--require-rt` is set and RT setup failed).
+    pub fn forbid_run(&mut self) {
+        self.machine.forbid_run();
+    }
+
     pub fn bus_started(&mut self) {
         self.machine.handle(Event::BusStarted);
         self.bus_starts = self.bus_starts.wrapping_add(1);

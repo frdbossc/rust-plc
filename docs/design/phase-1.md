@@ -127,7 +127,7 @@ Built on `serde` and `toml`. Unknown keys are errors that name the file and line
 
   A `WARN` event has the reason, the variables and the name. To go back, stop the PLC and give the file its old name. There are 5 of these at most, and then the oldest one is deleted, which the event tells too. When the file can't be kept, nothing is saved.
 - When saving fails, a `WARN` event tells it the first time, and again on `stop` and on exit. An `INFO` event tells when it works again. The answer to `stop` is still a good one, because the PLC has stopped.
-- A web or OPC UA port that can't open, and real-time settings that don't work, are `WARN` events. The PLC runs. The OPC UA port is tried again every 10 s.
+- A web or OPC UA port that can't open, and real-time settings that don't work, are `WARN` events logged at startup (before `Runtime::start` returns). Normally the PLC still runs; with `--require-rt` (which conflicts with `--no-rt`), any failed real-time setting keeps the PLC in `STOP` with outputs off and refuses `start` with 409. The OPC UA port is tried again every 10 s.
 - Scans that ended too late, and exchanges with the bus without an answer in time, are a `WARN` event with their number, at most once a minute. The program time counts the real elapsed time between scans while in RUN, so timers stay accurate after an overrun.
 - A tag without an address, for which the program has no variable with its name and type, is a `WARN` event, at the start and after each online change.
 - Each event is also a line on stderr. When nobody reads stderr, lines are dropped and counted, and nothing waits. Only `--mcp-stdio` uses stdout, for JSON-RPC and nothing else.

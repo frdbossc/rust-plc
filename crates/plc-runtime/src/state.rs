@@ -114,6 +114,8 @@ pub struct Machine {
     retry_is_planned: bool,
     /// `after_bus_fault = "restart"` in the project.
     retries: bool,
+    /// `--require-rt` blocked entering RUN after real-time setup failed.
+    run_forbidden: bool,
 }
 
 impl Machine {
@@ -126,7 +128,14 @@ impl Machine {
             scan_runs: false,
             retry_is_planned: false,
             retries,
+            run_forbidden: false,
         }
+    }
+
+    /// Prevents entering RUN (for `--require-rt` when real-time setup failed).
+    pub fn forbid_run(&mut self) {
+        self.run_forbidden = true;
+        self.next = State::Stop;
     }
 
     pub fn state(&self) -> State {
@@ -171,6 +180,9 @@ impl Machine {
     }
 
     fn apply(&mut self, event: Event, fault: Option<Fault>) -> bool {
+        if self.run_forbidden && event == Event::Start {
+            return false;
+        }
         let row = TRANSITIONS
             .iter()
             .find(|(from, on, when, _)| *from == self.state && *on == event && self.holds(*when));

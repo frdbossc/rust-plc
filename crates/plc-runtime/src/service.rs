@@ -161,6 +161,8 @@ pub struct Service {
     bus_status: Option<BusStatus>,
     /// Set when the scan thread is gone or hangs. Only a new process helps then.
     died: OnceLock<Cause>,
+    /// Set at startup when `--require-rt` is enabled and real-time setup failed.
+    run_blocked: OnceLock<String>,
     /// The fault text in the log and the start of the bus it belongs to, so that attempts that
     /// fail in the same way don't fill the log.
     logged_fault: Mutex<(u32, String)>,
@@ -243,6 +245,7 @@ impl Service {
             retain: Mutex::new(retain),
             bus_status: setup.bus_status,
             died: OnceLock::new(),
+            run_blocked: OnceLock::new(),
             logged_fault: Mutex::default(),
             stopping: AtomicBool::new(false),
             scan_is_over: AtomicBool::new(false),
@@ -254,6 +257,10 @@ impl Service {
     pub fn log(&self, severity: Severity, source: &'static str, message: String) {
         let cycle = self.frame().cycle;
         self.events.push(cycle, severity, source, message);
+    }
+
+    pub(crate) fn block_run(&self, reason: String) {
+        let _ = self.run_blocked.set(reason);
     }
 
     pub fn events(&self) -> Vec<Event> {
@@ -399,7 +406,14 @@ impl Service {
     /// `start`, `stop` or `reset`.
     pub fn command(&self, name: &str) -> Result<()> {
         let command = match name {
-            "start" => Command::Start,
+            "start" => {
+                if let Some(reason) = self.run_blocked.get() {
+                    return Err(ServiceError::Conflict(format!(
+                        "cannot start: --require-rt refused RUN because real-time settings failed: {reason}"
+                    )));
+                }
+                Command::Start
+            }
             "stop" => Command::Stop,
             "reset" => Command::Reset,
             _ => {
