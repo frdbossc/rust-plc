@@ -55,7 +55,7 @@ Chapter 9.10 of [language.md](../language.md) has the inputs, outputs and proper
 | `POST /api/alarms/{path}/ack` | acknowledges one, and answers with `{count, acknowledged: [{name, class, text, active}]}`. `count` is 0 when it wasn't waiting. `active` is true when it is still wrong. The path ignores case; 404 when there is no such alarm |
 | `POST /api/alarms/ack` | acknowledges all that are waiting, with the same answer |
 | `GET /api/alarms/history?limit=100` | `[{seq, name, change, class, text, cycle, unix_ms}]`, the newest first. `limit` is at most 1,000 |
-| `GET /api/status` | also `alarms: {active, waiting}` with two numbers |
+| `GET /api/status` | also `alarms: {active, waiting}` with two numbers. `GET /metrics` has them as `plc_alarms_active` and `plc_alarms_waiting` |
 
 ```json
 {"name": "Main.Valves[12].Timeout", "active": true, "waiting": true, "class": "Error",

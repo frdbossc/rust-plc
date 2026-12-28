@@ -8,9 +8,9 @@ use plc_lang::{Limits, SourceFile};
 use plc_runtime::alarms::{
     Acknowledged, AlarmView, Book, Follow, HistoryView, List, Which, HISTORY,
 };
-use plc_runtime::desk::Desk;
+use plc_runtime::desk::{Desk, Scan};
 use plc_runtime::host::Command;
-use plc_runtime::program::{Change, Loaded, Outcome, ScanProgram, Write};
+use plc_runtime::program::{Change, Loaded, Outcome, ScanProgram, Write, MAX_VALUE};
 use plc_runtime::service::ServiceError;
 use plc_runtime::state::State;
 use plc_vm::{Artifact, Machine};
@@ -80,6 +80,22 @@ fn set(desk: &Desk, bench: &Bench, path: &str, on: bool) {
     desk.write(bench, path, &json!(on)).unwrap();
 }
 
+/// Writes a BOOL without a turn, so what comes next is in the same turn.
+fn queue(desk: &Desk, bench: &Bench, path: &str, on: bool) {
+    let leaf = desk.artifact(bench).symbols.find(path).unwrap();
+    let plc_vm::Place::Byte(at) = leaf.place else {
+        panic!("{path}")
+    };
+    let mut write = Write {
+        generation: bench.now().generation,
+        at,
+        len: 1,
+        bytes: [0; MAX_VALUE],
+    };
+    write.bytes[0] = on.into();
+    bench.push(0, Command::Write(write));
+}
+
 fn names(result: (usize, Vec<Acknowledged>)) -> Vec<String> {
     let (count, list) = result;
     assert_eq!(count, list.len());
@@ -132,6 +148,21 @@ fn every_change_is_seen_also_one_of_a_single_scan() {
         a_(Signal := FALSE, Ack := TRUE); END_PROGRAM";
     desk.change(&bench, &compile(stopping)).unwrap();
     assert_eq!(news(&desk, last), ["acknowledged Main.a_", "gone Main.a_"]);
+}
+
+/// It is waiting before and after the scan, so nobody sees the acknowledgement.
+// A-2.1, A-3.1
+#[test]
+fn an_acknowledgement_in_the_scan_in_which_it_comes_again_is_not_told() {
+    let (desk, bench) = Bench::new(&compile(TWO), State::Run);
+    let last = &mut 0;
+    set(&desk, &bench, "Main.A", true);
+    set(&desk, &bench, "Main.A", false);
+    assert_eq!(news(&desk, last), ["came Main.a_", "gone Main.a_"]);
+    queue(&desk, &bench, "Main.Ack", true);
+    set(&desk, &bench, "Main.A", true);
+    assert_eq!(news(&desk, last), ["came Main.a_"]);
+    assert_eq!(list(&desk, &bench), ["Main.a_ AW"]);
 }
 
 /// `Active` is the same before and after the scan, but only an alarm that comes begins to wait.
@@ -409,8 +440,7 @@ fn without_the_program_no_alarm_comes_or_goes() {
 // A-2.1, A-2.5
 #[test]
 fn somebody_who_writes_the_bits_changes_the_alarm() {
-    let program = compile(TWO);
-    let (desk, bench) = Bench::new(&program, State::Run);
+    let (desk, bench) = Bench::new(&compile(TWO), State::Run);
     set(&desk, &bench, "Main.A", true);
     bench.command(Command::Stop);
     let last = &mut 0;
@@ -424,19 +454,7 @@ fn somebody_who_writes_the_bits_changes_the_alarm() {
     // Both in one turn: the write was first, so there is nothing left to acknowledge.
     set(&desk, &bench, "Main.a_.Waiting", true);
     news(&desk, last);
-    let leaf = program.symbols.find("Main.a_.Waiting").unwrap();
-    let plc_vm::Place::Byte(at) = leaf.place else {
-        panic!()
-    };
-    bench.push(
-        0,
-        Command::Write(Write {
-            generation: 1,
-            at,
-            len: 1,
-            bytes: [0; plc_runtime::program::MAX_VALUE],
-        }),
-    );
+    queue(&desk, &bench, "Main.a_.Waiting", false);
     assert_eq!(names(desk.acknowledge(&bench, None).unwrap()), [""; 0]);
     assert_eq!(news(&desk, last), ["acknowledged Main.a_"]);
 
@@ -623,6 +641,8 @@ fn needs_ack(n: usize, flip: bool) -> bool {
 fn a_second_model_sees_the_same() {
     let mut random = Random(0x1234_5678_9ABC_DEF1);
     let mut counts = std::collections::BTreeMap::new();
+    // Acknowledged and come again in the same scan. The history has only `came`.
+    let mut hidden = 0;
     for _ in 0..12 {
         let mut order: Vec<usize> = (0..MODELS / 2).collect();
         let mut models = vec![Model::default(); MODELS];
@@ -640,7 +660,7 @@ fn a_second_model_sees_the_same() {
             // One of these, always in one turn.
             let mut has_run = runs;
             let n = random.below(MODELS);
-            match random.below(10) {
+            match random.below(11) {
                 0..=4 => {
                     let on = random.chance(50);
                     set(&desk, &bench, &format!("Main.S{n}"), on);
@@ -704,12 +724,28 @@ fn a_second_model_sees_the_same() {
                     }
                     order = new;
                 }
+                // One that waits comes again and is acknowledged, in the same scan.
+                9 => {
+                    let is_ready = |m: &Model| m.waiting && !m.active && !m.last_ack;
+                    match order.iter().find(|at| is_ready(&models[**at])) {
+                        Some(at) => {
+                            queue(&desk, &bench, &format!("Main.K{at}"), true);
+                            set(&desk, &bench, &format!("Main.S{at}"), true);
+                            (models[*at].ack, models[*at].signal) = (true, true);
+                        }
+                        None => drop(bench.turn()),
+                    }
+                }
                 _ => drop(bench.turn()),
             }
             assert_eq!(bench.lock().cycle, cycle + 1);
             if has_run {
                 for at in &order {
-                    models[*at].call(&format!("Main.m{at}"), cycle, &mut events);
+                    let before = models[*at].clone();
+                    let model = &mut models[*at];
+                    model.call(&format!("Main.m{at}"), cycle, &mut events);
+                    let is_acknowledged = before.waiting && model.ack && !before.last_ack;
+                    hidden += usize::from(is_acknowledged && model.waiting);
                 }
             }
             for event in &events {
@@ -753,6 +789,7 @@ fn a_second_model_sees_the_same() {
     }
     let least = counts.values().min().unwrap();
     assert!(counts.len() == 4 && *least > 50, "{counts:?}");
+    assert!(hidden > 10, "only {hidden}");
 }
 
 /// The person who sent it got an error, but the scan takes it later.

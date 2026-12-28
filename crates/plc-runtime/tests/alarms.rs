@@ -366,3 +366,31 @@ fn acknowledging_over_http_works_in_stop_and_fault() {
         "acknowledged"
     );
 }
+
+// A-2.7
+#[test]
+fn after_a_new_start_only_retained_alarms_are_there() {
+    let source = "PROGRAM Main VAR b : ALARM := (Text := 'b'); END_VAR
+        VAR RETAIN a : ALARM := (Text := 'a'); END_VAR
+        a(Signal := %IX0.0); b(Signal := %IX0.0); END_PROGRAM";
+    let project = Project::new(source);
+    let plc = project.start();
+    plc.set_inputs(json!({ "%IX0.0": true }));
+    let old = plc.get("/api/alarms");
+    assert_eq!(old["total"], 2);
+    plc.command("stop").ok();
+    assert!(plc.runtime.shutdown());
+    // The input is off after the start, so the alarm goes in the first scan and still waits.
+    let plc = project.start();
+    let page = plc.get("/api/alarms");
+    assert_eq!(names(&page), ["Main.a"]);
+    let alarm = &page["alarms"][0];
+    assert_eq!(
+        (&alarm["active"], &alarm["waiting"]),
+        (&json!(false), &json!(true))
+    );
+    assert_eq!(alarm["came_cycle"], 0);
+    let old = old["alarms"].as_array().unwrap().iter();
+    let old = old.map(|a| a["came_ms"].as_u64()).max().unwrap();
+    assert!(alarm["came_ms"].as_u64() >= old);
+}
