@@ -59,6 +59,7 @@ pub struct SourceFile { pub path: String, pub text: Vec<u8> }         // the pat
 pub struct Limits { pub memory: u32, pub steps_per_scan: u32 }        // memory in bytes
 pub struct Output { pub artifact: Option<Artifact>, pub diagnostics: Vec<Diagnostic> }
 pub fn compile(files: &[SourceFile], limits: &Limits) -> Output;
+pub fn format(path: &str, text: &str) -> Result<String, Vec<Diagnostic>>;
 ```
 
 There is an artifact exactly when no diagnostic is an error. All errors come together. Codes are stable; chapter 13 of the language lists them.
