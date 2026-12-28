@@ -37,6 +37,7 @@ pub fn compile(source: &str) -> Artifact {
 pub fn setup(artifact: Artifact) -> Setup {
     Setup {
         config: MachineConfig {
+            format_version: plc_project::FORMAT_VERSION,
             plc: PlcConfig {
                 name: "Test".to_string(),
                 model: String::new(),

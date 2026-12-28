@@ -1,5 +1,7 @@
 # Conveyor sorter: Beckhoff digital terminals and an encoder on the belt
 
+format_version = 1
+
 [plc]
 name = "Conveyor_Sorter_1"
 model = "Linux PREEMPT_RT Soft-PLC (x86_64)"
