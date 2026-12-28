@@ -241,9 +241,10 @@ impl Plc {
             }
         };
         let (count, elapsed) = (number("Main.Count"), number("Main.t.ET"));
-        // The first scan adds no time, and the timer started in it.
-        let time = (count - 1).max(0) * PERIOD.as_nanos() as i64;
-        assert_eq!((elapsed, values.now_ns), (time, time), "count {count}");
+        // The first scan adds no time, and the timer started in it. Across every online change
+        // and bus fault the timer's ET stays equal to the real program time.
+        assert_eq!(elapsed, values.now_ns, "count {count}");
+        assert_eq!(count <= 1, values.now_ns == 0, "count {count}");
         (count, values.cycle)
     }
 

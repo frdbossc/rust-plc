@@ -463,3 +463,53 @@ fn a_second_run_goes_on_where_the_first_ended() {
     assert_eq!(good.written.len(), 15 + 1); // cycles 5 to 19, and zeros at the end
     assert_eq!(good.written[0].dq.as_bytes(), &[1, 8]);
 }
+
+#[test]
+fn elapsed_time_reflects_real_overrun_duration() {
+    struct Recorder {
+        samples: Vec<(u64, f64)>,
+    }
+    impl PlcProgram<2, 2, 1, 1, 1> for Recorder {
+        fn step(&mut self, ctx: &ScanContext, _image: &mut Image) {
+            self.samples.push((ctx.elapsed_ns, ctx.dt_secs));
+            if ctx.cycle == 1 {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+    }
+
+    let (frames, _) = triple_buffer(Image::new());
+    let (trace, _) = triple_buffer(Capture::default());
+    let mut channels = ScanChannels {
+        frames,
+        forces: no_forces(),
+        trace,
+        trace_rearm: Arc::new(AtomicBool::new(false)),
+    };
+    let mut bus = TestBus::default();
+    let mut program = Recorder {
+        samples: Vec::new(),
+    };
+    let cfg = EngineConfig {
+        period: Duration::from_millis(1),
+        watchdog_timeout: Duration::from_secs(10),
+        max_cycles: Some(4),
+        max_consecutive_overruns: None,
+        ..EngineConfig::default()
+    };
+    let report = engine(cfg).run(
+        &mut bus,
+        &mut program,
+        &AtomicBool::new(false),
+        HardwareWatchdog::disabled,
+        &mut channels,
+        |_, image, _, _| *image,
+    );
+    assert_eq!(report.exit_error, None);
+    assert_eq!(program.samples.len(), 4);
+    assert_eq!(program.samples[0].0, 1_000_000);
+    // Scan 1 slept 30 ms, so scan 2 sees real elapsed time >= 25 ms.
+    let (overrun_ns, overrun_secs) = program.samples[2];
+    assert!(overrun_ns >= 25_000_000, "got {overrun_ns} ns");
+    assert!(overrun_secs >= 0.025, "got {overrun_secs} s");
+}

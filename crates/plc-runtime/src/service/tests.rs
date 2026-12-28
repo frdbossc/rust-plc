@@ -118,13 +118,13 @@ fn late_scans_and_lost_frames_are_events_but_not_each_of_them() {
     let period = Duration::from_millis(1);
     assert_eq!(log.text(0, 0, period), None);
     let text = log.text(3, 0, period).unwrap();
-    assert!(text.contains("message: 3. The time"), "{text}");
+    assert!(text.ends_with("message: 3"), "{text}");
     assert!(!text.contains("fieldbus"), "{text}");
     assert_eq!(log.text(4, 7, period), None);
     log.next = Some(Instant::now()); // no wait in a test
     let text = log.text(5, 7, period).unwrap();
     assert!(
-        text.contains("message: 2. The time") && text.contains("in time: 7"),
+        text.contains("message: 2. ") && text.contains("in time: 7"),
         "{text}"
     );
     log.next = None;

@@ -152,9 +152,9 @@ fn many_changes_of_a_running_plc() {
     let source = |extra: usize| {
         let more: String = (0..extra).map(|n| format!("x{n} : LINT; ")).collect();
         format!(
-            "VAR {more} Scans : LINT; t : TON; Late : BOOL; END_VAR
+            "VAR {more} Scans : LINT; t : TON; Wrong : BOOL; END_VAR
              Scans := Scans + 1; t(IN := TRUE, PT := T#1h); %QX0.0 := TRUE;
-             IF t.ET <> (Scans - 1) * T#5ms THEN Late := TRUE; END_IF;"
+             IF t.ET <> TIME() THEN Wrong := TRUE; END_IF;"
         )
     };
     let programs: Vec<_> = (0..8).map(|n| compile(&source(n * 5 % 8))).collect();
@@ -170,7 +170,7 @@ fn many_changes_of_a_running_plc() {
         let now = scans();
         assert!(now > last, "{now} after {last}");
         last = now;
-        assert_eq!(plc.variable("Main.Late"), false, "round {round}");
+        assert_eq!(plc.variable("Main.Wrong"), false, "round {round}");
         assert_eq!(plc.get("/api/io")["dq"][0], 1);
     }
     assert_eq!(plc.state(), "RUN");

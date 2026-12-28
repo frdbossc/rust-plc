@@ -598,7 +598,7 @@ All names can be used without a declaration or library. They can't be replaced.
 ### 9.1 Program time
 
 - **R-9.1.1** The program time is 0 in the first scan of the PROGRAM. At the start of each later scan the scan time is added. It is the same during a whole scan.
-- **R-9.1.2** The scan time is `scan_period_us` of the project. When the runtime measures the real time between scans (PLAN 2.9), that takes its place.
+- **R-9.1.2** The scan time is `scan_period_us` of the project in simulated tests; in `plc-runtime`, the real elapsed time between scans takes its place.
 - **R-9.1.3** In STOP and FAULT the program time stands still. An online change doesn't change it. R-3.5.4 tells what happens at a restart.
 - **R-9.1.4** Timers use the difference in program time between two calls. So a second call in the same scan adds nothing, and a call after three scans without one adds four scan times.
 - **R-9.1.5** `TIME()` gives the program time, as in TwinCAT. It isn't part of the standard.
