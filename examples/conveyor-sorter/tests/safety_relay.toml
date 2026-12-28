@@ -17,13 +17,13 @@ expect = { "%QX0.0" = true, "%QX0.1" = true }
 
 [[step]]
 set = { "%IX0.0" = false }
-expect = { "%QX0.0" = false, "%QX0.1" = false, "Main.Pusher.Step" = "Idle" }
+expect = { "%QX0.0" = false, "%QX0.1" = false, "Main.Pusher.Step" = "Idle", "Main.SafetyAlarm.Active" = true, "Main.SafetyAlarm.Waiting" = false }
 
 # Somebody still holds the start button.
 [[step]]
 set = { "%IX0.0" = true }
 run_ms = 1000
-expect = { "%QX0.0" = false, "%QX0.1" = false }
+expect = { "%QX0.0" = false, "%QX0.1" = false, "Main.SafetyAlarm.Active" = false }
 
 [[step]]
 set = { "%IX0.2" = false }

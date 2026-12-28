@@ -47,13 +47,19 @@ VAR CONSTANT
 END_VAR
 VAR
     Temperature : REAL;                 // degrees Celsius
-    Alarm       : SkidAlarm;            // stays until somebody resets it
+    Alarm       : SkidAlarm;            // why the heater may not run; stays until the reset button
     HeatOn      : BOOL;                 // somebody started it, and no alarm came since
     FirstScan   : BOOL;                 // after a START of the PLC
     Start, Reset               : R_TRIG;
     StartPressed, ResetPressed : BOOL;  // on for one scan
     FlowWrong, NoSignal, TooHot : TON;
     Heater : PID := (Setpoint := 85.0, Kp := 2.5, Ki := 0.4);
+    // These only tell people. Each one is in the list of alarms with its text.
+    FlowAlarm   : ALARM := (Text := 'The flow does not follow the pump: check pump, valves and switch');
+    SignalAlarm : ALARM := (Text := 'No signal from the temperature transmitter: check its wire');
+    HeatAlarm   : ALARM := (Text := 'The water was above 100 degrees: the heater is off');
+    WarmAlarm   : ALARM := (Text := 'The water is above 95 degrees', Class := AlarmClass#Warning);
+    SafetyAlarm : ALARM := (Text := 'The safety relay is off', Class := AlarmClass#Info);
 END_VAR
 
     Temperature := SCALE_X(MIN := 0.0,
@@ -85,6 +91,16 @@ END_VAR
         Alarm := SkidAlarm#None;
     END_IF;
     AlarmLamp := Alarm <> SkidAlarm#None;
+
+    // The reset button also acknowledges. Somebody can acknowledge on a screen too, but that
+    // changes nothing here: only the button takes away Alarm, which keeps the heater off.
+    FlowAlarm(Signal := Alarm = SkidAlarm#FlowWrong, Ack := ResetPressed);
+    SignalAlarm(Signal := Alarm = SkidAlarm#NoSignal, Ack := ResetPressed);
+    HeatAlarm(Signal := Alarm = SkidAlarm#TooHot, Ack := ResetPressed);
+    SafetyAlarm(Signal := NOT SafetyOk);
+    // Nothing stops for this one. It goes below 93, so that it doesn't waver around 95.
+    WarmAlarm(Signal := Temperature > 95.0 OR WarmAlarm.Active AND Temperature > 93.0,
+              Delay := T#1s);
 
     // Pump. Stop goes before start, and nothing starts by itself: not at power-up, and not when
     // the safety relay comes back. PumpRun is an output, so a STOP of the PLC turns it off, and
