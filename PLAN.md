@@ -274,7 +274,7 @@ flowchart LR
 **Result:** the project files are the only source of truth.
 
 - [ ] 4.1 Build `plc-project` with typed files, a format version and precise errors. The runtime, CLI and tests all use it.
-- [ ] 4.2 Publish JSON Schemas for each file, so editors and agents get completion and checks.
+- [x] 4.2 Publish JSON Schemas for each file, so editors and agents get completion and checks. *Proof: `schemas/machine.schema.json`, `schemas/tags.schema.json`, `schemas/scenario.schema.json`, `crates/plc-project/tests/schemas.rs`.*
 - [ ] 4.3 Generate the ST globals from `tags.toml`. Move the examples to names. Names and addresses share the same memory.
 - [ ] 4.4 Give the process image a size set by the project at load time, instead of 8/8/8/8 and 2 axes. Allocate once, before RUN.
 - [ ] 4.5 Retain any tag marked `retain`, stored by name with a checksum, written safely, with two copies.

@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/frdbossc/rust-plc/main/schemas/machine.schema.json",
+  "title": "rust-plc machine.toml",
+  "description": "PLC identity, scan period, fieldbus, resource limits, hardware rack, and fault safe outputs.",
+  "type": "object",
+  "required": ["plc"],
+  "additionalProperties": false,
+  "properties": {
+    "plc": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Machine / PLC name."
+        },
+        "model": {
+          "type": "string",
+          "description": "Optional controller model description."
+        },
+        "scan_period_us": {
+          "type": "integer",
+          "minimum": 250,
+          "maximum": 1000000,
+          "default": 1000,
+          "description": "Nominal scan cycle period in microseconds (250..=1_000_000)."
+        },
+        "fieldbus": {
+          "type": "string",
+          "enum": ["sim", "ethercat", "modbus"],
+          "default": "sim",
+          "description": "Fieldbus driver used by plc-runtime."
+        },
+        "interface": {
+          "type": "string",
+          "description": "Linux network interface for EtherCAT (e.g. eth0)."
+        },
+        "dc_sync0": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable EtherCAT Distributed Clocks SYNC0."
+        },
+        "after_bus_fault": {
+          "type": "string",
+          "enum": ["stay", "restart"],
+          "default": "stay",
+          "description": "Stay in FAULT until manual reset, or automatically restart the fieldbus with backoff."
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "memory_kib": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 16384,
+          "default": 1024,
+          "description": "Program variable, constant, and temporary memory limit in KiB (64..=16384)."
+        },
+        "steps_per_scan": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 100000000,
+          "default": 1000000,
+          "description": "Maximum VM steps allowed in one scan before F0004 (1_000..=100_000_000)."
+        }
+      }
+    },
+    "rack": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "slots": {
+          "type": "array",
+          "description": "Ordered rack slots starting at slot 0 (CPU).",
+          "items": {
+            "type": "object",
+            "required": ["slot"],
+            "additionalProperties": false,
+            "properties": {
+              "slot": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Zero-based slot index (0 = CPU, 1.. = fieldbus devices)."
+              },
+              "module": {
+                "type": "string",
+                "description": "Known terminal (e.g. EL1008, EL2008, EL3004, EL4004, EL5101), coupler (EK1100), CiA402 drive, or Modbus device."
+              },
+              "part_number": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "address_range": {
+                "type": "string",
+                "description": "Informational address range, or IP:PORT for a Modbus TCP device."
+              },
+              "description": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "safe_outputs": {
+      "type": "object",
+      "description": "Optional per-output safe values applied when the PLC latches FAULT (unlisted outputs default to off).",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^%?([Qq][Xx][0-7]\\.[0-7])$": {
+          "type": "boolean",
+          "description": "Safe state for a digital output bit (%QX0.0..%QX7.7)."
+        },
+        "^%?([Qq][Ww](64|66|68|70|72|74|76|78))$": {
+          "type": "integer",
+          "minimum": -32768,
+          "maximum": 32767,
+          "description": "Safe raw value for an analog output channel (%QW64..%QW78)."
+        }
+      }
+    }
+  }
+}
