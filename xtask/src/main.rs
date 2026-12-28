@@ -19,6 +19,7 @@ const CI: &[(&str, Step)] = &[
     ("clippy", clippy),
     ("test", test),
     ("ethercat", ethercat),
+    ("bench", bench),
     ("web", web),
     ("smoke", smoke),
 ];
@@ -48,7 +49,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: cargo xtask <ci|fmt|names|rules|clippy|test|ethercat|web|smoke>");
+    eprintln!("usage: cargo xtask <ci|fmt|names|rules|clippy|test|ethercat|bench|web|smoke>");
     ExitCode::from(2)
 }
 
@@ -120,6 +121,12 @@ fn web(root: &Path) -> Result<(), String> {
 
 fn ethercat(root: &Path) -> Result<(), String> {
     cargo(root, "build -p plc-runtime --features ethercat")
+}
+
+/// Runs the VM and compiler benchmarks and fails on a clear slowdown.
+fn bench(root: &Path) -> Result<(), String> {
+    cargo(root, "bench -p plc-vm --bench scan -- --check")?;
+    cargo(root, "bench -p plc-lang --bench compile -- --check")
 }
 
 /// Tests, builds and runs each example project with the release programs.
