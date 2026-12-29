@@ -9,6 +9,7 @@
 mod blocks;
 mod constants;
 mod coverage;
+mod format;
 mod generator;
 mod interpreter;
 mod numbers;

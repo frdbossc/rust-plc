@@ -1,11 +1,12 @@
 //! Variables, online changes and fault texts, turn by turn.
 
 use plc_core::{PlcError, PlcProgram};
+use plc_runtime::alarms::Follow;
 use plc_runtime::desk::{Desk, Result, Scan, VariableView};
 use plc_runtime::fault::Cause;
 use plc_runtime::host::Command;
 use plc_runtime::program::{
-    Change, Loaded, Outcome, ProgramFrame, ProgramLines, ScanProgram, Write,
+    Acknowledge, Change, Loaded, Outcome, ProgramFrame, ProgramLines, ScanProgram, Write,
 };
 use plc_runtime::service::ServiceError;
 use plc_runtime::state::State;
@@ -420,7 +421,7 @@ fn a_new_program_can_be_read_when_the_scan_ends_right_after_the_change() {
 fn start_values_are_never_taken_for_the_values_of_a_changed_program() {
     let (old, new) = (counting(1, 0), counting(2, 0));
     let (desk, mut scan) = Desk::new(old.clone(), machine(&old));
-    scan.begin();
+    scan.begin(0);
 
     struct Broken(std::sync::Mutex<(ScanProgram, bool)>);
     impl Scan for Broken {
@@ -429,13 +430,16 @@ fn start_values_are_never_taken_for_the_values_of_a_changed_program() {
         }
         fn wait(&self, _: &dyn Fn(&ProgramFrame) -> bool) -> Result<ProgramFrame> {
             let mut guard = self.0.lock().unwrap();
-            guard.0.begin(); // takes the change, and that is the last thing it does
+            guard.0.begin(0); // takes the change, and that is the last thing it does
             guard.1 = true;
             Err(ServiceError::Conflict(
                 "the scan thread stopped".to_string(),
             ))
         }
         fn write(&self, _: Write) -> Result<Outcome> {
+            unreachable!()
+        }
+        fn acknowledge(&self, _: Acknowledge) -> Result<(Outcome, usize)> {
             unreachable!()
         }
         fn has_ended(&self) -> bool {
@@ -467,21 +471,22 @@ fn a_write_that_comes_just_after_the_exchange_is_looked_up_again() {
 #[test]
 fn a_box_that_finds_no_room_is_kept_and_one_for_another_program_is_refused() {
     let artifact = counting(1, 0);
-    let (first, _reader) = Loaded::new(machine(&artifact), 1);
-    let (mut scan, mut lines) = ScanProgram::new(first);
+    let (first, _reader) = Loaded::new(machine(&artifact), &[], 1);
+    let (mut scan, mut lines, _reports) = ScanProgram::new(first);
     let mut readers = Vec::new();
     let mut send = |lines: &mut ProgramLines, from, generation| {
-        let (program, reader) = Loaded::new(machine(&artifact), generation);
+        let (program, reader) = Loaded::new(machine(&artifact), &[], generation);
         readers.push(reader);
         let change = Box::new(Change {
             program,
             plan: CopyPlan::default(),
+            alarms: Follow::default(),
             from,
         });
         lines.changes.try_push(change).is_ok()
     };
     let turn = |scan: &mut ScanProgram| {
-        let work = allocation_counter::measure(|| scan.begin());
+        let work = allocation_counter::measure(|| scan.begin(0));
         assert_eq!((work.count_total, work.count_current), (0, 0));
         scan.frame().generation
     };

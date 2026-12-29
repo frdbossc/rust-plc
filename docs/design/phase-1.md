@@ -23,7 +23,7 @@ The compiler never runs inside `plc-runtime`. The runtime loads only a `.plcb` f
 | `plc-rt`, `plc-fieldbus`, `plc-sim` | `plc-core` (fieldbus and sim also `plc-rt`) | yes |
 | `plc-testing` | `plc-vm`, `plc-project`, `plc-core` (`plc-lang` for its tests) | yes |
 | `plc-runtime` | all except `plc-lang` and `plc-testing` | yes |
-| `plc-cli` | `plc-http`, `plc-lang`, `plc-project`, `plc-testing`, `plc-vm` | yes |
+| `plc-cli` | `plc-fieldbus`, `plc-http`, `plc-lang`, `plc-project`, `plc-testing`, `plc-vm` | yes |
 
 `plc-runtime` uses `plc-lang` only as a dev-dependency, for its tests, and `plc-cli` uses `plc-runtime` in the same way, on Linux only.
 
@@ -88,7 +88,7 @@ Built on `serde` and `toml`. Unknown keys are errors that name the file and line
 
 `[limits]` in `machine.toml`, both optional: `memory_kib` (default 1024) and `steps_per_scan` (default 1000000). A value outside the range of the language is an error.
 
-`[safe_outputs]` in `machine.toml`, optional: maps output addresses (`%QXb.n` to a boolean, `%QW64`..`%QW78` to an `i16`) to the safe value applied when the PLC latches `FAULT`. Unlisted outputs default to off (`false` / `0`), and all axes always stop.
+`[safe_outputs]` in `machine.toml`, optional: maps output addresses (`%QXb.n` to a boolean, `%QW64`..`%QW78` to an `i16`) to the value that they get after a program error. The others go off, and all axes stop. It counts for nothing else, see [Outputs in FAULT](#outputs-in-fault).
 
 JSON Schemas (Draft 2020-12) for editor and agent completion live in `schemas/` (`machine.schema.json`, `tags.schema.json`, `scenario.schema.json`), tested against every example project by `crates/plc-project/tests/schemas.rs`.
 
@@ -113,16 +113,16 @@ JSON Schemas (Draft 2020-12) for editor and agent completion live in `schemas/` 
   - `STARTING`: the fieldbus starts. The program doesn't execute and all outputs are off.
   - `RUN`: the program executes.
   - `STOP`: the program doesn't execute and all outputs are off.
-  - `FAULT`: like `STOP`, and it remembers the first fault.
-  - A program error (`VmFault`) goes to `FAULT` in the same scan, with outputs off. The text has the file, the line and the instance.
+  - `FAULT`: like `STOP`, and it remembers the first fault. After a program error the outputs of `[safe_outputs]` are on.
+  - A program error (`VmFault`) goes to `FAULT` in the same scan. The text has the file, the line and the instance.
 - The program runs from the first scan on that has read the inputs. Until then all outputs are off.
 - Commands: `start`, `stop` and `reset`, as in the table of the states. Variables keep their values. The scan thread decides and answers, so a command never acts on an old state. A `stop` has its own way to the scan, so it waits behind no other request.
-- Forces: inputs before the program, outputs after it. Encoders can be forced too. In every state but `RUN` outputs are off, also when forced. Forces are put on a copy of the process image: the program doesn't read back a forced output, and nothing of a force is left after it is removed.
+- Forces: inputs before the program, outputs after it. Encoders can be forced too. A force on an output counts only in `RUN`, and in `FAULT` it is refused with 409. Forces are put on a copy of the process image: the program doesn't read back a forced output, and nothing of a force is left after it is removed.
 - An online change (`PUT /api/program`) takes over between two scans. A variable with the same path and type keeps its value, also inside a running timer; the answer tells which are new, lost or have another type (chapter 14 of the language). It is allowed in every state and doesn't change it. The text of a fault stays that of the program that failed. The retained values of the old program are saved first. An event tells when the new program has taken over, also when that is after a request that got 503. It isn't stored: a restart loads the program in the project folder. A program that needs more memory than the `memory_kib` that the PLC started with is refused.
 - The scan can end by itself: bus error, watchdog or overrun limit. Then the outputs go off, the bus is stopped and the state is `FAULT`. Everything but the outputs still works: reading, variables, forces, online change. `reset` starts the bus again. With `--duration-s` the process stops at once with code 1 when nothing but a person can go on.
 - After a bug in the scan thread (fault 7) every change is refused with 409: "plc-runtime must be restarted".
 - `--max-bus-errors N`: the `N`th scan or exchange in a row that fails ends the scan.
-- The scan time is `scan_period_us` of the project, or `--period-us`. The engine, EtherCAT and the simulated drives use the same one.
+- The scan time is `scan_period_us` of the project, or `--period-us`. Scans start at fixed times. After an overrun the PLC goes on at the next of these that is still to come, and the program time counts the ones that were lost (R-9.1.2). The engine, EtherCAT and the simulated drives use the same one.
 - `--watchdog DEVICE` starts the hardware watchdog of the PC just before the first scan, and turns it off when the bus has stopped, also when the scan ended because it took too long. A bus that needs longer than 60 s to stop hangs, and then the PC gets a reset. A scan that hangs, or a bug in the scan, leaves it armed, so it resets the PC unless `plc-runtime` runs again within 5 s.
 - The watchdog time is 20 periods, at least 20 ms, and with `--no-rt` at least 500 ms. A scan that takes longer, or that starts longer after the end of the last one, is fault 5 with the measured time. It is found at the end of that scan.
 - `--max-overruns N`: a scan overruns when it ends after the next one should have started. `N` in a row are fault 6. The default is 20: with a scan every millisecond the PLC is then 20 ms behind. 0 means no limit. With `--no-rt` there is no limit by default, because another program can then hold up any number of scans.
@@ -173,6 +173,7 @@ This is every transition; anything else is refused. The same table is `TRANSITIO
 | `FAULT` | `reset` | the bus is stopped | `STARTING` |
 | `FAULT` | time for the next attempt | an attempt is planned | `STARTING` |
 | `FAULT` | `stop` | an attempt is planned | `FAULT`, and later `STOP` |
+| `FAULT` | `stop` | otherwise | `FAULT` with the same fault, and all outputs off |
 | `FAULT` | the scan ended by itself | the scan runs | `FAULT`, with the first fault |
 
 - The process begins in `STARTING`. `--start run` or `--start stop` says what follows.
@@ -186,9 +187,27 @@ This is every transition; anything else is refused. The same table is `TRANSITIO
 
 The bus only starts again when it can't leave an output on: Modbus when the device has confirmed that its outputs are off, EtherCAT because the start puts every device back to INIT, which has no outputs.
 
+### Outputs in FAULT
+
+| What happened | Fault | Outputs |
+|---|---|---|
+| program error, as long as the bus runs | 1 | those of `[safe_outputs]` have their value, all others are off |
+| the same, and then a `stop` | 1 | all off at once. The fault stays until a `reset` |
+| the same, and then the bus is lost or a scan takes too long | 1 | all off |
+| the bus did not start, is lost or has an error | 2, 3, 4 | all off |
+| a scan too long or too late, too many overruns | 5, 6 | all off |
+| the scan thread stopped | 7 | all off |
+| the scan hangs | 8 | all off with Modbus. With EtherCAT the watchdog of each terminal turns them off |
+| `STOP`, or the process ends normally | | all off |
+| SIGKILL, a crash, no power | | nobody turns them off, see the next section |
+
+**`[safe_outputs]` is no safety function.** What must stay on when something fails, such as cooling or a brake, needs hardware that does it without the PLC.
+
+`safe_outputs` in `/api/status` lists the outputs that are on in this way, and the fault text ends with "On by safe_outputs: %QX0.1, %QW64".
+
 ### Outputs after the end of a scan
 
-Outputs are off only when the device has said so. `/api/io` shows what the PLC wants; `outputs_off` in `/api/status` tells what the device has confirmed. It is `true` when every output is confirmed off and nothing was turned on since, in every state. It is `false` when an output is on, and also when nobody knows. In `FAULT` the fault text then ends with "The device has not confirmed that its outputs are off". An event tells when the confirmation comes after the end of the scan.
+Outputs are off only when the device has said so. `/api/io` shows what the PLC wants; `outputs_off` in `/api/status` tells what the device has confirmed. It is `true` when every output is confirmed off and nothing was turned on since, in every state. It is `false` when an output is on, and also when nobody knows. In `FAULT` the fault text then ends with "The device has not confirmed that its outputs are off", except when they are on by `[safe_outputs]`. An event tells when the confirmation comes after the end of the scan.
 
 - **Modbus:** after the end of the scan, for any reason and also when the bus did not start, the PLC writes zeros to the coils and registers over new connections until the device has confirmed both, or until the process ends. While the scan runs, any error except a proper Modbus exception costs the connection. When the scan stands still for longer than the watchdog allows, the device gets zeros. Before and after the scan the device has 1 s for each answer, during the scan 50 ms.
 - **EtherCAT:** the confirmation is that all devices are in SAFE-OP. When they can't be reached there are no more attempts, and the watchdog of each terminal turns its outputs off. The start sets that watchdog in every device with outputs to the watchdog time of the scan (6.5 s at most) and reads it back. A device that doesn't take it is fault 2. A device whose description has no watchdog for its outputs is a `WARN` event: its outputs stay on when the PLC fails.
@@ -205,7 +224,7 @@ SIGTERM, SIGINT, SIGHUP and SIGQUIT stop the PLC, and so do `--duration-s` and t
 3. The PLC waits up to 5 s for the device to confirm that its outputs are off.
 4. The web, MCP and OPC UA servers close.
 
-The exit code is 0 after a normal end. It is 1 when no scan ran because of a fault, when the device did not confirm, when the retained variables could not be saved, and when the state is `FAULT` at the end of `--duration-s`. It is 2 when the PLC did not start: wrong usage, a wrong project, or a project or bus that is in use. It is 3 when the scan hung. `deploy/rust-plc.service` uses `Type=notify` (`plc-runtime` sends `READY=1`, `WATCHDOG=1` and `STOPPING=1` over `NOTIFY_SOCKET` when set), enables `--watchdog /dev/watchdog` and `WatchdogSec=15s`, starts the PLC again after 1 and 3, but not after 2, and gives up after 5 times in 5 minutes.
+The exit code is 0 after a normal end. It is 1 when no scan ran because of a fault, when the device did not confirm, when the retained variables could not be saved, and when the state is `FAULT` at the end of `--duration-s`. It is 2 when the PLC did not start: wrong usage, a wrong project, or a project or bus that is in use. It is 3 when the scan hung. `deploy/rust-plc.service` uses `Type=notify` (`plc-runtime` sends `READY=1`, `WATCHDOG=1` and `STOPPING=1` over `NOTIFY_SOCKET` when set), enables `--watchdog /dev/watchdog` and `WatchdogSec=15s` with `WatchdogSignal=SIGTERM`, so that a PLC that systemd doesn't hear any more gets the normal stop and turns its outputs off, starts the PLC again after 1 and 3, but not after 2, and gives up after 5 times in 5 minutes.
 
 ### One PLC per project and bus
 
@@ -233,7 +252,7 @@ To read variables, the scan makes a copy of all of them. All readers share it. W
 
 | Request | Result |
 |---|---|
-| `GET /api/status` | `{name, state, fault: null or {code, message}, outputs_off, recovery: null or {then, in_s}, cycle, period_us, fieldbus, lost_frames, active_forces, program: {crc, ops, layout_symbols}, timing: {avg_exec_us, max_exec_us, p99_jitter_us, max_jitter_us, overruns}, uptime_s}` |
+| `GET /api/status` | `{name, state, fault: null or {code, message}, outputs_off, safe_outputs: [address], recovery: null or {then, in_s}, cycle, period_us, fieldbus, lost_frames, active_forces, alarms: {active, waiting}, program: {crc, ops, layout_symbols}, timing: {avg_exec_us, max_exec_us, p99_jitter_us, max_jitter_us, overruns}, uptime_s}` |
 | `GET /api/variables?prefix=&offset=0&limit=1000` | `{total, variables: [{name, type, value, retain}]}`, all of one scan. `prefix` is a path and gives that variable and what is inside it; 404 when it doesn't exist. `total` counts everything under `prefix`. `limit` is at most 10000, otherwise 400. An answer has at most about 2 MiB of names and values, so with very long names it can have fewer variables than `limit`: go on at `offset` plus the number of variables in the answer. The form of each value is in [language.md](language.md), section 10 |
 | `GET /api/variables/{path}` | one `{name, type, value, retain}`. The path ignores case. 404 when it doesn't exist, 400 when it is a structure, an array or an instance |
 | `PUT /api/variables/{path}` | body `{"value": ...}` and nothing else. 400 for a value that the type doesn't take, 409 for a variable with an address (`AT`), 404 and 400 as above |
@@ -247,6 +266,7 @@ To read variables, the scan makes a copy of all of them. All readers share it. W
 | `POST /api/command` | body `{"command": "start" / "stop" / "reset"}`; 409 when the state doesn't allow it |
 | `PUT /api/program` | body: the raw `.plcb` file. Online change. The answer is the report: `{crc, kept, new: [path], lost: [path], retyped: [{name, old, new}], left_out}`. `kept` counts values. The lists name whole structures and instances, and ranges of elements; `left_out` counts names that didn't fit in the lists. 422 when it doesn't pass `decode`. 409 when there is too much to rearrange in one scan, when the scan has not taken an earlier change yet, or when the program needs more memory than `memory_kib`. 503 at once while the PLC takes another program |
 | `POST /api/program/plan` | the same body and answer, but nothing changes: what `PUT` would do now |
+| `GET /api/alarms?all=false&offset=0&limit=1000`, `POST /api/alarms/{path}/ack`, `POST /api/alarms/ack`, `GET /api/alarms/history?limit=100` | the alarms of the program, see section 4 of [alarms.md](alarms.md). The history compares the ends of two scans: an acknowledgement in the scan in which the alarm comes again is not in it, only `came` |
 | `GET /api/trace` | `{frozen, trigger_cycle, samples: [...]}`: the last 256 scans. When a fault appears it records 64 scans more and freezes, or freezes at once when the scan has ended |
 | `GET /api/trace.csv` | the same as CSV, with a column for each byte and channel |
 | `POST /api/trace/rearm` | starts an empty trace that waits for the next fault |
@@ -266,7 +286,7 @@ Shapes the web page and its mock (`tests/web/mock.mjs`) rely on:
 - Forces: `address` without `%`; `value` is a boolean for `IX`/`QX` and an integer otherwise. `active_forces` counts the entries of `/api/forces`.
 - `/api/sim/inputs`: booleans for `%IX`, integers for `%IW` and `%ID`. Words have a sign: -32768 to 32767. The `ai`, `aq` and `encoders` of `/api/io` and of a trace are by channel: `ai[1]` is `%IW66`, `encoders[1]` is `%ID84`.
 - `status.state` is `"STARTING"`, `"STOP"`, `"RUN"` or `"FAULT"`.
-- `status.recovery` is what the PLC does by itself. `null`: nothing. In `STARTING` it is `{"then": "RUN" or "STOP", "in_s": null}`. In `FAULT` with an attempt planned, `in_s` is the time until then in seconds, and `stop` is allowed besides `reset`.
+- `status.recovery` is what the PLC does by itself. `null`: nothing. In `STARTING` it is `{"then": "RUN" or "STOP", "in_s": null}`. In `FAULT` with an attempt planned, `in_s` is the time until then in seconds, and `stop` cancels it.
 - `status.lost_frames` counts exchanges with the bus that got no answer in time, since the start of the process. 0 with the simulator.
 - Events: `severity` is `"INFO"`, `"WARN"` or `"FAULT"`.
 - Trace: `samples` oldest first, each `{cycle, di: [8 bytes], dq: [8 bytes], ai: [8], aq: [8], fault_code, wakeup_jitter_us, exec_us}`; `trigger_cycle` is a cycle number or `null`.
@@ -274,7 +294,7 @@ Shapes the web page and its mock (`tests/web/mock.mjs`) rely on:
 Limits:
 
 - Body 16 KiB, otherwise 413. It must arrive within 5 s, otherwise 408. For `/mcp` 1 MiB, and at most 4 bodies above 16 KiB at the same time, otherwise 503.
-- A program, for `PUT /api/program` and `POST /api/program/plan`: the `memory_kib` of the project plus 24 MiB, and 30 s. There is one at a time, from before its body is read until it is answered; for another one, also over MCP, the answer is 503 at once.
+- A program, for `PUT /api/program` and `POST /api/program/plan`: the `memory_kib` of the project plus 27 MiB, and 30 s. There is one at a time, from before its body is read until it is answered; for another one, also over MCP, the answer is 503 at once.
 - The line and the headers of a request: 32 KiB.
 - 16 answers of more than 64 KiB on their way at the same time, otherwise 503.
 - 64 connections. A new one always gets in: the PLC closes the one that has kept it waiting for the longest time. A connection without a request that is being worked on closes after 10 s.
@@ -287,16 +307,16 @@ Limits:
 | heads and bodies of 64 connections, 4 long MCP messages, and all of them as JSON | 50 |
 | answers that are being made: 8 requests and 4 MCP messages | 120 |
 | 16 large answers and 48 short ones on their way | 100 |
-| the running program: 6 times `memory_kib`, and its instructions, lines and names | 6 × M + 35 |
-| a new one: the same, the file, and the file taken apart | 9 × M + 75 |
+| the running program: 6 times `memory_kib`, its instructions, lines and names, and 5,000 alarms with the longest paths and their history | 6 × M + 60 |
+| a new one: the same, the file, and the file taken apart | 9 × M + 100 |
 
-Together that is about 400 MiB with the default `memory_kib` of 1024, and 620 MiB with the highest of 16384. Measured with clients that do all of this at the same time: 89 and 381 MiB. `--opcua-port` adds up to 200 MiB for 16 clients on this computer. A PLC that nobody asks for anything takes 10 MiB, and 86 with 16 MiB of variables.
+Together that is about 450 MiB with the default `memory_kib` of 1024, and 670 MiB with the highest of 16384. Measured with clients that do all of this at the same time: 89 and 381 MiB without alarms, and 256 MiB with a `memory_kib` of 2048 and 5,000 alarms with paths of almost 4,000 characters. `--opcua-port` adds up to 200 MiB for 16 clients on this computer. A PLC that nobody asks for anything takes 10 MiB, and 86 with 16 MiB of variables.
 
 A request with an `Origin` header that isn't this server is refused with 403, and so is a `Host` header that isn't an IP address, `localhost` or the host of `--http`. This counts for every path. No `Access-Control-Allow-*` headers. Every answer has `Content-Security-Policy: frame-ancestors 'none'`: another web page could show this one in a frame, and lead a click to its buttons.
 
 ### MCP
 
-`POST /mcp`, or `--mcp-stdio` with one message per line; the PLC stops when stdin closes. Tools: `plc_status`, `plc_variables` (with `prefix`, `offset` and `limit`), `plc_write_variable`, `plc_io`, `plc_set_inputs`, `plc_tags`, `plc_hardware`, `plc_forces`, `plc_force`, `plc_unforce`, `plc_command`, `plc_change_program` (the `.plcb` file in base64, and `only_plan` to change nothing), `plc_trace` (the newest 50 samples unless `samples` says otherwise), `plc_rearm_trace` and `plc_events`. A batch has 50 messages at most, otherwise nothing of it is done. When the answers in it have more than 2 MiB together, the rest gets an error and isn't done. A message has 1 MiB and 10,000 values at most. So `plc_change_program` takes a file of about 750 KB; a larger one goes through `PUT /api/program` or `plcctl deploy`. It ends early when the client closes the connection. A tool gives the JSON of the HTTP API as text. A request that the PLC refuses is a result with `isError`.
+`POST /mcp`, or `--mcp-stdio` with one message per line; the PLC stops when stdin closes. Tools: `plc_status`, `plc_variables` (with `prefix`, `offset` and `limit`), `plc_write_variable`, `plc_alarms` (with `all`, `history`, `offset` and `limit`), `plc_acknowledge` (with `name`, or `all` as true), `plc_io`, `plc_set_inputs`, `plc_tags`, `plc_hardware`, `plc_forces`, `plc_force`, `plc_unforce`, `plc_command`, `plc_change_program` (the `.plcb` file in base64, and `only_plan` to change nothing), `plc_trace` (the newest 50 samples unless `samples` says otherwise), `plc_rearm_trace` and `plc_events`. A batch has 50 messages at most, otherwise nothing of it is done. When the answers in it have more than 2 MiB together, the rest gets an error and isn't done. A message has 1 MiB and 10,000 values at most. So `plc_change_program` takes a file of about 750 KB; a larger one goes through `PUT /api/program` or `plcctl deploy`. It ends early when the client closes the connection. A tool gives the JSON of the HTTP API as text. A request that the PLC refuses is a result with `isError`.
 
 ### OPC UA
 
@@ -337,11 +357,12 @@ For clients of before phase 3. Everything that isn't here is as it was.
    ```
 
 7. Addresses count bytes. In forces, simulated inputs and tags `%IW0` to `%IW7` are now `%IW64`, `%IW66` to `%IW78`, the same for `%QW`, and `%ENC0` to `%ENC3` are `%ID80`, `%ID84`, `%ID88` and `%ID92`. The old ones give 404 with the new address in the text. The arrays of `/api/io` and the trace stay as they are.
-8. A tag can have any elementary type, and STRING. Its value has the forms of point 4.
+8. A tag can have any elementary type, and STRING. Its value has the forms of point 4. Each tag in `GET /api/tags` also includes `quality` (`"good"`, `"uncertain"` on analog over/under-range, or `"bad"` on wire break / encoder error / fieldbus fault / missing variable). Optional `BOOL` arrays `IO_AI_ERROR[0..7]`, `IO_AI_OVERRANGE[0..7]`, `IO_AI_UNDERRANGE[0..7]`, and `IO_ENC_ERROR[0..3]` receive live terminal status before each scan.
 9. `GET /api/variables`, `GET /api/tags` and `GET /api/io` can give 503 when the scan doesn't answer. Show that the values are old, and ask again.
 10. A list of variables can have fewer than `limit` before the end, see `total`. A client that compares `offset` plus the number it got with `total` is right.
 11. Bodies have 16 KiB at most, and may only have the fields that are listed here. `PUT /api/variables/{path}` with `{"value": 1, "x": 2}` gives 400.
 12. While somebody else sends a program, `PUT /api/program` gives 503 at once. Try it again.
+13. New: alarms. `GET /api/status` has `alarms: {active, waiting}`, and the list, the history and acknowledging have requests of their own, see section 4 of [alarms.md](alarms.md). They are not in `/api/events`. Show `waiting` until somebody acknowledges it, also when the alarm isn't active any more.
 
 ## Test files
 
@@ -380,9 +401,11 @@ A step restarts the PLC when it says so, sets inputs, runs, then checks. Keys ar
 | `plcctl build DIR` | check, then writes `build/program.plcb` | same |
 | `plcctl test DIR` | runs the scenario files | 0 all passed, 1 failure or no tests |
 | `plcctl explain CODE` | prints the full explanation of a compiler, project or fault code (e.g. `E0401`, `W0102`, `F0002`) | 0 ok, 1 unknown code |
+| `plcctl fmt DIR [--check]` | formats `.st` files under `src/` into the canonical layout | 0 ok, 1 errors or needs formatting (`--check`) |
+| `plcctl hw scan --interface IF [-o FILE]` | scans an EtherCAT bus up to PRE-OP and writes `hardware.toml` (`[[rack.slots]]` with vendor/product/revision and IEC start addresses) | 0 ok, 1 scan error |
 | `plcctl deploy DIR` | test, send the program to the PLC, write `build/program.plcb`, and look whether it runs. See [Deploy](#deploy) | 1 when the PLC is another machine, refuses the program or goes to FAULT with it |
 | `plcctl serve DIR` | opens the project for the Workbench and for agents, on `127.0.0.1` only. See [Serve](#serve) | 1 when it can't start; otherwise it runs until it is stopped |
-| `plcctl status`, `vars [PREFIX]`, `set NAME VALUE`, `io`, `start`, `stop`, `reset`, `force`, `unforce`, `events`, `trace` | the HTTP API | 1 on an error from the PLC |
+| `plcctl status`, `vars [PREFIX]`, `set NAME VALUE`, `io`, `start`, `stop`, `reset`, `force`, `unforce`, `alarms`, `ack`, `events`, `trace` | the HTTP API | 1 on an error from the PLC |
 
 All take `--json`. Commands that talk to a PLC, `deploy` and `serve` take `--url` (default `http://127.0.0.1:8080`; `http://` may be left out; there is no TLS and no proxy). Exit code 2 is wrong usage.
 
@@ -396,15 +419,17 @@ plcctl vars [PREFIX]                 such as `vars Main.Pump`; at most 10000
 plcctl set NAME VALUE                asks the PLC for the type, refuses a wrong value without sending it
 plcctl force ADDRESS VALUE           such as `force IX0.0 1`; the `%` is optional
 plcctl unforce ADDRESS | --all
+plcctl alarms [--all | --history]    those that are active or waiting, all, or the last 1000 changes; in the time of this computer
+plcctl ack NAME | --all              such as `ack Main.Pump.Overload`; says when an alarm is still active
 plcctl trace [--csv | --rearm]
 ```
 
 - A value that is wrong without asking the PLC (a bad address, or `force IW64 true`) is exit code 2. A value that doesn't fit the type the PLC reports, or an unknown variable, is exit code 1.
-- Before every change (`set`, `start`, `stop`, `reset`, `force`, `unforce`, `trace --rearm`, `deploy`) `plcctl` reads `/api/status`. A 2xx answer without a text `name`, a `state` of `STARTING`, `STOP`, `RUN` or `FAULT` and a number `program.crc` fails with "this is not a PLC", and nothing is sent.
+- Before every change (`set`, `start`, `stop`, `reset`, `force`, `unforce`, `ack`, `trace --rearm`, `deploy`) `plcctl` reads `/api/status`. A 2xx answer without a text `name`, a `state` of `STARTING`, `STOP`, `RUN` or `FAULT` and a number `program.crc` fails with "this is not a PLC", and nothing is sent.
 - The PLC only says that it took a command. `plcctl` then looks what comes of it, and shows the state:
   - `start`: exit code 1 when the PLC isn't in RUN after 50 scans, or after as many as fit in 2 s.
   - `reset`: waits up to 30 s for the fieldbus, then the same. Exit code 1 when the PLC is in FAULT again.
-  - `stop`: waits up to 5 s until the PLC has left RUN and `outputs_off` is true, otherwise exit code 1.
+  - `stop`: waits up to 5 s until the PLC has left RUN and `outputs_off` is true, otherwise exit code 1. In FAULT it turns off the outputs of `[safe_outputs]`, and the state stays FAULT.
 - `set` reads the variable again and shows the value that the PLC has then. When it isn't the one that was sent, because the program writes it too, that is a warning. A counter that goes on is no error.
 - `force` warns when an output is forced while the PLC isn't in RUN: the output stays off. `unforce` says when there was no force.
 - BOOL values are `true`, `false`, `1` or `0`. TIME is as in a program, `T#1m30s`. An enumeration takes the name of the value, and only the PLC knows if it exists.
@@ -443,6 +468,8 @@ It keeps nothing, so git and an editor can work in the folder at the same time. 
 | `E0101` to `E0901`, `W0101` and up | the program, see chapter 13 of the language |
 | `W0001` | warning: a tag address that an earlier tag uses too |
 | `W0002` | warning: a tag without an address whose name is no variable of the program, or whose `type` is another one. The help names the variable that looks most like it |
+| `W0003` | warning: a module of the rack that nothing uses |
+| `W0004` | warning: an output that more than one POU of the program writes |
 
 A warning is shown as `file:line: [W0001] warning: text` and leaves the exit code at 0. For a tag it is the line of its name.
 

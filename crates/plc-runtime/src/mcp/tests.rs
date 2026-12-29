@@ -26,7 +26,7 @@ fn every_tool_has_a_complete_schema() {
             );
         }
     }
-    assert_eq!(names.len(), 15);
+    assert_eq!(names.len(), 17);
 }
 
 #[test]

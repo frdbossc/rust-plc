@@ -1,5 +1,6 @@
 //! The answers of the service, in the shapes of `docs/design/phase-1.md`.
 
+use plc_project::Address;
 use plc_vm::{Artifact, ChangeReport};
 use serde::Serialize;
 use serde_json::Value as Json;
@@ -20,6 +21,8 @@ pub struct StatusView {
     pub fault: Option<FaultView>,
     /// The devices have confirmed that every output is off.
     pub outputs_off: bool,
+    /// The outputs that are on because `[safe_outputs]` says so.
+    pub safe_outputs: Vec<String>,
     /// What the PLC does by itself. `null` when it waits for a command or runs.
     pub recovery: Option<RecoveryView>,
     pub cycle: u64,
@@ -28,6 +31,7 @@ pub struct StatusView {
     /// Exchanges with the bus that got no answer in time, since the start of the process.
     pub lost_frames: u64,
     pub active_forces: usize,
+    pub alarms: AlarmCountView,
     pub program: ProgramView,
     pub timing: TimingView,
     pub uptime_s: u64,
@@ -37,6 +41,14 @@ pub struct StatusView {
 pub struct FaultView {
     pub code: u16,
     pub message: String,
+}
+
+/// How many alarms there are now.
+#[derive(Debug, Serialize)]
+pub struct AlarmCountView {
+    pub active: u16,
+    /// Nobody has acknowledged these yet.
+    pub waiting: u16,
 }
 
 #[derive(Debug, Serialize)]
@@ -67,6 +79,22 @@ fn us(ns: u64) -> f64 {
     ns as f64 / 1_000.0
 }
 
+fn safe_outputs(frame: &Frame) -> Vec<String> {
+    let image = &frame.image;
+    let is_on = |address: &Address| match *address {
+        Address::Dq { byte, bit } => image.dq.get(byte.into(), bit),
+        Address::Aq(channel) => image.aq[usize::from(channel)] != 0,
+        _ => false,
+    };
+    match frame.has_safe_outputs {
+        true => Address::all()
+            .filter(is_on)
+            .map(|a| a.to_string())
+            .collect(),
+        false => Vec::new(),
+    }
+}
+
 impl StatusView {
     pub(super) fn new(
         service: &Service,
@@ -75,9 +103,12 @@ impl StatusView {
         artifact: &Artifact,
     ) -> Self {
         let outputs_off = service.are_outputs_off(frame);
+        let safe_outputs = safe_outputs(frame);
         let fault = frame.fault.map(|fault| {
             let mut message = service.describe(fault);
-            if frame.state == State::Fault && !outputs_off {
+            if !safe_outputs.is_empty() {
+                message = format!("{message}. On by safe_outputs: {}", safe_outputs.join(", "));
+            } else if frame.state == State::Fault && !outputs_off {
                 message = format!("{message}. {NOT_CONFIRMED}");
             }
             FaultView {
@@ -90,6 +121,7 @@ impl StatusView {
             state: frame.state.as_str(),
             fault,
             outputs_off,
+            safe_outputs,
             recovery: frame.next.map(|next| RecoveryView {
                 then: next.as_str(),
                 in_s: frame.retry_in.map(|left| left.as_secs_f64()),
@@ -99,6 +131,10 @@ impl StatusView {
             fieldbus: service.bus.as_str(),
             lost_frames: service.lost_frames(),
             active_forces,
+            alarms: AlarmCountView {
+                active: frame.program.alarms_active,
+                waiting: frame.program.alarms_waiting,
+            },
             program: ProgramView {
                 crc: artifact.program.id,
                 ops: artifact.program.code.len(),
@@ -127,6 +163,20 @@ impl StatusView {
             "Exchanges with the bus without an answer in time",
             self.lost_frames.to_string(),
         );
+        for (name, help, count) in [
+            (
+                "plc_alarms_active",
+                "Alarms that are active",
+                self.alarms.active,
+            ),
+            (
+                "plc_alarms_waiting",
+                "Alarms that nobody has acknowledged yet",
+                self.alarms.waiting,
+            ),
+        ] {
+            add(name, "gauge", help, count.to_string());
+        }
         let running = u8::from(self.state == "RUN");
         let fault = self.fault.as_ref().map_or(0, |fault| fault.code);
         let t = &self.timing;
@@ -298,6 +348,8 @@ pub struct TagView {
     pub comment: String,
     /// `null` when the tag has no address and no variable has its name.
     pub value: Json,
+    /// `"good"`, `"uncertain"`, or `"bad"`.
+    pub quality: &'static str,
 }
 
 #[derive(Debug, Serialize)]

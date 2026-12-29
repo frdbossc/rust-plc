@@ -177,6 +177,13 @@ impl Plc {
         Ok(())
     }
 
+    /// `POST` without a body, and with a JSON answer.
+    pub fn post(&self, path: &str) -> Result<Value, String> {
+        let text = self.answer(self.agent.post(self.full(path)).send_empty())?;
+        serde_json::from_str(&text)
+            .map_err(|e| format!("{}{path} did not answer with JSON: {e}", self.base))
+    }
+
     pub fn post_empty(&self, path: &str) -> Result<(), String> {
         self.answer(self.agent.post(self.full(path)).send_empty())?;
         Ok(())

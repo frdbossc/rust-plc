@@ -110,6 +110,24 @@
               },
               "description": {
                 "type": "string"
+              },
+              "vendor_id": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4294967295,
+                "description": "Optional EtherCAT SII vendor ID verified at bus startup (e.g. 0x00000002 for Beckhoff)."
+              },
+              "product_code": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4294967295,
+                "description": "Optional EtherCAT SII product code verified at bus startup."
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4294967295,
+                "description": "Optional EtherCAT SII revision number verified at bus startup."
               }
             }
           }

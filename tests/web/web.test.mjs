@@ -43,7 +43,7 @@ describe("pure functions of workbench.js", () => {
     assert.deepEqual(page.commandsFor("STOP", true), { start: true, stop: false, reset: false });
     assert.deepEqual(page.commandsFor("RUN", true), { start: false, stop: true, reset: false });
     assert.deepEqual(page.commandsFor("STARTING", true), { start: false, stop: true, reset: false });
-    assert.deepEqual(page.commandsFor("FAULT", true), { start: false, stop: false, reset: true });
+    assert.deepEqual(page.commandsFor("FAULT", true), { start: false, stop: true, reset: true });
     assert.deepEqual(page.commandsFor("FAULT", true, { then: "RUN", in_s: 3 }), { start: false, stop: true, reset: true });
     assert.deepEqual(page.commandsFor("RUN", false), { start: false, stop: false, reset: false });
   });

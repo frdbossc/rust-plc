@@ -8,6 +8,7 @@ mod diagnostic;
 mod disk;
 mod explain;
 mod fmt;
+mod hw;
 mod output;
 mod project;
 mod remote;
@@ -35,6 +36,7 @@ fn main() -> ExitCode {
         Command::Test { dir, junit } => testing::test_command(&dir, junit.as_deref()),
         Command::Explain { code } => explain::explain_command(&code),
         Command::Fmt { dir, check } => fmt::fmt_command(&dir, check),
+        Command::Hw { command } => hw::run(command),
         Command::Deploy {
             dir,
             options,

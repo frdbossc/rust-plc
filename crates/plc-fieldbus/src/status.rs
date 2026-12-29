@@ -1,6 +1,6 @@
 //! What other threads can see of a fieldbus. The scan only stores a flag here.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use plc_core::{AxisCommand, ProcessImage};
@@ -18,6 +18,9 @@ struct Inner {
     has_worker: AtomicBool,
     given_up: AtomicBool,
     lost_frames: AtomicU64,
+    expected_wkc: AtomicU16,
+    last_wkc: AtomicU16,
+    wkc_mismatches: AtomicU64,
     start_problem: Mutex<Option<String>>,
     warnings: Mutex<Vec<String>>,
 }
@@ -40,6 +43,36 @@ impl BusStatus {
 
     pub(crate) fn count_lost_frame(&self) {
         self.0.lost_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Expected EtherCAT working counter for the active line, or 0 when not applicable.
+    pub fn expected_wkc(&self) -> u16 {
+        self.0.expected_wkc.load(Ordering::Relaxed)
+    }
+
+    #[cfg_attr(not(all(feature = "ethercat", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn set_expected_wkc(&self, wkc: u16) {
+        self.0.expected_wkc.store(wkc, Ordering::Relaxed);
+    }
+
+    /// Working counter reported by the last answered EtherCAT exchange.
+    pub fn last_wkc(&self) -> u16 {
+        self.0.last_wkc.load(Ordering::Relaxed)
+    }
+
+    #[cfg_attr(not(all(feature = "ethercat", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn record_wkc(&self, wkc: u16) {
+        self.0.last_wkc.store(wkc, Ordering::Relaxed);
+    }
+
+    /// Answered exchanges whose working counter differed from `expected_wkc`.
+    pub fn wkc_mismatches(&self) -> u64 {
+        self.0.wkc_mismatches.load(Ordering::Relaxed)
+    }
+
+    #[cfg_attr(not(all(feature = "ethercat", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn count_wkc_mismatch(&self) {
+        self.0.wkc_mismatches.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Turns the outputs off without the scan, when the bus can do that. `outputs_off` tells when
@@ -132,5 +165,22 @@ mod tests {
         let mut on = image;
         on.axes_out[0].control_word = 6;
         assert!(!outputs_are_off(&on));
+    }
+
+    #[test]
+    fn wkc_counters_are_tracked_atomically() {
+        let status = BusStatus::default();
+        assert_eq!(status.expected_wkc(), 0);
+        assert_eq!(status.last_wkc(), 0);
+        assert_eq!(status.wkc_mismatches(), 0);
+
+        status.set_expected_wkc(3);
+        status.record_wkc(1);
+        status.count_wkc_mismatch();
+        status.count_wkc_mismatch();
+
+        assert_eq!(status.expected_wkc(), 3);
+        assert_eq!(status.last_wkc(), 1);
+        assert_eq!(status.wkc_mismatches(), 2);
     }
 }

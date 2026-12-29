@@ -90,7 +90,8 @@ fn stop_gets_through_while_many_batches_and_changes_wait() {
             scope.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
                     let answer = plc.put("/api/variables/Main.A", json!({ "value": 1 }));
-                    assert!([200, 503].contains(&answer.status), "{}", answer.text);
+                    // 409 when the program was exchanged at the same time.
+                    assert!([200, 409, 503].contains(&answer.status), "{}", answer.text);
                 }
             });
         }

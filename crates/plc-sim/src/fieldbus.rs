@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use plc_core::{Fieldbus, PlcError, ProcessImage};
+use plc_core::{ChannelStatus, Fieldbus, PlcError, ProcessImage};
 use plc_rt::{triple_buffer, TripleBufferReader, TripleBufferWriter};
 
 use crate::drive::{SimDriveConfig, SimulatedDrive};
@@ -17,7 +17,9 @@ pub struct InputImage {
     /// Bit `n` of byte `b` is `%IXb.n`.
     pub digital: [u8; 8],
     pub analog: [i32; 8],
+    pub ai_status: [ChannelStatus; 8],
     pub encoders: [i32; 4],
+    pub encoder_errors: [bool; 4],
 }
 
 /// Sets inputs from any thread. All clones set the same inputs.
@@ -50,10 +52,26 @@ impl SimInputs {
         });
     }
 
+    pub fn set_ai_status(&self, channel: usize, status: ChannelStatus) {
+        self.update(|image| {
+            if let Some(slot) = image.ai_status.get_mut(channel) {
+                *slot = status;
+            }
+        });
+    }
+
     pub fn set_encoder(&self, channel: usize, position: i32) {
         self.update(|image| {
             if let Some(slot) = image.encoders.get_mut(channel) {
                 *slot = position;
+            }
+        });
+    }
+
+    pub fn set_encoder_error(&self, channel: usize, error: bool) {
+        self.update(|image| {
+            if let Some(slot) = image.encoder_errors.get_mut(channel) {
+                *slot = error;
             }
         });
     }
@@ -106,8 +124,15 @@ impl Fieldbus<8, 8, 8, 8, 2> for SimulatedFieldbus {
         let inputs = self.reader.read();
         *image.di.as_bytes_mut() = inputs.digital;
         image.ai = inputs.analog;
-        for (encoder, position) in image.encoders_in.iter_mut().zip(inputs.encoders) {
+        image.ai_status = inputs.ai_status;
+        for ((encoder, position), error) in image
+            .encoders_in
+            .iter_mut()
+            .zip(inputs.encoders)
+            .zip(inputs.encoder_errors)
+        {
             encoder.position = position;
+            encoder.error = error;
         }
         for (feedback, drive) in image.axes_in.iter_mut().zip(&self.drives) {
             *feedback = drive.feedback();
@@ -196,6 +221,35 @@ mod tests {
         bus.read_inputs(&mut image).unwrap();
         assert_eq!(image.di.as_bytes(), &[0; 8]);
         assert_eq!(image.ai, [0; 8]);
+    }
+
+    #[test]
+    fn channel_status_and_encoder_errors_flow_into_process_image() {
+        let mut bus = bus();
+        let inputs = bus.inputs();
+        let fault = ChannelStatus {
+            raw: 0x0040,
+            underrange: false,
+            overrange: false,
+            error: true,
+        };
+        let overrange = ChannelStatus {
+            raw: 0x0002,
+            underrange: false,
+            overrange: true,
+            error: false,
+        };
+        inputs.set_ai_status(0, fault);
+        inputs.set_ai_status(1, overrange);
+        inputs.set_encoder_error(2, true);
+
+        let mut image = Image::new();
+        bus.read_inputs(&mut image).unwrap();
+        assert_eq!(image.ai_status[0], fault);
+        assert_eq!(image.ai_status[1], overrange);
+        assert_eq!(image.ai_status[2], ChannelStatus::default());
+        assert!(!image.encoders_in[0].error);
+        assert!(image.encoders_in[2].error);
     }
 
     #[test]

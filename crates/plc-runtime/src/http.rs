@@ -24,7 +24,7 @@ use tokio::sync::oneshot;
 
 use self::connections::{Lane, Lanes};
 use crate::mcp;
-use crate::service::{Result, Service, ServiceError, Upload, DEFAULT_PAGE};
+use crate::service::{Result, Service, ServiceError, Upload, DEFAULT_HISTORY, DEFAULT_PAGE};
 
 const BODY: Limit = Limit {
     bytes: body::SHORT,
@@ -143,6 +143,13 @@ fn router(service: Arc<Service>, host: &str) -> Router {
             put(put_force).merge(delete(delete_force)),
         )
         .route("/api/command", post(post_command))
+        .route("/api/alarms", get(get_alarms))
+        .route("/api/alarms/history", get(get_alarm_history))
+        .route(
+            "/api/alarms/ack",
+            post(|State(s): Shared| read_or_fail(s, |s| s.acknowledge(None))),
+        )
+        .route("/api/alarms/{path}/ack", post(post_acknowledge))
         .route(PROGRAM_PATH, put(put_program))
         .route(PLAN_PATH, post(post_plan))
         .route(
@@ -354,6 +361,41 @@ async fn put_variable(State(s): Shared, Path(path): Path<String>, body: Bytes) -
     change(s, move |s| s.write_variable(&path, &parse_value(&body)?)).await
 }
 
+/// Which part of the list of alarms.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlarmPart {
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+async fn get_alarms(State(s): Shared, Query(part): Query<AlarmPart>) -> Response {
+    read_or_fail(s, move |s| s.alarms(part.all, part.offset, part.limit)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryPart {
+    #[serde(default = "default_history")]
+    limit: usize,
+}
+
+fn default_history() -> usize {
+    DEFAULT_HISTORY
+}
+
+async fn get_alarm_history(State(s): Shared, Query(part): Query<HistoryPart>) -> Response {
+    read_or_fail(s, move |s| s.alarm_history(part.limit)).await
+}
+
+async fn post_acknowledge(State(s): Shared, Path(path): Path<String>) -> Response {
+    read_or_fail(s, move |s| s.acknowledge(Some(&path))).await
+}
+
 async fn put_inputs(State(s): Shared, body: Bytes) -> Response {
     change(s, move |s| s.set_inputs(&parse(&body)?)).await
 }
@@ -405,7 +447,7 @@ async fn with_program<T: serde::Serialize>(
     let limit = Limit {
         bytes: service.program_limit(),
         time: PROGRAM_TIMEOUT,
-        hint: ": the memory_kib of machine.toml, and 24 MiB for the instructions and names",
+        hint: ": the memory_kib of machine.toml, and 27 MiB for the instructions and names",
     };
     match body::take(request.into_body(), limit, || Some(())).await {
         // The upload ends with the work, also when the client has gone.

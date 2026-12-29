@@ -5,7 +5,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value as Json};
 
-use crate::service::{Result as ServiceResult, Service, DEFAULT_PAGE, LARGEST_PAGE};
+use crate::service::{
+    Result as ServiceResult, Service, DEFAULT_HISTORY, DEFAULT_PAGE, LARGEST_PAGE,
+};
 
 /// Samples of a trace when the agent doesn't say how many. All of them are a lot of text.
 const TRACE_SAMPLES: usize = 50;
@@ -66,6 +68,44 @@ pub fn list() -> Json {
             json!({ "name": path, "value": value }),
             &["name", "value"],
         ),
+        tool(
+            "plc_alarms",
+            true,
+            "The alarms that are active or that nobody has acknowledged yet, the newest first",
+            json!({
+                "all": {
+                    "type": "boolean",
+                    "description": "true: every alarm of the program, in the order of the variables",
+                },
+                "history": {
+                    "type": "boolean",
+                    "description": "true: the last changes instead: came, gone, acknowledged or \
+removed, the newest first. Not together with all or offset",
+                },
+                "offset": { "type": "integer", "minimum": 0 },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": LARGEST_PAGE,
+                    "description": "1000 when left out. For the history 100, and 1000 at most",
+                },
+            }),
+            &[],
+        ),
+        tool(
+            "plc_acknowledge",
+            false,
+            "Tells the PLC that a person has seen an alarm. Do it only when that is so. The answer \
+             has the alarms that were waiting",
+            json!({
+                "name": path,
+                "all": {
+                    "type": "boolean",
+                    "description": "true, and no name: all alarms that are waiting",
+                },
+            }),
+            &[],
+        ),
         read(
             "plc_io",
             "The process image, with forces applied. Bit n of byte b in di is %IXb.n"
@@ -87,8 +127,8 @@ pub fn list() -> Json {
         tool(
             "plc_force",
             false,
-            "Forces an input or output to a value until it is removed. Outside RUN outputs \
-             are off, also when forced",
+            "Forces an input or output to a value until it is removed. It counts for outputs \
+             only in RUN, and in FAULT an output can't be forced",
             json!({ "address": address, "value": {
                 "type": ["boolean", "integer"],
                 "description": "true or false for IX and QX, a whole number for the others",
@@ -105,7 +145,8 @@ pub fn list() -> Json {
         tool(
             "plc_command",
             false,
-            "start (from STOP), stop (from RUN, STARTING, or FAULT with a recovery planned) or reset \
+            "start (from STOP), stop (from RUN, STARTING or FAULT: turns all outputs off, also those \
+             of safe_outputs that stay on after a program error; FAULT stays) or reset \
              (from FAULT, goes to STOP and starts the fieldbus first when it is stopped)",
             json!({ "command": { "type": "string", "enum": ["start", "stop", "reset"] } }),
             &["command"],
@@ -197,6 +238,26 @@ struct Command {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct AlarmPart {
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    history: bool,
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Acknowledge {
+    name: Option<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ChangeProgram {
     plcb_base64: String,
     #[serde(default)]
@@ -217,6 +278,8 @@ pub fn call(service: &Service, name: &str, arguments: &Json) -> Option<Result<Js
         "plc_write_variable" => change(arguments, |a: WriteVariable| {
             service.write_variable(&a.name, &a.value)
         }),
+        "plc_alarms" => alarms(service, arguments),
+        "plc_acknowledge" => acknowledge(service, arguments),
         "plc_io" => read_or_fail(arguments, || service.io()),
         "plc_set_inputs" => change(arguments, |a: SetInputs| service.set_inputs(&a.inputs)),
         "plc_tags" => read_or_fail(arguments, || service.tags()),
@@ -286,6 +349,32 @@ fn variables(service: &Service, arguments: &Json) -> Result<Json, String> {
     let part: Part = parse(arguments)?;
     let limit = part.limit.unwrap_or(DEFAULT_PAGE);
     allowed(service.variables(&part.prefix, part.offset, limit))
+}
+
+fn alarms(service: &Service, arguments: &Json) -> Result<Json, String> {
+    let AlarmPart {
+        all,
+        history,
+        offset,
+        limit,
+    } = parse(arguments)?;
+    match history {
+        true if all || offset > 0 => {
+            Err("wrong arguments: history does not go together with all or offset".to_string())
+        }
+        true => allowed(service.alarm_history(limit.unwrap_or(DEFAULT_HISTORY))),
+        false => allowed(service.alarms(all, offset, limit.unwrap_or(DEFAULT_PAGE))),
+    }
+}
+
+fn acknowledge(service: &Service, arguments: &Json) -> Result<Json, String> {
+    let Acknowledge { name, all } = parse(arguments)?;
+    match (name, all) {
+        (Some(name), false) => allowed(service.acknowledge(Some(&name))),
+        (None, true) => allowed(service.acknowledge(None)),
+        // Not everything because a name was forgotten.
+        _ => Err("wrong arguments: give either a name, or all as true".to_string()),
+    }
 }
 
 fn trace(service: &Service, arguments: &Json) -> Result<Json, String> {

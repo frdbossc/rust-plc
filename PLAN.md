@@ -42,7 +42,7 @@ Until those are done, the API stays on `127.0.0.1` by default. Reach it remotely
 flowchart TB
   subgraph repo["Machine repository (text)"]
     ST["src/*.st"]
-    CFG["plc.toml, hardware.toml, tags.toml, alarms.toml"]
+    CFG["plc.toml, hardware.toml, tags.toml"]
     T["tests/, sim/"]
   end
   repo --> BUILD["plcctl build: check, compile, test, package"]
@@ -83,7 +83,6 @@ my-machine/
 ├── plc.toml          # name, stack version, tasks and scan times
 ├── hardware.toml     # buses, terminals, drives, expected identity
 ├── tags.toml         # I/O, HMI and retain tags
-├── alarms.toml       # alarm texts, class, reset behaviour
 ├── src/*.st          # logic
 ├── tests/*.toml      # test scenarios
 ├── sim/plant.toml    # how the simulated machine reacts
@@ -278,7 +277,7 @@ flowchart LR
 - [ ] 4.3 Generate the ST globals from `tags.toml`. Move the examples to names. Names and addresses share the same memory.
 - [ ] 4.4 Give the process image a size set by the project at load time, instead of 8/8/8/8 and 2 axes. Allocate once, before RUN.
 - [ ] 4.5 Retain any tag marked `retain`, stored by name with a checksum, written safely, with two copies.
-- [ ] 4.6 Generic alarms from `alarms.toml`: raise, acknowledge, reset, history, timestamps.
+- [x] 4.6 Alarms: a block `ALARM` in the program instead of an `alarms.toml`, with one list, acknowledging, times and a history in the PLC. See [alarms.md](docs/design/alarms.md). Open: parts of the list that leave nothing out while alarms go, and `plcctl` that fetches all of them; the number of lost changes in the log when it is at its limit; a mark and an entry for alarms that were there before the start; `plcctl deploy` that names the present alarms a change removes.
 - [ ] 4.7 Feed telemetry, trace and diagnostics from the tag table. No input has a fixed meaning any more; a project marks its own power-fail tag, for example.
 - [x] 4.8 Reject mistakes at `plcctl check`: unknown tag, wrong type, value out of range, overlapping terminals, an address without hardware, an output written by two programs (also when one uses the name and the other the address). Unused hardware is a warning. *Proof: `crates/plc-project/src/rack.rs` (overlapping `address_range`), `crates/plc-cli/src/hardware.rs` (missing hardware, duplicate output writes, `W0003` unused hardware), `crates/plc-cli/tests/check_hardware.rs`.*
 
@@ -293,10 +292,10 @@ flowchart LR
 **Result:** real terminals are configured in text and checked at start.
 
 - [ ] 5.1 Describe terminals in data files, generated from the manufacturers' ESI files, with process data layout and identity. Adding a terminal needs no Rust. Check the ESI licence before publishing them.
-- [ ] 5.2 Compare the real bus with `hardware.toml` at start: position, vendor, product and revision. Report exactly what differs.
-- [ ] 5.3 `plcctl hw scan` writes a first `hardware.toml` from the connected bus, with start addresses filled in.
-- [ ] 5.4 Compare the EtherCAT working counter with the expected value, not only with zero.
-- [ ] 5.5 Pass terminal status to the program: wire break, over-range, encoder error. Each tag gets a quality.
+- [x] 5.2 Compare the real bus with `hardware.toml` at start: position, vendor, product and revision. Report exactly what differs. *Proof: `crates/plc-project/src/parse/tests.rs`, `crates/plc-fieldbus/src/line_check.rs` (`check_identities`), `crates/plc-fieldbus/src/ethercat/line_tests.rs` (`a_device_with_wrong_identity_is_refused_with_exact_diff`).*
+- [x] 5.3 `plcctl hw scan` writes a first `hardware.toml` from the connected bus, with start addresses filled in. *Proof: `crates/plc-fieldbus/src/scan.rs`, `crates/plc-cli/src/hw.rs`, `crates/plc-cli/tests/hw_scan.rs`.*
+- [x] 5.4 Compare the EtherCAT working counter with the expected value, not only with zero. *Proof: `crates/plc-fieldbus/src/line_check.rs` (`expected_wkc`), `crates/plc-fieldbus/src/status.rs` (`wkc_counters_are_tracked_atomically`), `crates/plc-fieldbus/src/ethercat/line_tests.rs` (`a_working_counter_below_expected_causes_a_fault`).*
+- [x] 5.5 Pass terminal status to the program: wire break, over-range, encoder error. Each tag gets a quality. *Proof: `crates/plc-core/src/types.rs` (`ChannelStatus`, `IoQuality`), `crates/plc-fieldbus/src/ethercat.rs` (`decode_beckhoff_analog_status`, `unpack_analog_inputs_with_status`), `crates/plc-runtime/tests/terminal_status.rs`.*
 - [ ] 5.6 Scale in the tag definition (`raw`, `scaled`, unit), with the right full scale for each terminal. Beckhoff normally uses 32767, not 27648.
 - [ ] 5.7 Set the process data layout of analog and encoder terminals explicitly, not by assumption.
 - [ ] 5.8 Give an error when hardware doesn't fit. Today a third 4-channel analog card is silently ignored.

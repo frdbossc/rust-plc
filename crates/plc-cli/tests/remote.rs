@@ -68,7 +68,8 @@ fn plc() -> impl Fn(&Request) -> (u16, String) + Send + 'static {
     let crc = AtomicU32::new(1);
     let written = Mutex::new(Value::Null);
     move |request| {
-        let is_variable = request.path.starts_with("/api/variables/");
+        let is_alarm = request.path.ends_with(".Active");
+        let is_variable = request.path.starts_with("/api/variables/") && !is_alarm;
         match (request.method.as_str(), request.path.as_str()) {
             ("PUT", _) if is_variable => {
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
@@ -96,6 +97,7 @@ fn answer(request: &Request) -> (u16, String) {
         ("GET", "/api/variables?limit=10000&prefix=Main.a%5B1%5D") => {
             json!({ "total": 0, "variables": [] })
         }
+        ("GET", "/api/variables/Main.w.Active") => json!({ "value": true }),
         ("GET", path) if path.starts_with("/api/variables/") => return variable(path),
         ("PUT", "/api/program") | ("POST", "/api/program/plan") => json!({
             "crc": crc_of(&request.body), "kept": 7, "new": ["Main.x"], "lost": ["Main.y"],
@@ -109,6 +111,27 @@ fn answer(request: &Request) -> (u16, String) {
         ("GET", "/api/events") => json!([
             {"seq": 1, "cycle": 2, "severity": "INFO", "source": "CPU", "message": "up\u{1b}[2J"}
         ]),
+        ("GET", "/api/alarms?limit=10000") => json!({ "total": 3, "alarms": [
+            alarm("Main.v[2].t", true, true, 1_798_478_000_000u64),
+            alarm("Main.w", false, true, 1_798_470_000_000u64),
+        ] }),
+        ("GET", "/api/alarms?all=true&limit=10000") => json!({ "total": 1, "alarms": [
+            { "name": "Main.n", "active": false, "waiting": false, "class": "Info", "text": "n",
+              "came_ms": null, "came_cycle": null, "gone_ms": null }
+        ] }),
+        ("GET", "/api/alarms/history?limit=1000") => json!([
+            {"seq": 9, "name": null, "change": "missing", "class": null, "text": "7 changes",
+             "cycle": 5, "unix_ms": 1_798_478_000_000u64},
+            {"seq": 8, "name": "Main.w", "change": "came", "class": "Error", "text": "wrong",
+             "cycle": 4, "unix_ms": 1_798_477_999_000u64},
+        ]),
+        ("POST", "/api/alarms/Main.v%5B2%5D.t/ack") => json!({ "count": 1, "acknowledged": [
+            { "name": "Main.v[2].t", "class": "Error", "text": "wrong", "active": true }
+        ] }),
+        ("POST", "/api/alarms/Main.w/ack") => json!({ "count": 0, "acknowledged": [] }),
+        ("POST", "/api/alarms/ack") => json!({ "count": 3, "acknowledged": [
+            { "name": "Main.v[2].t", "class": "Error", "text": "wrong", "active": false }
+        ] }),
         ("GET", "/api/forces") => json!([{"address": "IX0.0", "value": true}]),
         ("GET", "/api/trace") => json!({
             "frozen": true, "trigger_cycle": 8,
@@ -118,6 +141,11 @@ fn answer(request: &Request) -> (u16, String) {
         _ => json!({}),
     };
     (200, body.to_string())
+}
+
+fn alarm(name: &str, active: bool, waiting: bool, came_ms: u64) -> Value {
+    json!({ "name": name, "active": active, "waiting": waiting, "class": "Error",
+            "text": "wrong\u{1b}[2J", "came_ms": came_ms, "came_cycle": 5, "gone_ms": null })
 }
 
 fn variable(path: &str) -> (u16, String) {
@@ -806,7 +834,7 @@ fn deploy_reports_a_refusal() {
 }
 
 /// Every command that changes something.
-const CHANGES: [&[&str]; 8] = [
+const CHANGES: [&[&str]; 10] = [
     &["start"],
     &["stop"],
     &["reset"],
@@ -815,6 +843,8 @@ const CHANGES: [&[&str]; 8] = [
     &["unforce", "IX0.0"],
     &["unforce", "--all"],
     &["trace", "--rearm"],
+    &["ack", "Main.w"],
+    &["ack", "--all"],
 ];
 
 #[test]
@@ -897,5 +927,78 @@ fn deploy_refuses_another_machine() {
         let run = call(&stub, &["deploy", project.arg(), "--other-machine"]);
         assert_eq!(run.code, 0, "{}", run.stderr);
         assert!(run.stdout.contains("deployed "));
+    }
+}
+
+/// Elsewhere `TZ` doesn't set the time zone of a program.
+#[cfg(unix)]
+#[test]
+fn alarms_are_a_table_for_people() {
+    let stub = Stub::start(plc());
+    let in_india = |args: &[&str]| {
+        let args = [args, &["--url", &stub.url]].concat();
+        common::plcctl_with(&args, &[("TZ", "IST-5:30")])
+    };
+    let run = in_india(&["alarms"]);
+    let expected = "\
+came (UTC+05:30)     state           class    alarm
+2026-12-28 22:43:20  active, waiting Error    Main.v[2].t: wrong [2J
+2026-12-28 20:30:00  gone, waiting   Error    Main.w: wrong [2J
+... 2 of 3
+";
+    assert_eq!((run.code, run.stdout.as_str()), (0, expected));
+    let run = in_india(&["alarms", "--all"]);
+    assert!(run
+        .stdout
+        .ends_with("\n-                    -               Info     Main.n: n\n"));
+    let run = in_india(&["alarms", "--history"]);
+    let expected = "\
+time (UTC+05:30)     change       class    alarm
+2026-12-28 22:43:20  missing      -        7 changes
+2026-12-28 22:43:19  came         Error    Main.w: wrong
+";
+    assert_eq!((run.code, run.stdout.as_str()), (0, expected));
+    let json = call(&stub, &["alarms", "--json"]).json();
+    assert_eq!(
+        (&json["data"]["total"], &json["state"]),
+        (&json!(3), &json!("RUN"))
+    );
+
+    let stub = Stub::start(plc_that_goes("FAULT", "FAULT"));
+    let run = call(&stub, &["alarms"]);
+    let first = "the PLC is in FAULT: no alarm comes or goes\ncame (";
+    assert!(run.stdout.starts_with(first), "{}", run.stdout);
+    assert_eq!(call(&stub, &["alarms", "--all", "--history"]).code, 2);
+}
+
+#[test]
+fn ack_says_what_it_has_acknowledged() {
+    let stub = Stub::start(plc());
+    let still = "acknowledged Main.v[2].t (still active): wrong\n";
+    for (args, expected) in [
+        (&["ack", "Main.v[2].t"][..], still),
+        (
+            &["ack", "Main.w"],
+            "Main.w was not waiting for anybody, and is still active\n",
+        ),
+        (
+            &["ack", "--all"],
+            "acknowledged Main.v[2].t: wrong\nacknowledged 2 more\n",
+        ),
+    ] {
+        let before = stub.seen().len();
+        let run = call(&stub, args);
+        assert_eq!(
+            (run.code, run.stdout.as_str()),
+            (0, expected),
+            "{}",
+            run.stderr
+        );
+        assert_eq!(stub.seen()[before], "GET /api/status");
+    }
+    let json = call(&stub, &["ack", "--all", "--json"]).json();
+    assert_eq!(json["data"]["count"], 3);
+    for args in [&["ack"][..], &["ack", "Main.w", "--all"]] {
+        assert_eq!(call(&stub, args).code, 2, "{args:?}");
     }
 }

@@ -143,6 +143,8 @@ mod tests {
             .unwrap_or_else(|e| panic!("cannot read {}: {e}", unit_path.display()));
         assert!(unit.contains("Type=notify"), "{unit}");
         assert!(unit.contains("WatchdogSec="), "{unit}");
+        // SIGABRT, which systemd uses otherwise, leaves the outputs as they are.
+        assert!(unit.contains("WatchdogSignal=SIGTERM"), "{unit}");
         assert!(unit.contains("--project "), "{unit}");
         assert!(unit.contains("--fieldbus ethercat"), "{unit}");
         assert!(unit.contains("--watchdog /dev/watchdog"), "{unit}");

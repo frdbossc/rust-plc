@@ -61,7 +61,7 @@ const CLI_AND_VM: &[Entry] = &[
         summary: "an index is outside the array",
         detail: "While the program ran, a computed array index fell outside the declared lower or\n\
                  upper bound of the array. The PLC stopped the program at that instruction and\n\
-                 entered FAULT in the same scan with all outputs off.\n\n\
+                 entered FAULT in the same scan. Outputs go off, or to `[safe_outputs]`.\n\n\
                  Fix: guard or clamp the index before accessing the array (for example with\n\
                  `LIMIT`), then reset and start the PLC.\n\
                  See docs/language.md: R-4.5.3, R-11.2.1.",
@@ -72,7 +72,7 @@ const CLI_AND_VM: &[Entry] = &[
         summary: "division by zero",
         detail: "While the program ran, an integer or TIME division (`/`) or remainder (`MOD`)\n\
                  evaluated with a divisor of 0. The PLC stopped the program at that operator and\n\
-                 entered FAULT in the same scan with all outputs off.\n\n\
+                 entered FAULT in the same scan. Outputs go off, or to `[safe_outputs]`.\n\n\
                  Fix: check that the divisor is non-zero before dividing, then reset and start.\n\
                  See docs/language.md: R-6.4.6, R-6.5.2, R-11.2.2.",
     },
@@ -82,7 +82,7 @@ const CLI_AND_VM: &[Entry] = &[
         summary: "the step of a FOR is 0",
         detail: "While the program ran, a `FOR ... BY step` loop evaluated a dynamic `step` of 0.\n\
                  This stops the program even if zero iterations would have run, and latches FAULT\n\
-                 with all outputs off.\n\n\
+                 in the same scan. Outputs go off, or to `[safe_outputs]`.\n\n\
                  Fix: ensure the `BY` expression is never 0 before entering the `FOR` loop.\n\
                  See docs/language.md: R-7.5.6, R-11.2.3.",
     },
@@ -102,7 +102,8 @@ const CLI_AND_VM: &[Entry] = &[
         kind: "fault",
         summary: "internal error in the PLC",
         detail: "The VM encountered a state that bytecode verification should have made\n\
-                 impossible. The program stopped and the PLC entered FAULT with all outputs off.\n\n\
+                 impossible. The program stopped and the PLC entered FAULT. Outputs go off, or\n\
+                 to `[safe_outputs]`.\n\n\
                  This is a bug in `rust-plc`, not in your Structured Text.\n\
                  Fix: please report the `.st` program and fault message as an issue.\n\
                  See docs/language.md: chapter 11.",

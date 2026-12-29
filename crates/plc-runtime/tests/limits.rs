@@ -147,7 +147,7 @@ fn the_limit_for_a_program_follows_the_project() {
     let machine = format!("{}\n[limits]\nmemory_kib = 64\n", common::MACHINE);
     project.write("machine.toml", machine.as_bytes());
     let plc = project.start();
-    let limit = 64 * 1024 + 24 * MIB;
+    let limit = 64 * 1024 + 27 * MIB;
     plc.call("PUT", "/api/program", &vec![b' '; limit])
         .refused(422);
     let text = plc

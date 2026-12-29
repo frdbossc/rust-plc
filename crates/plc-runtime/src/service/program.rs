@@ -15,14 +15,15 @@ use crate::desk::{Page, Scan, Values, VariableView};
 use crate::events::Severity;
 use crate::host::Command;
 use crate::lock;
-use crate::program::{Outcome, ProgramFrame, Write};
+use crate::program::{Acknowledge, Outcome, ProgramFrame, Write};
 use crate::retain::{summary, Occasion, Told};
 
 use super::{ChangeView, Result, Service, ServiceError, LARGEST_PAGE};
 
 /// What a `.plcb` file has besides the start values of the variables: at most 1,000,000
-/// instructions, their lines, and the names.
-const REST_OF_PROGRAM: usize = 24 * 1024 * 1024;
+/// instructions, their lines, and the names, in 24 MiB; and 5,000 texts of alarms, which have 254
+/// characters of two bytes.
+const REST_OF_PROGRAM: usize = 27 * 1024 * 1024;
 
 impl Scan for Service {
     fn now(&self) -> ProgramFrame {
@@ -37,7 +38,13 @@ impl Scan for Service {
 
     fn write(&self, write: Write) -> Result<Outcome> {
         self.request(Command::Write(write))
-            .map(|(_, outcome)| outcome)
+            .map(|(_, answer)| answer.outcome)
+    }
+
+    fn acknowledge(&self, what: Acknowledge) -> Result<(Outcome, usize)> {
+        let command = Command::Acknowledge(what);
+        self.request(command)
+            .map(|(_, answer)| (answer.outcome, answer.alarms.into()))
     }
 
     fn has_ended(&self) -> bool {

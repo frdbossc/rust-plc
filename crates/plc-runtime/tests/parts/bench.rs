@@ -7,7 +7,7 @@ use plc_core::{PlcProgram, SafeOutputs, ScanContext};
 use plc_rt::{spsc_channel, JitterSnapshot, SpscProducer};
 use plc_runtime::desk::{Desk, Result, Scan};
 use plc_runtime::host::{Answer, Command, Frame, ProgramHost, Request, Requests, REQUEST_QUEUE};
-use plc_runtime::program::{Outcome, ProgramFrame, ScanProgram, Write};
+use plc_runtime::program::{Acknowledge, Outcome, ProgramFrame, ScanProgram, Write};
 use plc_runtime::service::ServiceError;
 use plc_runtime::state::{Machine as States, State};
 use plc_runtime::Image;
@@ -241,6 +241,10 @@ impl Bench {
 
     /// Gives a command and runs one turn.
     pub fn command(&self, command: Command) -> Outcome {
+        self.answer(command).outcome
+    }
+
+    fn answer(&self, command: Command) -> Answer {
         let mut turning = self.lock();
         turning.last_id += 1;
         let id = turning.last_id;
@@ -256,7 +260,7 @@ impl Bench {
             false => frame.answer,
         };
         assert_eq!(answer.id, id);
-        answer.outcome
+        answer
     }
 
     /// Queues a request without a turn.
@@ -271,6 +275,11 @@ impl Bench {
 }
 
 impl Turning {
+    /// The part of the last frame that is about the program.
+    pub fn program_frame(&self) -> ProgramFrame {
+        self.last.program
+    }
+
     /// The end of a run of the engine, as after a bus fault.
     pub fn end_run(&mut self) {
         self.host.on_engine_end(&self.image);
@@ -328,6 +337,14 @@ impl Scan for Bench {
             self.turn();
         }
         Ok(self.command(Command::Write(write)))
+    }
+
+    fn acknowledge(&self, what: Acknowledge) -> Result<(Outcome, usize)> {
+        if std::mem::take(&mut self.lock().turns_before_write) {
+            self.turn();
+        }
+        let answer = self.answer(Command::Acknowledge(what));
+        Ok((answer.outcome, answer.alarms.into()))
     }
 
     fn has_ended(&self) -> bool {

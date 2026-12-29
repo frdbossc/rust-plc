@@ -17,7 +17,7 @@ pub fn word(value: &Value) -> String {
         .collect()
 }
 
-fn items(value: &Value) -> &[Value] {
+pub fn items(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
@@ -45,6 +45,11 @@ pub fn status(s: &Value) -> String {
         ),
         format!("fieldbus  {}", word(&s["fieldbus"])),
         format!("forces    {}", word(&s["active_forces"])),
+        format!(
+            "alarms    {} active, {} waiting",
+            word(&s["alarms"]["active"]),
+            word(&s["alarms"]["waiting"])
+        ),
         format!(
             "program   crc {}, {} instructions",
             word(&s["program"]["crc"]),

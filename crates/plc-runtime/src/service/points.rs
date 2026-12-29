@@ -1,5 +1,6 @@
 //! Points of the process image: I/O, tags, forces and simulated inputs.
 
+use plc_core::IoQuality;
 use plc_project::{Address, Tag};
 use plc_sim::InputImage;
 use plc_vm::{Artifact, Elementary, TypeDef, Value};
@@ -7,7 +8,8 @@ use serde_json::{Map, Value as Json};
 
 use crate::events::Severity;
 use crate::json::{from_json, to_json};
-use crate::{io, lock, Forces};
+use crate::state::State;
+use crate::{io, lock, Forces, Image};
 
 use super::{ForceView, IoView, Result, Service, ServiceError, TagView};
 
@@ -21,17 +23,25 @@ impl Service {
 
     pub fn tags(&self) -> Result<Vec<TagView>> {
         let forces = self.current_forces();
-        let values = self.desk.look(self, |artifact, copy| {
-            self.tag_values(artifact, &copy.data, copy.runs.then_some(&forces))
+        let values = self.desk.look(self, |seen| {
+            let forces = seen.copy.runs.then_some(&forces);
+            self.tag_values(seen.artifact, &seen.copy.data, forces)
         })?;
+        let frame = self.frame();
+        let bus_fault = frame.state == State::Fault
+            && frame.fault.is_some_and(|fault| fault.cause.is_bus_fault());
         let tags = self.tags.iter().zip(values);
-        let view = |(tag, value): (&Tag, Option<(TypeDef, Value)>)| TagView {
-            name: tag.name.clone(),
-            address: tag.address.clone(),
-            ty: tag.data_type.clone(),
-            safety: tag.safety,
-            comment: tag.comment.clone(),
-            value: value.map_or(Json::Null, |(ty, value)| to_json(value.to_plain(&ty))),
+        let view = |(tag, value): (&Tag, Option<(TypeDef, Value)>)| {
+            let quality = tag_quality(tag, value.is_some(), &frame.image, bus_fault);
+            TagView {
+                name: tag.name.clone(),
+                address: tag.address.clone(),
+                ty: tag.data_type.clone(),
+                safety: tag.safety,
+                comment: tag.comment.clone(),
+                value: value.map_or(Json::Null, |(ty, value)| to_json(value.to_plain(&ty))),
+                quality: quality.as_str(),
+            }
         };
         Ok(tags.map(view).collect())
     }
@@ -86,6 +96,11 @@ impl Service {
         let address = parse(address)?;
         let value = typed(address, value)?;
         self.check_scan()?;
+        if !address.is_input() && self.frame().state == State::Fault {
+            return Err(ServiceError::Conflict(format!(
+                "{address} can't be forced while the PLC is in FAULT. A stop turns all outputs off"
+            )));
+        }
         let result = self.change_forces(|forces| set_force(forces, address, &value));
         // Also when the scan did not answer: it finds the force when it goes on.
         let value = value.to_plain(&address_type(address));
@@ -146,6 +161,23 @@ impl Service {
             }
         });
         self.settle()
+    }
+}
+
+fn tag_quality(tag: &Tag, has_value: bool, image: &Image, bus_fault: bool) -> IoQuality {
+    match tag.address.parse::<Address>() {
+        Ok(_) if bus_fault => IoQuality::Bad,
+        Ok(Address::Ai(ch)) => image
+            .ai_status
+            .get(usize::from(ch))
+            .map_or(IoQuality::Bad, |status| status.quality()),
+        Ok(Address::Enc(ch)) => match image.encoders_in.get(usize::from(ch)) {
+            Some(enc) if !enc.error => IoQuality::Good,
+            _ => IoQuality::Bad,
+        },
+        Ok(_) => IoQuality::Good,
+        Err(_) if !has_value => IoQuality::Bad,
+        Err(_) => IoQuality::Good,
     }
 }
 

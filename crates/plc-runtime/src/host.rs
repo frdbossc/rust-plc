@@ -8,7 +8,7 @@ use plc_core::{PlcError, PlcProgram, SafeOutputs, ScanContext};
 use plc_rt::{JitterSnapshot, SpscConsumer};
 
 use crate::fault::{Cause, Fault};
-use crate::program::{Moment, Outcome, ProgramFrame, ScanProgram, Write};
+use crate::program::{Acknowledge, Moment, Outcome, ProgramFrame, ScanProgram, Write};
 use crate::state::{Event, Machine, State};
 use crate::{Image, AI_CHANNELS, AQ_CHANNELS, AXES, DI_BYTES, DQ_BYTES, ENCODERS};
 
@@ -24,6 +24,7 @@ pub enum Command {
     Stop,
     Reset,
     Write(Write),
+    Acknowledge(Acknowledge),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -44,6 +45,8 @@ pub struct Answer {
     /// 0 before the first request.
     pub id: u32,
     pub outcome: Outcome,
+    /// How many alarms it acknowledged.
+    pub alarms: u16,
 }
 
 /// All that other threads see of one scan, or of one look at the requests while no scan runs.
@@ -59,6 +62,8 @@ pub struct Frame {
     pub retry_in: Option<Duration>,
     /// False when the bus is stopped or starts.
     pub scan_runs: bool,
+    /// The outputs that are on have the values of `[safe_outputs]`.
+    pub has_safe_outputs: bool,
     /// How often the bus has started.
     pub bus_starts: u32,
     pub fault: Option<Fault>,
@@ -120,6 +125,7 @@ impl ProgramHost {
             next: self.machine.next(),
             retry_in: self.retry_in,
             scan_runs: self.machine.scan_runs(),
+            has_safe_outputs: self.machine.has_safe_outputs(),
             bus_starts: self.bus_starts,
             fault: self.machine.fault(),
             answer: self.answer,
@@ -131,23 +137,21 @@ impl ProgramHost {
     }
 
     fn answer(&mut self, request: &Request) -> Answer {
-        let event = match &request.command {
-            Command::Start => Event::Start,
-            Command::Stop => Event::Stop,
-            Command::Reset => Event::Reset,
-            Command::Write(write) => {
-                return Answer {
-                    id: request.id,
-                    outcome: self.program.write(write),
-                };
-            }
+        let handled = |is_allowed| match is_allowed {
+            true => Outcome::Accepted,
+            false => Outcome::Refused,
+        };
+        let (outcome, alarms) = match &request.command {
+            Command::Start => (handled(self.machine.handle(Event::Start)), 0),
+            Command::Stop => (handled(self.machine.handle(Event::Stop)), 0),
+            Command::Reset => (handled(self.machine.handle(Event::Reset)), 0),
+            Command::Write(write) => (self.program.write(write), 0),
+            Command::Acknowledge(what) => self.program.acknowledge(what, self.cycle),
         };
         Answer {
             id: request.id,
-            outcome: match self.machine.handle(event) {
-                true => Outcome::Accepted,
-                false => Outcome::Refused,
-            },
+            outcome,
+            alarms,
         }
     }
 
@@ -203,7 +207,7 @@ impl PlcProgram<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> for ProgramH
         if let Some(request) = self.requests.stops.try_pop() {
             self.stop_answer = self.answer(&request);
         }
-        self.program.begin();
+        self.program.begin(self.cycle);
 
         for (i, encoder) in image.encoders_in.iter().enumerate() {
             if encoder.error != self.encoder_errors[i] {
@@ -221,7 +225,7 @@ impl PlcProgram<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> for ProgramH
             } else {
                 ctx.period_ns
             };
-            if let Err(error) = self.program.run(dt_ns, image) {
+            if let Err(error) = self.program.run(ctx.cycle, dt_ns, image) {
                 let cause = Cause::Program {
                     fault: error,
                     generation: self.program.frame().generation,
@@ -250,7 +254,7 @@ impl PlcProgram<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> for ProgramH
     }
 
     fn apply_safe_outputs(&self, image: &mut Image) {
-        if self.machine.state() == State::Fault {
+        if self.machine.has_safe_outputs() {
             image.apply_safe_outputs(&self.safe_outputs);
         } else {
             image.clear_outputs();

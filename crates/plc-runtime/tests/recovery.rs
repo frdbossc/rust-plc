@@ -236,3 +236,36 @@ fn a_scan_that_took_too_long_can_be_reset_but_never_restarts_by_itself() {
     plc.command("start").ok();
     wait_until_on(&device);
 }
+
+/// The number of the scan goes on after a fault of the bus, so the newest alarm is still first.
+// A-2.3, A-2.5
+#[test]
+fn alarms_stay_and_keep_their_order_after_a_bus_fault() {
+    let device = Device::start();
+    let source = "
+VAR First, Second : ALARM := (Text := 'x'); On : BOOL; END_VAR
+%QX0.0 := TRUE;
+%QW64 := 1234;
+First(Signal := TRUE);
+Second(Signal := On);
+";
+    let project = Project::on_modbus_and(source, device.address, "");
+    let mut options = project.options();
+    options.bus.kind = None;
+    options.bus.max_bus_errors = 10;
+    let plc = Plc::start_now(options);
+    wait_until_on(&device);
+    let first = plc.get("/api/alarms")["alarms"][0].clone();
+    lose(&device, &plc);
+    assert_eq!(plc.get("/api/alarms")["alarms"], json!([first]));
+    device.connect();
+    plc.wait_for("/api/status", |s| s["outputs_off"] == true);
+    plc.command("reset").ok();
+    wait_for_state(&plc, "STOP");
+    plc.command("start").ok();
+    plc.put("/api/variables/Main.On", json!({ "value": true }))
+        .ok();
+    let page = plc.wait_for("/api/alarms", |page| page["total"] == 2);
+    assert_eq!(page["alarms"][0]["name"], "Main.Second");
+    assert_eq!(page["alarms"][1], first);
+}

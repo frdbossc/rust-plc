@@ -15,6 +15,8 @@ pub const SHARED_ADDRESS: &str = "W0001";
 pub const WRONG_TAG: &str = "W0002";
 /// A hardware I/O or encoder slot in `machine.toml` is not used.
 pub const UNUSED_HARDWARE: &str = "W0003";
+/// More than one POU writes the same output.
+pub const SHARED_OUTPUT: &str = "W0004";
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]

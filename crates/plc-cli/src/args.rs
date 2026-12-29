@@ -44,6 +44,11 @@ pub enum Command {
         #[arg(long)]
         check: bool,
     },
+    /// Hardware discovery and diagnostics
+    Hw {
+        #[command(subcommand)]
+        command: HwCommand,
+    },
     /// Build, test, then send the program to the PLC
     Deploy {
         dir: PathBuf,
@@ -83,6 +88,19 @@ pub struct DeployOptions {
     pub crc: Option<u32>,
 }
 
+#[derive(Subcommand)]
+pub enum HwCommand {
+    /// Scan a connected EtherCAT bus and write hardware.toml with start addresses filled in
+    Scan {
+        /// Linux network interface for EtherCAT (e.g. eth0, enp2s0)
+        #[arg(long)]
+        interface: String,
+        /// Write the generated TOML to this file instead of stdout
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+    },
+}
+
 #[derive(Args)]
 pub struct PlcArgs {
     /// Address of the PLC
@@ -110,6 +128,27 @@ pub enum Remote {
         /// of the value for an enumeration
         #[arg(allow_negative_numbers = true)]
         value: String,
+        #[command(flatten)]
+        plc: PlcArgs,
+    },
+    /// The alarms that are active or that nobody has acknowledged yet
+    Alarms {
+        /// Every alarm of the program
+        #[arg(long, conflicts_with = "history")]
+        all: bool,
+        /// The last changes: came, gone, acknowledged or removed
+        #[arg(long)]
+        history: bool,
+        #[command(flatten)]
+        plc: PlcArgs,
+    },
+    /// Acknowledge an alarm, or all of them
+    #[command(group(ArgGroup::new("alarm").required(true).args(["name", "all"])))]
+    Ack {
+        /// The full path, such as Main.Pump.Overload
+        name: Option<String>,
+        #[arg(long)]
+        all: bool,
         #[command(flatten)]
         plc: PlcArgs,
     },

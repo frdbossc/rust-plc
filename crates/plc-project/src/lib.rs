@@ -132,6 +132,12 @@ pub struct RackSlot {
     pub role: String,
     pub address_range: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_code: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u32>,
 }
 
 /// One entry of `tags.toml`.
