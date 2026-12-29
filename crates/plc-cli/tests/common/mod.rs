@@ -99,8 +99,14 @@ impl Run {
 }
 
 pub fn plcctl(args: &[&str]) -> Run {
+    plcctl_with(args, &[])
+}
+
+/// With these variables of the environment.
+pub fn plcctl_with(args: &[&str], variables: &[(&str, &str)]) -> Run {
     let output = Command::new(env!("CARGO_BIN_EXE_plcctl"))
         .args(args)
+        .envs(variables.iter().copied())
         .output()
         .unwrap();
     Run {

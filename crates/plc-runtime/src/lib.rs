@@ -16,6 +16,7 @@
 #[cfg(panic = "abort")]
 compile_error!("plc-runtime needs panic = \"unwind\"");
 
+pub mod alarms;
 pub mod args;
 pub mod bus;
 pub mod desk;

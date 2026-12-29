@@ -12,6 +12,9 @@ Type=notify
 NotifyAccess=main
 # Systemd software watchdog in addition to the PC's /dev/watchdog hardware watchdog.
 WatchdogSec=15s
+# The usual SIGABRT would end the process at once and leave the outputs as they are. SIGTERM is the
+# normal stop. When that hangs, SIGKILL comes after TimeoutStopSec.
+WatchdogSignal=SIGTERM
 # The project folder needs build/program.plcb: plcctl build /etc/rust-plc/project
 # Change --fieldbus to modbus (or remove it to use `fieldbus` from machine.toml) as needed.
 ExecStart=/usr/local/bin/plc-runtime --project /etc/rust-plc/project --fieldbus ethercat --watchdog /dev/watchdog --cpu 2 --priority 80 --retain-path /var/lib/rust-plc/retain.bin

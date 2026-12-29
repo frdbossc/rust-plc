@@ -23,8 +23,9 @@ impl Service {
 
     pub fn tags(&self) -> Result<Vec<TagView>> {
         let forces = self.current_forces();
-        let values = self.desk.look(self, |artifact, copy| {
-            self.tag_values(artifact, &copy.data, copy.runs.then_some(&forces))
+        let values = self.desk.look(self, |seen| {
+            let forces = seen.copy.runs.then_some(&forces);
+            self.tag_values(seen.artifact, &seen.copy.data, forces)
         })?;
         let frame = self.frame();
         let bus_fault = frame.state == State::Fault
@@ -95,6 +96,11 @@ impl Service {
         let address = parse(address)?;
         let value = typed(address, value)?;
         self.check_scan()?;
+        if !address.is_input() && self.frame().state == State::Fault {
+            return Err(ServiceError::Conflict(format!(
+                "{address} can't be forced while the PLC is in FAULT. A stop turns all outputs off"
+            )));
+        }
         let result = self.change_forces(|forces| set_force(forces, address, &value));
         // Also when the scan did not answer: it finds the force when it goes on.
         let value = value.to_plain(&address_type(address));

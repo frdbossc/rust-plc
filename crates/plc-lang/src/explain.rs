@@ -672,6 +672,16 @@ const EXPLANATIONS: &[Explanation] = &[
          from `machine.toml` if the terminal is not fitted."
     ),
     entry!(
+        "W0004",
+        Warning,
+        "more than one POU writes the same output",
+        "Two POUs of the program write the same `%Q` address, by its address, a name with `AT`, an\n\
+         output parameter or a `VAR_IN_OUT`. In a scan in which both run, the last one wins, so\n\
+         the output may not do what the other one says. It is fine when only one of them runs at a\n\
+         time, such as hand and automatic. A POU that nothing calls doesn't count.\n\n\
+         Fix: let each block write a variable, and write the output in one place."
+    ),
+    entry!(
         codes::HIDES_GLOBAL,
         Warning,
         "a local name hides a global variable",
@@ -718,7 +728,7 @@ mod tests {
     use super::*;
 
     const RETIRED: [&str; 4] = ["E0304", "E0502", "E0503", "E0504"];
-    const PROJECT_WARNINGS: [&str; 1] = ["W0003"];
+    const PROJECT_WARNINGS: [&str; 2] = ["W0003", "W0004"];
 
     #[test]
     fn every_compiler_code_has_a_matching_explanation() {

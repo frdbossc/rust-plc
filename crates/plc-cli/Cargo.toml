@@ -13,6 +13,7 @@ ethercat = ["plc-fieldbus/ethercat"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 plc-fieldbus = { path = "../plc-fieldbus" }
 plc-lang = { path = "../plc-lang" }
 plc-project = { path = "../plc-project" }

@@ -11,8 +11,11 @@ use plc_rt::{
     TripleBufferReader, TripleBufferWriter,
 };
 use plc_vm::memory::{DATA_START, INPUTS_START, OUTPUTS_START};
-use plc_vm::{CopyPlan, Elementary, IoBytes, Kind, Machine, Place, Symbols, TypeDef, VmFault};
+use plc_vm::{
+    Alarm, CopyPlan, Elementary, IoBytes, Kind, Machine, Place, Symbols, TypeDef, VmFault,
+};
 
+use crate::alarms::{self, Event, Follow, Report, Reporter, Reports, Watch};
 use crate::{io, Image, AI_CHANNELS, ENCODERS};
 
 /// Programs that can be on their way. The service sends one at a time.
@@ -56,6 +59,8 @@ pub struct Snapshot {
     pub now_ns: i64,
     /// The memory of the program from address 0 up to its `data_end`.
     pub data: Box<[u8]>,
+    /// When each alarm came and went, in the order of the list of alarms.
+    pub alarms: Box<[alarms::Moment]>,
 }
 
 /// Pre-resolved byte offsets for optional terminal-status BOOL arrays in the program.
@@ -149,6 +154,7 @@ fn find_bool_offset(
 /// A program with everything that belongs to it in the scan.
 pub struct Loaded {
     machine: Machine,
+    alarms: Watch,
     bindings: StatusBindings,
     copies: TripleBufferWriter<Snapshot>,
     generation: u32,
@@ -157,35 +163,44 @@ pub struct Loaded {
 impl Loaded {
     /// Allocates the three buffers for readers and fills them with the start values, so the scan
     /// never waits for a page of memory, and there is always something to read.
-    pub fn new(machine: Machine, generation: u32) -> (Self, TripleBufferReader<Snapshot>) {
-        Self::with_bindings(machine, StatusBindings::default(), generation)
+    pub fn new(
+        machine: Machine,
+        alarms: &[Arc<Alarm>],
+        generation: u32,
+    ) -> (Self, TripleBufferReader<Snapshot>) {
+        Self::with_bindings(machine, alarms, StatusBindings::default(), generation)
     }
 
     /// Like [`Loaded::new`], resolving optional terminal-status BOOL arrays from `symbols` once
     /// outside the scan loop.
     pub fn with_symbols(
         machine: Machine,
+        alarms: &[Arc<Alarm>],
         symbols: &Symbols,
         generation: u32,
     ) -> (Self, TripleBufferReader<Snapshot>) {
         let bindings = StatusBindings::resolve(symbols);
-        Self::with_bindings(machine, bindings, generation)
+        Self::with_bindings(machine, alarms, bindings, generation)
     }
 
     fn with_bindings(
         machine: Machine,
+        alarms: &[Arc<Alarm>],
         bindings: StatusBindings,
         generation: u32,
     ) -> (Self, TripleBufferReader<Snapshot>) {
+        let alarms = Watch::new(alarms, machine.data());
         let (copies, reader) = triple_buffer_of([0; 3].map(|_| Snapshot {
             turn: 0,
             cycle: 0,
             runs: false,
             now_ns: machine.now_ns(),
             data: machine.data().into(),
+            alarms: alarms.moments().into(),
         }));
         let loaded = Self {
             machine,
+            alarms,
             bindings,
             copies,
             generation,
@@ -199,6 +214,7 @@ pub struct Change {
     /// The new program. On the way back the old one, or still the new one when it is refused.
     pub program: Loaded,
     pub plan: CopyPlan,
+    pub alarms: Follow,
     /// The generation that the plan is made for.
     pub from: u32,
 }
@@ -216,6 +232,15 @@ pub struct Write {
     pub at: u32,
     pub len: u8,
     pub bytes: [u8; MAX_VALUE],
+}
+
+/// Acknowledges one alarm of a generation, or all alarms of whatever program runs.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Acknowledge {
+    /// The generation, and the number in its list.
+    pub alarm: Option<(u32, u16)>,
+    /// See [`alarms::Book::ask`].
+    pub token: u32,
 }
 
 /// What became of a request.
@@ -238,6 +263,9 @@ pub struct ProgramFrame {
     pub generation: u32,
     /// The turn of the last copy for readers.
     pub data_turn: u64,
+    /// How many alarms are active, and how many wait for somebody.
+    pub alarms_active: u16,
+    pub alarms_waiting: u16,
 }
 
 /// The ends of the lines that stay outside the scan.
@@ -256,6 +284,9 @@ pub struct ScanProgram {
     /// What found no room on the way back. It is tried again in each turn.
     held: Option<Returned>,
     wanted: Arc<AtomicBool>,
+    reporter: Reporter,
+    /// Somebody wrote a variable since the last look at the alarms.
+    is_written: bool,
     /// The program is new in this turn, so its buffers still have the start values.
     is_new: bool,
     /// When the last copy was made, and how long the next one that somebody asks for has to wait.
@@ -265,20 +296,23 @@ pub struct ScanProgram {
 }
 
 impl ScanProgram {
-    pub fn new(program: Loaded) -> (Self, ProgramLines) {
+    pub fn new(program: Loaded) -> (Self, ProgramLines, Reports) {
         let (to_scan, changes) = spsc_channel();
         let (returned, from_scan) = spsc_channel();
         let wanted = Arc::new(AtomicBool::new(false));
+        let (reporter, alarms) = alarms::queue();
         let frame = ProgramFrame {
             generation: program.generation,
             ..ProgramFrame::default()
         };
-        let scan = Self {
+        let mut scan = Self {
             active: program,
             changes,
             returned,
             held: None,
             wanted: Arc::clone(&wanted),
+            reporter,
+            is_written: false,
             is_new: false,
             copied_ns: 0,
             pause_ns: 0,
@@ -289,18 +323,70 @@ impl ScanProgram {
             returned: from_scan,
             wanted,
         };
-        (scan, lines)
+        scan.count_alarms();
+        (scan, lines, alarms)
     }
 
     pub fn frame(&self) -> ProgramFrame {
         self.frame
     }
 
+    fn count_alarms(&mut self) {
+        let (active, waiting) = self.active.alarms.counts();
+        self.frame.alarms_active = active;
+        self.frame.alarms_waiting = waiting;
+    }
+
+    /// For the reports of the alarms. The event and the time of day come later.
+    fn report(&self, cycle: u64, token: u32) -> Report {
+        Report {
+            event: Event::Missing(0),
+            cycle,
+            unix_ms: 0,
+            generation: self.active.generation,
+            token,
+        }
+    }
+
+    fn look_at_alarms(&mut self, cycle: u64) {
+        let report = self.report(cycle, 0);
+        let Loaded {
+            machine, alarms, ..
+        } = &mut self.active;
+        alarms.look(machine.data(), &mut self.reporter, report);
+        self.is_written = false;
+        self.count_alarms();
+    }
+
+    /// Between two scans. Gives also how many it were.
+    pub fn acknowledge(&mut self, what: &Acknowledge, cycle: u64) -> (Outcome, u16) {
+        let alarm = match what.alarm {
+            Some((generation, _)) if generation != self.active.generation => {
+                return (Outcome::Outdated, 0);
+            }
+            alarm => alarm.map(|(_, number)| number),
+        };
+        if self.is_written {
+            self.look_at_alarms(cycle);
+        }
+        let report = self.report(cycle, what.token);
+        let Loaded {
+            machine, alarms, ..
+        } = &mut self.active;
+        let count = alarms.acknowledge(alarm, machine, &mut self.reporter, report);
+        self.count_alarms();
+        (Outcome::Accepted, count)
+    }
+
     /// The start of a turn. Puts a new program in the place of the active one, when there is
     /// one. So the change is always between two scans.
-    pub fn begin(&mut self) {
+    pub fn begin(&mut self, cycle: u64) {
         self.frame.turn = self.frame.turn.wrapping_add(1);
         self.give_back();
+        if self.is_written {
+            self.look_at_alarms(cycle);
+        }
+        self.reporter.tell_missing(self.report(cycle, 0));
         if self.held.is_some() {
             return;
         }
@@ -311,8 +397,13 @@ impl ScanProgram {
         if accepted {
             let new = &mut change.program;
             new.machine.take_over(&self.active.machine, &change.plan);
+            // The numbers of removed alarms are those of the old program.
+            let report = self.report(cycle, 0);
+            let (alarms, old) = (&mut new.alarms, &self.active.alarms);
+            alarms.take_over(old, &change.alarms, &mut self.reporter, report);
             std::mem::swap(&mut self.active, new);
             self.frame.generation = self.active.generation;
+            self.count_alarms();
             self.is_new = true;
         }
         self.held = Some(Returned { change, accepted });
@@ -331,17 +422,22 @@ impl ScanProgram {
         }
         let bytes = &write.bytes[..usize::from(write.len)];
         match self.active.machine.write(write.at, bytes) {
-            true => Outcome::Accepted,
+            true => {
+                self.is_written = true;
+                Outcome::Accepted
+            }
             false => Outcome::Refused,
         }
     }
 
-    /// One scan of the program.
-    pub fn run(&mut self, period_ns: u64, image: &mut Image) -> Result<(), VmFault> {
+    /// One scan of the program, `dt_ns` after the one before, and a look at its alarms. Also
+    /// after an error: what was called before it counts.
+    pub fn run(&mut self, cycle: u64, dt_ns: u64, image: &mut Image) -> Result<(), VmFault> {
         self.active.bindings.write(&mut self.active.machine, image);
         let mut bytes = io::from_image(image);
-        let result = self.active.machine.scan(period_ns, &mut bytes);
+        let result = self.active.machine.scan(dt_ns, &mut bytes);
         io::outputs_to_image(&bytes, image);
+        self.look_at_alarms(cycle);
         result
     }
 
@@ -356,8 +452,9 @@ impl ScanProgram {
     /// the scans too much, when `must` is set because nobody may be able to ask later, and for a
     /// new program.
     ///
-    /// `image` has the inputs as the program sees them and its outputs, which are off when it
-    /// doesn't run. The machine only gets them in a scan, so its own may be older.
+    /// `image` has the inputs as the program sees them and the outputs. When it doesn't run they
+    /// are off, or in FAULT the safe ones. The machine only gets them in a scan, so its own may be
+    /// older.
     pub fn end(&mut self, moment: &Moment, image: &Image, must: bool) {
         let is_new = std::mem::take(&mut self.is_new);
         let is_wanted = || self.may_copy(moment) && self.wanted.load(Ordering::Acquire);
@@ -381,9 +478,15 @@ impl ScanProgram {
     fn copy(&mut self, cycle: u64, runs: bool, image: &Image) {
         // Before the copy, so that a wish that comes now gets the next one.
         self.wanted.store(false, Ordering::Release);
-        let (turn, machine) = (self.frame.turn, &self.active.machine);
+        let turn = self.frame.turn;
+        let Loaded {
+            machine,
+            alarms,
+            copies,
+            ..
+        } = &mut self.active;
         let IoBytes { inputs, outputs } = io::from_image(image);
-        self.active.copies.write_with(|copy| {
+        copies.write_with(|copy| {
             copy.turn = turn;
             copy.cycle = cycle;
             copy.runs = runs;
@@ -398,6 +501,7 @@ impl ScanProgram {
                     place.copy_from_slice(bytes);
                 }
             }
+            copy.alarms.copy_from_slice(alarms.moments());
         });
         self.frame.data_turn = turn;
     }

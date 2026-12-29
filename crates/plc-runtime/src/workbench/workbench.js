@@ -103,10 +103,10 @@ function formatCrc(crc) {
 }
 
 /** Which header commands the state allows. */
-function commandsFor(state, online, recovery) {
+function commandsFor(state, online) {
   return {
     start: Boolean(online && state === "STOP"),
-    stop: Boolean(online && (state === "RUN" || state === "STARTING" || (state === "FAULT" && recovery))),
+    stop: Boolean(online && (state === "RUN" || state === "STARTING" || state === "FAULT")),
     reset: Boolean(online && state === "FAULT"),
   };
 }
@@ -1213,8 +1213,7 @@ function main() {
 
   function showCommands() {
     const current = state.status && state.status.state;
-    const recovery = state.status && state.status.recovery;
-    const allowed = commandsFor(current, Boolean(state.online && state.pollEnabled), recovery);
+    const allowed = commandsFor(current, Boolean(state.online && state.pollEnabled));
     for (const [name, id] of [["start", "cmdStart"], ["stop", "cmdStop"], ["reset", "cmdReset"]]) {
       setAttr($(id), "aria-disabled", !allowed[name]);
     }

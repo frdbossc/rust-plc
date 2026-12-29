@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use plc_rt::TripleBufferReader;
 use plc_vm::{
-    plan, Artifact, ChangeReport, Filter, Leaf, Machine, Place, Symbols, TypeDef, Value, VmFault,
+    plan, Alarm, Artifact, ChangeReport, Filter, Leaf, Machine, Place, Symbols, TypeDef, Value,
+    VmFault,
 };
 use serde::Serialize;
 use serde_json::Value as Json;
@@ -19,9 +20,11 @@ use serde_json::Value as Json;
 use crate::lock;
 use crate::service::ServiceError;
 
+use crate::alarms::{self, Acknowledged, AlarmPage, Book, Entry, Follow, List, Which};
 use crate::json::{from_json, to_json};
 use crate::program::{
-    Change, Loaded, Outcome, ProgramFrame, ProgramLines, ScanProgram, Snapshot, Write, MAX_VALUE,
+    Acknowledge, Change, Loaded, Outcome, ProgramFrame, ProgramLines, ScanProgram, Snapshot, Write,
+    MAX_VALUE,
 };
 
 pub type Result<T> = std::result::Result<T, ServiceError>;
@@ -35,6 +38,8 @@ pub trait Scan {
     fn wait(&self, done: &dyn Fn(&ProgramFrame) -> bool) -> Result<ProgramFrame>;
     /// Gives a value to the scan and waits.
     fn write(&self, write: Write) -> Result<Outcome>;
+    /// Acknowledges alarms and waits. Gives also how many it were.
+    fn acknowledge(&self, what: Acknowledge) -> Result<(Outcome, usize)>;
     /// The scan thread has ended, and has made its last copy of the values.
     fn has_ended(&self) -> bool;
 }
@@ -83,7 +88,16 @@ pub struct Values {
 struct Version {
     generation: u32,
     artifact: Artifact,
+    alarms: List,
     copies: TripleBufferReader<Snapshot>,
+}
+
+/// What a reader gets to see: a copy of the variables, and the program that it belongs to.
+pub struct Seen<'a> {
+    pub generation: u32,
+    pub artifact: &'a Artifact,
+    pub alarms: &'a [Arc<Alarm>],
+    pub copy: &'a Snapshot,
 }
 
 struct State {
@@ -111,6 +125,8 @@ pub struct Desk {
     /// Held during an online change, so that there is one at a time.
     changing: Mutex<()>,
     wanted: Arc<AtomicBool>,
+    /// The changes of the alarms.
+    book: Book,
 }
 
 const FIRST_GENERATION: u32 = 1;
@@ -119,9 +135,12 @@ impl Desk {
     /// `machine` runs the program of `artifact`, and may have retained values already. The
     /// second part goes to the scan.
     pub fn new(artifact: Artifact, machine: Machine) -> (Self, ScanProgram) {
-        let (loaded, copies) = Loaded::with_symbols(machine, &artifact.symbols, FIRST_GENERATION);
-        let (scan, lines) = ScanProgram::new(loaded);
+        let alarms = list_alarms(&artifact);
+        let (loaded, copies) =
+            Loaded::with_symbols(machine, &alarms, &artifact.symbols, FIRST_GENERATION);
+        let (scan, lines, reports) = ScanProgram::new(loaded);
         let desk = Self {
+            book: Book::new(reports, FIRST_GENERATION, Arc::clone(&alarms)),
             wanted: Arc::clone(&lines.wanted),
             texts: Mutex::new(Texts {
                 programs: vec![(FIRST_GENERATION, artifact.clone())],
@@ -132,6 +151,7 @@ impl Desk {
                 active: Version {
                     generation: FIRST_GENERATION,
                     artifact,
+                    alarms,
                     copies,
                 },
                 sent: None,
@@ -147,19 +167,36 @@ impl Desk {
     /// and then: a change that nobody waits for any more would otherwise block the next one.
     pub fn collect(&self) {
         let mut done = Vec::new();
+        let mut refused = Vec::new();
         let mut state = lock(&self.state);
         while let Some(returned) = state.lines.returned.try_pop() {
             // There is one change at a time, so this is the one that was sent.
-            let sent = state.sent.take();
-            if let Some((version, report)) = sent.filter(|_| returned.accepted) {
+            let Some((version, report)) = state.sent.take() else {
+                continue;
+            };
+            let old = if returned.accepted {
                 state.changes.push((version.artifact.program.id, report));
-                let old = std::mem::replace(&mut state.active, version);
-                done.push((returned, old));
-            }
+                std::mem::replace(&mut state.active, version)
+            } else {
+                refused.push(version.generation);
+                version
+            };
+            done.push((returned, old));
         }
         drop(state);
+        for generation in refused {
+            self.book.remove_program(generation);
+        }
         // Freeing a large program takes time, so it happens without the lock.
         drop(done);
+    }
+
+    /// Takes the changes of the alarms out of the scan. The service calls this now and then.
+    pub fn update_alarms(&self) {
+        self.collect();
+        // A scan reports everything about an old program before it gives it back.
+        let active = lock(&self.state).active.generation;
+        self.book.update(active);
     }
 
     /// The exchanges since the last call.
@@ -201,11 +238,7 @@ impl Desk {
 
     /// Reads from a copy that is newer than the newest frame, so everything that was written
     /// before this call is in it. When nothing changes any more it is the last copy.
-    fn read<R>(
-        &self,
-        scan: &dyn Scan,
-        read: impl FnOnce(u32, &Artifact, &Snapshot) -> R,
-    ) -> Result<R> {
+    fn read<R>(&self, scan: &dyn Scan, read: impl FnOnce(&Seen) -> R) -> Result<R> {
         if !scan.has_ended() {
             let seen = scan.now().turn;
             self.ask_for_a_copy();
@@ -222,29 +255,30 @@ impl Desk {
                 let text = "the scan ended during the online change, so the values are gone";
                 return Err(ServiceError::Conflict(text.to_string()));
             }
-            Ok(read(version.generation, &version.artifact, copy))
+            Ok(read(&Seen {
+                generation: version.generation,
+                artifact: &version.artifact,
+                alarms: &version.alarms,
+                copy,
+            }))
         })
     }
 
     /// Reads from the copy itself. `look` must not call the desk again.
-    pub fn look<R>(
-        &self,
-        scan: &dyn Scan,
-        look: impl FnOnce(&Artifact, &Snapshot) -> R,
-    ) -> Result<R> {
-        self.read(scan, |_, artifact, copy| look(artifact, copy))
+    pub fn look<R>(&self, scan: &dyn Scan, look: impl FnOnce(&Seen) -> R) -> Result<R> {
+        self.read(scan, look)
     }
 
     /// Everything, for the file with the retained variables and for OPC UA. This is a copy of all
     /// variables, so it is not for what clients ask.
     pub fn values(&self, scan: &dyn Scan) -> Result<Values> {
-        self.read(scan, |generation, artifact, copy| Values {
-            generation,
-            artifact: artifact.clone(),
-            cycle: copy.cycle,
-            runs: copy.runs,
-            now_ns: copy.now_ns,
-            data: copy.data.to_vec(),
+        self.read(scan, |seen| Values {
+            generation: seen.generation,
+            artifact: seen.artifact.clone(),
+            cycle: seen.copy.cycle,
+            runs: seen.copy.runs,
+            now_ns: seen.copy.now_ns,
+            data: seen.copy.data.to_vec(),
         })
     }
 
@@ -257,7 +291,7 @@ impl Desk {
         offset: usize,
         limit: usize,
     ) -> Result<Page> {
-        self.read(scan, |_, artifact, copy| {
+        self.read(scan, |Seen { artifact, copy, .. }| {
             let symbols = &artifact.symbols;
             if !prefix.is_empty() && symbols.find(prefix).is_none() {
                 return Err(unknown(symbols, prefix));
@@ -283,7 +317,7 @@ impl Desk {
 
     /// One variable. A structure, array or instance has no value of its own.
     pub fn variable(&self, scan: &dyn Scan, path: &str) -> Result<VariableView> {
-        self.read(scan, |_, artifact, copy| {
+        self.read(scan, |Seen { artifact, copy, .. }| {
             let symbols = &artifact.symbols;
             find(symbols, path)?;
             // This gives the name as it is declared.
@@ -335,8 +369,7 @@ impl Desk {
                 }
             }
         }
-        let text = "the program was exchanged at the same time. Try again".to_string();
-        Err(ServiceError::Conflict(text))
+        Err(exchanged())
     }
 
     /// What [`Desk::change`] would do with the variables. Nothing changes.
@@ -351,7 +384,7 @@ impl Desk {
     pub fn change(&self, scan: &dyn Scan, artifact: &Artifact) -> Result<ChangeReport> {
         let _one_at_a_time = lock(&self.changing);
         self.collect();
-        let (from, old, generation) = {
+        let (from, old, old_alarms, generation) = {
             let mut state = lock(&self.state);
             if state.sent.is_some() {
                 let text = "the scan has not taken the last change yet. Try again later";
@@ -362,27 +395,30 @@ impl Desk {
             (
                 active.generation,
                 Arc::clone(&active.artifact.symbols),
+                Arc::clone(&active.alarms),
                 state.last_generation,
             )
         };
         // All of this can take long, and others go on.
         let (plan, report) = plan(&old, &artifact.symbols, Filter::All)
             .map_err(|e| ServiceError::Conflict(e.to_string()))?;
-        let (program, copies) = Loaded::with_symbols(
-            Machine::new(artifact.program.clone()),
-            &artifact.symbols,
-            generation,
-        );
+        let alarms = list_alarms(artifact);
+        let machine = Machine::new(artifact.program.clone());
+        let (program, copies) =
+            Loaded::with_symbols(machine, &alarms, &artifact.symbols, generation);
         let change = Box::new(Change {
             program,
+            alarms: Follow::new(&old_alarms, &alarms, &plan),
             plan,
             from,
         });
+        self.book.add_program(generation, Arc::clone(&alarms));
 
         let mut state = lock(&self.state);
         let version = Version {
             generation,
             artifact: artifact.clone(),
+            alarms,
             copies,
         };
         state.sent = Some((version, report.clone()));
@@ -390,6 +426,7 @@ impl Desk {
         if full {
             // Can't happen with one at a time. Better a refusal than a change that waits forever.
             state.sent = None;
+            self.book.remove_program(generation);
             let text = "too many changes are on their way".to_string();
             return Err(ServiceError::Conflict(text));
         }
@@ -403,6 +440,65 @@ impl Desk {
         scan.wait(&|frame| frame.generation == generation)?;
         self.collect();
         Ok(report)
+    }
+
+    /// The number of an alarm in the program that runs.
+    fn alarm(&self, scan: &dyn Scan, path: &str) -> Result<(u32, u16)> {
+        self.active(scan, |version| {
+            let mut numbers = (0u16..).zip(version.alarms.iter());
+            match numbers.find(|(_, alarm)| alarm.path.eq_ignore_ascii_case(path)) {
+                Some((number, _)) => Ok((version.generation, number)),
+                None => {
+                    let hint = match alarms::nearest(&version.alarms, path) {
+                        Some(near) => format!(", but there is {near}"),
+                        None => String::new(),
+                    };
+                    let text = format!("there is no alarm {path:?}{hint}");
+                    Err(ServiceError::NotFound(text))
+                }
+            }
+        })
+    }
+
+    /// Acknowledges the alarm with this path, or all that are waiting. Gives how many it were,
+    /// and which.
+    pub fn acknowledge(
+        &self,
+        scan: &dyn Scan,
+        path: Option<&str>,
+    ) -> Result<(usize, Vec<Acknowledged>)> {
+        for _ in 0..MAX_ATTEMPTS {
+            let alarm = path.map(|path| self.alarm(scan, path)).transpose()?;
+            let token = self.book.ask();
+            let answer = scan.acknowledge(Acknowledge { alarm, token });
+            let views = self.book.acknowledged_by(token);
+            match answer? {
+                (Outcome::Accepted, count) => return Ok((count, views)),
+                // The number was one of the program before.
+                (Outcome::Outdated | Outcome::Refused, _) => {}
+            }
+        }
+        Err(exchanged())
+    }
+
+    /// A part of the list of alarms, from the same copy as the variables.
+    pub fn alarms(
+        &self,
+        scan: &dyn Scan,
+        which: Which,
+        offset: usize,
+        limit: usize,
+    ) -> Result<AlarmPage> {
+        self.read(scan, |Seen { alarms, copy, .. }| {
+            let part = (offset, limit);
+            alarms::page(alarms, &copy.data, &copy.alarms, which, part, PAGE_BYTES)
+        })
+    }
+
+    /// The newest first.
+    pub fn alarm_history(&self, limit: usize) -> Vec<Entry> {
+        self.update_alarms();
+        self.book.history(limit)
     }
 
     /// The text of R-11.1.2. It stays the same when the program is exchanged afterwards.
@@ -428,13 +524,24 @@ impl Desk {
 
 /// Of the names, types and values in one [`Page`]. 10,000 variables with names of 100 characters
 /// fit in it.
-const PAGE_BYTES: usize = 2 * 1024 * 1024;
+pub const PAGE_BYTES: usize = 2 * 1024 * 1024;
 /// Between two looks for a frame of the program that was just exchanged.
 const NEXT_FRAME: Duration = Duration::from_micros(200);
 /// It comes at the end of the same scan.
 const FRAME_LIMIT: Duration = Duration::from_secs(1);
 /// How often a write looks up its place again.
 const MAX_ATTEMPTS: usize = 3;
+
+/// In the order of the variables.
+fn list_alarms(artifact: &Artifact) -> List {
+    let alarms = artifact.alarms.list(&artifact.symbols);
+    alarms.into_iter().map(Arc::new).collect()
+}
+
+fn exchanged() -> ServiceError {
+    let text = "the program was exchanged at the same time. Try again";
+    ServiceError::Conflict(text.to_string())
+}
 
 fn unknown(symbols: &Symbols, path: &str) -> ServiceError {
     let meant = symbols.meant(path);

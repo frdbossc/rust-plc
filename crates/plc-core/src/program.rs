@@ -9,8 +9,8 @@ pub struct ScanContext {
     pub cycle: u64,
     /// Configured nominal cycle period in nanoseconds.
     pub period_ns: u64,
-    /// Real elapsed nanoseconds since the previous scan started, or `period_ns` on the first
-    /// scan. `0` when the caller does not measure real elapsed time (see
+    /// From the planned start of the previous scan to that of this one: `period_ns`, or a multiple
+    /// of it when scans were lost. `0` when the caller does not measure real elapsed time (see
     /// [`elapsed_or_period_ns`](Self::elapsed_or_period_ns)).
     pub elapsed_ns: u64,
     /// Monotonic clock timestamp at start of scan in nanoseconds.
@@ -22,7 +22,7 @@ pub struct ScanContext {
 }
 
 impl ScanContext {
-    /// Real elapsed scan time when measured, otherwise the nominal `period_ns`.
+    /// The scan time with lost scans when it is known, otherwise the nominal `period_ns`.
     pub const fn elapsed_or_period_ns(&self) -> u64 {
         if self.elapsed_ns > 0 {
             self.elapsed_ns

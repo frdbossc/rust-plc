@@ -25,6 +25,7 @@ Then open <http://127.0.0.1:8080>, or use another terminal:
 plcctl status
 plcctl vars
 plcctl vars Main.Pusher                   # one block of the program
+plcctl alarms                             # what is wrong, and what nobody has seen yet
 plcctl deploy examples/conveyor-sorter    # test, then change the running program
 ```
 
@@ -61,7 +62,7 @@ It runs in simulated time against your own compiled program. When a check fails,
 
 - **Standard Structured Text.** All integer types, REAL, LREAL, TIME, STRING, structures, enumerations and arrays; functions and function blocks; the standard timers, counters and functions of IEC 61131-3. [docs/language.md](docs/language.md) says exactly what each part does, and a test proves each rule.
 - **Checked programs.** The compiler reports all mistakes at once, with file, line, column and advice. The runtime checks the compiled program completely before it runs it. An error while running, such as an index outside an array, stops the PLC with file and line.
-- **Clear states.** `STARTING`, `STOP`, `RUN` and `FAULT`. Outside RUN the PLC turns all outputs off, also when they are forced. The status tells whether the device has confirmed it.
+- **Clear states.** `STARTING`, `STOP`, `RUN` and `FAULT`. Outside RUN the PLC turns all outputs off, also when they are forced. Only after a program error can chosen outputs stay on, with `[safe_outputs]` in `machine.toml`; a stop turns those off too, and it is no safety function. The status tells whether the device has confirmed it.
 - **Recovery.** After a bus fault a reset starts the fieldbus again, or the PLC does that by itself with `after_bus_fault = "restart"` in `machine.toml`. Values are kept.
 - **Online change.** A new program takes over between two scans. Every variable with the same name and type keeps its value, also a running timer. `plcctl deploy` shows which ones are new or lost, and `--plan` shows it without changing anything.
 - **A web page for any project:** variables, inputs and outputs with forcing, tags, hardware, trace and events.
