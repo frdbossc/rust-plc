@@ -3,11 +3,15 @@
 
 use std::collections::HashSet;
 
-use plc_vm::memory::{MAX_MEMORY_LEN, MAX_OPS, MAX_STEPS_PER_SCAN, MAX_TABLE};
+use plc_vm::memory::{
+    MAX_MEMORY_LEN, MAX_OPS, MAX_PROGRAMS, MAX_SCAN_US, MAX_STEPS_PER_SCAN, MAX_TABLE, MAX_TASKS,
+    MAX_TASK_EVERY, MIN_SCAN_US, OUTPUT_BYTES,
+};
 use plc_vm::op::{Give, Need, Reach, Slot, Take, OPS};
 use plc_vm::verify::Reason;
 use plc_vm::{
-    verify, CaseRange, CaseTable, Function, IndexTable, IntType, MemType, Op, Program, VerifyError,
+    verify, CaseRange, CaseTable, Function, IndexTable, IntType, MemType, Op, Program, TaskInfo,
+    VerifyError,
 };
 
 use crate::builder::{call, call_fb, load, store, Builder, FRAMES, WINDOW};
@@ -53,10 +57,13 @@ fn program(tested: &[Op], in_block: bool) -> Program {
         ranges: Box::new([]),
         other,
     };
+    program.marks = vec![0; code.len().div_ceil(8)].into();
     program.code = code.into();
+    let main_idx = functions.len() as u16 - 1;
     program.functions = functions.into();
+    program.tasks[0].programs = Box::new([main_idx]);
     // Those of two functions.
-    program.ref_places = 4;
+    program.tasks[0].refs = 4;
     program.numbers = Box::new([1, 2]);
     program.indexes = Box::new([index(1, 4, 8), index(-1, 3, 5)]);
     program.cases = Box::new([case(START + 2), case(START + 4)]);
@@ -86,12 +93,10 @@ const D: Op = Op::PushD { number: 0 };
 const RET: Op = Op::Ret;
 const DROP: Op = Op::Drop;
 
-/// An address with exactly `len` bytes behind it.
+/// An address with exactly `len` bytes behind it (within `[0..frames)`, valid in all POUs).
 fn address(len: u32) -> Op {
-    let memory_len = program(&[RET], false).memory_len;
-    Op::Addr {
-        at: memory_len - len,
-    }
+    let frames = program(&[RET], false).frames;
+    Op::Addr { at: frames - len }
 }
 
 /// The columns "Stack" of the table in `docs/design/language.md`, for the operands of
@@ -518,7 +523,7 @@ fn with_in_outs(tested: &[Op]) -> Result<(), VerifyError> {
         program.functions[function].in_outs = in_outs;
         program.functions[function].refs = refs.into();
     }
-    program.ref_places = 5;
+    program.tasks[0].refs = 5;
     verify(&program)
 }
 
@@ -664,40 +669,53 @@ fn a_call_gets_many_references() {
         let mut program = program(&ops, false);
         program.functions[0].in_outs = count.into();
         program.functions[0].refs = vec![8; count.into()].into();
-        program.ref_places = u32::from(count) + 2;
+        program.tasks[0].refs = u32::from(count) + 2;
         program
     };
     assert_eq!(verify(&with(60_000)), Ok(()));
     let mut short = with(60_000);
-    short.ref_places -= 1;
+    short.tasks[0].refs -= 1;
     assert_eq!(verify(&short).unwrap_err().reason, Reason::RefPlaces);
 }
 
-/// `F0` with a frame of 10 bytes, `F1` with 20 bytes that calls it 30 bytes further, and the
-/// PROGRAM with 5 bytes that calls `F1` after `by` bytes and then `F0` after 100 bytes.
+/// `F0` with a frame of 16 bytes, `F1` with 24 bytes that calls it 32 bytes further, and the
+/// PROGRAM with 8 bytes that calls `F1` after `by` bytes and then `F0` after 96 bytes.
 #[test]
 fn the_memory_for_frames() {
     let needs = |by| {
         let mut b = Builder::new();
         b.op(RET);
-        b.function_with("F0", 0, 10, 0);
+        b.function_with("F0", 0, 16, 0);
         b.op(Op::Call {
             function: 0,
-            by: 30,
+            by: 32,
         })
         .op(RET);
-        b.function_with("F1", 0, 20, 0);
+        b.function_with("F1", 0, 24, 0);
         b.op(Op::Call { function: 1, by });
         b.op(Op::Call {
             function: 0,
-            by: 100,
+            by: 96,
         })
         .op(RET);
-        b.build_with(5)
+        b.build_with(8)
     };
-    for (by, bytes) in [(5, 110), (69, 110), (70, 110), (71, 111), (1_000, 1_040)] {
-        for (len, ok) in [(bytes, true), (bytes - 1, false)] {
+    for (by, needed) in [
+        (8u32, 112u32),
+        (64, 112),
+        (65, 113),
+        (72, 120),
+        (1_000, 1_048),
+    ] {
+        let fit = needed.next_multiple_of(8);
+        let too_small = if needed % 8 == 0 {
+            fit - 8
+        } else {
+            needed - needed % 8
+        };
+        for (len, ok) in [(fit, true), (too_small, false)] {
             let mut program = needs(by);
+            program.tasks[0].frames = len;
             program.memory_len = program.frames + len;
             let expected = match ok {
                 true => Ok(()),
@@ -905,13 +923,27 @@ fn tables() {
         |n: usize, change: fn(&mut Function)| move |p: &mut Program| change(&mut p.functions[n]);
     type Change = Box<dyn Fn(&mut Program)>;
     let accepted: Vec<Change> = vec![
+        Box::new(|p| p.scan_us = MIN_SCAN_US),
+        Box::new(|p| p.scan_us = MAX_SCAN_US),
         Box::new(|p| p.steps_per_scan = 1),
         Box::new(|p| p.steps_per_scan = MAX_STEPS_PER_SCAN),
-        Box::new(|p| (p.frames, p.memory_len) = (192, 192 + WINDOW)),
-        Box::new(|p| p.memory_len = p.frames + WINDOW),
+        Box::new(|p| p.steps_per_slice = 1),
+        Box::new(|p| p.steps_per_slice = MAX_STEPS_PER_SCAN),
+        Box::new(|p| {
+            p.frames = 192;
+            p.tasks[0].frames = WINDOW;
+            p.memory_len = 192 + WINDOW;
+        }),
+        Box::new(|p| {
+            p.tasks[0].frames = WINDOW;
+            p.memory_len = p.frames + WINDOW;
+        }),
         Box::new(|p| p.memory_len = MAX_MEMORY_LEN),
         Box::new(move |p| p.image = vec![0; frames as usize - 192].into()),
-        Box::new(|p| p.frames = p.memory_len - WINDOW),
+        Box::new(|p| {
+            p.tasks[0].frames = WINDOW;
+            p.frames = p.memory_len - WINDOW;
+        }),
         Box::new(|p| p.frames = 192 + p.image.len() as u32),
         Box::new(index(i32::MAX, 1, memory)),
         Box::new(index(i32::MIN, memory, 1)),
@@ -920,8 +952,9 @@ fn tables() {
         Box::new(f(0, |f| f.in_outs = 2)),
         Box::new(f(2, |f| f.window = 0)),
         Box::new(f(2, |f| f.window = FRAMES)),
-        Box::new(|p| p.ref_places = 2),
-        Box::new(|p| p.ref_places = MAX_TABLE as u32),
+        Box::new(|p| p.tasks[0].refs = 2),
+        Box::new(|p| p.tasks[0].refs = MAX_TABLE as u32),
+        Box::new(|p| p.tasks[0].every = MAX_TASK_EVERY),
         Box::new(move |p| p.functions[1].this_size = memory),
         Box::new(f(0, |f| f.name = "_a".to_string())),
         Box::new(f(0, |f| f.name = "a".repeat(128))),
@@ -939,10 +972,17 @@ fn tables() {
     }
 
     let refused: Vec<(Reason, Change)> = vec![
+        (Reason::ScanTime, Box::new(|p| p.scan_us = MIN_SCAN_US - 1)),
+        (Reason::ScanTime, Box::new(|p| p.scan_us = MAX_SCAN_US + 1)),
         (Reason::StepLimit, Box::new(|p| p.steps_per_scan = 0)),
         (
             Reason::StepLimit,
             Box::new(|p| p.steps_per_scan = MAX_STEPS_PER_SCAN + 1),
+        ),
+        (Reason::StepLimit, Box::new(|p| p.steps_per_slice = 0)),
+        (
+            Reason::StepLimit,
+            Box::new(|p| p.steps_per_slice = MAX_STEPS_PER_SCAN + 1),
         ),
         (
             Reason::TooLarge,
@@ -954,7 +994,7 @@ fn tables() {
         ),
         (
             Reason::TooLarge,
-            Box::new(|p| p.ref_places = MAX_TABLE as u32 + 1),
+            Box::new(|p| p.tasks[0].refs = MAX_TABLE as u32 + 1),
         ),
         (
             Reason::TooLarge,
@@ -968,6 +1008,8 @@ fn tables() {
             Reason::TooLarge,
             Box::new(|p| p.functions = vec![p.functions[0].clone(); MAX_TABLE + 1].into()),
         ),
+        (Reason::Marks, Box::new(|p| p.marks = Box::new([]))),
+        (Reason::Marks, Box::new(|p| p.marks = Box::new([0, 0]))),
         (Reason::Areas, Box::new(|p| p.memory_len = 191)),
         (
             Reason::Areas,
@@ -985,6 +1027,11 @@ fn tables() {
             Reason::Areas,
             Box::new(move |p| p.image = vec![0; frames as usize - 191].into()),
         ),
+        (Reason::Areas, Box::new(|p| p.tasks[0].frames = 65)),
+        (
+            Reason::Areas,
+            Box::new(|p| p.memory_len = p.frames + p.tasks[0].frames - 1),
+        ),
         (Reason::Functions, Box::new(|p| p.functions = Box::new([]))),
         (Reason::Functions, Box::new(f(0, |f| f.start = 1))),
         (Reason::Functions, Box::new(f(1, |f| f.start = 0))),
@@ -993,6 +1040,86 @@ fn tables() {
         (Reason::Functions, Box::new(f(2, |f| f.end = 2))),
         (Reason::Functions, Box::new(f(2, |f| f.end = 4))),
         (Reason::Functions, Box::new(f(2, |f| f.end = u32::MAX))),
+        (Reason::Tasks, Box::new(|p| p.tasks = Box::new([]))),
+        (
+            Reason::Tasks,
+            Box::new(|p| {
+                p.tasks = (0..=MAX_TASKS)
+                    .map(|i| TaskInfo {
+                        name: format!("T{i}"),
+                        every: 1,
+                        programs: Box::new([2]),
+                        written: [0; OUTPUT_BYTES],
+                        frames: 0,
+                        refs: 0,
+                    })
+                    .collect();
+            }),
+        ),
+        (Reason::Tasks, Box::new(|p| p.tasks[0].name = "1bad".into())),
+        (Reason::Tasks, Box::new(|p| p.tasks[0].every = 0)),
+        (
+            Reason::Tasks,
+            Box::new(|p| p.tasks[0].every = MAX_TASK_EVERY + 1),
+        ),
+        (
+            Reason::Tasks,
+            Box::new(|p| p.tasks[0].programs = Box::new([])),
+        ),
+        (
+            Reason::Tasks,
+            Box::new(|p| p.tasks[0].programs = Box::new([99])),
+        ),
+        (
+            Reason::Tasks,
+            Box::new(|p| p.tasks[0].programs = Box::new([2, 2])),
+        ),
+        (
+            Reason::Tasks,
+            Box::new(|p| {
+                p.tasks[0].written[0] = 0xFE;
+            }),
+        ),
+        (
+            Reason::Tasks,
+            Box::new(|p| {
+                // Duplicate task name (case-insensitive)
+                let second = TaskInfo {
+                    name: "MAIN".to_string(),
+                    every: 2,
+                    programs: Box::new([0]),
+                    written: [0; OUTPUT_BYTES],
+                    frames: 64,
+                    refs: 4,
+                };
+                p.tasks[0].frames = 64;
+                p.tasks = Box::new([p.tasks[0].clone(), second]);
+            }),
+        ),
+        (
+            Reason::Tasks,
+            Box::new(|p| {
+                // Overlapping written bits across two tasks
+                let mut second = TaskInfo {
+                    name: "Slow".to_string(),
+                    every: 2,
+                    programs: Box::new([0]),
+                    written: [0; OUTPUT_BYTES],
+                    frames: 64,
+                    refs: 4,
+                };
+                second.written[0] = 0x01;
+                p.tasks[0].frames = 64;
+                p.tasks = Box::new([p.tasks[0].clone(), second]);
+            }),
+        ),
+        (
+            Reason::Tasks,
+            Box::new(|p| {
+                // More than MAX_PROGRAMS total
+                p.tasks[0].programs = vec![2; MAX_PROGRAMS + 1].into();
+            }),
+        ),
         (Reason::NoProgram, Box::new(f(2, |f| f.this_size = 1))),
         (Reason::NoProgram, Box::new(f(2, |f| f.in_outs = 1))),
         (Reason::InOuts, Box::new(f(1, |f| f.in_outs = 3))),
@@ -1000,9 +1127,12 @@ fn tables() {
         (Reason::Frames, Box::new(f(0, |f| f.window = u32::MAX))),
         (
             Reason::Frames,
-            Box::new(|p| p.memory_len = p.frames + WINDOW - 1),
+            Box::new(|p| {
+                p.tasks[0].frames = WINDOW - 8;
+                p.memory_len = p.frames + p.tasks[0].frames;
+            }),
         ),
-        (Reason::RefPlaces, Box::new(|p| p.ref_places = 1)),
+        (Reason::RefPlaces, Box::new(|p| p.tasks[0].refs = 1)),
         (
             Reason::InstanceSize,
             Box::new(move |p| p.functions[1].this_size = memory + 1),
@@ -1076,6 +1206,111 @@ fn the_largest_program_is_accepted() {
     builder.op(RET);
     let mut program = builder.build();
     program.functions[0].end = code.len() as u32;
+    program.marks = vec![0; code.len().div_ceil(8)].into();
     program.code = code.into();
     assert_eq!(verify(&program), Ok(()));
+}
+
+#[test]
+fn tasks_cannot_reach_each_others_frames_or_call_a_program() {
+    let build = |make_ops: &dyn Fn(&mut Builder, u32, u32, u32, u16)| {
+        let mut b = Builder::new();
+        let data = b.var(&[0; 16]);
+        let frames_start = data + 16;
+        let t0_frame = frames_start;
+        let t1_frame = frames_start + 64;
+
+        // Function 0: helper function (non-PROGRAM)
+        b.op(RET);
+        let helper = b.function("Helper", 0);
+        // Function 1: Prog0 (task 0)
+        b.op(RET);
+        let p0 = b.function("Prog0", 0);
+        // Function 2: Prog1 (task 1)
+        make_ops(&mut b, frames_start, t0_frame, t1_frame, p0);
+        let p1 = b.function("Prog1", 0);
+        let _ = helper;
+
+        b.build_tasks(
+            plc_vm::memory::DEFAULT_SCAN_US,
+            10_000,
+            10_000,
+            vec![
+                TaskInfo {
+                    name: "T0".to_string(),
+                    every: 1,
+                    programs: Box::new([p0]),
+                    written: [0; OUTPUT_BYTES],
+                    frames: 64,
+                    refs: 0,
+                },
+                TaskInfo {
+                    name: "T1".to_string(),
+                    every: 2,
+                    programs: Box::new([p1]),
+                    written: [0; OUTPUT_BYTES],
+                    frames: 64,
+                    refs: 0,
+                },
+            ],
+        )
+    };
+
+    // Prog1 accessing its own frame [t1_frame..t1_frame+64) is OK!
+    let own = build(&|b, _, _, t1_frame, _| {
+        b.op(load(MemType::I32, t1_frame + 60)).op(DROP).op(RET);
+    });
+    assert_eq!(verify(&own), Ok(()));
+
+    // Prog1 accessing task 0's frame with fixed Load/Store/Addr is refused!
+    let cross_load = build(&|b, _, t0_frame, _, _| {
+        b.op(load(MemType::I32, t0_frame)).op(DROP).op(RET);
+    });
+    assert_eq!(
+        verify(&cross_load).unwrap_err().reason,
+        Reason::OutsideMemory
+    );
+
+    let cross_addr = build(&|b, _, t0_frame, _, _| {
+        b.op(Op::Addr { at: t0_frame })
+            .op(Op::Zero { len: 1 })
+            .op(RET);
+    });
+    assert_eq!(
+        verify(&cross_addr).unwrap_err().reason,
+        Reason::OutsideMemory
+    );
+
+    // Prog1 taking Addr in [0..frames_start) cannot Offset into task 0's frame!
+    let straddle = build(&|b, frames_start, _, _, _| {
+        b.op(Op::Addr {
+            at: frames_start - 4,
+        })
+        .op(Op::Zero { len: 8 })
+        .op(RET);
+    });
+    assert_eq!(verify(&straddle).unwrap_err().reason, Reason::TooShort);
+
+    // Prog1 calling Prog0 (a PROGRAM) is refused with CallKind!
+    let call_prog = build(&|b, _, _, _, p0| {
+        b.op(Op::Call {
+            function: p0,
+            by: 0,
+        })
+        .op(RET);
+    });
+    assert_eq!(verify(&call_prog).unwrap_err().reason, Reason::CallKind);
+
+    // Non-PROGRAM helper accessing >= program.frames is refused!
+    let mut b = Builder::new();
+    let data = b.var(&[0; 16]);
+    let frames_start = data + 16;
+    b.op(load(MemType::I32, frames_start)).op(DROP).op(RET);
+    let _helper = b.function("Helper", 0);
+    b.op(RET);
+    let bad_helper = b.build();
+    assert_eq!(
+        verify(&bad_helper).unwrap_err().reason,
+        Reason::OutsideMemory
+    );
 }

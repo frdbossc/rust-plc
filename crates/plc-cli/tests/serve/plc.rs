@@ -73,13 +73,20 @@ fn online_tells_whether_the_plc_runs_these_files() {
     assert_eq!(different, answer("different", &different["crc"], crc));
     folder.write("src/main.st", SOURCE);
 
-    // The same program, in a PLC with another name or scan period.
-    for (name, period_us) in [("Other", 1000), ("Demo", 2000)] {
+    // The same sources, in a PLC with another name or scan period. Another scan period changes
+    // `scan_us` (and the default `steps_per_slice`) in the compiled `.plcb`, so its CRC differs.
+    for (name, period_us, same_crc) in [("Other", 1000, true), ("Demo", 2000, false)] {
         let machine = format!("[plc]\nname = \"{name}\"\nscan_period_us = {period_us}\n");
         folder.write("machine.toml", &machine);
         let other = online(&service);
         assert_eq!(other["state"], "other_machine");
-        assert_eq!((&other["crc"], &other["plc_crc"]), (crc, crc));
+        assert_eq!(&other["plc_crc"], crc);
+        if same_crc {
+            assert_eq!(&other["crc"], crc);
+        } else {
+            assert!(other["crc"].is_number());
+            assert_ne!(&other["crc"], crc);
+        }
         assert_eq!(other["plc"], plc);
         let reason = other["reason"].as_str().unwrap();
         let text = "is \"Demo\" with a scan period of 1000 us, the project is";

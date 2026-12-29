@@ -32,12 +32,12 @@ These come before every feature. A step that breaks one of them isn't done.
 
 ## 3. Where it stands
 
-Step 1.1 is done: each open call has its own memory, a frame. The language is still the same. Everything later stands on this.
+Step 1.2 is done: tasks, marks, slices, per-task frames/references/I/O, F0008, multi-PROGRAM compilation, `E0314`/`W0106`/`W0107`, and `schemas/machine.schema.json` task fields are implemented and proven.
 
-- **`[[tasks]]` in `machine.toml`** is read and checked with file and line, and then refused with "tasks don't work yet". That refusal goes away in step 1.3 and not before: until then a slow task would run in every scan, and nobody would notice.
-- **Speed:** ST programs are between 10.2 % faster and 1.5 % slower than before, 3.2 % faster over all.
-- **Proven in 1.1:** all sixteen deliberate mistakes are caught by tests, retain files round-trip byte-for-byte with the pre-frame version, and an independent review caught and verified fixes for two compiler bugs before sign-off.
-- **Next:** step 1.2 (tasks in the VM and the compiler).
+- **`[[tasks]]` in `machine.toml`** is read and checked with file and line, and then refused in `plc-project::Project::load` with "tasks don't work yet". That refusal goes away in step 1.3 and not before: until then the runtime doesn't schedule tasks yet.
+- **Proven in 1.1:** all sixteen deliberate mistakes caught, retain files round-trip byte-for-byte with pre-frame `main`, independent review signed off.
+- **Proven in 1.2:** all 27 rules of 16.1–16.6 have tests and are out of `rules-pending.txt`, threaded multi-task second interpreter agrees on random multi-task programs across random slices and `slice = 1`, disjoint tasks match across all slices, all 14 deliberate mistakes caught, single-task scan speed unchanged, and independent review caught and verified fixes for 6 findings before sign-off.
+- **Next:** step 1.3 (tasks in `plc-runtime`, `plc-testing`, and `plcctl`, then remove the `[[tasks]]` refusal).
 
 ## 4. The steps
 

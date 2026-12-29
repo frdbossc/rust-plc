@@ -19,6 +19,7 @@ fuzz_target!(|data: &[u8]| {
     let limits = Limits {
         memory: 64 * 1024,
         steps_per_scan: 10_000,
+        ..Limits::default()
     };
     let _ = compile(&files, &limits);
 });

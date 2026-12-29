@@ -149,11 +149,22 @@ impl Symbols {
     }
 
     /// For a message about a path that doesn't exist: the one that somebody may have meant,
-    /// because there is no short form for a variable of the PROGRAM (R-3.6.1).
+    /// because there is no short form for a variable of a PROGRAM (R-3.6.1).
     pub fn meant(&self, path: &str) -> Option<String> {
-        let program = self.roots.last()?;
-        let (found, _) = self.locate(&format!("{}.{path}", program.name))?;
-        Some(found)
+        for root in &self.roots {
+            if matches!(
+                self.get(root.ty),
+                Some(TypeDef::Structure {
+                    kind: Kind::Program,
+                    ..
+                })
+            ) {
+                if let Some((found, _)) = self.locate(&format!("{}.{path}", root.name)) {
+                    return Some(found);
+                }
+            }
+        }
+        None
     }
 
     /// Also gives the path with the names as they are declared.
@@ -256,27 +267,27 @@ impl Symbols {
 
     /// The path of the instance of the block `block` at this address.
     pub(super) fn instance(&self, address: u32, block: &str) -> Option<String> {
-        let mut path = String::new();
-        let mut members = &self.roots;
-        // The PROGRAM has no size of its own. What isn't in a global variable is in there.
-        let mut around = Leaf::ALL;
-        loop {
-            let holds = |symbol: &&Symbol| match around.member(symbol).place {
-                Place::Byte(at) => {
-                    let size = self.size(symbol.ty);
-                    (at..at.saturating_add(size)).contains(&address) || size == 0
-                }
+        for root in &self.roots {
+            let size = self.size(root.ty);
+            let may_hold = match root.place {
+                Place::Byte(at) => (at..at.saturating_add(size)).contains(&address) || size == 0,
                 Place::Bit(..) => false,
             };
-            let symbol = members.iter().find(holds)?;
-            if !path.is_empty() {
-                path.push('.');
+            if may_hold {
+                if let Some(found) = self.instance_in(root, address, block) {
+                    return Some(found);
+                }
             }
-            path.push_str(&symbol.name);
-            around = around.member(symbol);
+        }
+        None
+    }
 
+    fn instance_in(&self, root: &Symbol, address: u32, block: &str) -> Option<String> {
+        let mut path = root.name.clone();
+        let mut around = Leaf::ALL.member(root);
+        loop {
             // Into the elements, up to something that isn't an array.
-            members = loop {
+            let members = loop {
                 let Place::Byte(at) = around.place else {
                     return None;
                 };
@@ -306,6 +317,17 @@ impl Symbols {
                     _ => return None,
                 }
             };
+            let holds = |symbol: &&Symbol| match around.member(symbol).place {
+                Place::Byte(at) => {
+                    let size = self.size(symbol.ty);
+                    (at..at.saturating_add(size)).contains(&address)
+                }
+                Place::Bit(..) => false,
+            };
+            let symbol = members.iter().find(holds)?;
+            path.push('.');
+            path.push_str(&symbol.name);
+            around = around.member(symbol);
         }
     }
 }

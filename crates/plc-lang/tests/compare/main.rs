@@ -14,6 +14,7 @@ mod generator;
 mod interpreter;
 mod numbers;
 mod standard;
+mod tasks;
 
 use std::collections::{BTreeMap, BTreeSet};
 

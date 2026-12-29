@@ -180,6 +180,7 @@ fn an_index_is_checked_in_each_dimension() {
             pc,
             this: 0,
             value,
+            task: 0,
         })
     };
     for x in [-2, 2, i64::MIN, i64::MAX, i64::MAX - 1, 1 << 32] {
@@ -260,7 +261,8 @@ fn each_open_call_has_its_own_frame() {
     b.op(at(0)).op(store(DINT, first)).op(Op::Ret);
     let mut program = b.build_with(16);
     // The PROGRAM, `Outer` 8 bytes further, and `Inner` 40 bytes after that.
-    program.memory_len = program.frames + 8 + 40 + 64;
+    program.tasks[0].frames = 8 + 40 + 64;
+    program.memory_len = program.frames + program.tasks[0].frames;
     let mut machine = start(program);
     for _ in 0..2 {
         scan(&mut machine).unwrap();
@@ -498,6 +500,7 @@ fn division_by_zero_stops_at_that_place() {
             pc: 4,
             this: 0,
             value: 0,
+            task: 0,
         };
         assert_eq!(scan(&mut machine), Err(fault));
         assert_eq!((dint(&machine, before), dint(&machine, after)), (1, 0));
@@ -672,6 +675,7 @@ fn inputs_come_in_and_outputs_go_out() {
     program.written = [0; 80];
     program.written[1] = 0xFF;
     program.written[2] = 0x81;
+    program.tasks[0].written = program.written;
     let mut machine = start(program);
 
     let mut io = IoBytes::default();
@@ -683,13 +687,13 @@ fn inputs_come_in_and_outputs_go_out() {
     assert_eq!(io.inputs[3], 0x5A);
     assert_eq!(machine.data()[3], 0x5A);
 
-    // Outputs that were cleared in between are FALSE for the program.
+    // An unfinished faulted run does not send its outputs (R-16.4.2, R-16.6.2).
     io = IoBytes::default();
     set_dint(&mut machine, divisor, 0);
     io.inputs[3] = 0x77;
     let fault = machine.scan(0, &mut io).unwrap_err();
     assert_eq!(fault.error, VmError::DivisionByZero);
-    assert_eq!(io.outputs[..4], [0, 0x77, 0x80, 0]);
+    assert_eq!(io.outputs[..4], [0, 0, 0, 0]);
 }
 
 #[test]
@@ -730,7 +734,8 @@ fn the_text_of_a_program() {
         .place(other)
         .op(Op::Jump { to: first });
     let expected = "\
-memory 4384, variables up to 288, frames from 288, 100000 steps
+memory 4384, variables up to 288, frames from 288, scan 1000 us, 100000 steps, slice 100000
+task Main: every 1, programs [Main], frame of 4096 bytes, 2 refs
 
 Motor: block 0, 24 bytes, frame of 64 bytes
     0  LOAD_THIS BOOL 1

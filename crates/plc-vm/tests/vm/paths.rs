@@ -102,6 +102,43 @@ fn a_path_without_the_program_was_meant_with_it() {
 }
 
 #[test]
+fn meant_and_paths_search_all_programs() {
+    let mut n = Names::new();
+    let int = n.elementary(Elementary::Int);
+    n.global("Shared", int, Flags::NONE);
+    n.var("Alpha", int, Flags::NONE);
+    let second_at = n.end;
+    let mut sym = n.build();
+    let ty = plc_vm::TypeId(sym.types.len() as u32);
+    sym.types.push(TypeDef::Structure {
+        name: "Second".to_string(),
+        kind: Kind::Program,
+        size: 0,
+        members: vec![plc_vm::Symbol {
+            name: "Beta".to_string(),
+            ty: int,
+            place: Place::Byte(second_at),
+            flags: Flags::NONE,
+        }],
+    });
+    sym.roots.push(plc_vm::Symbol {
+        name: "Second".to_string(),
+        ty,
+        place: Place::Byte(0),
+        flags: Flags::NONE,
+    });
+    assert_eq!(sym.check(second_at + 2), Ok(()));
+    assert_eq!(sym.meant("alpha").as_deref(), Some("Main.Alpha"));
+    assert_eq!(sym.meant("beta").as_deref(), Some("Second.Beta"));
+    assert_eq!(
+        sym.find("Second.Beta").map(|l| l.place),
+        Some(Place::Byte(second_at))
+    );
+    let leaves: Vec<_> = sym.leaves("").map(|(p, _)| p).collect();
+    assert_eq!(leaves, ["Shared", "Main.Alpha", "Second.Beta"]);
+}
+
+#[test]
 fn all_values_in_the_order_of_the_declaration() {
     let symbols = symbols();
     let list = |prefix| {

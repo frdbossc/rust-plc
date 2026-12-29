@@ -546,7 +546,10 @@ fn the_source_hash_is_the_same_with_other_line_ends() {
 #[test]
 fn run_time_errors_have_the_codes_of_the_language() {
     let codes = VmError::ALL.map(VmError::code);
-    assert_eq!(codes, ["F0001", "F0002", "F0003", "F0004", "F0005"]);
+    assert_eq!(
+        codes,
+        ["F0001", "F0002", "F0003", "F0004", "F0005", "F0008"]
+    );
 }
 
 // The machine
@@ -555,12 +558,14 @@ fn run_time_errors_have_the_codes_of_the_language() {
 fn program(image: &[u8], data: u32) -> Arc<Program> {
     Arc::new(Program {
         id: 0,
+        scan_us: DEFAULT_SCAN_US,
         steps_per_scan: 1_000,
+        steps_per_slice: DEFAULT_STEPS_PER_SLICE,
         memory_len: DATA_START + image.len() as u32 + 16,
         data_end: DATA_START + data,
         frames: DATA_START + image.len() as u32,
-        ref_places: 0,
         code: Box::new([Op::Ret]),
+        marks: Box::new([1]),
         functions: Box::new([Function {
             name: "Main".to_string(),
             start: 0,
@@ -569,6 +574,14 @@ fn program(image: &[u8], data: u32) -> Arc<Program> {
             window: 16,
             in_outs: 0,
             refs: Box::new([]),
+        }]),
+        tasks: Box::new([TaskInfo {
+            name: "Main".to_string(),
+            every: 1,
+            programs: Box::new([0]),
+            written: [0; OUTPUT_BYTES],
+            frames: 16,
+            refs: 0,
         }]),
         numbers: Box::new([]),
         indexes: Box::new([]),

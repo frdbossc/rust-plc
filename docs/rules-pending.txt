@@ -1,32 +1,5 @@
 # Rules of docs/language.md without a test, one on each line. `cargo xtask rules` reads this.
 # Take a rule out in the change that adds its test. Gate 3 of PLAN.md needs an empty list.
-R-16.1.1
-R-16.1.2
-R-16.1.3
-R-16.1.4
-R-16.1.5
-R-16.2.1
-R-16.2.2
-R-16.2.3
-R-16.2.4
-R-16.2.5
-R-16.2.6
-R-16.2.7
-R-16.3.1
-R-16.3.2
-R-16.3.3
-R-16.3.4
-R-16.3.5
-R-16.3.6
-R-16.4.1
-R-16.4.2
-R-16.4.3
-R-16.4.4
-R-16.5.1
-R-16.5.2
-R-16.5.3
-R-16.6.1
-R-16.6.2
 R-16.7.1
 R-16.7.2
 R-16.7.3

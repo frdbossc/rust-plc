@@ -513,6 +513,7 @@ fn outputs_that_the_new_program_does_not_write_go_off() {
         let mut program = b.build();
         program.written = [0; 80];
         program.written[..2].copy_from_slice(&written);
+        program.tasks[0].written = program.written;
         with_program(Names::new(), program)
     };
     let mut plc = make([0xFF, 0xFF]);

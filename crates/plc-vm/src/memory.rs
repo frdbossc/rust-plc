@@ -8,9 +8,26 @@ pub const INPUT_BYTES: usize = 96;
 pub const OUTPUTS_START: u32 = INPUTS_START + INPUT_BYTES as u32;
 /// Bytes of `%Q`, also those that don't exist.
 pub const OUTPUT_BYTES: usize = 80;
-/// The global variables and those of the PROGRAM start here. What lies between the outputs and
+/// Bytes of `%I` and `%Q` together.
+pub const IO_BYTES: usize = INPUT_BYTES + OUTPUT_BYTES;
+/// The global variables and those of the PROGRAMs start here. What lies between the outputs and
 /// this isn't used. The memory limit of a project counts from here.
 pub const DATA_START: u32 = 192;
+
+/// Most tasks in one program (R-16.1.4).
+pub const MAX_TASKS: usize = 16;
+/// Most PROGRAMs in one program (R-16.1.1).
+pub const MAX_PROGRAMS: usize = 64;
+/// Shortest scan time, in microseconds.
+pub const MIN_SCAN_US: u32 = 250;
+/// Longest scan time, in microseconds.
+pub const MAX_SCAN_US: u32 = 1_000_000;
+/// Default scan time, in microseconds.
+pub const DEFAULT_SCAN_US: u32 = 1_000;
+/// Default step budget of the shared slice for slow tasks (R-16.2.4).
+pub const DEFAULT_STEPS_PER_SLICE: u32 = 100_000;
+/// Most scans between two starts of a task: 3,600,000 ms at 250 us per scan (R-16.1.4).
+pub const MAX_TASK_EVERY: u32 = 14_400_000;
 
 /// The highest memory limit of a project (R-12.2.1), counted from [`DATA_START`].
 pub const MAX_MEMORY: u32 = 16 * 1024 * 1024;

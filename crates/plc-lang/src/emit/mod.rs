@@ -22,9 +22,10 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
 use plc_vm::memory::{
-    DATA_START, MAX_ALARMS, MAX_MEMORY, MAX_STEPS_PER_SCAN, MAX_TABLE, OUTPUT_BYTES,
+    DATA_START, MAX_ALARMS, MAX_MEMORY, MAX_SCAN_US, MAX_STEPS_PER_SCAN, MAX_TABLE, MIN_SCAN_US,
+    OUTPUT_BYTES,
 };
-use plc_vm::{Artifact, Elementary, Function, Lines, Op, Program};
+use plc_vm::{Artifact, Elementary, Function, Lines, Op, Program, TaskInfo};
 
 use code::{Code, Label, Line};
 use places::Spot;
@@ -35,7 +36,7 @@ use super::literal::Value;
 use super::source::Span;
 use super::tree::{Checked, Class, Expression, Pou, PouId, Statement, StatementKind, Variable};
 use super::types::{Start, Type, TypeId};
-use super::{codes, Limits, Problem, Sources};
+use super::{codes, Limits, Problem, Sources, TaskSpec};
 
 /// Bytes that never change: strings, structures and arrays.
 #[derive(Default)]
@@ -125,6 +126,8 @@ struct Emitter<'a> {
     numbers: Vec<u16>,
     loops: Vec<Loop>,
     written: [u8; OUTPUT_BYTES],
+    written_by_pou: Vec<[u8; OUTPUT_BYTES]>,
+    actual_calls: Vec<Vec<usize>>,
     problems: Vec<Problem>,
     /// Something that the checker should have refused.
     is_broken: bool,
@@ -135,6 +138,7 @@ pub fn emit(
     mut checked: Checked,
     sources: &Sources<'_>,
     limits: &Limits,
+    tasks: &[TaskSpec],
     source_hash: [u8; 32],
 ) -> Result<Artifact, Vec<Problem>> {
     let layouts = Layouts::new(&mut checked);
@@ -232,23 +236,23 @@ pub fn emit(
         numbers,
         loops: Vec::new(),
         written: [0; OUTPUT_BYTES],
+        written_by_pou: vec![[0; OUTPUT_BYTES]; checked.pous.len()],
+        actual_calls: vec![Vec::new(); checked.pous.len()],
         problems: Vec::new(),
         is_broken: false,
     };
     let mut functions = Vec::with_capacity(order.len());
     let mut refs = 0;
-    let mut most = Needs::default();
+    let mut most_pou_bytes = 0u64;
     for position in order {
         let start = emitter.code.ops.len() as u32;
         emitter.pou(position);
         let pou = &checked.pous[position];
         refs += emitter.refs.len();
         // Every emitted function has its window, instance size, refs, and index tables checked
-        // against `memory_len`, also when its only call was skipped as unreachable. The last one
-        // is the PROGRAM, whose `refs` are what `PROGRAM` can hold at once.
+        // against `memory_len`, also when its only call was skipped as unreachable.
         let need = emitter.all_needs[position];
-        most.bytes = most.bytes.max(need.bytes);
-        most.refs = need.refs;
+        most_pou_bytes = most_pou_bytes.max(need.bytes);
         functions.push(Function {
             name: pou.name.clone(),
             start,
@@ -262,7 +266,7 @@ pub fn emit(
             return Err(vec![too_large()]);
         }
         let constants = emitter.constants.wanted();
-        if let Some(problem) = needs(homes.data + constants + most.bytes) {
+        if let Some(problem) = needs(homes.data + constants + most_pou_bytes) {
             return Err(vec![problem]);
         }
         // The rest of this POU was left out, so there must be an error.
@@ -283,9 +287,13 @@ pub fn emit(
 
     let mut image = vec![0; homes.data as usize];
     let all = checked.globals.iter().zip(&homes.globals);
-    let position = checked.order.last().map_or(0, |id| id.0 as usize);
-    let of_main = main.variables.iter().zip(&homes.pous[position]);
-    for (variable, home) in all.chain(of_main) {
+    let of_programs = checked
+        .pous
+        .iter()
+        .zip(&homes.pous)
+        .filter(|(pou, _)| pou.kind == PouKind::Program)
+        .flat_map(|(pou, homes)| pou.variables.iter().zip(homes));
+    for (variable, home) in all.chain(of_programs) {
         if let (Home::Memory(at), Class::Var) = (home, variable.class) {
             let at = (at - DATA_START) as usize;
             let len = layouts.size(variable.ty) as usize;
@@ -298,19 +306,100 @@ pub fn emit(
         image.extend_from_slice(&emitter.constants.bytes);
     }
     let frames = (DATA_START + image.len() as u32).next_multiple_of(8);
-    // The frame of the PROGRAM is always at the same place. A fixed address is faster than one
-    // that counts from the start of the frame. `needs` below finds an address that is too large.
-    let main = functions.last().map_or(0, |f| f.start as usize);
-    for op in &mut emitter.code.ops[main..] {
-        let at = |offset: u32| frames.saturating_add(offset);
-        *op = match *op {
-            Op::LoadFrame { ty, offset } => Op::Load { ty, at: at(offset) },
-            Op::StoreFrame { ty, offset } => Op::Store { ty, at: at(offset) },
-            Op::AddrFrame { offset } => Op::Addr { at: at(offset) },
-            other => other,
-        };
+
+    // Build TaskInfo list and lay out each task's frame region consecutively from `frames`.
+    let default_task;
+    let task_specs: &[TaskSpec] = if tasks.is_empty() {
+        default_task = [TaskSpec {
+            name: main.name.clone(),
+            every_scans: 1,
+            programs: vec![main.name.clone()],
+        }];
+        &default_task
+    } else {
+        tasks
+    };
+
+    let mut prog_by_name: HashMap<String, usize> = HashMap::new();
+    for (i, pou) in checked.pous.iter().enumerate() {
+        if pou.kind == PouKind::Program {
+            prog_by_name.insert(pou.name.to_ascii_lowercase(), i);
+        }
     }
-    let memory_len = u64::from(frames) + most.bytes;
+
+    let mut frame_cursor = u64::from(frames);
+    let mut all_written = [0u8; OUTPUT_BYTES];
+    let mut task_infos = Vec::with_capacity(task_specs.len());
+    for spec in task_specs {
+        let mut task_pous = Vec::with_capacity(spec.programs.len());
+        let mut task_fns = Vec::with_capacity(spec.programs.len());
+        for name in &spec.programs {
+            let Some(&pou_idx) = prog_by_name.get(&name.to_ascii_lowercase()) else {
+                return Err(vec![internal(
+                    Some(main),
+                    "a task names an unknown PROGRAM",
+                )]);
+            };
+            task_pous.push(pou_idx);
+            task_fns.push(emitter.numbers[pou_idx]);
+        }
+        let task_frames = task_pous
+            .iter()
+            .map(|&p| emitter.all_needs[p].bytes)
+            .max()
+            .unwrap_or(0)
+            .next_multiple_of(8);
+        let task_refs = task_pous
+            .iter()
+            .map(|&p| emitter.all_needs[p].refs)
+            .max()
+            .unwrap_or(0);
+        if task_refs > MAX_TABLE {
+            return Err(vec![too_large()]);
+        }
+
+        // Fixed addresses for every PROGRAM of this task: its frame always starts at `task_start`.
+        let task_start = u32::try_from(frame_cursor).unwrap_or(u32::MAX);
+        for &fn_idx in &task_fns {
+            let f = &functions[usize::from(fn_idx)];
+            for op in &mut emitter.code.ops[f.start as usize..f.end as usize] {
+                let at = |offset: u32| task_start.saturating_add(offset);
+                *op = match *op {
+                    Op::LoadFrame { ty, offset } => Op::Load { ty, at: at(offset) },
+                    Op::StoreFrame { ty, offset } => Op::Store { ty, at: at(offset) },
+                    Op::AddrFrame { offset } => Op::Addr { at: at(offset) },
+                    other => other,
+                };
+            }
+        }
+        frame_cursor = frame_cursor.saturating_add(task_frames);
+
+        // Outputs written by this task: reachable POUs via actually emitted calls.
+        let mut task_written = [0u8; OUTPUT_BYTES];
+        let mut seen = vec![false; checked.pous.len()];
+        let mut open = task_pous;
+        while let Some(p) = open.pop() {
+            if !std::mem::replace(&mut seen[p], true) {
+                for (dst, src) in task_written.iter_mut().zip(&emitter.written_by_pou[p]) {
+                    *dst |= *src;
+                }
+                open.extend(&emitter.actual_calls[p]);
+            }
+        }
+        for (dst, src) in all_written.iter_mut().zip(&task_written) {
+            *dst |= *src;
+        }
+        task_infos.push(TaskInfo {
+            name: spec.name.clone(),
+            every: spec.every_scans,
+            programs: task_fns.into_boxed_slice(),
+            written: task_written,
+            frames: u32::try_from(task_frames).unwrap_or(u32::MAX),
+            refs: task_refs as u32,
+        });
+    }
+
+    let memory_len = frame_cursor.max(u64::from(frames).saturating_add(most_pou_bytes));
     if let Some(problem) = needs(memory_len - u64::from(DATA_START)) {
         return Err(vec![problem]);
     }
@@ -334,21 +423,25 @@ pub fn emit(
         return Err(vec![at_main(codes::PROGRAM_TOO_LARGE, message, None)]);
     }
     let code = emitter.code;
+    let marks = code.marks_bytes();
     Ok(Artifact {
         program: Program {
             id: 0,
+            scan_us: limits.scan_us.clamp(MIN_SCAN_US, MAX_SCAN_US),
             steps_per_scan: limits.steps_per_scan.clamp(1, MAX_STEPS_PER_SCAN),
+            steps_per_slice: limits.steps_per_slice.clamp(1, MAX_STEPS_PER_SCAN),
             memory_len: memory_len as u32,
             data_end,
             frames,
-            ref_places: most.refs as u32,
             code: code.ops.into(),
+            marks,
             functions: functions.into(),
+            tasks: task_infos.into_boxed_slice(),
             numbers: code.numbers.into(),
             indexes: code.indexes.into(),
             cases: code.cases.into(),
             image: image.into(),
-            written: emitter.written,
+            written: all_written,
         }
         .into(),
         symbols: symbols.into(),
@@ -362,11 +455,17 @@ pub fn emit(
     })
 }
 
-/// The POUs that the PROGRAM calls, directly or through others. The other ones aren't in the
+/// The POUs that the PROGRAMs call, directly or through others. The other ones aren't in the
 /// program at all: a block without an instance can be larger than the memory.
 fn used(checked: &Checked) -> Vec<bool> {
     let mut is_used = vec![false; checked.pous.len()];
-    let mut open: Vec<PouId> = checked.order.last().copied().into_iter().collect();
+    let mut open: Vec<PouId> = checked
+        .pous
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.kind == PouKind::Program)
+        .map(|(i, _)| PouId(i as u32))
+        .collect();
     while let Some(pou) = open.pop() {
         if !std::mem::replace(&mut is_used[pou.0 as usize], true) {
             open.extend(&checked.pous[pou.0 as usize].calls);
@@ -445,6 +544,9 @@ impl<'a> Emitter<'a> {
         let callee = self.all_needs[pou];
         self.needs.bytes = self.needs.bytes.max(u64::from(by) + callee.bytes);
         self.needs.refs = self.needs.refs.max(callee.refs);
+        if self.code.reachable && !self.actual_calls[self.pou].contains(&pou) {
+            self.actual_calls[self.pou].push(pou);
+        }
     }
 
     /// A hidden temporary variable for a value of this type.
@@ -499,6 +601,7 @@ impl<'a> Emitter<'a> {
         self.refs = frame.in_outs.clone();
         self.used_refs.clear();
         self.free_refs.clear();
+        self.written = [0; OUTPUT_BYTES];
         self.code.begin();
         self.at(pou.span);
         self.start_values(pou);
@@ -507,6 +610,7 @@ impl<'a> Emitter<'a> {
         if !self.code.finish() {
             self.broken();
         }
+        self.written_by_pou[position] = self.written;
         self.all_needs[position] = Needs {
             bytes: self.needs.bytes.max(self.window),
             refs: self.refs.len() + self.needs.refs,
@@ -608,6 +712,7 @@ impl<'a> Emitter<'a> {
             let mark = self.mark();
             self.at(statement.span);
             self.code.is_too_deep = false;
+            self.code.mark_next();
             self.statement(statement);
             self.release(mark);
         }
@@ -647,6 +752,9 @@ impl<'a> Emitter<'a> {
                 let end = self.code.label();
                 for (i, (condition, body)) in branches.iter().enumerate() {
                     let next = self.code.label();
+                    if i > 0 {
+                        self.code.mark_next();
+                    }
                     self.condition(condition, next);
                     self.statements(body);
                     if i + 1 < branches.len() || !otherwise.is_empty() {
@@ -708,6 +816,7 @@ impl<'a> Emitter<'a> {
                 let end = self.code.label();
                 self.in_loop(Loop { next, end }, body);
                 self.code.place(next);
+                self.code.mark_next();
                 self.condition(until, start);
                 self.code.place(end);
             }
@@ -777,6 +886,7 @@ impl<'a> Emitter<'a> {
         parts(self);
         self.code.op(Op::LoopTest { ty: int });
         self.code.jump(end, |to| Op::JumpF { to });
+        self.code.mark_next();
         let start = self.code.here();
         self.in_loop(Loop { next, end }, body);
         self.code.place(next);

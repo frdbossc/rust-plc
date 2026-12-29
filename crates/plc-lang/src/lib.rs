@@ -41,12 +41,26 @@ pub struct SourceFile {
     pub text: Vec<u8>,
 }
 
+/// One task from `machine.toml` (chapter 16.1 of `docs/language.md`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskSpec {
+    pub name: String,
+    /// Starts a run every `every_scans` scans (`1..=14_400_000`).
+    pub every_scans: u32,
+    /// PROGRAM names in execution order.
+    pub programs: Vec<String>,
+}
+
 /// The limits that a project can set (chapter 12.2 of `docs/language.md`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// In bytes, without the inputs and outputs.
     pub memory: u32,
     pub steps_per_scan: u32,
+    /// Shared per scan by tasks with `every_scans > 1` (R-16.2.4).
+    pub steps_per_slice: u32,
+    /// Scan period in microseconds (250..=1_000_000).
+    pub scan_us: u32,
 }
 
 impl Default for Limits {
@@ -54,6 +68,8 @@ impl Default for Limits {
         Self {
             memory: 1024 * 1024,
             steps_per_scan: 1_000_000,
+            steps_per_slice: plc_vm::memory::DEFAULT_STEPS_PER_SLICE,
+            scan_us: plc_vm::memory::DEFAULT_SCAN_US,
         }
     }
 }
@@ -76,11 +92,16 @@ pub struct Analysis {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// Reads and checks all files of a project.
+/// Reads and checks all files of a project without tasks.
 pub fn analyze(files: &[SourceFile]) -> Analysis {
+    analyze_tasks(files, &[])
+}
+
+/// Reads and checks all files of a project with the configured tasks.
+pub fn analyze_tasks(files: &[SourceFile], tasks: &[TaskSpec]) -> Analysis {
     let sources = Sources::new(files);
     let parsed = sources.parse();
-    let (checked, found) = check(&sources, &parsed);
+    let (checked, found) = check::check_with_tasks(&sources, &parsed, tasks);
     let is_error = |problem: &Problem| severity(problem.code) == Severity::Error;
     let mut in_files = parsed.iter().flat_map(|file| &file.problems);
     let has_error = in_files.any(is_error) || found.iter().any(is_error);
@@ -101,9 +122,14 @@ pub fn analyze(files: &[SourceFile]) -> Analysis {
     }
 }
 
-/// Makes a program of the source files.
+/// Makes a program of the source files without tasks.
 pub fn compile(files: &[SourceFile], limits: &Limits) -> Output {
-    let (made, mut diagnostics) = make(files, limits);
+    compile_tasks(files, limits, &[])
+}
+
+/// Makes a program of the source files with the configured tasks.
+pub fn compile_tasks(files: &[SourceFile], limits: &Limits, tasks: &[TaskSpec]) -> Output {
+    let (made, mut diagnostics) = make(files, limits, tasks);
     let artifact = made.and_then(|artifact| {
         // A program that doesn't pass is a mistake in the compiler, never in the source.
         let refused = verify(&artifact.program).map_err(|e| {
@@ -129,16 +155,25 @@ pub fn compile(files: &[SourceFile], limits: &Limits) -> Output {
 /// The instructions as text, also of a program that the verifier refuses (E0901). To look for
 /// mistakes in the compiler.
 pub fn listing(files: &[SourceFile], limits: &Limits) -> Option<String> {
-    let (made, _) = make(files, limits);
+    listing_tasks(files, limits, &[])
+}
+
+/// Like [`listing`], with configured tasks.
+pub fn listing_tasks(files: &[SourceFile], limits: &Limits, tasks: &[TaskSpec]) -> Option<String> {
+    let (made, _) = make(files, limits, tasks);
     made.map(|artifact| artifact.program.to_string())
 }
 
 /// Everything except the checks of the result.
-fn make(files: &[SourceFile], limits: &Limits) -> (Option<Artifact>, Vec<Diagnostic>) {
+fn make(
+    files: &[SourceFile],
+    limits: &Limits,
+    tasks: &[TaskSpec],
+) -> (Option<Artifact>, Vec<Diagnostic>) {
     let Analysis {
         checked,
         mut diagnostics,
-    } = analyze(files);
+    } = analyze_tasks(files, tasks);
     if diagnostics.iter().any(|d| d.severity() == Severity::Error) {
         return (None, diagnostics);
     }
@@ -147,7 +182,7 @@ fn make(files: &[SourceFile], limits: &Limits) -> (Option<Artifact>, Vec<Diagnos
         .iter()
         .map(|file| (file.path.clone(), file.text.clone()))
         .collect();
-    match emit::emit(checked, &sources, limits, source_hash(&texts)) {
+    match emit::emit(checked, &sources, limits, tasks, source_hash(&texts)) {
         Ok(artifact) => (Some(artifact), diagnostics),
         Err(problems) => {
             diagnostics.extend(sources.diagnostics(problems));

@@ -1,11 +1,14 @@
 //! Makes programs by hand.
 
-use plc_vm::memory::{align_up, DATA_START, MAX_TEXT, OUTPUT_BYTES};
-use plc_vm::{CaseRange, CaseTable, Function, IndexTable, MemType, Op, Program};
+use plc_vm::memory::{
+    align_up, DATA_START, DEFAULT_SCAN_US, DEFAULT_STEPS_PER_SLICE, MAX_TEXT, OUTPUT_BYTES,
+};
+use plc_vm::{CaseRange, CaseTable, Function, IndexTable, MemType, Op, Program, TaskInfo};
 
 /// While building, `to` of a jump is the number of a label. `build` puts the instruction there.
 pub struct Builder {
     code: Vec<Op>,
+    marked: Vec<usize>,
     functions: Vec<Function>,
     numbers: Vec<u64>,
     indexes: Vec<IndexTable>,
@@ -27,6 +30,7 @@ impl Builder {
     pub fn new() -> Self {
         Self {
             code: Vec::new(),
+            marked: Vec::new(),
             functions: Vec::new(),
             numbers: Vec::new(),
             indexes: Vec::new(),
@@ -35,6 +39,13 @@ impl Builder {
             image: Vec::new(),
             labels: Vec::new(),
         }
+    }
+
+    /// Marks the next instruction to be emitted as a statement/loop boundary.
+    #[allow(dead_code)]
+    pub fn mark(&mut self) -> &mut Self {
+        self.marked.push(self.code.len());
+        self
     }
 
     pub fn op(&mut self, op: Op) -> &mut Self {
@@ -139,7 +150,28 @@ impl Builder {
     }
 
     pub fn build_with(mut self, window: u32) -> Program {
-        self.function_with("Main", 0, window, 0);
+        let main = self.function_with("Main", 0, window, 0);
+        let refs = self.functions.iter().map(|f| f.refs.len() as u32).sum();
+        let tasks = vec![TaskInfo {
+            name: "Main".to_string(),
+            every: 1,
+            programs: Box::new([main]),
+            written: [0xFF; OUTPUT_BYTES],
+            frames: FRAMES,
+            refs,
+        }];
+        self.build_tasks(DEFAULT_SCAN_US, 100_000, DEFAULT_STEPS_PER_SLICE, tasks)
+    }
+
+    /// Builds a multi-task program from all functions already added with [`Self::function`] /
+    /// [`Self::function_with`].
+    pub fn build_tasks(
+        mut self,
+        scan_us: u32,
+        steps_per_scan: u32,
+        steps_per_slice: u32,
+        tasks: Vec<TaskInfo>,
+    ) -> Program {
         let place = |to: &mut u32| *to = self.labels[*to as usize].expect("a label has no place");
         for op in &mut self.code {
             if let Op::Jump { to }
@@ -158,21 +190,38 @@ impl Builder {
                 .for_each(|range| place(&mut range.to));
             place(&mut table.other);
         }
+        let mut marks = vec![0u8; self.code.len().div_ceil(8)];
+        for pc in self.marked {
+            if pc < self.code.len() {
+                marks[pc >> 3] |= 1u8 << (pc & 7);
+            }
+        }
+        let mut written = [0u8; OUTPUT_BYTES];
+        let mut total_frames = 0u32;
+        for task in &tasks {
+            total_frames = total_frames.wrapping_add(task.frames);
+            for (all, &bits) in written.iter_mut().zip(&task.written) {
+                *all |= bits;
+            }
+        }
         let data_end = DATA_START + self.image.len() as u32;
         Program {
             id: 0,
-            steps_per_scan: 100_000,
-            memory_len: data_end + FRAMES,
+            scan_us,
+            steps_per_scan,
+            steps_per_slice,
+            memory_len: data_end + total_frames,
             data_end,
             frames: data_end,
-            ref_places: self.functions.iter().map(|f| f.refs.len() as u32).sum(),
             code: self.code.into(),
+            marks: marks.into(),
             functions: self.functions.into(),
+            tasks: tasks.into(),
             numbers: self.numbers.into(),
             indexes: self.indexes.into(),
             cases: self.cases.into(),
             image: self.image.into(),
-            written: [0xFF; OUTPUT_BYTES],
+            written,
         }
     }
 }

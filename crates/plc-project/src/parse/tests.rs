@@ -773,6 +773,7 @@ fn tasks_error(us: u32, tasks: &str) -> String {
     ))
 }
 
+// R-16.1.3
 #[test]
 fn tasks_have_a_name_a_time_and_programs() {
     let two = task("fast", "1", r#""Main""#) + &task("slow", "100.0", r#""Vision", "Recipes""#);
@@ -800,6 +801,7 @@ fn tasks_have_a_name_a_time_and_programs() {
     assert_eq!(machine(&plc("")).unwrap().tasks, []);
 }
 
+// R-16.1.4
 #[test]
 fn every_ms_is_a_number_of_scans() {
     let every = |us: u32, ms: &str| {
