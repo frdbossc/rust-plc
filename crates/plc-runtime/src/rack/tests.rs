@@ -8,6 +8,9 @@ fn slot(slot: u32, module: &str) -> RackSlot {
         role: String::new(),
         address_range: String::new(),
         description: String::new(),
+        vendor_id: None,
+        product_code: None,
+        revision: None,
     }
 }
 

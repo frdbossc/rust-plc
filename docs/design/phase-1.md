@@ -22,7 +22,7 @@ The compiler never runs inside `plc-runtime`. The runtime loads only a `.plcb` f
 | `plc-rt`, `plc-fieldbus`, `plc-sim` | `plc-core` (fieldbus and sim also `plc-rt`) | yes |
 | `plc-testing` | `plc-vm`, `plc-project`, `plc-core` (`plc-lang` for its tests) | yes |
 | `plc-runtime` | all except `plc-lang` and `plc-testing` | yes |
-| `plc-cli` | `plc-lang`, `plc-project`, `plc-testing`, `plc-vm` | yes |
+| `plc-cli` | `plc-lang`, `plc-project`, `plc-testing`, `plc-vm`, `plc-fieldbus` | yes |
 
 `plc-runtime` uses `plc-lang` only as a dev-dependency, for its tests.
 
@@ -334,7 +334,7 @@ For clients of before phase 3. Everything that isn't here is as it was.
    ```
 
 7. Addresses count bytes. In forces, simulated inputs and tags `%IW0` to `%IW7` are now `%IW64`, `%IW66` to `%IW78`, the same for `%QW`, and `%ENC0` to `%ENC3` are `%ID80`, `%ID84`, `%ID88` and `%ID92`. The old ones give 404 with the new address in the text. The arrays of `/api/io` and the trace stay as they are.
-8. A tag can have any elementary type, and STRING. Its value has the forms of point 4.
+8. A tag can have any elementary type, and STRING. Its value has the forms of point 4. Each tag in `GET /api/tags` also includes `quality` (`"good"`, `"uncertain"` on analog over/under-range, or `"bad"` on wire break / encoder error / fieldbus fault / missing variable). Optional `BOOL` arrays `IO_AI_ERROR[0..7]`, `IO_AI_OVERRANGE[0..7]`, `IO_AI_UNDERRANGE[0..7]`, and `IO_ENC_ERROR[0..3]` receive live terminal status before each scan.
 9. `GET /api/variables`, `GET /api/tags` and `GET /api/io` can give 503 when the scan doesn't answer. Show that the values are old, and ask again.
 10. A list of variables can have fewer than `limit` before the end, see `total`. A client that compares `offset` plus the number it got with `total` is right.
 11. Bodies have 16 KiB at most, and may only have the fields that are listed here. `PUT /api/variables/{path}` with `{"value": 1, "x": 2}` gives 400.
@@ -377,6 +377,8 @@ A step restarts the PLC when it says so, sets inputs, runs, then checks. Keys ar
 | `plcctl build DIR` | check, then writes `build/program.plcb` | same |
 | `plcctl test DIR` | runs the scenario files | 0 all passed, 1 failure or no tests |
 | `plcctl explain CODE` | prints the full explanation of a compiler, project or fault code (e.g. `E0401`, `W0102`, `F0002`) | 0 ok, 1 unknown code |
+| `plcctl fmt DIR [--check]` | formats `.st` files under `src/` into the canonical layout | 0 ok, 1 errors or needs formatting (`--check`) |
+| `plcctl hw scan --interface IF [-o FILE]` | scans an EtherCAT bus up to PRE-OP and writes `hardware.toml` (`[[rack.slots]]` with vendor/product/revision and IEC start addresses) | 0 ok, 1 scan error |
 | `plcctl deploy DIR` | test, send the program to the PLC, write `build/program.plcb`, and look whether it runs. See [Deploy](#deploy) | 1 when the PLC is another machine, refuses the program or goes to FAULT with it |
 | `plcctl status`, `vars [PREFIX]`, `set NAME VALUE`, `io`, `start`, `stop`, `reset`, `force`, `unforce`, `events`, `trace` | the HTTP API | 1 on an error from the PLC |
 

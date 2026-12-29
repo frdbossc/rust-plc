@@ -103,6 +103,9 @@ fn fills_in_defaults() {
         }
     );
     assert_eq!(config.slots[0].description, "");
+    assert_eq!(config.slots[0].vendor_id, None);
+    assert_eq!(config.slots[0].product_code, None);
+    assert_eq!(config.slots[0].revision, None);
 
     let tag = &tags("[[tags]]\nname = \"A\"\ntype = \"BOOL\"\n").unwrap()[0];
     assert!(!tag.safety);
@@ -665,5 +668,66 @@ fn format_version_defaults_to_current_and_rejects_unsupported_versions() {
             err,
             format!("tags.toml:1: format_version is {bad}, this tool supports format version {FORMAT_VERSION}")
         );
+    }
+}
+
+#[test]
+fn rack_slot_identity_fields_parse_hex_and_decimal_and_default_to_none() {
+    let text = r#"[plc]
+name = "P"
+fieldbus = "ethercat"
+
+[[rack.slots]]
+slot = 0
+module = "IPC-CPU"
+
+[[rack.slots]]
+slot = 1
+module = "EK1100"
+
+[[rack.slots]]
+slot = 2
+module = "EL1008"
+vendor_id = 0x00000002
+product_code = 0x03F03052
+revision = 0x00120000
+
+[[rack.slots]]
+slot = 3
+module = "EL2008"
+vendor_id = 2
+product_code = 131608658
+revision = 4294967295
+"#;
+    let config = machine(text).unwrap();
+    assert_eq!(config.slots.len(), 4);
+    assert_eq!(
+        (
+            config.slots[1].vendor_id,
+            config.slots[1].product_code,
+            config.slots[1].revision
+        ),
+        (None, None, None)
+    );
+    assert_eq!(config.slots[2].vendor_id, Some(0x0000_0002));
+    assert_eq!(config.slots[2].product_code, Some(0x03F0_3052));
+    assert_eq!(config.slots[2].revision, Some(0x0012_0000));
+    assert_eq!(config.slots[3].vendor_id, Some(2));
+    assert_eq!(config.slots[3].product_code, Some(131_608_658));
+    assert_eq!(config.slots[3].revision, Some(u32::MAX));
+
+    for bad in [
+        "vendor_id = -1",
+        "product_code = 4294967296",
+        "revision = \"0x12\"",
+    ] {
+        let invalid = format!(
+            "{}{}{}{bad}\n",
+            plc("fieldbus = \"ethercat\""),
+            slot(0, "CPU"),
+            slot(1, "EL1008")
+        );
+        let err = machine_error(&invalid);
+        assert!(err.starts_with("machine.toml:"), "{bad} -> {err}");
     }
 }

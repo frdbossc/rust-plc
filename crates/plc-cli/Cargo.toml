@@ -8,8 +8,12 @@ license.workspace = true
 name = "plcctl"
 path = "src/main.rs"
 
+[features]
+ethercat = ["plc-fieldbus/ethercat"]
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+plc-fieldbus = { path = "../plc-fieldbus" }
 plc-lang = { path = "../plc-lang" }
 plc-project = { path = "../plc-project" }
 plc-testing = { path = "../plc-testing" }

@@ -119,7 +119,7 @@ impl Desk {
     /// `machine` runs the program of `artifact`, and may have retained values already. The
     /// second part goes to the scan.
     pub fn new(artifact: Artifact, machine: Machine) -> (Self, ScanProgram) {
-        let (loaded, copies) = Loaded::new(machine, FIRST_GENERATION);
+        let (loaded, copies) = Loaded::with_symbols(machine, &artifact.symbols, FIRST_GENERATION);
         let (scan, lines) = ScanProgram::new(loaded);
         let desk = Self {
             wanted: Arc::clone(&lines.wanted),
@@ -368,7 +368,11 @@ impl Desk {
         // All of this can take long, and others go on.
         let (plan, report) = plan(&old, &artifact.symbols, Filter::All)
             .map_err(|e| ServiceError::Conflict(e.to_string()))?;
-        let (program, copies) = Loaded::new(Machine::new(artifact.program.clone()), generation);
+        let (program, copies) = Loaded::with_symbols(
+            Machine::new(artifact.program.clone()),
+            &artifact.symbols,
+            generation,
+        );
         let change = Box::new(Change {
             program,
             plan,

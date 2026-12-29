@@ -6,11 +6,22 @@
 use crate::config::{EncoderFormat, EtherCatConfig};
 use crate::pdo::{CIA402_RX_PDO_LEN, CIA402_TX_PDO_LEN};
 
+/// SII identity of an EtherCAT device.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Identity {
+    pub vendor_id: u32,
+    pub product_code: u32,
+    pub revision: u32,
+}
+
 /// A device as the project has it, also one without process data such as a coupler.
 #[derive(Clone, Debug)]
 pub struct Terminal {
     pub slot: u32,
     pub name: String,
+    pub vendor_id: Option<u32>,
+    pub product_code: Option<u32>,
+    pub revision: Option<u32>,
 }
 
 impl Terminal {
@@ -24,6 +35,7 @@ impl Terminal {
 #[derive(Clone, Debug)]
 pub struct FoundDevice {
     pub name: String,
+    pub identity: Identity,
     pub inputs: usize,
     pub outputs: usize,
 }
@@ -61,6 +73,62 @@ pub fn check_positions(terminals: &[Terminal], devices: usize) -> Result<(), Str
             t.slot, t.name
         )
     }))
+}
+
+/// Checks that each device matches every configured vendor ID, product code, and revision.
+/// Reports every mismatching field per slot and all mismatched slots (one line per slot).
+pub fn check_identities(terminals: &[Terminal], found: &[FoundDevice]) -> Result<(), String> {
+    check_positions(terminals, found.len())?;
+    result(terminals.iter().filter_map(|t| {
+        let device = found.get(t.position())?;
+        let id = device.identity;
+        let mut diffs = Vec::new();
+        if let Some(expected) = t.vendor_id {
+            if id.vendor_id != expected {
+                diffs.push(format!(
+                    "vendor 0x{:08X} != expected 0x{:08X}",
+                    id.vendor_id, expected
+                ));
+            }
+        }
+        if let Some(expected) = t.product_code {
+            if id.product_code != expected {
+                diffs.push(format!(
+                    "product 0x{:08X} != expected 0x{:08X}",
+                    id.product_code, expected
+                ));
+            }
+        }
+        if let Some(expected) = t.revision {
+            if id.revision != expected {
+                diffs.push(format!(
+                    "revision 0x{:08X} != expected 0x{:08X}",
+                    id.revision, expected
+                ));
+            }
+        }
+        (!diffs.is_empty()).then(|| {
+            format!(
+                "slot {} ({}): {} (found {:?})",
+                t.slot,
+                t.name,
+                diffs.join(", "),
+                device.name
+            )
+        })
+    }))
+}
+
+/// Expected LRW working counter for the discovered devices.
+///
+/// Under EtherCAT LRW (`ethercrab` `tx_rx`), each subdevice with input process data adds 1
+/// (read) and each subdevice with output process data adds 2 (write). A coupler without process
+/// data contributes 0.
+pub fn expected_wkc(found: &[FoundDevice]) -> u16 {
+    found.iter().fold(0u16, |sum, device| {
+        let contribution = u16::from(device.inputs > 0) + if device.outputs > 0 { 2 } else { 0 };
+        sum.saturating_add(contribution)
+    })
 }
 
 /// Checks that each device has the process data that the driver expects. The error has one line
@@ -170,9 +238,13 @@ mod tests {
         let terminals = LINE.map(|(slot, name, ..)| Terminal {
             slot,
             name: name.to_string(),
+            vendor_id: None,
+            product_code: None,
+            revision: None,
         });
         let found = LINE.map(|(_, name, inputs, outputs)| FoundDevice {
             name: name.to_string(),
+            identity: Identity::default(),
             inputs,
             outputs,
         });
@@ -186,6 +258,7 @@ mod tests {
         // What comes after the rack is not used.
         found.push(FoundDevice {
             name: "EL2008".to_string(),
+            identity: Identity::default(),
             inputs: 0,
             outputs: 1,
         });
@@ -234,5 +307,223 @@ mod tests {
         );
         let error = check_positions(&terminals[..1], 0).unwrap_err();
         assert!(error.starts_with("slot 1 (EK1100)"), "{error}");
+    }
+
+    #[test]
+    fn matching_and_unspecified_identities_are_accepted() {
+        let terminals = vec![
+            Terminal {
+                slot: 1,
+                name: "EK1100".to_string(),
+                vendor_id: None,
+                product_code: None,
+                revision: None,
+            },
+            Terminal {
+                slot: 2,
+                name: "EL1008".to_string(),
+                vendor_id: Some(0x0000_0002),
+                product_code: Some(0x03F0_3052),
+                revision: Some(0x0012_0000),
+            },
+            Terminal {
+                slot: 3,
+                name: "EL2008".to_string(),
+                vendor_id: Some(0x0000_0002),
+                product_code: None,
+                revision: None,
+            },
+        ];
+        let found = vec![
+            FoundDevice {
+                name: "EK1100".to_string(),
+                identity: Identity {
+                    vendor_id: 0x0000_0002,
+                    product_code: 0x044C_2C52,
+                    revision: 0x0012_0000,
+                },
+                inputs: 0,
+                outputs: 0,
+            },
+            FoundDevice {
+                name: "EL1008".to_string(),
+                identity: Identity {
+                    vendor_id: 0x0000_0002,
+                    product_code: 0x03F0_3052,
+                    revision: 0x0012_0000,
+                },
+                inputs: 1,
+                outputs: 0,
+            },
+            FoundDevice {
+                name: "EL2008".to_string(),
+                identity: Identity {
+                    vendor_id: 0x0000_0002,
+                    product_code: 0x07D8_3052,
+                    revision: 0x0011_0000,
+                },
+                inputs: 0,
+                outputs: 1,
+            },
+        ];
+        assert_eq!(check_identities(&terminals, &found), Ok(()));
+    }
+
+    #[test]
+    fn mismatched_vendor_product_and_revision_report_exact_diffs() {
+        let expected_el1008 = Terminal {
+            slot: 2,
+            name: "EL1008".to_string(),
+            vendor_id: Some(0x0000_0002),
+            product_code: Some(0x03F0_3052),
+            revision: Some(0x0012_0000),
+        };
+        let coupler = FoundDevice {
+            name: "EK1100".to_string(),
+            identity: Identity::default(),
+            inputs: 0,
+            outputs: 0,
+        };
+        let base_found = FoundDevice {
+            name: "EL1008".to_string(),
+            identity: Identity {
+                vendor_id: 0x0000_0002,
+                product_code: 0x03F0_3052,
+                revision: 0x0012_0000,
+            },
+            inputs: 1,
+            outputs: 0,
+        };
+
+        // Individual mismatches
+        let mut wrong_vendor = base_found.clone();
+        wrong_vendor.identity.vendor_id = 0x0000_0099;
+        assert_eq!(
+            check_identities(
+                std::slice::from_ref(&expected_el1008),
+                &[coupler.clone(), wrong_vendor]
+            )
+            .unwrap_err(),
+            "slot 2 (EL1008): vendor 0x00000099 != expected 0x00000002 (found \"EL1008\")"
+        );
+
+        let mut wrong_product = base_found.clone();
+        wrong_product.identity.product_code = 0x07D8_3052;
+        assert_eq!(
+            check_identities(
+                std::slice::from_ref(&expected_el1008),
+                &[coupler.clone(), wrong_product]
+            )
+            .unwrap_err(),
+            "slot 2 (EL1008): product 0x07D83052 != expected 0x03F03052 (found \"EL1008\")"
+        );
+
+        let mut wrong_revision = base_found;
+        wrong_revision.identity.revision = 0x0011_0000;
+        assert_eq!(
+            check_identities(
+                std::slice::from_ref(&expected_el1008),
+                &[coupler.clone(), wrong_revision]
+            )
+            .unwrap_err(),
+            "slot 2 (EL1008): revision 0x00110000 != expected 0x00120000 (found \"EL1008\")"
+        );
+
+        // Combined mismatch on one slot
+        let wrong_all = FoundDevice {
+            name: "EL2008".to_string(),
+            identity: Identity {
+                vendor_id: 0x0000_0099,
+                product_code: 0x07D8_3052,
+                revision: 0x0011_0000,
+            },
+            inputs: 0,
+            outputs: 1,
+        };
+        assert_eq!(
+            check_identities(&[expected_el1008], &[coupler, wrong_all]).unwrap_err(),
+            "slot 2 (EL1008): vendor 0x00000099 != expected 0x00000002, \
+             product 0x07D83052 != expected 0x03F03052, \
+             revision 0x00110000 != expected 0x00120000 (found \"EL2008\")"
+        );
+    }
+
+    #[test]
+    fn swapped_terminals_and_missing_slots_are_all_reported() {
+        let terminals = vec![
+            Terminal {
+                slot: 1,
+                name: "EL1008".to_string(),
+                vendor_id: Some(0x0000_0002),
+                product_code: Some(0x03F0_3052),
+                revision: Some(0x0012_0000),
+            },
+            Terminal {
+                slot: 2,
+                name: "EL2008".to_string(),
+                vendor_id: Some(0x0000_0002),
+                product_code: Some(0x07D8_3052),
+                revision: Some(0x0012_0000),
+            },
+        ];
+        let swapped = vec![
+            FoundDevice {
+                name: "EL2008".to_string(),
+                identity: Identity {
+                    vendor_id: 0x0000_0002,
+                    product_code: 0x07D8_3052,
+                    revision: 0x0012_0000,
+                },
+                inputs: 0,
+                outputs: 1,
+            },
+            FoundDevice {
+                name: "EL1008".to_string(),
+                identity: Identity {
+                    vendor_id: 0x0000_0002,
+                    product_code: 0x03F0_3052,
+                    revision: 0x0012_0000,
+                },
+                inputs: 1,
+                outputs: 0,
+            },
+        ];
+        let error = check_identities(&terminals, &swapped).unwrap_err();
+        let lines: Vec<&str> = error.lines().collect();
+        assert_eq!(lines.len(), 2, "{error}");
+        assert_eq!(
+            lines[0],
+            "slot 1 (EL1008): product 0x07D83052 != expected 0x03F03052 (found \"EL2008\")"
+        );
+        assert_eq!(
+            lines[1],
+            "slot 2 (EL2008): product 0x03F03052 != expected 0x07D83052 (found \"EL1008\")"
+        );
+
+        let missing_err = check_identities(&terminals, &swapped[..1]).unwrap_err();
+        assert_eq!(
+            missing_err,
+            "slot 2 (EL2008): there is no device here. The line has 1"
+        );
+    }
+
+    #[test]
+    fn expected_wkc_counts_inputs_outputs_and_bidirectional_devices() {
+        let dev = |inputs, outputs| FoundDevice {
+            name: String::new(),
+            identity: Identity::default(),
+            inputs,
+            outputs,
+        };
+        assert_eq!(expected_wkc(&[]), 0);
+        assert_eq!(expected_wkc(&[dev(0, 0)]), 0); // coupler
+        assert_eq!(expected_wkc(&[dev(1, 0)]), 1); // input-only
+        assert_eq!(expected_wkc(&[dev(0, 1)]), 2); // output-only
+        assert_eq!(expected_wkc(&[dev(10, 6)]), 3); // bidirectional (encoder/drive)
+
+        // Full rack from LINE: EK1100(0) + EL1809(1) + EL2008(2) + EL3104(1)
+        // + EL4002(2) + EL5101(3) + EL5001(1) + CiA402(3) = 13.
+        let (_, _, found) = line();
+        assert_eq!(expected_wkc(&found), 13);
     }
 }

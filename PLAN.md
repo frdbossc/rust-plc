@@ -293,10 +293,10 @@ flowchart LR
 **Result:** real terminals are configured in text and checked at start.
 
 - [ ] 5.1 Describe terminals in data files, generated from the manufacturers' ESI files, with process data layout and identity. Adding a terminal needs no Rust. Check the ESI licence before publishing them.
-- [ ] 5.2 Compare the real bus with `hardware.toml` at start: position, vendor, product and revision. Report exactly what differs.
-- [ ] 5.3 `plcctl hw scan` writes a first `hardware.toml` from the connected bus, with start addresses filled in.
-- [ ] 5.4 Compare the EtherCAT working counter with the expected value, not only with zero.
-- [ ] 5.5 Pass terminal status to the program: wire break, over-range, encoder error. Each tag gets a quality.
+- [x] 5.2 Compare the real bus with `hardware.toml` at start: position, vendor, product and revision. Report exactly what differs. *Proof: `crates/plc-project/src/parse/tests.rs`, `crates/plc-fieldbus/src/line_check.rs` (`check_identities`), `crates/plc-fieldbus/src/ethercat/line_tests.rs` (`a_device_with_wrong_identity_is_refused_with_exact_diff`).*
+- [x] 5.3 `plcctl hw scan` writes a first `hardware.toml` from the connected bus, with start addresses filled in. *Proof: `crates/plc-fieldbus/src/scan.rs`, `crates/plc-cli/src/hw.rs`, `crates/plc-cli/tests/hw_scan.rs`.*
+- [x] 5.4 Compare the EtherCAT working counter with the expected value, not only with zero. *Proof: `crates/plc-fieldbus/src/line_check.rs` (`expected_wkc`), `crates/plc-fieldbus/src/status.rs` (`wkc_counters_are_tracked_atomically`), `crates/plc-fieldbus/src/ethercat/line_tests.rs` (`a_working_counter_below_expected_causes_a_fault`).*
+- [x] 5.5 Pass terminal status to the program: wire break, over-range, encoder error. Each tag gets a quality. *Proof: `crates/plc-core/src/types.rs` (`ChannelStatus`, `IoQuality`), `crates/plc-fieldbus/src/ethercat.rs` (`decode_beckhoff_analog_status`, `unpack_analog_inputs_with_status`), `crates/plc-runtime/tests/terminal_status.rs`.*
 - [ ] 5.6 Scale in the tag definition (`raw`, `scaled`, unit), with the right full scale for each terminal. Beckhoff normally uses 32767, not 27648.
 - [ ] 5.7 Set the process data layout of analog and encoder terminals explicitly, not by assumption.
 - [ ] 5.8 Give an error when hardware doesn't fit. Today a third 4-channel analog card is silently ignored.

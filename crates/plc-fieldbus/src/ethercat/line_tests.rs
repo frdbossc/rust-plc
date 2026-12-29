@@ -25,18 +25,27 @@ const WATCHDOG: Duration = Duration::from_secs(2);
 const LINE: [Kind; 3] = [
     Kind {
         name: "EK1100",
+        vendor_id: 0x0000_0002,
+        product_code: 0x044C_2C52,
+        revision: 0x0012_0000,
         input_bits: 0,
         output_bits: 0,
         has_watchdog: false,
     },
     Kind {
         name: "EL1008",
+        vendor_id: 0x0000_0002,
+        product_code: 0x03F0_3052,
+        revision: 0x0012_0000,
         input_bits: 8,
         output_bits: 0,
         has_watchdog: false,
     },
     Kind {
         name: "EL2004",
+        vendor_id: 0x0000_0002,
+        product_code: 0x07D4_3052,
+        revision: 0x0012_0000,
         input_bits: 0,
         output_bits: 4,
         has_watchdog: true,
@@ -67,6 +76,9 @@ fn bus(line: &Line) -> EtherCatAdapter {
     let terminals = (1..).zip(&LINE).map(|(slot, kind)| Terminal {
         slot,
         name: kind.name.to_string(),
+        vendor_id: Some(kind.vendor_id),
+        product_code: Some(kind.product_code),
+        revision: Some(kind.revision),
     });
     let no_rt = RtConfig {
         cpu_core: None,
@@ -117,6 +129,7 @@ fn a_line_starts_exchanges_and_stops() {
     init(&mut bus).unwrap();
     assert_eq!(status.start_problem(), None);
     assert!(status.outputs_off());
+    assert_eq!(status.expected_wkc(), 3);
     assert_eq!(status.take_warnings(), Vec::<String>::new());
 
     line.device(1, |d| d.set_input(0, 0xA5));
@@ -125,6 +138,8 @@ fn a_line_starts_exchanges_and_stops() {
         line.device(2, |d| d.outputs()) == [0b0110]
     });
     assert!(!status.outputs_off());
+    assert_eq!(status.last_wkc(), 3);
+    assert_eq!(status.wkc_mismatches(), 0);
 
     stop(&mut bus);
     assert!(status.outputs_off());
@@ -322,4 +337,58 @@ fn a_device_that_does_not_go_to_op_is_a_reason() {
     assert_eq!(problem, "not every device goes to the state OP");
     line.device(1, |d| d.refuses_op = false);
     init(&mut bus).unwrap();
+}
+
+#[test]
+fn a_device_with_wrong_identity_is_refused_with_exact_diff() {
+    let mut kinds = LINE;
+    kinds[1].name = "EL2008";
+    kinds[1].vendor_id = 0x0000_0099;
+    kinds[1].product_code = 0x07D8_3052;
+    kinds[1].revision = 0x0011_0000;
+    let line = Line::new(&kinds);
+    let mut bus = bus(&line);
+    assert_eq!(init(&mut bus), Err(PlcError::InvalidConfig));
+    let problem = bus.status().start_problem().unwrap();
+    assert_eq!(
+        problem,
+        "slot 2 (EL1008): vendor 0x00000099 != expected 0x00000002, \
+         product 0x07D83052 != expected 0x03F03052, \
+         revision 0x00110000 != expected 0x00120000 (found \"EL2008\")"
+    );
+    // Nothing got as far as OP.
+    assert!(line.device(1, |d| d.state()) <= 2);
+}
+
+#[test]
+fn a_working_counter_below_expected_causes_a_fault() {
+    let line = Line::new(&LINE);
+    let mut bus = bus(&line);
+    let status = bus.status();
+    init(&mut bus).unwrap();
+    assert_eq!(status.expected_wkc(), 3);
+    line.device(1, |d| d.set_input(0, 0x5A));
+    scan_until(&mut bus, 1, |image| image.di.byte(0) == 0x5A);
+    assert_eq!(status.last_wkc(), 3);
+    assert_eq!(status.wkc_mismatches(), 0);
+
+    // Device 2 (EL2004, output WKC +2) stops contributing to WKC while device 1 still answers
+    // with WKC == 1 (< expected 3).
+    line.device(2, |d| d.drop_wkc = true);
+    let mut image = outputs(1);
+    image.di.set_byte(0, 0x33);
+    let before_lost = status.lost_frames();
+    let errors: Vec<_> = (0..3).map(|_| bus.read_inputs(&mut image)).collect();
+    assert_eq!(
+        errors,
+        vec![
+            Err(PlcError::FieldbusFault),
+            Err(PlcError::FieldbusFault),
+            Err(PlcError::CommunicationLost),
+        ]
+    );
+    assert_eq!(image.di.byte(0), 0x33, "the last inputs stay");
+    assert_eq!(status.last_wkc(), 1);
+    assert_eq!(status.wkc_mismatches(), 3);
+    assert_eq!(status.lost_frames(), before_lost);
 }

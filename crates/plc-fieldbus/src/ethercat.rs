@@ -6,11 +6,15 @@
 
 use std::time::Duration;
 
-use plc_core::{ClockSyncOffset, EncoderCommand, EncoderInput, Fieldbus, PlcError, ProcessImage};
+use plc_core::{
+    ChannelStatus, ClockSyncOffset, EncoderCommand, EncoderInput, Fieldbus, PlcError, ProcessImage,
+};
 use plc_rt::{ErrorLimit, RtConfig};
 use timing::Timing;
 
-use crate::config::{AnalogSlaveMapping, EncoderFormat, EncoderSlaveMapping, EtherCatConfig};
+use crate::config::{
+    AnalogChannelFormat, AnalogSlaveMapping, EncoderFormat, EncoderSlaveMapping, EtherCatConfig,
+};
 #[cfg(all(test, feature = "ethercat", target_os = "linux"))]
 mod line_tests;
 #[cfg(all(feature = "ethercat", target_os = "linux"))]
@@ -87,6 +91,22 @@ pub fn pack_encoder_output(cmd: &EncoderCommand, map: &EncoderSlaveMapping, dst_
     dst_raw[2..6].copy_from_slice(&cmd.set_value.to_le_bytes());
 }
 
+/// Decodes a Beckhoff `EL3xxx` analog input TxPDO status word.
+///
+/// - Bit 0 (`0x0001`): under-range
+/// - Bit 1 (`0x0002`): over-range
+/// - Bit 6 (`0x0040`): error (e.g. wire break / open circuit)
+/// - Bit 14 (`0x4000`): TxPDO state invalid
+#[inline]
+pub fn decode_beckhoff_analog_status(raw: u16) -> ChannelStatus {
+    ChannelStatus {
+        raw,
+        underrange: (raw & 0x0001) != 0,
+        overrange: (raw & 0x0002) != 0,
+        error: (raw & (0x0040 | 0x4000)) != 0,
+    }
+}
+
 /// Zero-allocation unpack of Beckhoff `EL3xxx` analog input TxPDO bytes into `ProcessImage::ai`.
 #[inline]
 pub fn unpack_analog_inputs(raw: &[u8], map: &AnalogSlaveMapping, dst_ai: &mut [i32]) {
@@ -98,6 +118,40 @@ pub fn unpack_analog_inputs(raw: &[u8], map: &AnalogSlaveMapping, dst_ai: &mut [
             if let Some(slot) = dst_ai.get_mut(map.ai_offset + ch) {
                 *slot = i32::from(i16::from_le_bytes([lo, hi]));
             }
+        }
+    }
+}
+
+/// Zero-allocation unpack of Beckhoff `EL3xxx` analog input TxPDO bytes into `ProcessImage::ai`
+/// and `ProcessImage::ai_status`.
+#[inline]
+pub fn unpack_analog_inputs_with_status(
+    raw: &[u8],
+    map: &AnalogSlaveMapping,
+    dst_ai: &mut [i32],
+    dst_status: &mut [ChannelStatus],
+) {
+    let stride = map.ai_format.stride_bytes();
+    let voff = map.ai_format.value_offset();
+    for ch in 0..map.ai_channels {
+        let ch_base = ch * stride;
+        let val_base = ch_base + voff;
+        if let (Some(&lo), Some(&hi)) = (raw.get(val_base), raw.get(val_base + 1)) {
+            if let Some(slot) = dst_ai.get_mut(map.ai_offset + ch) {
+                *slot = i32::from(i16::from_le_bytes([lo, hi]));
+            }
+        }
+        if let Some(slot) = dst_status.get_mut(map.ai_offset + ch) {
+            *slot = match map.ai_format {
+                AnalogChannelFormat::StatusAndI16 => {
+                    if let (Some(&lo), Some(&hi)) = (raw.get(ch_base), raw.get(ch_base + 1)) {
+                        decode_beckhoff_analog_status(u16::from_le_bytes([lo, hi]))
+                    } else {
+                        ChannelStatus::default()
+                    }
+                }
+                AnalogChannelFormat::CompactI16 => ChannelStatus::default(),
+            };
         }
     }
 }
@@ -402,6 +456,104 @@ mod tests {
         let ssi = unpack_encoder_input(&ssi_in, &map5001);
         assert_eq!(ssi.position, 88_888);
         assert!(ssi.error);
+    }
+
+    #[test]
+    fn decode_beckhoff_analog_status_bits() {
+        use plc_core::IoQuality;
+
+        let ok = decode_beckhoff_analog_status(0x0000);
+        assert_eq!(ok, ChannelStatus::default());
+        assert!(ok.is_good());
+        assert_eq!(ok.quality(), IoQuality::Good);
+
+        let under = decode_beckhoff_analog_status(0x0001);
+        assert_eq!(under.raw, 0x0001);
+        assert!(under.underrange);
+        assert!(!under.overrange);
+        assert!(!under.error);
+        assert_eq!(under.quality(), IoQuality::Uncertain);
+
+        let over = decode_beckhoff_analog_status(0x0002);
+        assert_eq!(over.raw, 0x0002);
+        assert!(!over.underrange);
+        assert!(over.overrange);
+        assert!(!over.error);
+        assert_eq!(over.quality(), IoQuality::Uncertain);
+
+        let wire_break = decode_beckhoff_analog_status(0x0040);
+        assert_eq!(wire_break.raw, 0x0040);
+        assert!(!wire_break.underrange);
+        assert!(!wire_break.overrange);
+        assert!(wire_break.error);
+        assert_eq!(wire_break.quality(), IoQuality::Bad);
+
+        let txpdo_invalid = decode_beckhoff_analog_status(0x4000);
+        assert_eq!(txpdo_invalid.raw, 0x4000);
+        assert!(txpdo_invalid.error);
+        assert_eq!(txpdo_invalid.quality(), IoQuality::Bad);
+
+        let combined = decode_beckhoff_analog_status(0x4043);
+        assert_eq!(combined.raw, 0x4043);
+        assert!(combined.underrange);
+        assert!(combined.overrange);
+        assert!(combined.error);
+        assert_eq!(combined.quality(), IoQuality::Bad);
+    }
+
+    #[test]
+    fn unpack_analog_inputs_with_status_decodes_status_and_compact() {
+        let mut raw_in = [0u8; 16];
+        let entries: [(u16, i16); 4] = [
+            (0x0000, 1000),   // healthy
+            (0x0001, -32768), // under-range
+            (0x0002, 32767),  // over-range
+            (0x0042, 32767),  // over-range + wire break
+        ];
+        for (ch, &(st, val)) in entries.iter().enumerate() {
+            raw_in[ch * 4..ch * 4 + 2].copy_from_slice(&st.to_le_bytes());
+            raw_in[ch * 4 + 2..ch * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        }
+
+        let map = AnalogSlaveMapping {
+            position: 3,
+            ai_offset: 1,
+            ai_channels: 4,
+            ai_format: AnalogChannelFormat::StatusAndI16,
+            aq_offset: 0,
+            aq_channels: 0,
+            aq_format: AnalogChannelFormat::CompactI16,
+        };
+
+        let mut ai = [0i32; 8];
+        let mut status = [ChannelStatus::default(); 8];
+        unpack_analog_inputs_with_status(&raw_in, &map, &mut ai, &mut status);
+
+        assert_eq!(&ai[1..5], &[1000, -32768, 32767, 32767]);
+        assert!(status[1].is_good());
+        assert!(status[2].underrange && !status[2].error);
+        assert!(status[3].overrange && !status[3].error);
+        assert!(status[4].overrange && status[4].error);
+
+        // Compact format clears channel status to default (good).
+        let compact_map = AnalogSlaveMapping {
+            ai_format: AnalogChannelFormat::CompactI16,
+            ai_offset: 0,
+            ai_channels: 2,
+            ..map
+        };
+        let mut compact_raw = [0u8; 4];
+        compact_raw[0..2].copy_from_slice(&500i16.to_le_bytes());
+        compact_raw[2..4].copy_from_slice(&(-250i16).to_le_bytes());
+        status[0] = ChannelStatus {
+            raw: 0x0040,
+            error: true,
+            ..ChannelStatus::default()
+        };
+        unpack_analog_inputs_with_status(&compact_raw, &compact_map, &mut ai, &mut status);
+        assert_eq!(&ai[0..2], &[500, -250]);
+        assert_eq!(status[0], ChannelStatus::default());
+        assert_eq!(status[1], ChannelStatus::default());
     }
 
     #[test]

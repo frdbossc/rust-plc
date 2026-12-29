@@ -19,7 +19,10 @@ use super::link::{waker_of_this_thread, Link, Open};
 use super::timing::{Timing, SM_WATCHDOG_DIVIDER};
 use crate::config::EtherCatConfig;
 use crate::dc_sync::DcClockPi;
-use crate::line_check::{check_positions, check_process_data, FoundDevice, Terminal};
+use crate::line_check::{
+    check_identities, check_positions, check_process_data, expected_wkc, FoundDevice, Identity,
+    Terminal,
+};
 use crate::pdo::{pack_cia402_rx_pdo, unpack_cia402_tx_pdo, CIA402_RX_PDO_LEN, CIA402_TX_PDO_LEN};
 use crate::status::BusStatus;
 
@@ -46,6 +49,8 @@ pub struct Live {
     main_device: &'static MainDevice<'static>,
     link: Link,
     group: Option<ActiveGroup>,
+    /// Expected LRW working counter for the active group.
+    expected_wkc: u16,
     /// Of the scan thread. `None` before its first scan after a start.
     waker: Option<Waker>,
 }
@@ -82,6 +87,7 @@ impl Live {
             main_device: Box::leak(Box::new(main_device)),
             link: Link::start(open, tx, rx, tx_rx)?,
             group: None,
+            expected_wkc: 0,
             waker: None,
         })
     }
@@ -90,15 +96,51 @@ impl Live {
     pub fn bring_up(&mut self, start: &Start, dc_pi: &mut DcClockPi) -> Result<(), PlcError> {
         self.group = None;
         self.waker = None;
+        self.expected_wkc = 0;
         let interface = &start.config.interface;
         let problem = |text: String| start.status.set_start_problem(Some(text));
         if let Err(e) = self.link.wait_until_open(OPEN_LIMIT) {
             problem(format!("EtherCAT on {interface}: {e}"));
             return Err(PlcError::FieldbusNotInitialized);
         }
-        let group = bring_up(self.main_device, start, dc_pi)?;
+        let (group, expected_wkc) = bring_up(self.main_device, start, dc_pi)?;
         self.group = Some(group);
+        self.expected_wkc = expected_wkc;
         Ok(())
+    }
+}
+
+fn check_configured_identity(
+    slot: u32,
+    found_name: &str,
+    found: Identity,
+    vendor_id: Option<u32>,
+    product_code: Option<u32>,
+) -> Result<(), String> {
+    let mut diffs = Vec::new();
+    if let Some(expected) = vendor_id {
+        if found.vendor_id != expected {
+            diffs.push(format!(
+                "vendor 0x{:08X} != expected 0x{:08X}",
+                found.vendor_id, expected
+            ));
+        }
+    }
+    if let Some(expected) = product_code {
+        if found.product_code != expected {
+            diffs.push(format!(
+                "product 0x{:08X} != expected 0x{:08X}",
+                found.product_code, expected
+            ));
+        }
+    }
+    if diffs.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "slot {slot}: {} (found {found_name:?})",
+            diffs.join(", ")
+        ))
     }
 }
 
@@ -106,7 +148,7 @@ fn bring_up(
     md: &'static MainDevice<'static>,
     start: &Start,
     dc_pi: &mut DcClockPi,
-) -> Result<ActiveGroup, PlcError> {
+) -> Result<(ActiveGroup, u16), PlcError> {
     let Start {
         config,
         terminals,
@@ -128,23 +170,47 @@ fn bring_up(
                 PlcError::FieldbusNotInitialized
             })?;
         check_positions(terminals, group.len()).map_err(refused)?;
+        let pre_op_found: Vec<FoundDevice> = group
+            .iter(md)
+            .map(|sd| {
+                let id = sd.identity();
+                FoundDevice {
+                    name: sd.name().to_string(),
+                    identity: Identity {
+                        vendor_id: id.vendor_id,
+                        product_code: id.product_id,
+                        revision: id.revision,
+                    },
+                    inputs: 0,
+                    outputs: 0,
+                }
+            })
+            .collect();
+        check_identities(terminals, &pre_op_found).map_err(refused)?;
 
         // Verify topology and apply PRE-OP SDO / DC settings.
         for io_map in &config.io_slaves {
-            let sd = group
-                .subdevice(md, usize::from(io_map.position))
-                .map_err(|_| PlcError::InvalidConfig)?;
+            let pos = usize::from(io_map.position);
+            let sd = group.subdevice(md, pos).map_err(|_| {
+                refused(format!(
+                    "slot {}: there is no device here. The line has {}",
+                    pos + 1,
+                    group.len()
+                ))
+            })?;
             let id = sd.identity();
-            if let Some(v) = io_map.vendor_id {
-                if id.vendor_id != v {
-                    return Err(PlcError::InvalidConfig);
-                }
-            }
-            if let Some(p) = io_map.product_code {
-                if id.product_id != p {
-                    return Err(PlcError::InvalidConfig);
-                }
-            }
+            check_configured_identity(
+                u32::from(io_map.position) + 1,
+                sd.name(),
+                Identity {
+                    vendor_id: id.vendor_id,
+                    product_code: id.product_id,
+                    revision: id.revision,
+                },
+                io_map.vendor_id,
+                io_map.product_code,
+            )
+            .map_err(refused)?;
         }
 
         for (pos, mut sd) in group.iter_mut(md).enumerate() {
@@ -156,16 +222,18 @@ fn bring_up(
                 continue;
             };
             let id = sd.identity();
-            if let Some(v) = drv.vendor_id {
-                if id.vendor_id != v {
-                    return Err(PlcError::InvalidConfig);
-                }
-            }
-            if let Some(p) = drv.product_code {
-                if id.product_id != p {
-                    return Err(PlcError::InvalidConfig);
-                }
-            }
+            check_configured_identity(
+                u32::from(drv.position) + 1,
+                sd.name(),
+                Identity {
+                    vendor_id: id.vendor_id,
+                    product_code: id.product_id,
+                    revision: id.revision,
+                },
+                drv.vendor_id,
+                drv.product_code,
+            )
+            .map_err(refused)?;
 
             if drv.configure_standard_pdos {
                 configure_drive(&sd).await.map_err(|e| {
@@ -189,13 +257,24 @@ fn bring_up(
             .map_err(|_| PlcError::FieldbusFault)?;
         let found: Vec<FoundDevice> = group
             .iter(md)
-            .map(|sd| FoundDevice {
-                name: sd.name().to_string(),
-                inputs: sd.inputs_raw().len(),
-                outputs: sd.outputs_raw().len(),
+            .map(|sd| {
+                let id = sd.identity();
+                FoundDevice {
+                    name: sd.name().to_string(),
+                    identity: Identity {
+                        vendor_id: id.vendor_id,
+                        product_code: id.product_id,
+                        revision: id.revision,
+                    },
+                    inputs: sd.inputs_raw().len(),
+                    outputs: sd.outputs_raw().len(),
+                }
             })
             .collect();
+        check_identities(terminals, &found).map_err(refused)?;
         check_process_data(config, terminals, &found).map_err(refused)?;
+        let wkc = expected_wkc(&found);
+        status.set_expected_wkc(wkc);
         for (sd, terminal) in group.iter(md).zip(terminals) {
             if !sd.outputs_raw().is_empty() {
                 set_watchdog(&sd, terminal, timing, status)
@@ -257,7 +336,7 @@ fn bring_up(
                 thread::sleep(resp.extra.next_cycle_wait.min(period));
             }
 
-            Ok(ActiveGroup::Dc(group))
+            Ok((ActiveGroup::Dc(group), wkc))
         } else {
             // Frames must go on from SAFE-OP to the first scan: many devices only go to OP when
             // they get data, and their watchdog runs from there on.
@@ -280,7 +359,7 @@ fn bring_up(
                 }
                 thread::sleep(period);
             }
-            Ok(ActiveGroup::FreeRun(group))
+            Ok((ActiveGroup::FreeRun(group), wkc))
         }
     })
 }
@@ -323,11 +402,17 @@ impl Live {
                     (r.working_counter, r.all_op(), adjust)
                 }),
         };
-        if answer.is_none() {
-            start.status.count_lost_frame();
+        match answer {
+            None => start.status.count_lost_frame(),
+            Some((wkc, _, _)) => {
+                start.status.record_wkc(wkc);
+                if wkc != self.expected_wkc {
+                    start.status.count_wkc_mismatch();
+                }
+            }
         }
         let sync_offset = match answer {
-            Some((wkc, true, adjust)) if wkc > 0 => adjust,
+            Some((wkc, true, adjust)) if wkc == self.expected_wkc => adjust,
             // The image keeps the last inputs.
             _ if errors.add() => return Err(PlcError::CommunicationLost),
             _ => return Err(PlcError::FieldbusFault),
@@ -357,6 +442,7 @@ impl Live {
 
     /// True when all devices have confirmed SAFE-OP, in which their outputs are off.
     pub fn stop(&mut self) -> bool {
+        self.expected_wkc = 0;
         let group = self.group.take();
         group.is_some_and(|group| shutdown_group(self.main_device, group))
     }
@@ -386,7 +472,7 @@ fn unpack<const DI: usize, const DO: usize, const AI: usize, const AO: usize, co
             continue;
         }
         with_subdevice_inputs(active, md, usize::from(an.position), |raw| {
-            super::unpack_analog_inputs(raw, an, &mut image.ai);
+            super::unpack_analog_inputs_with_status(raw, an, &mut image.ai, &mut image.ai_status);
         })?;
     }
 

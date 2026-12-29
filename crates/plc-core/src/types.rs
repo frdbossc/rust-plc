@@ -176,6 +176,54 @@ pub struct EncoderCommand {
     pub set_value: i32,
 }
 
+/// Quality classification for an I/O channel or tag value.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum IoQuality {
+    #[default]
+    Good,
+    Uncertain,
+    Bad,
+}
+
+impl IoQuality {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Good => "good",
+            Self::Uncertain => "uncertain",
+            Self::Bad => "bad",
+        }
+    }
+}
+
+/// Hardware status reported by an input terminal channel (e.g. Beckhoff `EL3xxx` / `EL5xxx`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChannelStatus {
+    /// Raw terminal status word (e.g. Beckhoff EL3xxx / EL5xxx TxPDO status).
+    pub raw: u16,
+    /// Input signal below measuring range (under-range).
+    pub underrange: bool,
+    /// Input signal above measuring range (over-range).
+    pub overrange: bool,
+    /// Channel hardware fault (wire break / open circuit / invalid TxPDO / encoder error).
+    pub error: bool,
+}
+
+impl ChannelStatus {
+    pub const fn is_good(self) -> bool {
+        !self.error && !self.underrange && !self.overrange
+    }
+
+    pub const fn quality(self) -> IoQuality {
+        if self.error {
+            IoQuality::Bad
+        } else if self.overrange || self.underrange {
+            IoQuality::Uncertain
+        } else {
+            IoQuality::Good
+        }
+    }
+}
+
 /// Complete fixed-size cyclic process image exchanged every scan cycle.
 ///
 /// Template parameters:
@@ -195,6 +243,7 @@ pub struct ProcessImage<
     pub di: DigitalIo<DI>,
     pub dq: DigitalIo<DO>,
     pub ai: [i32; AI],
+    pub ai_status: [ChannelStatus; AI],
     pub aq: [i32; AO],
     pub axes_in: [AxisFeedback; AXES],
     pub axes_out: [AxisCommand; AXES],
@@ -241,6 +290,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
             di: DigitalIo::new(),
             dq: DigitalIo::new(),
             ai: [0; AI],
+            ai_status: [ChannelStatus::default(); AI],
             aq: [0; AO],
             axes_in: [AxisFeedback::default(); AXES],
             axes_out: [AxisCommand::default(); AXES],
@@ -327,5 +377,42 @@ mod tests {
         let raw = scale_eng_to_raw(eng, 0.0, 100.0, 0, 27648);
         assert_eq!(raw, 13824);
         assert_eq!(scale_eng_to_raw(250.0, 0.0, 100.0, 0, 27648), 27648);
+    }
+
+    #[test]
+    fn channel_status_quality_mapping() {
+        let good = ChannelStatus::default();
+        assert!(good.is_good());
+        assert_eq!(good.quality(), IoQuality::Good);
+        assert_eq!(good.quality().as_str(), "good");
+
+        let under = ChannelStatus {
+            raw: 0x0001,
+            underrange: true,
+            overrange: false,
+            error: false,
+        };
+        assert!(!under.is_good());
+        assert_eq!(under.quality(), IoQuality::Uncertain);
+        assert_eq!(under.quality().as_str(), "uncertain");
+
+        let over = ChannelStatus {
+            raw: 0x0002,
+            underrange: false,
+            overrange: true,
+            error: false,
+        };
+        assert!(!over.is_good());
+        assert_eq!(over.quality(), IoQuality::Uncertain);
+
+        let err = ChannelStatus {
+            raw: 0x0042,
+            underrange: false,
+            overrange: true,
+            error: true,
+        };
+        assert!(!err.is_good());
+        assert_eq!(err.quality(), IoQuality::Bad);
+        assert_eq!(err.quality().as_str(), "bad");
     }
 }

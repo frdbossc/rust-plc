@@ -79,6 +79,9 @@ struct SlotFile {
     address_range: String,
     #[serde(default)]
     description: String,
+    vendor_id: Option<u32>,
+    product_code: Option<u32>,
+    revision: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -253,6 +256,9 @@ pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
             role: slot.role,
             address_range: slot.address_range,
             description: slot.description,
+            vendor_id: slot.vendor_id,
+            product_code: slot.product_code,
+            revision: slot.revision,
         });
     }
     let fieldbus = plc.fieldbus.as_ref().map(|f| f.get_ref().as_str());
