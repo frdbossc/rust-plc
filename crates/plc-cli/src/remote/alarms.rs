@@ -1,6 +1,7 @@
 //! `alarms` and `ack`: the list of alarms as text for people, and what was acknowledged.
 
-use chrono::{DateTime, FixedOffset, Local};
+use jiff::tz::{Offset, TimeZone};
+use jiff::Timestamp;
 use serde_json::Value;
 
 use super::show::{items, word};
@@ -18,7 +19,18 @@ pub fn list(plc: &Plc, all: bool, history: bool) -> Outcome {
         (false, true) => (format!("/api/alarms?all=true&limit={LIST}"), of_program),
         (false, false) => (format!("/api/alarms?limit={LIST}"), present),
     };
-    super::read(plc, &path, show)
+    let (state, data) = match plc.status().and_then(|s| Ok((s.state, plc.get(&path)?))) {
+        Ok(found) => found,
+        Err(e) => return Outcome::failed(e),
+    };
+    let mut outcome = Outcome::ok();
+    if state != "RUN" && !history {
+        outcome = outcome.text(format!("the PLC is in {state}: no alarm comes or goes"));
+    }
+    outcome
+        .text(show(&data))
+        .field("state", state)
+        .field("data", data)
 }
 
 /// Without a name: all that are waiting.
@@ -51,7 +63,14 @@ pub fn acknowledge(plc: &Plc, name: Option<&str>) -> Outcome {
     if count == 0 {
         // Not an error: somebody else may have been faster.
         outcome = outcome.text(match name {
-            Some(name) => format!("{name} was not waiting for anybody"),
+            Some(name) => {
+                let active = plc.get(&format!("/api/variables/{}.Active", segment(name)));
+                let still = match active.is_ok_and(|variable| variable["value"] == true) {
+                    true => ", and is still active",
+                    false => "",
+                };
+                format!("{name} was not waiting for anybody{still}")
+            }
             None => "no alarm was waiting for anybody".to_string(),
         });
     }
@@ -132,20 +151,20 @@ fn changes(history: &Value) -> String {
 
 /// The times of one table. All of them have the offset of now, which is in the header, so no hour
 /// of the year is there twice.
-struct Clock(FixedOffset);
+struct Clock(Offset);
 
 impl Clock {
     /// Of this computer, as the clock on the wall.
     fn local() -> Self {
-        Self(*Local::now().offset())
+        Self(TimeZone::system().to_offset(Timestamp::now()))
     }
 
     /// Milliseconds since 1970 as `2026-12-28 15:04:05`.
     fn show(&self, ms: &Value) -> String {
-        let time = ms.as_i64().and_then(DateTime::from_timestamp_millis);
-        time.map_or("-".to_string(), |time| {
-            let time = time.with_timezone(&self.0);
-            time.format("%Y-%m-%d %H:%M:%S").to_string()
+        let time = ms.as_i64().map(Timestamp::from_millisecond);
+        time.and_then(Result::ok).map_or("-".to_string(), |time| {
+            let time = self.0.to_datetime(time);
+            time.strftime("%Y-%m-%d %H:%M:%S").to_string()
         })
     }
 }
@@ -157,7 +176,7 @@ mod tests {
     #[test]
     fn times_have_the_offset_of_the_header() {
         let show =
-            |seconds, ms: i64| Clock(FixedOffset::east_opt(seconds).unwrap()).show(&ms.into());
+            |seconds, ms: i64| Clock(Offset::from_seconds(seconds).unwrap()).show(&ms.into());
         assert_eq!(show(0, 1_798_478_000_999), "2026-12-28 17:13:20");
         assert_eq!(show(3_600, 1_798_478_000_000), "2026-12-28 18:13:20");
         assert_eq!(show(-34_200, 0), "1969-12-31 14:30:00");

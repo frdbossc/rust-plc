@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use plc_vm::Alarm;
 
-use super::{Event, List, Report, Reports};
+use super::{Event, List, Report, Reports, QUEUE};
 use crate::{lock, log};
 
 /// Changes that the PLC remembers.
@@ -162,7 +162,11 @@ impl Inner {
                 "ALARM {more} more changes in one second, see the history"
             ));
         }
-        while let Some(report) = self.reports.try_pop() {
+        // Everything that was there before this call. More can come all the time.
+        for _ in 0..QUEUE {
+            let Some(report) = self.reports.try_pop() else {
+                break;
+            };
             self.enter(&report);
         }
     }

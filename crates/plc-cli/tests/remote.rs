@@ -68,7 +68,8 @@ fn plc() -> impl Fn(&Request) -> (u16, String) + Send + 'static {
     let crc = AtomicU32::new(1);
     let written = Mutex::new(Value::Null);
     move |request| {
-        let is_variable = request.path.starts_with("/api/variables/");
+        let is_alarm = request.path.ends_with(".Active");
+        let is_variable = request.path.starts_with("/api/variables/") && !is_alarm;
         match (request.method.as_str(), request.path.as_str()) {
             ("PUT", _) if is_variable => {
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
@@ -96,6 +97,7 @@ fn answer(request: &Request) -> (u16, String) {
         ("GET", "/api/variables?limit=10000&prefix=Main.a%5B1%5D") => {
             json!({ "total": 0, "variables": [] })
         }
+        ("GET", "/api/variables/Main.w.Active") => json!({ "value": true }),
         ("GET", path) if path.starts_with("/api/variables/") => return variable(path),
         ("PUT", "/api/program") | ("POST", "/api/program/plan") => json!({
             "crc": crc_of(&request.body), "kept": 7, "new": ["Main.x"], "lost": ["Main.y"],
@@ -933,7 +935,15 @@ time (UTC+05:30)     change       class    alarm
 ";
     assert_eq!((run.code, run.stdout.as_str()), (0, expected));
     let json = call(&stub, &["alarms", "--json"]).json();
-    assert_eq!(json["data"]["total"], 3);
+    assert_eq!(
+        (&json["data"]["total"], &json["state"]),
+        (&json!(3), &json!("RUN"))
+    );
+
+    let stub = Stub::start(plc_that_goes("FAULT", "FAULT"));
+    let run = call(&stub, &["alarms"]);
+    let first = "the PLC is in FAULT: no alarm comes or goes\ncame (";
+    assert!(run.stdout.starts_with(first), "{}", run.stdout);
     assert_eq!(call(&stub, &["alarms", "--all", "--history"]).code, 2);
 }
 
@@ -943,7 +953,10 @@ fn ack_says_what_it_has_acknowledged() {
     let still = "acknowledged Main.v[2].t (still active): wrong\n";
     for (args, expected) in [
         (&["ack", "Main.v[2].t"][..], still),
-        (&["ack", "Main.w"], "Main.w was not waiting for anybody\n"),
+        (
+            &["ack", "Main.w"],
+            "Main.w was not waiting for anybody, and is still active\n",
+        ),
         (
             &["ack", "--all"],
             "acknowledged Main.v[2].t: wrong\nacknowledged 2 more\n",
@@ -958,7 +971,6 @@ fn ack_says_what_it_has_acknowledged() {
             run.stderr
         );
         assert_eq!(stub.seen()[before], "GET /api/status");
-        assert_eq!(stub.seen().len(), before + 2);
     }
     let json = call(&stub, &["ack", "--all", "--json"]).json();
     assert_eq!(json["data"]["count"], 3);
