@@ -64,6 +64,11 @@ pub trait PlcProgram<
         0
     }
 
+    /// Asked after each `step`. Bit `i` is set if task `i` ran in this scan.
+    fn tasks_run(&self) -> u16 {
+        0
+    }
+
     /// Called once when the engine ends by itself. The engine has turned the outputs off.
     fn on_engine_fault(&mut self, _error: PlcError) {}
 

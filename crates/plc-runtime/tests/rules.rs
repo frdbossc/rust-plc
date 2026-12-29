@@ -62,12 +62,17 @@ fn start_values_are_set_once() {
 #[test]
 fn the_scan_time_is_the_one_of_the_project() {
     for period_us in [2_000, 12_500] {
-        let project = Project::new(
-            "VAR t : TON; Scans : LINT; Now : TIME; END_VAR
-             Scans := Scans + 1; t(IN := TRUE, PT := T#1h); Now := TIME();",
-        );
+        let source = "VAR t : TON; Scans : LINT; Now : TIME; END_VAR
+             Scans := Scans + 1; t(IN := TRUE, PT := T#1h); Now := TIME();";
+        let project = Project::new(source);
         let machine = common::MACHINE.replace("5000", &period_us.to_string());
         project.write("machine.toml", machine.as_bytes());
+        let limits = plc_lang::Limits {
+            scan_us: period_us as u32,
+            steps_per_slice: (100 * period_us).clamp(1_000, 100_000_000) as u32,
+            ..plc_lang::Limits::default()
+        };
+        project.build_with(source, &limits, &[]);
         let started = std::time::Instant::now();
         let plc = project.start();
         plc.wait_for("/api/status", |s| s["cycle"].as_u64() > Some(20));
@@ -131,14 +136,15 @@ fn seconds(text: &str) -> Duration {
 #[test]
 fn inputs_stand_still_during_a_scan_and_can_be_forced() {
     // One scan takes long, and compares the input all the time.
-    let project = Project::new(
+    let source =
         "VAR Raw AT %IW64 : INT; First, Last : INT; i, Changes, Differences : DINT; END_VAR
          First := Raw;
          FOR i := 1 TO 60000 DO
              IF Raw <> First THEN Differences := Differences + 1; END_IF;
          END_FOR;
-         IF First <> Last THEN Changes := Changes + 1; Last := First; END_IF;",
-    );
+         IF First <> Last THEN Changes := Changes + 1; Last := First; END_IF;";
+    let project = Project::new(source);
+    project.set_period_us(source, 10_000);
     let mut options = project.options();
     options.period = Some(Duration::from_millis(10));
     let plc = Plc::start(options);

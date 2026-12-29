@@ -32,12 +32,12 @@ These come before every feature. A step that breaks one of them isn't done.
 
 ## 3. Where it stands
 
-Step 1.2 is done: tasks, marks, slices, per-task frames/references/I/O, F0008, multi-PROGRAM compilation, `E0314`/`W0106`/`W0107`, and `schemas/machine.schema.json` task fields are implemented and proven.
+Step 1.3 is done: tasks in `plc-runtime`, `plc-testing`, and `plcctl`, plus removing the `[[tasks]]` refusal in `plc-project::Project::load` last of all, are implemented and proven.
 
-- **`[[tasks]]` in `machine.toml`** is read and checked with file and line, and then refused in `plc-project::Project::load` with "tasks don't work yet". That refusal goes away in step 1.3 and not before: until then the runtime doesn't schedule tasks yet.
 - **Proven in 1.1:** all sixteen deliberate mistakes caught, retain files round-trip byte-for-byte with pre-frame `main`, independent review signed off.
 - **Proven in 1.2:** all 27 rules of 16.1–16.6 have tests and are out of `rules-pending.txt`, threaded multi-task second interpreter agrees on random multi-task programs across random slices and `slice = 1`, disjoint tasks match across all slices, all 14 deliberate mistakes caught, single-task scan speed unchanged, and independent review caught and verified fixes for 6 findings before sign-off.
-- **Next:** step 1.3 (tasks in `plc-runtime`, `plc-testing`, and `plcctl`, then remove the `[[tasks]]` refusal).
+- **Proven in 1.3:** `R-16.7.1`–`R-16.7.3` tested and out of `rules-pending.txt` (97 pending), real-scan + Modbus output logging (atomic commit & STOP/fault/bus-loss/watchdog turn-off), waiting online change + 8 s timeout + STOP-at-once, F0008 endless slow loop with fast task never late, zero-alloc trace `tasks_run`, 5x consecutive runtime stability runs, 8/8 deliberate mistakes caught, and independent review caught and verified fixes for 9 findings before sign-off.
+- **Next:** step 1.4 (two-task press + quality example in `examples/` with scenarios, random-input multi-scan test, task generator, and review).
 
 ## 4. The steps
 

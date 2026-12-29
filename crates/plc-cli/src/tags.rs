@@ -6,7 +6,7 @@ use std::fs;
 
 use plc_lang::names::similar;
 use plc_project::{Address, Project, Tag};
-use plc_vm::{Symbol, Symbols, TypeDef};
+use plc_vm::{Kind, Symbol, Symbols, TypeDef};
 use serde::Deserialize;
 use toml::Spanned;
 
@@ -101,11 +101,23 @@ fn wrong_variable(tag: &Tag, symbols: &Symbols) -> Option<(String, Option<String
 
 /// The variable that somebody may have meant with a path that doesn't exist.
 fn nearest(symbols: &Symbols, path: &str) -> Option<String> {
-    let program = symbols.roots.last()?;
     symbols
         .meant(path)
         .or_else(|| repaired(symbols, path))
-        .or_else(|| repaired(symbols, &format!("{}.{path}", program.name)))
+        .or_else(|| {
+            symbols.roots.iter().find_map(|root| {
+                let is_program = matches!(
+                    symbols.get(root.ty),
+                    Some(TypeDef::Structure {
+                        kind: Kind::Program,
+                        ..
+                    })
+                );
+                is_program
+                    .then(|| repaired(symbols, &format!("{}.{path}", root.name)))
+                    .flatten()
+            })
+        })
 }
 
 /// The path with its first wrong name replaced by one that looks like it.
@@ -128,4 +140,65 @@ fn repaired(symbols: &Symbols, path: &str) -> Option<String> {
         Some(_) => all,
         None => format!("{start}{name}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use plc_lang::{compile_tasks, Limits, SourceFile, TaskSpec};
+
+    use super::nearest;
+
+    #[test]
+    fn nearest_searches_every_program_root() {
+        let source = "
+TYPE Motor : STRUCT Speed : REAL; END_STRUCT; END_TYPE
+PROGRAM Press
+VAR
+    Force : INT;
+    Drive : Motor;
+END_VAR
+    Force := 1;
+END_PROGRAM
+PROGRAM Quality
+VAR
+    Samples : INT;
+END_VAR
+    Samples := 2;
+END_PROGRAM
+";
+        let files = [SourceFile {
+            path: "src/main.st".to_string(),
+            text: source.as_bytes().to_vec(),
+        }];
+        let tasks = [
+            TaskSpec {
+                name: "press".to_string(),
+                every_scans: 1,
+                programs: vec!["Press".to_string()],
+            },
+            TaskSpec {
+                name: "quality".to_string(),
+                every_scans: 20,
+                programs: vec!["Quality".to_string()],
+            },
+        ];
+        let output = compile_tasks(&files, &Limits::default(), &tasks);
+        let artifact = output.artifact.expect("compiles");
+        let symbols = &artifact.symbols;
+
+        assert_eq!(nearest(symbols, "Force").as_deref(), Some("Press.Force"));
+        assert_eq!(
+            nearest(symbols, "Samples").as_deref(),
+            Some("Quality.Samples")
+        );
+        assert_eq!(nearest(symbols, "Forc").as_deref(), Some("Press.Force"));
+        assert_eq!(
+            nearest(symbols, "Driv.Speed").as_deref(),
+            Some("Press.Drive.Speed")
+        );
+        assert_eq!(
+            nearest(symbols, "Sampls").as_deref(),
+            Some("Quality.Samples")
+        );
+    }
 }

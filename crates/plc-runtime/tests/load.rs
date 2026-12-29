@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{compile, Plc, Project};
+use common::{compile_with, Plc, Project};
 use device::Device;
 use serde_json::{json, Value as Json};
 
@@ -45,6 +45,8 @@ fn force_events(plc: &Plc) -> usize {
 }
 
 fn with_period(project: &Project, period: Duration) -> Plc {
+    let source = std::fs::read_to_string(project.path().join("src/main.st")).unwrap();
+    project.set_period_us(&source, period.as_micros() as u64);
     let mut options = project.options();
     options.period = Some(period);
     Plc::start(options)
@@ -54,6 +56,7 @@ fn with_period(project: &Project, period: Duration) -> Plc {
 fn a_stop_signal_turns_the_outputs_off_within_a_few_scans_while_batches_run() {
     let device = Device::start();
     let project = Project::on_modbus("%QX0.0 := TRUE; %QW64 := 7;", device.address);
+    project.set_period_us("%QX0.0 := TRUE; %QW64 := 7;", 20_000);
     let mut options = project.options();
     options.bus.kind = None;
     options.bus.max_bus_errors = 20; // a busy PC is not the subject here
@@ -98,8 +101,12 @@ fn stop_gets_through_while_many_batches_and_changes_wait() {
         for _ in 0..4 {
             // An online change waits for the scan too.
             scope.spawn(|| {
-                let old = compile(source).encode();
-                let new = compile(&source.replace("QX0.0", "QX0.1")).encode();
+                let limits = plc_lang::Limits {
+                    scan_us: 100_000,
+                    ..plc_lang::Limits::default()
+                };
+                let old = compile_with(source, &limits, &[]).encode();
+                let new = compile_with(&source.replace("QX0.0", "QX0.1"), &limits, &[]).encode();
                 while !done.load(Ordering::Relaxed) {
                     for program in [&new, &old] {
                         let status = plc.call("PUT", "/api/program", program).status;

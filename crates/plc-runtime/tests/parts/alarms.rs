@@ -862,7 +862,7 @@ fn a_change_that_is_refused_does_nothing_to_the_alarms() {
     let book = Book::new(reports, 1, Arc::clone(&old_alarms));
     let mut image = plc_runtime::Image::default();
     let mut turn = |scan: &mut ScanProgram, cycle| {
-        scan.begin(cycle);
+        scan.begin(cycle, 0);
         scan.run(cycle, 1_000_000, &mut image).unwrap();
         let frame = scan.frame();
         (frame.generation, frame.alarms_active, frame.alarms_waiting)

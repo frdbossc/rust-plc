@@ -421,7 +421,7 @@ fn a_new_program_can_be_read_when_the_scan_ends_right_after_the_change() {
 fn start_values_are_never_taken_for_the_values_of_a_changed_program() {
     let (old, new) = (counting(1, 0), counting(2, 0));
     let (desk, mut scan) = Desk::new(old.clone(), machine(&old));
-    scan.begin(0);
+    scan.begin(0, 0);
 
     struct Broken(std::sync::Mutex<(ScanProgram, bool)>);
     impl Scan for Broken {
@@ -430,7 +430,7 @@ fn start_values_are_never_taken_for_the_values_of_a_changed_program() {
         }
         fn wait(&self, _: &dyn Fn(&ProgramFrame) -> bool) -> Result<ProgramFrame> {
             let mut guard = self.0.lock().unwrap();
-            guard.0.begin(0); // takes the change, and that is the last thing it does
+            guard.0.begin(0, 0); // takes the change, and that is the last thing it does
             guard.1 = true;
             Err(ServiceError::Conflict(
                 "the scan thread stopped".to_string(),
@@ -486,7 +486,7 @@ fn a_box_that_finds_no_room_is_kept_and_one_for_another_program_is_refused() {
         lines.changes.try_push(change).is_ok()
     };
     let turn = |scan: &mut ScanProgram| {
-        let work = allocation_counter::measure(|| scan.begin(0));
+        let work = allocation_counter::measure(|| scan.begin(0, 0));
         assert_eq!((work.count_total, work.count_current), (0, 0));
         scan.frame().generation
     };

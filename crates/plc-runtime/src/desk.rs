@@ -36,6 +36,11 @@ pub trait Scan {
     /// Waits until `done` is true. An error when the scan doesn't answer in time, or when no
     /// scan will ever answer.
     fn wait(&self, done: &dyn Fn(&ProgramFrame) -> bool) -> Result<ProgramFrame>;
+    /// Waits for an online change to `generation`. May wait longer than [`wait`](Self::wait)
+    /// while open task runs are finishing (R-16.7.1).
+    fn wait_change(&self, generation: u32) -> Result<ProgramFrame> {
+        self.wait(&|frame| frame.generation == generation)
+    }
     /// Gives a value to the scan and waits.
     fn write(&self, write: Write) -> Result<Outcome>;
     /// Acknowledges alarms and waits. Gives also how many it were.
@@ -437,9 +442,43 @@ impl Desk {
         drop(state);
 
         // After an error the change may still happen. `sent` waits for that.
-        scan.wait(&|frame| frame.generation == generation)?;
+        scan.wait_change(generation)?;
         self.collect();
         Ok(report)
+    }
+
+    /// The program belonging to `generation`, so callers pairing a [`ProgramFrame`] with its
+    /// [`Artifact`] never mix two generations across an online change.
+    pub fn artifact_for(&self, generation: u32) -> Option<Artifact> {
+        let texts = lock(&self.texts);
+        if let Some((_, artifact)) = texts.programs.iter().find(|(g, _)| *g == generation) {
+            return Some(artifact.clone());
+        }
+        drop(texts);
+        let state = lock(&self.state);
+        if state.active.generation == generation {
+            return Some(state.active.artifact.clone());
+        }
+        if let Some((sent, _)) = &state.sent {
+            if sent.generation == generation {
+                return Some(sent.artifact.clone());
+            }
+        }
+        None
+    }
+
+    /// Task names and `every` (in scans) for `generation`, without calling back into [`Scan`].
+    pub fn task_info(&self, generation: u32) -> Vec<(String, u32)> {
+        self.artifact_for(generation)
+            .map(|artifact| {
+                artifact
+                    .program
+                    .tasks
+                    .iter()
+                    .map(|t| (t.name.clone(), t.every))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The number of an alarm in the program that runs.

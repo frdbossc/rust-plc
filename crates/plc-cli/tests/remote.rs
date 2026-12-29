@@ -1002,3 +1002,267 @@ fn ack_says_what_it_has_acknowledged() {
         assert_eq!(call(&stub, args).code, 2, "{args:?}");
     }
 }
+
+#[test]
+fn status_shows_tasks_full_slice_and_waiting_change() {
+    let stub = Stub::start(|request: &Request| {
+        match request.path.as_str() {
+        "/api/status" => (
+            200,
+            json!({
+                "name": "Demo",
+                "state": "RUN",
+                "fault": null,
+                "outputs_off": false,
+                "cycle": 48210,
+                "period_us": 1000,
+                "fieldbus": "sim",
+                "active_forces": 0,
+                "alarms": {"active": 0, "waiting": 0},
+                "program": {"crc": 1, "ops": 42},
+                "timing": {"avg_exec_us": 10, "max_exec_us": 310, "max_jitter_us": 5, "overruns": 0},
+                "uptime_s": 48,
+                "full_slice_us": 310,
+                "change": {"waits_for": ["quality"], "since_ms": 12},
+                "tasks": [
+                    {
+                        "name": "press",
+                        "every_ms": 1,
+                        "starts": 48210,
+                        "ends": 48210,
+                        "left_out": 0,
+                        "open_ms": null,
+                        "longest_ms": 1,
+                        "longest_steps": 5120
+                    },
+                    {
+                        "name": "quality",
+                        "every_ms": 20,
+                        "starts": 2411,
+                        "ends": 2410,
+                        "left_out": 3,
+                        "open_ms": 7,
+                        "longest_ms": 43,
+                        "longest_steps": 4100231
+                    }
+                ]
+            })
+            .to_string(),
+        ),
+        "/api/trace" => (
+            200,
+            json!({
+                "frozen": true,
+                "trigger_cycle": 8,
+                "samples": [
+                    {"cycle": 8, "di": [1], "dq": [2], "fault_code": 0, "exec_us": 4, "tasks_run": 3}
+                ]
+            })
+            .to_string(),
+        ),
+        _ => answer(request),
+    }
+    });
+    let run = call(&stub, &["status"]);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""));
+    for part in [
+        "slice     310 us max full slice",
+        "change    waiting for quality (12 ms)",
+        "tasks",
+        "press",
+        "quality",
+        "3 left out",
+        "open 7 ms",
+    ] {
+        assert!(run.stdout.contains(part), "{part}:\n{}", run.stdout);
+    }
+
+    let trace = call(&stub, &["trace"]);
+    assert_eq!((trace.code, trace.stderr.as_str()), (0, ""));
+    assert!(trace.stdout.contains("tasks 0x3"), "{}", trace.stdout);
+}
+
+#[test]
+fn deploy_waits_while_change_is_pending_past_five_seconds() {
+    use std::time::{Duration, Instant};
+
+    let project = Folder::tested();
+    let target_crc = AtomicU32::new(0);
+    let started: Mutex<Option<Instant>> = Mutex::new(None);
+    let cycle = AtomicU32::new(0);
+
+    let stub = Stub::start(move |request: &Request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("PUT", "/api/program") => {
+                target_crc.store(crc_of(&request.body), Ordering::Relaxed);
+                *started.lock().unwrap() = Some(Instant::now());
+                return (
+                    503,
+                    json!({"error": "online change waits for task quality"}).to_string(),
+                );
+            }
+            ("GET", "/api/status") => {
+                let c = cycle.fetch_add(100, Ordering::Relaxed);
+                let pending = started.lock().unwrap();
+                let (crc, change) = match *pending {
+                    Some(t) if t.elapsed() < Duration::from_millis(5300) => (
+                        1u32,
+                        json!({"waits_for": ["quality"], "since_ms": t.elapsed().as_millis() as u64}),
+                    ),
+                    Some(_) => (target_crc.load(Ordering::Relaxed), Value::Null),
+                    None => (1u32, Value::Null),
+                };
+                return (
+                    200,
+                    json!({
+                        "name": "Demo",
+                        "state": "RUN",
+                        "fault": null,
+                        "outputs_off": false,
+                        "cycle": c,
+                        "period_us": 1000,
+                        "program": {"crc": crc},
+                        "change": change,
+                    })
+                    .to_string(),
+                );
+            }
+            _ => {}
+        }
+        answer(request)
+    });
+
+    let run = call(&stub, &["deploy", project.arg()]);
+    assert_eq!(
+        run.code, 0,
+        "stdout: {}\nstderr: {}",
+        run.stdout, run.stderr
+    );
+    assert!(run.stdout.contains("deployed "), "{}", run.stdout);
+}
+
+#[test]
+fn deploy_waits_for_all_tasks_to_end_and_warns_on_long_full_slice() {
+    let project = Folder::tested();
+    let crc = AtomicU32::new(1);
+    let polls_after_put = AtomicU32::new(0);
+    let cycle = AtomicU32::new(0);
+
+    let stub = Stub::start(move |request: &Request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("PUT", "/api/program") => {
+                crc.store(crc_of(&request.body), Ordering::Relaxed);
+                polls_after_put.store(0, Ordering::Relaxed);
+            }
+            ("GET", "/api/status") => {
+                let current_crc = crc.load(Ordering::Relaxed);
+                let c = cycle.fetch_add(100, Ordering::Relaxed);
+                let slow_ends = if current_crc == 1 {
+                    1
+                } else {
+                    let n = polls_after_put.fetch_add(1, Ordering::Relaxed);
+                    // Wait across several polls after PUT before the slow task ends its first run.
+                    u64::from(n >= 5)
+                };
+                return (
+                    200,
+                    json!({
+                        "name": "Demo",
+                        "state": "RUN",
+                        "fault": null,
+                        "outputs_off": false,
+                        "cycle": c,
+                        "period_us": 1000,
+                        "program": {"crc": current_crc},
+                        "full_slice_us": 620,
+                        "tasks": [
+                            {"name": "press", "every_ms": 1, "starts": 100, "ends": 100, "left_out": 0, "open_ms": null, "longest_ms": 1, "longest_steps": 100},
+                            {"name": "quality", "every_ms": 20, "starts": 1, "ends": slow_ends, "left_out": 0, "open_ms": null, "longest_ms": 2, "longest_steps": 50000}
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            _ => {}
+        }
+        answer(request)
+    });
+
+    let run = call(&stub, &["deploy", project.arg(), "--json"]);
+    assert_eq!(
+        run.code, 0,
+        "stdout: {}\nstderr: {}",
+        run.stdout, run.stderr
+    );
+    let doc = run.json();
+    assert_eq!(doc["ok"], true, "{doc}");
+    assert!(
+        doc["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|m| {
+                m.as_str().is_some_and(|s| {
+                    s.contains("full slice took 620 us") && s.contains("steps_per_slice")
+                })
+            })),
+        "expected full_slice_us warning in JSON document, got: {doc}"
+    );
+    assert!(
+        run.stderr.contains("full slice took 620 us")
+            && run.stderr.contains("limits.steps_per_slice"),
+        "expected full_slice_us warning, got stderr: {}",
+        run.stderr
+    );
+    // Must have polled until slow_ends became 1 (n >= 5).
+    assert!(stub.seen().len() >= 9, "{:?}", stub.seen());
+
+    // Now test that if the slow task faults before ending its first run, deploy fails!
+    let project2 = Folder::tested();
+    let crc2 = AtomicU32::new(1);
+    let polls2 = AtomicU32::new(0);
+    let cycle2 = AtomicU32::new(0);
+    let stub2 = Stub::start(move |request: &Request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("PUT", "/api/program") => {
+                crc2.store(crc_of(&request.body), Ordering::Relaxed);
+                polls2.store(0, Ordering::Relaxed);
+            }
+            ("GET", "/api/status") => {
+                let current_crc = crc2.load(Ordering::Relaxed);
+                let c = cycle2.fetch_add(100, Ordering::Relaxed);
+                if current_crc != 1 {
+                    let n = polls2.fetch_add(1, Ordering::Relaxed);
+                    if n >= 4 {
+                        return status_in("FAULT", current_crc);
+                    }
+                }
+                return (
+                    200,
+                    json!({
+                        "name": "Demo",
+                        "state": "RUN",
+                        "fault": null,
+                        "outputs_off": false,
+                        "cycle": c,
+                        "period_us": 1000,
+                        "program": {"crc": current_crc},
+                        "tasks": [
+                            {"name": "press", "every_ms": 1, "starts": 100, "ends": 100, "left_out": 0, "open_ms": null, "longest_ms": 1, "longest_steps": 100},
+                            {"name": "quality", "every_ms": 20, "starts": 1, "ends": 0, "left_out": 0, "open_ms": 2, "longest_ms": 2, "longest_steps": 50000}
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            _ => {}
+        }
+        answer(request)
+    });
+
+    let run2 = call(&stub2, &["deploy", project2.arg()]);
+    assert_eq!(
+        run2.code, 1,
+        "stdout: {}\nstderr: {}",
+        run2.stdout, run2.stderr
+    );
+    assert!(run2.stderr.contains("went to FAULT"), "{}", run2.stderr);
+}

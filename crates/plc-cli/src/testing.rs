@@ -151,9 +151,18 @@ fn describe(result: &ScenarioResult, lines: &mut Vec<String>) {
             failure.actual,
             failure.expected
         ));
+        if let Some(note) = &failure.note {
+            lines.push(format!("      note: {note}"));
+        }
     }
     if let Some(error) = &result.error {
         lines.push(format!("      {error}"));
+    }
+    for left in &result.left_out {
+        lines.push(format!(
+            "      note: task {:?} left out {} start(s)",
+            left.task, left.count
+        ));
     }
 }
 
@@ -233,9 +242,11 @@ pub fn deploy_command(dir: &Path, options: &DeployOptions, url: &str) -> Outcome
     let path = checked.project.artifact_path();
     let written = write_atomically(&path, bytes);
     let mut problems = Vec::new();
-    match watch::some_scans(&plc) {
+    let mut deploy_warnings = Vec::new();
+    match watch::some_scans_for_deploy(&plc, crc) {
         Err(e) => problems.push(e),
-        Ok(after) => {
+        Ok(after_deploy) => {
+            let after = after_deploy.status;
             outcome = outcome
                 .text(state_after(&before, &after))
                 .field("state", &after.state)
@@ -247,8 +258,34 @@ pub fn deploy_command(dir: &Path, options: &DeployOptions, url: &str) -> Outcome
                 ));
             } else if after.is_in("FAULT") && !before.is_in("FAULT") {
                 problems.push(why_it_stopped(&after, &kept));
+            } else if after.is_in("RUN") {
+                if !after_deploy.unseen_tasks.is_empty() {
+                    let msg = format!(
+                        "warning: task(s) did not end a run within 30 s: {}",
+                        after_deploy.unseen_tasks.join(", ")
+                    );
+                    outcome.note(&msg);
+                    deploy_warnings.push(msg);
+                }
+                let period_us = after
+                    .period_us
+                    .unwrap_or(checked.project.config.plc.scan_period_us);
+                if let Some(us) = after.full_slice_us {
+                    if us > period_us / 2 {
+                        let msg = format!(
+                            "warning: a scan with a full slice took {us} us, more than half of \
+                             the {period_us} us scan period; lower limits.steps_per_slice in \
+                             machine.toml"
+                        );
+                        outcome.note(&msg);
+                        deploy_warnings.push(msg);
+                    }
+                }
             }
         }
+    }
+    if !deploy_warnings.is_empty() {
+        outcome = outcome.field("warnings", &deploy_warnings);
     }
     if let Err(e) = written {
         let path = path.display();
@@ -344,4 +381,50 @@ pub fn is_other_machine(plc: &Plc, status: &Status, project: &Project) -> Option
         ours.name,
         ours.scan_period_us
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use plc_testing::report::{Failure, Reading, ScenarioResult, TaskLeftOut};
+    use plc_vm::Plain;
+
+    use super::describe;
+
+    #[test]
+    fn describe_includes_failure_notes_and_left_out_starts() {
+        let result = ScenarioResult {
+            file: "tests/slow.toml".to_string(),
+            name: "slow task".to_string(),
+            passed: false,
+            simulated_ms: 5.0,
+            failures: vec![Failure {
+                step: 2,
+                line: 8,
+                target: "Quality.Done".to_string(),
+                expected: Reading(Plain::Bool(true)),
+                actual: Reading(Plain::Bool(false)),
+                note: Some(
+                    "PROGRAM Quality (task \"quality\") has not ended a run in this step"
+                        .to_string(),
+                ),
+            }],
+            error: None,
+            trace: vec![],
+            left_out: vec![TaskLeftOut {
+                task: "quality".to_string(),
+                count: 3,
+            }],
+        };
+        let mut lines = Vec::new();
+        describe(&result, &mut lines);
+        assert_eq!(
+            lines,
+            vec![
+                "FAIL  tests/slow.toml: slow task (5 ms)",
+                "      tests/slow.toml:8: step 2: Quality.Done is false, expected true",
+                "      note: PROGRAM Quality (task \"quality\") has not ended a run in this step",
+                "      note: task \"quality\" left out 3 start(s)",
+            ]
+        );
+    }
 }

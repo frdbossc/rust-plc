@@ -7,6 +7,13 @@ use plc_vm::memory::{Channels, ANALOG_INPUTS, ANALOG_OUTPUTS, DIGITAL_INPUTS, DI
 use plc_vm::{IoBytes, Lines, Plain};
 use serde::{Serialize, Serializer};
 
+/// Starts left out by one task during a scenario run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TaskLeftOut {
+    pub task: String,
+    pub count: u64,
+}
+
 #[derive(Debug, PartialEq, Serialize)]
 pub struct ScenarioResult {
     pub file: String,
@@ -20,6 +27,9 @@ pub struct ScenarioResult {
     /// The last scans before a failure or run-time error. Empty when the scenario passed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trace: Vec<TraceEntry>,
+    /// Starts left out by tasks whose previous run had not ended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<TaskLeftOut>,
 }
 
 /// Process image snapshot after one scan.
@@ -158,6 +168,9 @@ pub struct Failure {
     pub target: String,
     pub expected: Reading,
     pub actual: Reading,
+    /// Extra context, such as when the owning task did not end a run in this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// A value of the program, in JSON as in the API.

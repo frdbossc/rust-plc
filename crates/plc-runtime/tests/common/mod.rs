@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use plc_core::{Fieldbus, PlcError};
-use plc_lang::{Limits, SourceFile};
+use plc_lang::{Limits, SourceFile, TaskSpec};
 use plc_rt::RtConfig;
 use plc_runtime::bus::{BusKind, BusOptions};
 use plc_runtime::state::State;
@@ -110,6 +110,31 @@ impl Project {
         self.write("build/program.plcb", &compile(source).encode());
     }
 
+    /// Another program in the same project with custom limits and tasks.
+    pub fn build_with(&self, source: &str, limits: &Limits, tasks: &[TaskSpec]) {
+        self.write("src/main.st", main_with(source).as_bytes());
+        self.write(
+            "build/program.plcb",
+            &compile_with(source, limits, tasks).encode(),
+        );
+    }
+
+    /// Rewrites `scan_period_us` in `machine.toml` and rebuilds `program.plcb` to match.
+    pub fn set_period_us(&self, source: &str, period_us: u64) {
+        let machine = fs::read_to_string(self.0.join("machine.toml")).unwrap();
+        let updated = machine.replace(
+            "scan_period_us = 5000",
+            &format!("scan_period_us = {period_us}"),
+        );
+        self.write("machine.toml", updated.as_bytes());
+        let limits = Limits {
+            scan_us: period_us as u32,
+            steps_per_slice: (100 * period_us).clamp(1_000, 100_000_000) as u32,
+            ..Limits::default()
+        };
+        self.build_with(source, &limits, &[]);
+    }
+
     /// On the Modbus device at `address`.
     pub fn on_modbus(source: &str, address: SocketAddr) -> Self {
         Self::on_modbus_and(source, address, "")
@@ -188,12 +213,26 @@ fn main_with(source: &str) -> String {
     }
 }
 
-/// As `plcctl build` does it, from a file `src/main.st`.
+/// Limits matching `MACHINE` (`scan_period_us = 5000`).
+pub fn machine_limits() -> Limits {
+    Limits {
+        scan_us: 5_000,
+        steps_per_slice: 500_000,
+        ..Limits::default()
+    }
+}
+
+/// As `plcctl build` does it, from a file `src/main.st`, matching `MACHINE`.
 pub fn compile(source: &str) -> Artifact {
+    compile_with(source, &machine_limits(), &[])
+}
+
+/// Compiles `source` with custom limits and tasks.
+pub fn compile_with(source: &str, limits: &Limits, tasks: &[TaskSpec]) -> Artifact {
     let path = "src/main.st".to_string();
     let text = main_with(source).into_bytes();
     let hash = source_hash(&[(path.clone(), text.clone())]);
-    let output = plc_lang::compile(&[SourceFile { path, text }], &Limits::default());
+    let output = plc_lang::compile_tasks(&[SourceFile { path, text }], limits, tasks);
     let artifact = output.artifact;
     let artifact = artifact.unwrap_or_else(|| panic!("{source}\n{:#?}", output.diagnostics));
     assert_eq!(artifact.source_hash, hash);

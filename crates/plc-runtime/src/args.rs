@@ -35,7 +35,7 @@ pub struct Args {
     #[arg(long, value_enum, default_value = "run")]
     pub start: Start,
     /// Scan time in microseconds, instead of scan_period_us of the project
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(50..=1_000_000))]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(250..=1_000_000))]
     pub period_us: Option<u64>,
     /// Fieldbus, instead of the one of the project
     #[arg(long, value_enum)]

@@ -4,9 +4,12 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use plc_project::Address;
-use plc_vm::{plan, Artifact, Filter, IoBytes, Machine, Value, VmFault};
+use plc_vm::memory::{
+    DATA_START, INPUTS_START, INPUT_BYTES, IO_BYTES, OUTPUTS_START, OUTPUT_BYTES,
+};
+use plc_vm::{plan, Artifact, Filter, IoBytes, Kind, Machine, Place, TypeDef, Value, VmFault};
 
-use super::report::{Failure, Reading, ScenarioResult, TraceEntry};
+use super::report::{Failure, Reading, ScenarioResult, TaskLeftOut, TraceEntry};
 use super::scenario::{address_type, Expect, Restart, Scenario, Step, Target};
 
 const TRACE_LIMIT: usize = 32;
@@ -38,25 +41,43 @@ pub fn run_with_coverage(
         scans_done: 0,
         executed_pcs,
         trace: VecDeque::with_capacity(TRACE_LIMIT),
+        left_out_before_power: vec![0; artifact.program.tasks.len()],
     };
     let mut failures = Vec::new();
     let mut error = None;
     for (index, step) in scenario.steps.iter().enumerate() {
-        if let Err(fault) = plc.run_step(step) {
-            let fault = fault.message(&artifact.program, &artifact.symbols, &artifact.lines);
-            error = Some(format!(
-                "the program stopped at {} ms: {fault}",
-                plc.simulated_ms()
-            ));
-            break;
-        }
-        failures = plc.check(index + 1, step);
+        let before_ends = match plc.run_step(step) {
+            Ok(before_ends) => before_ends,
+            Err(fault) => {
+                let fault = fault.message(&artifact.program, &artifact.symbols, &artifact.lines);
+                error = Some(format!(
+                    "the program stopped at {} ms: {fault}",
+                    plc.simulated_ms()
+                ));
+                break;
+            }
+        };
+        failures = plc.check(index + 1, step, &before_ends);
         if !failures.is_empty() {
             break;
         }
     }
     let passed = failures.is_empty() && error.is_none();
     let simulated_ms = plc.simulated_ms();
+    let left_out: Vec<TaskLeftOut> = artifact
+        .program
+        .tasks
+        .iter()
+        .zip(plc.machine.tasks())
+        .enumerate()
+        .filter_map(|(i, (info, state))| {
+            let count = plc.left_out_before_power.get(i).copied().unwrap_or(0) + state.left_out;
+            (count > 0).then(|| TaskLeftOut {
+                task: info.name.clone(),
+                count,
+            })
+        })
+        .collect();
     let trace = if passed {
         Vec::new()
     } else {
@@ -70,6 +91,7 @@ pub fn run_with_coverage(
         failures,
         error,
         trace,
+        left_out,
     }
 }
 
@@ -81,6 +103,7 @@ struct Plc<'a> {
     scans_done: u64,
     executed_pcs: &'a mut [bool],
     trace: VecDeque<TraceEntry>,
+    left_out_before_power: Vec<u64>,
 }
 
 impl Plc<'_> {
@@ -92,7 +115,15 @@ impl Plc<'_> {
     fn restart(&mut self, restart: Restart) {
         self.io.outputs.fill(0);
         if restart == Restart::Stop {
+            self.machine.drop_runs();
             return;
+        }
+        for (acc, state) in self
+            .left_out_before_power
+            .iter_mut()
+            .zip(self.machine.tasks())
+        {
+            *acc = acc.saturating_add(state.left_out);
         }
         let old = std::mem::replace(
             &mut self.machine,
@@ -105,10 +136,11 @@ impl Plc<'_> {
         }
     }
 
-    fn run_step(&mut self, step: &Step) -> Result<(), VmFault> {
+    fn run_step(&mut self, step: &Step) -> Result<Vec<u64>, VmFault> {
         if let Some(restart) = step.restart {
             self.restart(restart);
         }
+        let before_ends: Vec<u64> = self.machine.tasks().iter().map(|t| t.ends).collect();
         for (address, value) in &step.set {
             self.set(*address, value);
         }
@@ -129,7 +161,7 @@ impl Plc<'_> {
             ));
             result?;
         }
-        Ok(())
+        Ok(before_ends)
     }
 
     /// The parser only lets inputs through, with the type of their address.
@@ -150,6 +182,17 @@ impl Plc<'_> {
     fn read(&self, target: Target) -> Option<Value> {
         let address = match target {
             Target::Variable(leaf) => {
+                let at = match leaf.place {
+                    Place::Byte(at) | Place::Bit(at, _) => at,
+                };
+                if at < DATA_START {
+                    let mut io_buf = [0u8; IO_BYTES];
+                    io_buf[INPUTS_START as usize..INPUTS_START as usize + INPUT_BYTES]
+                        .copy_from_slice(&self.io.inputs);
+                    io_buf[OUTPUTS_START as usize..OUTPUTS_START as usize + OUTPUT_BYTES]
+                        .copy_from_slice(&self.io.outputs);
+                    return self.artifact.symbols.read(&leaf, &io_buf);
+                }
                 return self.artifact.symbols.read(&leaf, self.machine.data());
             }
             Target::Address(address) => address,
@@ -165,7 +208,8 @@ impl Plc<'_> {
         }
     }
 
-    fn check(&self, number: usize, step: &Step) -> Vec<Failure> {
+    fn check(&self, number: usize, step: &Step, before_ends: &[u64]) -> Vec<Failure> {
+        let after_ends: Vec<u64> = self.machine.tasks().iter().map(|t| t.ends).collect();
         let failure = |expect: &Expect| {
             let actual = self.read(expect.target)?;
             let near = |e: f64, a: f64| e == a || (a - e).abs() <= step.tolerance;
@@ -180,8 +224,138 @@ impl Plc<'_> {
                 target: expect.name.clone(),
                 expected: Reading(expect.value.to_plain(&expect.ty)),
                 actual: Reading(actual.to_plain(&expect.ty)),
+                note: self.unfinished_task_note(expect, before_ends, &after_ends),
             })
         };
         step.expect.iter().filter_map(failure).collect()
+    }
+
+    fn unfinished_task_note(
+        &self,
+        expect: &Expect,
+        before_ends: &[u64],
+        after_ends: &[u64],
+    ) -> Option<String> {
+        match expect.target {
+            Target::Address(address) => {
+                if address.is_input() {
+                    return None;
+                }
+                let task_idx = self.unfinished_output_task(
+                    usize::from(address.byte()),
+                    usize::from(address.size()),
+                    address.bit(),
+                    before_ends,
+                    after_ends,
+                )?;
+                let task = &self.artifact.program.tasks[task_idx];
+                Some(format!(
+                    "task {:?} has not ended a run in this step",
+                    task.name
+                ))
+            }
+            Target::Variable(leaf) => {
+                let output_range = match leaf.place {
+                    Place::Bit(at, bit) if (OUTPUTS_START..DATA_START).contains(&at) => {
+                        Some(((at - OUTPUTS_START) as usize, 1usize, Some(bit)))
+                    }
+                    Place::Byte(at) if (OUTPUTS_START..DATA_START).contains(&at) => {
+                        let len = self.artifact.symbols.size(leaf.ty).max(1) as usize;
+                        Some(((at - OUTPUTS_START) as usize, len, None))
+                    }
+                    _ => None,
+                };
+                if let Some((byte, len, bit)) = output_range {
+                    if let Some(task_idx) =
+                        self.unfinished_output_task(byte, len, bit, before_ends, after_ends)
+                    {
+                        let task = &self.artifact.program.tasks[task_idx];
+                        if let Some((prog_name, prog_task)) =
+                            self.program_root_and_task(&expect.name)
+                        {
+                            if prog_task == task_idx {
+                                return Some(format!(
+                                    "PROGRAM {prog_name} (task {:?}) has not ended a run in this step",
+                                    task.name
+                                ));
+                            }
+                        }
+                        return Some(format!(
+                            "task {:?} has not ended a run in this step",
+                            task.name
+                        ));
+                    }
+                }
+                let (prog_name, task_idx) = self.program_root_and_task(&expect.name)?;
+                if after_ends.get(task_idx) == before_ends.get(task_idx) {
+                    let task = &self.artifact.program.tasks[task_idx];
+                    return Some(format!(
+                        "PROGRAM {prog_name} (task {:?}) has not ended a run in this step",
+                        task.name
+                    ));
+                }
+                None
+            }
+        }
+    }
+
+    fn program_root_and_task(&self, name: &str) -> Option<(&str, usize)> {
+        let first = name.split(['.', '[']).next().unwrap_or("");
+        let root = self.artifact.symbols.roots.iter().find(|r| {
+            r.name.eq_ignore_ascii_case(first)
+                && matches!(
+                    self.artifact.symbols.get(r.ty),
+                    Some(TypeDef::Structure {
+                        kind: Kind::Program,
+                        ..
+                    })
+                )
+        })?;
+        let task_idx = self.artifact.program.tasks.iter().position(|task| {
+            task.programs.iter().any(|&fn_idx| {
+                self.artifact
+                    .program
+                    .functions
+                    .get(usize::from(fn_idx))
+                    .is_some_and(|f| f.name.eq_ignore_ascii_case(&root.name))
+            })
+        })?;
+        Some((&root.name, task_idx))
+    }
+
+    fn unfinished_output_task(
+        &self,
+        byte: usize,
+        len: usize,
+        bit: Option<u8>,
+        before_ends: &[u64],
+        after_ends: &[u64],
+    ) -> Option<usize> {
+        self.artifact
+            .program
+            .tasks
+            .iter()
+            .enumerate()
+            .find_map(|(idx, task)| {
+                (task_writes_output(&task.written, byte, len, bit)
+                    && after_ends.get(idx) == before_ends.get(idx))
+                .then_some(idx)
+            })
+    }
+}
+
+fn task_writes_output(
+    written: &[u8; OUTPUT_BYTES],
+    byte: usize,
+    len: usize,
+    bit: Option<u8>,
+) -> bool {
+    match bit {
+        Some(bit) => written
+            .get(byte)
+            .is_some_and(|&mask| (mask >> bit) & 1 != 0),
+        None => {
+            (byte..byte.saturating_add(len)).any(|b| written.get(b).is_some_and(|&mask| mask != 0))
+        }
     }
 }

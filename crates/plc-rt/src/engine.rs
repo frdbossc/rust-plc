@@ -209,7 +209,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
             program.on_engine_fault(error);
             let code = program.fault_code();
             self.trace
-                .record(TraceSample::of_scan(self.cycle, &self.image, code, 0, 0));
+                .record(TraceSample::of_scan(self.cycle, &self.image, code, 0, 0, 0));
             self.trace.freeze();
             channels.trace.publish(self.trace.snapshot());
         }
@@ -392,12 +392,18 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
             if rearmed {
                 self.trace.rearm();
             }
+            let tasks_run = if inputs_are_known {
+                program.tasks_run()
+            } else {
+                0
+            };
             let froze = self.trace.record(TraceSample::of_scan(
                 cycle,
                 &forced,
                 program.fault_code(),
                 wakeup_jitter_ns,
                 exec_ns,
+                tasks_run,
             ));
             let due = !self.trace.is_frozen() && cycle.is_multiple_of(trace_divider);
             if rearmed || froze || due {

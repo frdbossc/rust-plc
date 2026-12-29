@@ -1044,3 +1044,85 @@ fn many_large_hidden_refs_and_ops_verify_in_bounded_memory() {
         mem2.bytes_max
     );
 }
+
+#[test]
+fn reset_task_stats_drop_runs_and_take_over() {
+    let mut b = Builder::new();
+    let fast_n = b.var(&0i32.to_le_bytes());
+    let slow_n = b.var(&0i32.to_le_bytes());
+    b.mark()
+        .op(load(DINT, fast_n))
+        .op(push(1))
+        .op(Op::Add { ty: IntType::I32 })
+        .op(store(DINT, fast_n))
+        .op(Op::Ret);
+    let fast = b.function("Fast", 0);
+
+    // Slow takes multiple slices.
+    for _ in 0..4 {
+        b.mark()
+            .op(load(DINT, slow_n))
+            .op(push(1))
+            .op(Op::Add { ty: IntType::I32 })
+            .op(store(DINT, slow_n));
+    }
+    b.op(Op::Ret);
+    let slow = b.function("Slow", 0);
+
+    let program = b.build_tasks(
+        DEFAULT_SCAN_US,
+        10_000,
+        5,
+        vec![
+            task_info("fast", 1, &[fast], &[]),
+            task_info("slow", 4, &[slow], &[]),
+        ],
+    );
+    let mut machine = start(program.clone());
+    let mut io = IoBytes::default();
+    machine.scan(1_000_000, &mut io).unwrap();
+    assert!(machine.is_open());
+    assert!(machine.slice_is_used_up());
+    assert_eq!(machine.tasks_run(), 0b11);
+    assert_eq!(machine.tasks()[0].starts, 1);
+    assert_eq!(machine.tasks()[1].open_scans, 1);
+
+    // drop_runs clears open runs, tick, slice_used_up, tasks_run, while keeping historical stats.
+    let alloc = measure(|| machine.drop_runs());
+    assert_eq!(alloc.count_total, 0);
+    assert!(!machine.is_open());
+    assert!(!machine.slice_is_used_up());
+    assert_eq!(machine.tasks_run(), 0);
+    assert_eq!(machine.tasks()[0].starts, 1);
+    assert_eq!(machine.tasks()[1].open_scans, 0);
+
+    // reset_task_stats zeroes all task stats with zero allocations.
+    let alloc = measure(|| machine.reset_task_stats());
+    assert_eq!(alloc.count_total, 0);
+    assert_eq!(machine.tasks()[0], plc_vm::TaskState::default());
+    assert_eq!(machine.tasks()[1], plc_vm::TaskState::default());
+    assert!(!machine.slice_is_used_up());
+    assert_eq!(machine.tasks_run(), 0);
+
+    // Run until slow ends (tick advances), hold(true), then take_over into a fresh machine:
+    // new machine gets fresh default stats, carries tick, and starts with holding = false.
+    machine.scan(1_000_000, &mut io).unwrap();
+    machine.hold(true);
+    while machine.is_open() {
+        machine.scan(1_000_000, &mut io).unwrap();
+    }
+    let mut next = start(program);
+    let alloc = measure(|| next.take_over(&machine, &plc_vm::CopyPlan::default()));
+    assert_eq!(alloc.count_total, 0);
+    assert_eq!(next.tasks()[0], plc_vm::TaskState::default());
+    assert_eq!(next.tasks()[1], plc_vm::TaskState::default());
+    // Next scan should NOT start slow immediately (tick is not a multiple of 4 yet unless we hit 4),
+    // and once tick reaches 4, holding is false so slow starts cleanly.
+    for _ in 0..4 {
+        next.scan(1_000_000, &mut io).unwrap();
+    }
+    assert!(
+        next.tasks()[1].starts >= 1,
+        "holding must be cleared on take_over"
+    );
+}
