@@ -327,7 +327,7 @@ fn start_values_convert_like_an_assignment() {
     for declaration in [
         "r : REAL := 5;",
         "d : DINT := INT#5;",
-        "s : STRING[2] := 'abc';",
+        "s : STRING[2] := 'ab';",
         "w : WORD := 5;",
     ] {
         accepted(&with(declaration));
@@ -469,6 +469,47 @@ fn variables_of_someone_else_have_no_start_value() {
             [("E0309", 2)],
             "{text}"
         );
+    }
+}
+
+// R-3.3.10
+#[test]
+fn a_start_value_that_is_cut_gives_a_warning() {
+    let block = "FUNCTION_BLOCK B VAR_INPUT s : STRING[2]; END_VAR END_FUNCTION_BLOCK";
+    let long = "abcde";
+    for (declaration, room) in [
+        ("VAR_GLOBAL\nx : STRING[3] := 'abcde'; END_VAR", 3),
+        ("VAR_GLOBAL CONSTANT\nx : STRING[3] := 'abcde'; END_VAR", 3),
+        ("VAR_GLOBAL\nx, y : STRING[3] := 'abcde'; END_VAR", 3),
+        ("VAR_GLOBAL\nx : STRING[4] := Long; END_VAR", 4),
+        (
+            "VAR_GLOBAL\nx : ARRAY[1..3] OF STRING[4] := ['a', 2('abcde')]; END_VAR",
+            4,
+        ),
+        ("TYPE\nT : STRING[4] := 'abcde'; END_TYPE", 4),
+        (
+            "TYPE\nT : STRUCT s : STRING[4] := 'abcde'; END_STRUCT; END_TYPE",
+            4,
+        ),
+        (
+            "FUNCTION_BLOCK C VAR\nb : B := (s := 'abcde'); END_VAR b(); END_FUNCTION_BLOCK",
+            2,
+        ),
+        (
+            "FUNCTION F VAR_INPUT\ns : STRING[1] := 'abcde'; END_VAR END_FUNCTION",
+            1,
+        ),
+    ] {
+        let globals = format!("VAR_GLOBAL CONSTANT Long : STRING[9] := '{long}'; END_VAR");
+        let found = check(&format!("{globals} {block} {declaration} {PROGRAM}"));
+        assert_eq!(short(&found), [("W0103", 2)], "{declaration}");
+        let text = format!("has 5 characters and STRING[{room}] holds {room}");
+        assert!(found[0].message.contains(&text), "{}", found[0].message);
+        assert_eq!(found[0].help.as_deref(), Some("declare STRING[5]"));
+    }
+    for fits in ["x : STRING[5] := 'abcde'", "x : STRING[3] := Short"] {
+        let globals = "VAR_GLOBAL CONSTANT Short : STRING := 'abc'; END_VAR";
+        accepted(&format!("{globals} VAR_GLOBAL {fits}; END_VAR {PROGRAM}"));
     }
 }
 

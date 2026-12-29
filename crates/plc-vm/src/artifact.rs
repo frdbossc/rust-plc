@@ -1,7 +1,7 @@
 //! The `.plcb` file: everything that the compiler makes and the runtime needs.
 //!
-//! `PLCB`, the version, the source hash, the parts of [`Program`], [`Symbols`] and [`Lines`] in
-//! the order of their fields, and a CRC-32 of everything before it. Numbers are little-endian,
+//! `PLCB`, the version, the source hash, the parts of [`Program`], [`Symbols`], [`Lines`] and
+//! [`Alarms`] in the order of their fields, and a CRC-32 of everything before it. Numbers are little-endian,
 //! and every list starts with its number of items as 4 bytes. A change here needs a new
 //! [`FORMAT_VERSION`].
 
@@ -14,10 +14,11 @@ use core::fmt;
 use sha2::{Digest, Sha256};
 
 use super::check::SymbolError;
-use super::memory::{MAX_NAMES, MAX_OPS, MAX_TABLE, MAX_TYPES};
+use super::memory::{MAX_ALARMS, MAX_NAMES, MAX_OPS, MAX_TABLE, MAX_TYPES};
 use super::{
-    op, verify, CaseRange, CaseTable, Elementary, Flags, Function, IndexTable, Kind, LineEntry,
-    Lines, Op, Place, Program, Symbol, Symbols, TypeDef, TypeId, VerifyError,
+    op, verify, AlarmClass, AlarmText, Alarms, CaseRange, CaseTable, Elementary, Flags, Function,
+    IndexTable, Kind, LineEntry, Lines, Op, Place, Program, Symbol, Symbols, TypeDef, TypeId,
+    VerifyError,
 };
 
 /// What the compiler makes and the runtime needs. Copies are cheap.
@@ -26,6 +27,8 @@ pub struct Artifact {
     pub program: Arc<Program>,
     pub symbols: Arc<Symbols>,
     pub lines: Arc<Lines>,
+    /// The texts of the alarms. [`Alarms::list`] gives all alarms.
+    pub alarms: Arc<Alarms>,
     /// See [`source_hash`].
     pub source_hash: [u8; 32],
 }
@@ -49,7 +52,7 @@ pub fn source_hash(files: &[(String, Vec<u8>)]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-pub const FORMAT_VERSION: u16 = 2;
+pub const FORMAT_VERSION: u16 = 3;
 const MAGIC: [u8; 4] = *b"PLCB";
 
 /// Why a file is refused.
@@ -66,6 +69,7 @@ pub enum ArtifactError {
     Program(VerifyError),
     Symbols(SymbolError),
     Lines,
+    Alarms,
 }
 
 impl fmt::Display for ArtifactError {
@@ -82,6 +86,7 @@ impl fmt::Display for ArtifactError {
             Self::Program(e) => write!(f, "the program is not valid: {e}"),
             Self::Symbols(e) => write!(f, "the table of variables is not valid: {e}"),
             Self::Lines => f.write_str("the table of lines is not valid"),
+            Self::Alarms => f.write_str("the table of alarms is not valid"),
         }
     }
 }
@@ -98,6 +103,7 @@ impl Artifact {
         self.program.put(&mut out);
         self.symbols.put(&mut out);
         self.lines.put(&mut out);
+        self.alarms.put(&mut out);
         let crc = crc32(&out);
         crc.put(&mut out);
         out
@@ -118,19 +124,28 @@ impl Artifact {
             return Err(ArtifactError::Checksum);
         }
 
-        let (source_hash, mut program, symbols, lines) =
+        let (source_hash, mut program, symbols, lines, alarms) =
             read(parts).ok_or(ArtifactError::Malformed)?;
         program.id = id;
         verify(&program).map_err(ArtifactError::Program)?;
         let checked = symbols.check(program.data_end);
         checked.map_err(ArtifactError::Symbols)?;
+        let names = symbols.check_standard_names();
+        names.map_err(ArtifactError::Symbols)?;
         if !lines.check(program.code.len()) {
             return Err(ArtifactError::Lines);
+        }
+        // An alarm that runs and isn't in the list would come without anybody seeing it.
+        let runs_alarm = |op: &Op| matches!(op, Op::RunAlarm { .. });
+        let is_missing = alarms.0.is_empty() && program.code.iter().any(runs_alarm);
+        if is_missing || !alarms.check(&symbols) {
+            return Err(ArtifactError::Alarms);
         }
         Ok(Self {
             program: Arc::new(program),
             symbols: Arc::new(symbols),
             lines: Arc::new(lines),
+            alarms: Arc::new(alarms),
             source_hash,
         })
     }
@@ -163,9 +178,10 @@ impl Symbols {
 }
 
 /// `None` also when something is left at the end.
-fn read(bytes: &[u8]) -> Option<([u8; 32], Program, Symbols, Lines)> {
+fn read(bytes: &[u8]) -> Option<([u8; 32], Program, Symbols, Lines, Alarms)> {
     let from = &mut Reader::new(bytes);
     let parts = (
+        Part::take(from)?,
         Part::take(from)?,
         Part::take(from)?,
         Part::take(from)?,
@@ -184,7 +200,7 @@ pub(super) struct Reader<'b> {
 
 impl<'b> Reader<'b> {
     fn new(bytes: &'b [u8]) -> Self {
-        // Names of POUs and files.
+        // Names of POUs and files, and texts of alarms.
         let texts = 2 * MAX_TABLE;
         Self { bytes, texts }
     }
@@ -215,7 +231,7 @@ macro_rules! operands {
         }
     )*};
 }
-operands!(bool u8 u16 u32 u64 i16 i32 i64 Elementary Kind);
+operands!(bool u8 u16 u32 u64 i16 i32 i64 Elementary Kind AlarmClass);
 
 /// Bytes without their number in front.
 impl<const N: usize> Part for [u8; N] {
@@ -275,6 +291,33 @@ impl Part for String {
     }
 }
 
+impl Part for Arc<str> {
+    const MIN: usize = String::MIN;
+    fn put(&self, out: &mut Vec<u8>) {
+        put_list(self.as_bytes(), out);
+    }
+    fn take(from: &mut Reader) -> Option<Self> {
+        String::take(from).map(Arc::from)
+    }
+}
+
+/// One byte tells whether there is one.
+impl<T: Part> Part for Option<T> {
+    const MIN: usize = bool::MIN;
+    fn put(&self, out: &mut Vec<u8>) {
+        self.is_some().put(out);
+        if let Some(value) = self {
+            value.put(out);
+        }
+    }
+    fn take(from: &mut Reader) -> Option<Self> {
+        Some(match bool::take(from)? {
+            true => Some(T::take(from)?),
+            false => None,
+        })
+    }
+}
+
 impl<A: Part, B: Part> Part for (A, B) {
     const MIN: usize = A::MIN + B::MIN;
     fn put(&self, out: &mut Vec<u8>) {
@@ -296,7 +339,7 @@ macro_rules! fields {
                 $(self.$field.put(out);)*
             }
             fn take(from: &mut Reader) -> Option<Self> {
-                Some(Self { $($field: <$ty>::take(from)?,)* $($extra: $value)? })
+                Some(Self { $($field: <$ty as Part>::take(from)?,)* $($extra: $value)? })
             }
         }
     )*};
@@ -315,6 +358,10 @@ fields! {
     TypeId { 0: u32 }
     Lines { files: Vec<String>, entries: Vec<LineEntry> }
     LineEntry { pc: u32, file: u16, line: u32 }
+    AlarmText [MAX_ALARMS as usize] {
+        owner: Option<TypeId>, member: u32, class: AlarmClass, text: Arc<str>
+    }
+    Alarms { 0: Vec<AlarmText> }
 }
 
 impl Part for Symbols {

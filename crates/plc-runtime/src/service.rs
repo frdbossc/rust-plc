@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use plc_core::SafeOutputs;
 use plc_fieldbus::{outputs_are_off, BusStatus};
-use plc_project::{Address, AfterBusFault, MachineConfig, RackSlot, Tag};
+use plc_project::{Address, AfterBusFault, MachineConfig, RackSlot, SafeOutput, SafeValue, Tag};
 use plc_rt::{
     spsc_channel, triple_buffer, JitterSnapshot, ScanChannels, SpscProducer, TripleBufferReader,
     TripleBufferWriter,
@@ -30,7 +31,7 @@ use crate::host::{Answer, Command, Frame, ProgramHost, Request, Requests, REQUES
 use crate::program::Outcome;
 use crate::retain::{Occasion, RetainFile};
 use crate::state::{Machine, State};
-use crate::{lock, Forces, Image, Trace, ENCODERS};
+use crate::{lock, Forces, Image, Trace, AQ_CHANNELS, DQ_BYTES, ENCODERS};
 
 pub use program::Upload;
 pub use views::{ChangeView, ForceView, IoView, SampleView, StatusView, TagView, TraceView};
@@ -161,6 +162,8 @@ pub struct Service {
     bus_status: Option<BusStatus>,
     /// Set when the scan thread is gone or hangs. Only a new process helps then.
     died: OnceLock<Cause>,
+    /// Set at startup when `--require-rt` is enabled and real-time setup failed.
+    run_blocked: OnceLock<String>,
     /// The fault text in the log and the start of the bus it belongs to, so that attempts that
     /// fail in the same way don't fill the log.
     logged_fault: Mutex<(u32, String)>,
@@ -187,8 +190,9 @@ impl Service {
         let (change_writer, changes) = spsc_channel();
         let (stop_writer, stops) = spsc_channel();
         let requests = Requests { changes, stops };
+        let safe_outputs = build_safe_outputs(&setup.config.safe_outputs);
         let (desk, scan_program) = Desk::new(setup.artifact, vm);
-        let host = ProgramHost::new(scan_program, requests, machine);
+        let host = ProgramHost::with_safe_outputs(scan_program, requests, machine, safe_outputs);
         let first = host.frame(0, &Image::new(), &JitterSnapshot::default());
         let (frame_writer, frame_reader) = triple_buffer(first);
         let (force_writer, force_reader) = triple_buffer(Forces::new());
@@ -243,6 +247,7 @@ impl Service {
             retain: Mutex::new(retain),
             bus_status: setup.bus_status,
             died: OnceLock::new(),
+            run_blocked: OnceLock::new(),
             logged_fault: Mutex::default(),
             stopping: AtomicBool::new(false),
             scan_is_over: AtomicBool::new(false),
@@ -254,6 +259,10 @@ impl Service {
     pub fn log(&self, severity: Severity, source: &'static str, message: String) {
         let cycle = self.frame().cycle;
         self.events.push(cycle, severity, source, message);
+    }
+
+    pub(crate) fn block_run(&self, reason: String) {
+        let _ = self.run_blocked.set(reason);
     }
 
     pub fn events(&self) -> Vec<Event> {
@@ -399,7 +408,14 @@ impl Service {
     /// `start`, `stop` or `reset`.
     pub fn command(&self, name: &str) -> Result<()> {
         let command = match name {
-            "start" => Command::Start,
+            "start" => {
+                if let Some(reason) = self.run_blocked.get() {
+                    return Err(ServiceError::Conflict(format!(
+                        "cannot start: --require-rt refused RUN because real-time settings failed: {reason}"
+                    )));
+                }
+                Command::Start
+            }
             "stop" => Command::Stop,
             "reset" => Command::Reset,
             _ => {
@@ -572,8 +588,7 @@ impl LateLog {
         if late > 0 {
             let us = period.as_micros();
             texts.push(format!(
-                "Scans that took longer than {us} us since the last such message: {late}. The time \
-                 in the program and its timers runs behind by that"
+                "Scans that took longer than {us} us since the last such message: {late}"
             ));
         }
         if lost > 0 {
@@ -616,6 +631,24 @@ impl EncoderLog {
         self.next = now + ENCODER_EVENT_INTERVAL;
         events
     }
+}
+
+fn build_safe_outputs(entries: &[SafeOutput]) -> SafeOutputs<DQ_BYTES, AQ_CHANNELS> {
+    let mut safe = SafeOutputs::new();
+    for entry in entries {
+        match (entry.address, entry.value) {
+            (Address::Dq { byte, bit }, SafeValue::Bool(value)) => {
+                safe.dq.set(usize::from(byte), bit, value);
+            }
+            (Address::Aq(channel), SafeValue::Int(value)) => {
+                if let Some(slot) = safe.aq.get_mut(usize::from(channel)) {
+                    *slot = i32::from(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    safe
 }
 
 fn no_answer() -> ServiceError {

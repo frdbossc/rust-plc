@@ -1,0 +1,46 @@
+name = "No flow, and then another fault: both are in the list, and the pump stays off until a reset"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 16383 }
+
+# The pump runs, but the flow never comes.
+[[step]]
+set = { "%IX0.2" = true }
+run_ms = 5100
+expect = { "%QX0.0" = false, "Main.FlowAlarm.Active" = true }
+
+# The wire breaks too.
+[[step]]
+set = { "%IX0.2" = false, "%IW64" = 0 }
+run_ms = 1100
+expect = { "Main.SignalAlarm.Active" = true, "Main.SignalAlarm.Waiting" = true, "Main.FlowAlarm.Active" = true, "Main.FlowAlarm.Waiting" = true }
+
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = false }
+
+# It is back, and shows 130 C.
+[[step]]
+set = { "%IX0.2" = false, "%IW64" = 23592 }
+run_ms = 1100
+expect = { "Main.HeatAlarm.Active" = true, "Main.HeatAlarm.Waiting" = true, "Main.SignalAlarm.Active" = true, "Main.FlowAlarm.Active" = true }
+
+[[step]]
+set = { "%IX0.2" = true }
+run_ms = 100
+expect = { "%QX0.0" = false, "%QX0.1" = true }
+
+# The reset takes away what is over, and only that.
+[[step]]
+set = { "%IX0.2" = false, "%IX0.4" = true }
+run_ms = 100
+expect = { "Main.FlowAlarm.Active" = false, "Main.SignalAlarm.Active" = false, "Main.HeatAlarm.Active" = true, "%QX0.1" = true }
+
+# Now the pump can run to cool, but not the heater.
+[[step]]
+set = { "%IX0.2" = true, "%IX0.4" = false }
+
+[[step]]
+set = { "%IX0.1" = true, "%IW64" = 16383 }
+run_ms = 100
+expect = { "%QX0.0" = true, "%QW64" = 0 }

@@ -1,4 +1,4 @@
-//! The standard blocks of chapters 9.2 to 9.4. The members are those of an instance, in the
+//! The standard blocks of chapters 9.2 to 9.4 and 9.10. The members are those of an instance, in the
 //! order in which a program sees them, with the hidden ones at the end.
 
 use plc_vm::Block;
@@ -70,7 +70,27 @@ pub fn run(block: Block, m: &mut [V], now: i128) {
             (m[5], m[6], m[7]) = (V::Bool(cv >= pv), V::Bool(cv <= 0), V::Int(cv));
             (m[8], m[9]) = (m[0].clone(), m[1].clone());
         }
+        Block::Alarm => panic!("an alarm needs its properties"),
     }
+}
+
+/// Chapter 9.10. `Signal`, `Delay`, `Ack`, `Active` and `Waiting`, then `Signal` and `Ack` of the
+/// last call, how long the signal is there, and the time of the last call.
+pub fn alarm(m: &mut [V], now: i128, needs_ack: bool) {
+    let (signal, delay, ack) = (on(&m[0]), int(&m[1]), on(&m[2]));
+    let is_pressed = ack && !on(&m[6]);
+    let mut waiting = on(&m[4]) && !is_pressed;
+    let since = match signal && on(&m[5]) {
+        true => (int(&m[7]) + now - int(&m[8])).min(delay.max(0)),
+        false => 0,
+    };
+    let active = signal && since >= delay;
+    if active && !on(&m[3]) {
+        waiting |= needs_ack;
+    }
+    (m[3], m[4]) = (V::Bool(active), V::Bool(waiting));
+    (m[5], m[6]) = (V::Bool(signal), V::Bool(ack));
+    (m[7], m[8]) = (V::Int(since), V::Int(now));
 }
 
 fn timer(block: Block, m: &mut [V], now: i128) {

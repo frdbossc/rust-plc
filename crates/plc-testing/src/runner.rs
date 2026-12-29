@@ -1,12 +1,15 @@
 //! Runs a scenario on a compiled program in simulated time.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use plc_project::Address;
 use plc_vm::{plan, Artifact, Filter, IoBytes, Machine, Value, VmFault};
 
-use super::report::{Failure, Reading, ScenarioResult};
+use super::report::{Failure, Reading, ScenarioResult, TraceEntry};
 use super::scenario::{address_type, Expect, Restart, Scenario, Step, Target};
+
+const TRACE_LIMIT: usize = 32;
 
 /// Scans that one step takes: `run_ms` in whole scan periods, at least one.
 pub fn scans(run_ms: u32, period_us: u64) -> u64 {
@@ -15,12 +18,26 @@ pub fn scans(run_ms: u32, period_us: u64) -> u64 {
 
 /// Runs the scenario from fresh state and stops after the first step with a failed check.
 pub fn run(scenario: &Scenario, artifact: &Artifact, period_us: u64) -> ScenarioResult {
+    let mut executed_pcs = vec![false; artifact.program.code.len()];
+    run_with_coverage(scenario, artifact, period_us, &mut executed_pcs)
+}
+
+/// Runs the scenario from fresh state, recording executed instruction addresses into
+/// `executed_pcs` and capturing the last scans when the scenario fails.
+pub fn run_with_coverage(
+    scenario: &Scenario,
+    artifact: &Artifact,
+    period_us: u64,
+    executed_pcs: &mut [bool],
+) -> ScenarioResult {
     let mut plc = Plc {
         artifact,
         machine: Machine::new(Arc::clone(&artifact.program)),
         io: IoBytes::default(),
         period_us: period_us.max(1),
         scans_done: 0,
+        executed_pcs,
+        trace: VecDeque::with_capacity(TRACE_LIMIT),
     };
     let mut failures = Vec::new();
     let mut error = None;
@@ -38,13 +55,21 @@ pub fn run(scenario: &Scenario, artifact: &Artifact, period_us: u64) -> Scenario
             break;
         }
     }
+    let passed = failures.is_empty() && error.is_none();
+    let simulated_ms = plc.simulated_ms();
+    let trace = if passed {
+        Vec::new()
+    } else {
+        plc.trace.into_iter().collect()
+    };
     ScenarioResult {
         file: scenario.file.clone(),
         name: scenario.name.clone(),
-        passed: failures.is_empty() && error.is_none(),
-        simulated_ms: plc.simulated_ms(),
+        passed,
+        simulated_ms,
         failures,
         error,
+        trace,
     }
 }
 
@@ -54,6 +79,8 @@ struct Plc<'a> {
     io: IoBytes,
     period_us: u64,
     scans_done: u64,
+    executed_pcs: &'a mut [bool],
+    trace: VecDeque<TraceEntry>,
 }
 
 impl Plc<'_> {
@@ -87,7 +114,20 @@ impl Plc<'_> {
         }
         for _ in 0..scans(step.run_ms, self.period_us) {
             self.scans_done += 1;
-            self.machine.scan(self.period_us * 1000, &mut self.io)?;
+            let result = self.machine.scan_with_coverage(
+                self.period_us * 1000,
+                &mut self.io,
+                self.executed_pcs,
+            );
+            if self.trace.len() == TRACE_LIMIT {
+                self.trace.pop_front();
+            }
+            self.trace.push_back(TraceEntry::from_io(
+                self.scans_done,
+                self.simulated_ms(),
+                &self.io,
+            ));
+            result?;
         }
         Ok(())
     }

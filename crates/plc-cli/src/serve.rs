@@ -372,7 +372,7 @@ async fn build(State(s): Shared, request: Request) -> Response {
 }
 
 async fn test(State(s): Shared, request: Request) -> Response {
-    let work = |s: &Service, NoOptions {}| testing::test_command(&s.dir);
+    let work = |s: &Service, NoOptions {}| testing::test_command(&s.dir, None);
     command(s, request, "test", work).await
 }
 

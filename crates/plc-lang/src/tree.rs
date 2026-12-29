@@ -1,7 +1,7 @@
 //! The checked program: every name is found, every value has a type, and every conversion is
 //! written out. The emitter makes instructions of it and decides nothing about types.
 
-use plc_vm::Block;
+use plc_vm::{AlarmClass, Block};
 
 use super::ast::PouKind;
 use super::literal::{Address, Value};
@@ -49,9 +49,19 @@ pub struct Variable {
     /// Declared as RETAIN.
     pub retain: bool,
     pub start: Start,
+    /// For a variable of type `ALARM`.
+    pub alarm: Option<Alarm>,
     pub at: Option<Address>,
     pub file: FileId,
     pub span: Span,
+}
+
+/// The properties of an `ALARM` (R-9.10.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alarm {
+    pub class: AlarmClass,
+    pub needs_ack: bool,
+    pub text: String,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]

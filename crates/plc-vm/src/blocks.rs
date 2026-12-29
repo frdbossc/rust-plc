@@ -8,8 +8,8 @@ use super::op::operand_enum;
 use super::symbols::{Elementary, Flags};
 
 operand_enum! {
-    /// The operand of `BLOCK`.
-    Block { Ton, Tof, Tp, RTrig, FTrig, Sr, Rs, Ctu, Ctd, Ctud, }
+    /// The operand of `BLOCK`, except for `Alarm`.
+    Block { Ton, Tof, Tp, RTrig, FTrig, Sr, Rs, Ctu, Ctd, Ctud, Alarm, }
 }
 
 /// One member of an instance.
@@ -87,6 +87,20 @@ const CTUD: &[BlockMember] = &[
     member("$CD", Bool, 7, Flags::HIDDEN),
 ];
 
+/// The places of a `TON` with other names, and the acknowledgement in the gap. `$Ack` is `Ack` of
+/// the last call. The text, the class and `NeedsAck` aren't here: see [`Alarms`](super::Alarms).
+const ALARM: &[BlockMember] = &[
+    member("Signal", Bool, 0, Flags::INPUT),
+    member("Delay", Time, 8, Flags::INPUT),
+    member("Ack", Bool, 3, Flags::INPUT),
+    member("Active", Bool, 1, Flags::OUTPUT),
+    member("Waiting", Bool, 4, Flags::OUTPUT),
+    member("$Signal", Bool, 2, Flags::HIDDEN),
+    member("$Ack", Bool, 5, Flags::HIDDEN),
+    member("$ET", Time, 16, Flags::HIDDEN),
+    member("$TIME", Time, 24, Flags::CLOCK),
+];
+
 impl Block {
     /// The name in a program.
     pub const fn name(self) -> &'static str {
@@ -101,6 +115,7 @@ impl Block {
             Self::Ctu => "CTU",
             Self::Ctd => "CTD",
             Self::Ctud => "CTUD",
+            Self::Alarm => "ALARM",
         }
     }
 
@@ -120,6 +135,7 @@ impl Block {
             Self::Ctu => CTU,
             Self::Ctd => CTD,
             Self::Ctud => CTUD,
+            Self::Alarm => ALARM,
         }
     }
 
@@ -132,7 +148,7 @@ impl Block {
     /// Bytes of an instance, a multiple of [`Block::align`].
     pub const fn size(self) -> u32 {
         match self {
-            Self::Ton | Self::Tof | Self::Tp => 32,
+            Self::Ton | Self::Tof | Self::Tp | Self::Alarm => 32,
             Self::RTrig | Self::FTrig | Self::Sr | Self::Rs => 3,
             Self::Ctu | Self::Ctd => 8,
             Self::Ctud => 12,
@@ -141,7 +157,7 @@ impl Block {
 
     pub const fn align(self) -> u32 {
         match self {
-            Self::Ton | Self::Tof | Self::Tp => 8,
+            Self::Ton | Self::Tof | Self::Tp | Self::Alarm => 8,
             Self::RTrig | Self::FTrig | Self::Sr | Self::Rs => 1,
             Self::Ctu | Self::Ctd | Self::Ctud => 2,
         }
@@ -149,7 +165,8 @@ impl Block {
 }
 
 /// Runs `block` on its instance, which starts at `memory[0]`. `now_ns` is the program time.
-/// Does nothing when `memory` is shorter than [`Block::size`].
+/// Does nothing when `memory` is shorter than [`Block::size`], and for [`Block::Alarm`], which
+/// needs [`run_alarm`].
 pub fn run(block: Block, memory: &mut [u8], now_ns: i64) {
     match block {
         Block::Ton | Block::Tof | Block::Tp => {
@@ -186,6 +203,24 @@ pub fn run(block: Block, memory: &mut [u8], now_ns: i64) {
                 up_down(m);
             }
         }
+        Block::Alarm => {}
+    }
+}
+
+/// Runs an `ALARM` (R-9.10.6). `needs_ack` stands in its declaration, and never changes.
+pub fn run_alarm(memory: &mut [u8], now_ns: i64, needs_ack: bool) {
+    let Some(m) = memory.first_chunk_mut::<32>() else {
+        return;
+    };
+    let (was_active, ack) = (m[1] != 0, m[3] != 0);
+    if ack && m[5] == 0 {
+        m[4] = 0;
+    }
+    m[5] = u8::from(ack);
+    // `Signal`, `Delay` and `Active` are where `TON` has `IN`, `PT` and `Q`.
+    timer(Block::Ton, m, now_ns);
+    if m[1] != 0 && !was_active && needs_ack {
+        m[4] = 1;
     }
 }
 

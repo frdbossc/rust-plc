@@ -126,7 +126,6 @@ fn a_change_goes_to_a_running_plc() {
         let forced = send(command, r#"{"other_machine": true}"#);
         assert_eq!(forced["ok"], true, "{forced}");
     }
-    drop(run);
     plc.stop();
     assert_eq!(online(&service)["state"], "unknown");
 }

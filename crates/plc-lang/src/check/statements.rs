@@ -129,7 +129,13 @@ impl<'a> Checker<'a, '_> {
             }
         }
         // The value can have errors of its own.
-        let operand = self.expression(value);
+        let operand = match &found {
+            Ok(found) => {
+                let ty = Self::place_type(&found.place);
+                self.wanting(ty, |c| c.expression(value))
+            }
+            Err(_) => self.expression(value),
+        };
         let found = found?;
         self.check_writable(&found, target.span)?;
         let value = self.assigned(operand, Self::place_type(&found.place), value.span)?;

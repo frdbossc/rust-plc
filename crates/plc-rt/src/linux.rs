@@ -155,10 +155,11 @@ pub fn apply_rt_settings(cfg: &RtConfig) -> RtApplyReport {
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = cfg;
-        report
-            .warnings
-            .push("non-Linux host: SCHED_FIFO/affinity/mlockall skipped".to_string());
+        if cfg.lock_memory || cfg.cpu_core.is_some() || cfg.fifo_priority.is_some() {
+            report
+                .warnings
+                .push("non-Linux host: SCHED_FIFO/affinity/mlockall skipped".to_string());
+        }
     }
 
     if cfg.prefault_stack_bytes > 0 {

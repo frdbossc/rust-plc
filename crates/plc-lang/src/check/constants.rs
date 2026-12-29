@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use plc_vm::memory::MAX_TYPE_DEPTH;
+use plc_vm::Block;
 
 use super::expressions::Operand;
 use super::*;
@@ -140,7 +141,7 @@ impl<'a> Checker<'a, '_> {
 
     /// A constant that converts to `ty`, which has integers as its values.
     pub(super) fn constant_of(&mut self, node: &'a Node<Expr>, ty: TypeId) -> Outcome<i128> {
-        let operand = self.constant_operand(&node.value, node.span);
+        let operand = self.wanting(ty, |c| c.constant_operand(&node.value, node.span));
         let value = self.assigned(operand, ty, node.span)?;
         self.constant_number(&value, node.span)
     }
@@ -171,6 +172,9 @@ impl<'a> Checker<'a, '_> {
                     }
                     Type::Array { .. } => "an array has a list of values: [1, 2, 3(0)]",
                     Type::Structure(_) => "a structure has names and values: (A := 1, B := 2)",
+                    Type::StandardBlock(Block::Alarm) => {
+                        "an ALARM has names and values: (Text := 'No water')"
+                    }
                     _ => "an instance has names and values of inputs: (PT := T#5s)",
                 };
                 Err(self.report(codes::BAD_START_VALUE, start.span, form))
@@ -180,12 +184,37 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
-    fn single_start(&mut self, value: &'a Expr, span: Span, ty: TypeId) -> Outcome<Start> {
-        let operand = self.constant_operand(value, span);
+    pub(super) fn single_start(
+        &mut self,
+        value: &'a Expr,
+        span: Span,
+        ty: TypeId,
+    ) -> Outcome<Start> {
+        let operand = self.wanting(ty, |c| c.constant_operand(value, span));
+        self.warn_when_cut(&operand, ty, span);
         let value = self.assigned(operand, ty, span)?;
         match evaluate(&self.types, &value) {
             Ok(value) => Ok(Start::Value(value)),
             Err(failure) => Err(self.report_constant(failure, span)),
+        }
+    }
+
+    /// A text that is too long for the string that starts with it (R-3.3.10).
+    fn warn_when_cut(&mut self, operand: &Operand, ty: TypeId, span: Span) {
+        let (Type::Text(room), Operand::Typed(value)) = (self.types.get(ty), operand) else {
+            return;
+        };
+        let room = usize::from(*room);
+        if let Ok(Value::Text(text)) = evaluate(&self.types, value) {
+            if text.len() > room {
+                let message = format!(
+                    "this text has {} characters and {} holds {room}: the end is cut off",
+                    text.len(),
+                    self.types.name(ty)
+                );
+                self.warn(codes::TEXT_IS_CUT, span, message);
+                self.help(format!("declare STRING[{}]", text.len()));
+            }
         }
     }
 
@@ -277,7 +306,7 @@ impl<'a> Checker<'a, '_> {
         Ok(Start::Members(Arc::from(result)))
     }
 
-    fn start_member(
+    pub(super) fn start_member(
         &mut self,
         name: &'a ast::Name,
         value: &'a Node<ast::Start>,
@@ -302,7 +331,11 @@ impl<'a> Checker<'a, '_> {
                 let position =
                     members.position(|m| m.flags.input && m.name.eq_ignore_ascii_case(&name.text));
                 let Some(position) = position else {
-                    return Err(self.only_inputs(name, &owner));
+                    let block = *block;
+                    return Err(match self.misplaced_property(block, name) {
+                        Some(reported) => reported,
+                        None => self.only_inputs(name, &owner),
+                    });
                 };
                 let member = TypeId::of(block.members()[position].ty);
                 let expression = match &value.value {

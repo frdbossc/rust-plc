@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use plc_project::Project;
-use plc_testing::report::ScenarioResult;
-use plc_testing::{runner, scenario};
+use plc_testing::report::{Coverage, ScenarioResult};
+use plc_testing::{junit, runner, scenario};
 use serde_json::Value;
 
 use crate::args::DeployOptions;
@@ -16,15 +16,15 @@ use crate::project::{check, report, Checked};
 use crate::remote::show;
 use crate::watch;
 
-pub fn test_command(dir: &Path) -> Outcome {
+pub fn test_command(dir: &Path, junit: Option<&Path>) -> Outcome {
     match check(dir) {
-        Ok(checked) => run_tests(dir, &checked).0,
+        Ok(checked) => run_tests(dir, &checked, junit).0,
         Err(outcome) => outcome,
     }
 }
 
 /// Runs every scenario file in path order. The flag is true when all passed.
-fn run_tests(dir: &Path, checked: &Checked) -> (Outcome, bool) {
+fn run_tests(dir: &Path, checked: &Checked, junit_path: Option<&Path>) -> (Outcome, bool) {
     let outcome = Outcome::ok();
     let files = match scenario::files(dir) {
         Ok(files) => files,
@@ -36,13 +36,20 @@ fn run_tests(dir: &Path, checked: &Checked) -> (Outcome, bool) {
 
     let mut problems = Vec::new();
     let mut results = Vec::new();
+    let mut load_errors = Vec::new();
     let mut lines = Vec::new();
     let mut failed = 0;
+    let mut executed_pcs = vec![false; checked.artifact.program.code.len()];
     let period_us = checked.project.config.plc.scan_period_us;
     for file in &files {
         match scenario::load(dir, file, &checked.artifact) {
             Ok(loaded) => {
-                let result = runner::run(&loaded, &checked.artifact, period_us);
+                let result = runner::run_with_coverage(
+                    &loaded,
+                    &checked.artifact,
+                    period_us,
+                    &mut executed_pcs,
+                );
                 failed += usize::from(!result.passed);
                 describe(&result, &mut lines);
                 results.push(result);
@@ -50,14 +57,20 @@ fn run_tests(dir: &Path, checked: &Checked) -> (Outcome, bool) {
             Err(found) => {
                 failed += 1;
                 lines.push(format!("FAIL  {file}: not run"));
+                let mut messages = Vec::new();
                 for problem in found {
                     let problem = Diagnostic::error(SCENARIO_FILE, problem);
-                    lines.push(format!("      {problem}"));
+                    let text = problem.to_string();
+                    lines.push(format!("      {text}"));
+                    messages.push(text);
                     problems.push(problem);
                 }
+                load_errors.push((file.clone(), messages));
             }
         }
     }
+
+    let coverage = Coverage::from_executed(&checked.artifact.lines, &executed_pcs);
 
     // Not `report` for the whole list: the problems of scenario files are already in `lines`.
     let mut outcome = outcome;
@@ -65,7 +78,34 @@ fn run_tests(dir: &Path, checked: &Checked) -> (Outcome, bool) {
         outcome.note(&warning.to_string());
     }
     let all: Vec<&Diagnostic> = checked.warnings.iter().chain(&problems).collect();
-    outcome = outcome.field("problems", all).field("scenarios", &results);
+    outcome = outcome
+        .field("problems", all)
+        .field("scenarios", &results)
+        .field("coverage", &coverage);
+
+    let mut junit_error = None;
+    if let Some(path) = junit_path {
+        let xml = junit::render(
+            &checked.project.config.plc.name,
+            &results,
+            &load_errors,
+            Some(&coverage),
+        );
+        let target = if path.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+            Path::new(".").join(path)
+        } else {
+            path.to_path_buf()
+        };
+        match write_atomically(&target, xml.as_bytes()) {
+            Ok(()) => {
+                outcome = outcome.field("junit", path.display().to_string());
+            }
+            Err(e) => {
+                junit_error = Some(format!("cannot write {}: {e}", path.display()));
+            }
+        }
+    }
+
     for line in lines {
         outcome = outcome.text(line);
     }
@@ -74,12 +114,23 @@ fn run_tests(dir: &Path, checked: &Checked) -> (Outcome, bool) {
             "no tests: there is no .toml file under {}/tests",
             dir.display()
         );
+        let message = match junit_error {
+            Some(err) => format!("{message}; {err}"),
+            None => message,
+        };
         return (outcome.fail(message), false);
     }
     outcome = outcome.text(format!("{} passed, {failed} failed", files.len() - failed));
     if failed > 0 {
         let message = format!("{failed} of {} scenario files failed", files.len());
+        let message = match junit_error {
+            Some(err) => format!("{message}; {err}"),
+            None => message,
+        };
         return (outcome.fail(message), false);
+    }
+    if let Some(err) = junit_error {
+        return (outcome.fail(err), false);
     }
     (outcome, true)
 }
@@ -126,7 +177,7 @@ pub fn deploy_command(dir: &Path, options: &DeployOptions, url: &str) -> Outcome
         outcome.note("warning: the tests were skipped, this program is not tested");
         outcome
     } else {
-        let (outcome, passed) = run_tests(dir, &checked);
+        let (outcome, passed) = run_tests(dir, &checked, None);
         if !passed {
             return outcome;
         }

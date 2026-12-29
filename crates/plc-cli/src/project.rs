@@ -1,5 +1,8 @@
 //! `check` and `build`.
 
+#[path = "hardware.rs"]
+mod hardware;
+
 use std::path::Path;
 
 use plc_lang::{codes, compile, Limits, SourceFile};
@@ -67,6 +70,11 @@ pub fn load(dir: &Path) -> Result<Checked, Vec<Diagnostic>> {
     })?;
     let mut warnings = found;
     warnings.extend(tags::check(&project, &artifact.symbols));
+    let hw = hardware::check(&project, &files, &artifact);
+    if !hw.errors.is_empty() {
+        return Err(hw.errors);
+    }
+    warnings.extend(hw.warnings);
     Ok(Checked {
         project,
         artifact,

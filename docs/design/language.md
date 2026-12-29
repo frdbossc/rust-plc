@@ -287,6 +287,7 @@ Each task gets its own memory for work when tasks come (PLAN 2.12). How tasks sh
 | 8F | `STR_TO_I s w` | A → I | |
 | 90 to 92 | `STR_TO_B s` `STR_TO_F s` `STR_TO_D s` | A → x | |
 | A0 | `BLOCK b` | A(n) → | runs a standard block: TON TOF TP R_TRIG F_TRIG SR RS CTU CTD CTUD |
+| A2 | `ALARM b` | A(32) → | runs an ALARM; `b` is `NeedsAck` of its declaration |
 | A1 | `NOW` | → I | program time |
 
 Notes:
@@ -359,6 +360,7 @@ REF_GET 0;  CALL_FB 0
 | `retained` | the bytes of the retained variables |
 | `plan` | `CopyPlan` for section 9 |
 | `artifact` | the `.plcb` file |
+| `alarms` | the texts of the alarms, and the list of all alarms of a program |
 | `fault` | `VmFault` |
 
 ```rust
@@ -372,7 +374,7 @@ pub struct Program {
     pub image: Box<[u8]>,               // start values: the memory from byte 192 up to the work area
     pub written: [u8; 80],              // bits of the outputs that the program writes
 }
-pub struct Artifact { pub program: Arc<Program>, pub symbols: Arc<Symbols>, pub lines: Arc<Lines>, pub source_hash: [u8; 32] }
+pub struct Artifact { pub program: Arc<Program>, pub symbols: Arc<Symbols>, pub lines: Arc<Lines>, pub alarms: Arc<Alarms>, pub source_hash: [u8; 32] }
 
 pub struct Machine { /* Arc<Program>, memory, refs, stack: Box<[u64; 2048]>, calls, now_ns, started */ }
 impl Machine {
@@ -409,15 +411,25 @@ A `Program` can be printed: one instruction on each line, with what it means.
 
 **Timers** use `plc_core::fb` as it is. The block keeps `IN` of the last call, `ET`, `Q` and the program time of the last call with `IN` TRUE (for `TOF` and `TP`: of the last call while they run or see an edge). It passes the difference as `dt_ns`. A timer that rests doesn't write a new time. `plc-core` needs a way to make a timer from its stored parts.
 
+### Alarms
+
+The properties of an `ALARM` belong to the declaration and not to the instance (R-9.10.4), so none of them is in the memory or in the symbols.
+
+- `NeedsAck` is the operand of `ALARM`. The compiler always knows the declaration, because an `ALARM` is never an element, a member that others can call, or a `VAR_IN_OUT`.
+- The class and the text are in `Alarms`, one entry for each declaration that the program uses. An entry names its variable by the type around it and the position in there, or by the position in the roots. Fifty instances of a block share one text.
+- `Alarms::list` makes the list of all alarms: the path, the places of `Active` and `Waiting`, the class and the text. It counts the alarms of each type first, so it never walks through an array without alarms. It allocates, so it runs outside the scan.
+- `decode` checks that there is exactly one entry for each variable of type `ALARM`, that this type has the members of the block at the same places, and that there are at most 5,000 alarms.
+- The file with retained variables has only the symbols. It needs no texts: the state of a retained alarm is copied like that of each block.
+
 ### Where an error happened
 
 `Lines` has a sorted list of `(first instruction, file, line)`, one entry for each change of line, and the names of the files. A search gives the line of an instruction. The line is that of the operator or the `[` that failed. The function list gives the POU, and `this` with the symbols gives the path of the instance. All of this is done outside the scan; the scan only passes on `VmFault`.
 
-### The `.plcb` file, version 2
+### The `.plcb` file, version 3
 
-Little-endian. `PLCB`, version (2 bytes), source hash (32), then the parts of `Program`, `Symbols` and `Lines` in the order above, each list with its number of items (4 bytes) first, and a CRC-32 of everything before it at the end.
+Little-endian. `PLCB`, version (2 bytes), source hash (32), then the parts of `Program`, `Symbols`, `Lines` and `Alarms` in the order above, each list with its number of items (4 bytes) first, and a CRC-32 of everything before it at the end.
 
-`decode` first checks the magic, version and CRC. It checks each number of items against the bytes that are left, and a list grows with what is really there. What has few bytes in the file and many in memory has its own limit: 1,000,000 instructions, 65,536 types, 250,000 names in the symbols (R-12.1.9), and 65,536 entries in each table. So the largest file that the HTTP API takes, 64 MiB, needs a few times its length and not more, whatever is in it. Only the memory of the `Machine` is larger, with its own limit of 16 MiB. It checks everything in section 6 before it returns, and it never panics. Bytes that are left at the end are refused too, so a file has one form. The source hash is the SHA-256 of, for each file in order of path: the length of the path and the path, the length of the text and the text. Lengths have 8 bytes. In the text CR LF counts as LF, so the same commit makes the same file on Windows and Linux. Nothing else in the file depends on line ends: it has line numbers, no positions, and no text can hold a line end (R-1.1.4).
+`decode` first checks the magic, version and CRC. It checks each number of items against the bytes that are left, and a list grows with what is really there. What has few bytes in the file and many in memory has its own limit: 1,000,000 instructions, 65,536 types, 250,000 names in the symbols (R-12.1.9), 5,000 declarations of alarms, and 65,536 entries in each table. So the largest file that the HTTP API takes, 64 MiB, needs a few times its length and not more, whatever is in it. Only the memory of the `Machine` is larger, with its own limit of 16 MiB. It checks everything in section 6 before it returns, and it never panics. Bytes that are left at the end are refused too, so a file has one form. The source hash is the SHA-256 of, for each file in order of path: the length of the path and the path, the length of the text and the text. Lengths have 8 bytes. In the text CR LF counts as LF, so the same commit makes the same file on Windows and Linux. Nothing else in the file depends on line ends: it has line numbers, no positions, and no text can hold a line end (R-1.1.4).
 
 ## 6. Verification
 
@@ -470,7 +482,7 @@ Symbols are checked too, by `Symbols::check`. The same function checks the symbo
 | SQRT | 2 |
 | other functions of `libm` | 16 |
 | `CASE` | 4 |
-| `BLOCK` | 4 |
+| `BLOCK`, `ALARM` | 4 |
 
 - The cost only depends on the instruction, not on the data. The verifier calculates none of it.
 - The default of 1,000,000 steps takes about 2 ms. So with the default an endless loop ends in FAULT before the watchdog, which waits at least 20 ms. A project that allows many more steps can't count on that: 100,000,000 steps take about 0.2 s, and then the watchdog ends the scan.
@@ -504,6 +516,8 @@ Measured in step J1 with `cargo bench -p plc-lang`, on the same laptop: a progra
 | reading and checking the text (9,000 lines, 280 KB) | 14 ms |
 | `compile`, all of it with the verifier | 17 ms |
 | writing the `.plcb` file and reading it back | 3 ms |
+| scan that calls 5,000 alarms, each with its condition | 123 microseconds |
+| `Alarms::list` of those, with the paths | 0.3 ms |
 
 | Choice | Effect |
 |---|---|
@@ -743,7 +757,7 @@ The switch (section 13) has made these changes, and [phase-1.md](phase-1.md) has
 | `VmProgram`, `VarImage`, `VmState` are `Copy`; 512 instructions | section 5 |
 | `/api/variables` is a list | an object with `total` and `variables` |
 | request body up to 1 MiB | up to `memory_kib` plus 24 MiB for a program, one at a time; 1 MiB for `/mcp`; 16 KiB for the rest |
-| `.plcb` and retain file version 1 | `.plcb` version 2 and retain file version 3; others are refused with a clear message |
+| `.plcb` and retain file version 1 | `.plcb` version 2 (3 since the alarms) and retain file version 3; others are refused with a clear message |
 
 `Hysteresis`, `Pid`, `RTrig` and `FTrig` of `plc-core` had no user any more and are deleted. The edges are in `plc_vm::blocks`.
 

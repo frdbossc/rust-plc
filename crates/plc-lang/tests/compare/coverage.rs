@@ -60,6 +60,9 @@ fn wanted() -> Vec<String> {
     for block in Block::ALL {
         add(format!("block {}", block.name()));
     }
+    for needs_ack in [true, false] {
+        add(format!("an alarm with NeedsAck {needs_ack}"));
+    }
     for place in [
         "a global variable",
         "Var of a Program",

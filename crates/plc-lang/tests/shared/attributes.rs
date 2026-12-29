@@ -1,8 +1,9 @@
 //! Compares each declaration of the source with its variable in the checked program: name, kind,
-//! RETAIN, address, type and whether it has a start value.
+//! RETAIN, address, type, whether it has a start value, and the properties of an `ALARM`.
 
-use plc_lang::ast::{Part, Section, SectionKind, TypeExpr};
-use plc_lang::tree::{Class, Variable};
+use plc_lang::ast::{self, Declaration, Expr, Part, Section, SectionKind, TypeExpr};
+use plc_lang::literal::{Literal, Value};
+use plc_lang::tree::{Alarm, Class, Variable};
 use plc_lang::types::{Start, TypeTable};
 use plc_lang::{analyze, SourceFile, Sources};
 
@@ -65,7 +66,10 @@ fn in_section<'v>(
                 TypeExpr::Name(_) => true,
                 TypeExpr::Bad(_) => false,
             };
-            let has_start = declaration.start.is_none() || variable.start != Start::Default;
+            let has_start = match &variable.alarm {
+                Some(alarm) => is_alarm(alarm, declaration),
+                None => declaration.start.is_none() || variable.start != Start::Default,
+            };
             let is_right = variable.name == *name.text
                 && variable.class == class
                 && variable.retain == section.retain.is_some()
@@ -78,4 +82,35 @@ fn in_section<'v>(
         }
     }
     None
+}
+
+/// Whether the properties are those of the declaration. What isn't a literal is only looked for.
+fn is_alarm(alarm: &Alarm, declaration: &Declaration) -> bool {
+    let Some(ast::Start::Members(members)) = declaration.start.as_ref().map(|s| &s.value) else {
+        return false;
+    };
+    let property = |name: &str| {
+        let mut members = members.iter();
+        let found = members.find(|(member, _)| member.text.eq_ignore_ascii_case(name));
+        found.map(|(_, value)| &value.value)
+    };
+    let is_text = match property("Text") {
+        Some(ast::Start::Value(Expr::Literal(Literal::Text(text)))) => {
+            alarm.text.chars().eq(text.iter().map(|b| char::from(*b)))
+        }
+        other => other.is_some() && !alarm.text.is_empty(),
+    };
+    let is_class = match property("Class") {
+        Some(ast::Start::Value(Expr::EnumValue(_, name))) => {
+            name.text.eq_ignore_ascii_case(alarm.class.name())
+        }
+        None => alarm.class.name() == "Error",
+        Some(_) => true,
+    };
+    let needs_ack = match property("NeedsAck") {
+        Some(ast::Start::Value(Expr::Literal(Literal::Typed(_, Value::Bool(value))))) => *value,
+        None => alarm.class.name() == "Error",
+        Some(_) => alarm.needs_ack,
+    };
+    is_text && is_class && needs_ack == alarm.needs_ack
 }

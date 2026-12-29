@@ -5,6 +5,7 @@ use std::sync::Arc;
 use plc_vm::memory::{MAX_DIMENSIONS, MAX_MEMORY, MAX_TEXT, MAX_TYPE_DEPTH};
 use plc_vm::Block;
 
+use super::alarms::ALARM_EXAMPLE;
 use super::*;
 use crate::ast::{Declaration, Part, Section, TypeBody, TypeExpr};
 use crate::stdlib::{is_standard, split_conversion};
@@ -39,6 +40,7 @@ impl<'a> Checker<'a, '_> {
     // Step 1: names
 
     pub(super) fn declare(&mut self, parsed: &'a [Parsed]) {
+        self.declare_alarm_class();
         for file in parsed {
             self.file = file.file;
             for part in &file.parts {
@@ -128,6 +130,13 @@ impl<'a> Checker<'a, '_> {
             return;
         }
         if let Some(first) = self.names.get(&NoCase(&name.text)) {
+            if matches!(first, Item::Type(ALARM_CLASS_INDEX)) {
+                let message = format!("'{}' is a type of the language", name.text);
+                let reported = self.report(codes::RESERVED_NAME, name.span, message);
+                let wrong = Item::Wrong(reported, self.file, name.span);
+                self.names.insert(NoCase(&name.text), wrong);
+                return;
+            }
             let (file, span) = match *first {
                 Item::Pou(i) => (self.pous[i].file, self.pous[i].ast.name.span),
                 Item::Type(i) => {
@@ -206,9 +215,10 @@ impl<'a> Checker<'a, '_> {
             class,
             retain: section.retain.is_some(),
             start: Start::Default,
+            alarm: None,
             value: Lazy::NotYet,
             depth: 0,
-            used: false,
+            used_in: Vec::new(),
         }
     }
 
@@ -253,15 +263,18 @@ impl<'a> Checker<'a, '_> {
             }
         }
         for declaration in &section.declarations {
-            if let (Some(start), InOut | External) = (&declaration.start, section.kind) {
-                let message =
-                    format!("a {keyword} has no start value: it is a variable of someone else");
-                self.report(codes::BAD_SECTION, start.span, message);
+            if let (Some(start), External) = (&declaration.start, section.kind) {
+                self.no_start_value(keyword, start.span);
             }
             if let Some(at) = &declaration.at {
                 self.check_at(section, declaration, at.span, pou);
             }
         }
+    }
+
+    fn no_start_value(&mut self, keyword: &str, span: Span) {
+        let message = format!("a {keyword} has no start value: it is a variable of someone else");
+        self.report(codes::BAD_SECTION, span, message);
     }
 
     /// R-3.7.2, without the type.
@@ -384,10 +397,23 @@ impl<'a> Checker<'a, '_> {
         let result = || pou.and_then(|pou| self.pous[pou].ast.result.as_ref());
         let node = info.declaration.map(|d| &d.ty).or_else(result);
         let kind = pou.map(|pou| self.pous[pou].ast.kind);
-        if let Some(node) = node {
-            self.elsewhere(file, pou, |c| {
-                c.check_block_place(ty, class, kind, node.span)
-            });
+        // An ALARM can't stand here at all, so its start value is no second mistake.
+        let start = info
+            .declaration
+            .filter(|d| class == Class::InOut && std::ptr::eq(&d.names[0], info.name))
+            .and_then(|d| d.start.as_ref())
+            .filter(|_| !self.is_alarm(ty));
+        if let Some(start) = start {
+            self.elsewhere(file, pou, |c| c.no_start_value("VAR_IN_OUT", start.span));
+        }
+        let Some(node) = node else {
+            return;
+        };
+        let is_right = self.elsewhere(file, pou, |c| {
+            c.check_block_place(ty, class, kind, node.span)
+        });
+        if let Err(reported) = is_right {
+            self.variable_mut(var).ty = Lazy::Done(TypeId::unknown(reported));
         }
     }
 
@@ -436,9 +462,10 @@ impl<'a> Checker<'a, '_> {
                     class: Class::Result,
                     retain: false,
                     start: Start::Default,
+                    alarm: None,
                     value: Lazy::NotYet,
                     depth: 0,
-                    used: false,
+                    used_in: Vec::new(),
                 };
                 self.pous[index].variables.push(info);
                 self.pous[index]
@@ -583,13 +610,22 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// R-4.6.3.
-    fn check_block_place(&mut self, ty: TypeId, class: Class, pou: Option<PouKind>, span: Span) {
+    fn check_block_place(
+        &mut self,
+        ty: TypeId,
+        class: Class,
+        pou: Option<PouKind>,
+        span: Span,
+    ) -> Outcome<()> {
         if !self.types.has_block(ty) {
-            return;
+            return Ok(());
         }
         let what = match class {
-            Class::InOut => return,
-            Class::Var if pou != Some(PouKind::Function) => return,
+            Class::InOut if self.is_alarm(ty) => {
+                "an ALARM can't be a VAR_IN_OUT, because its text stands where it is declared"
+            }
+            Class::InOut => return Ok(()),
+            Class::Var if pou != Some(PouKind::Function) => return Ok(()),
             Class::Var => "a FUNCTION keeps nothing between calls, so it can't have an instance",
             Class::Temp => "an instance must keep its values, so it can't be in VAR_TEMP",
             Class::Input => "an instance can't be copied; pass it as VAR_IN_OUT",
@@ -597,7 +633,7 @@ impl<'a> Checker<'a, '_> {
             Class::Result => "an instance can't be the result of a FUNCTION",
             Class::Constant => "an instance can't be a constant",
         };
-        self.report(codes::BAD_TYPE, span, what);
+        Err(self.report(codes::BAD_TYPE, span, what))
     }
 
     // Types
@@ -634,6 +670,7 @@ impl<'a> Checker<'a, '_> {
         bounds: &'a [(Node<ast::Expr>, Node<ast::Expr>)],
         element: &'a Node<TypeExpr>,
     ) -> Outcome<TypeId> {
+        let place = element.span;
         let element = self.good_type(element);
         let mut values = Vec::new();
         for (low, high) in bounds {
@@ -653,7 +690,14 @@ impl<'a> Checker<'a, '_> {
             );
             return Err(self.report(codes::BAD_BOUNDS, span, message));
         }
-        Ok(self.types.array(values, element?))
+        let element = element?;
+        if self.is_alarm(element) {
+            let message = "all alarms of an array would have the same text";
+            let reported = self.report(codes::BAD_TYPE, place, message);
+            self.help("put the ALARM in a FUNCTION_BLOCK, and make an array of that");
+            return Err(reported);
+        }
+        Ok(self.types.array(values, element))
     }
 
     fn array_bound(&mut self, node: &'a Node<ast::Expr>) -> Outcome<i32> {
@@ -1096,12 +1140,23 @@ impl<'a> Checker<'a, '_> {
                 .declaration
                 .is_some_and(|d| std::ptr::eq(d, declaration));
             if same {
-                let start = before.start.clone();
-                self.variable_mut(var).start = start;
+                let (start, alarm) = (before.start.clone(), before.alarm.clone());
+                let variable = self.variable_mut(var);
+                (variable.start, variable.alarm) = (start, alarm);
                 return;
             }
         }
         if class == Class::InOut || declaration.at.is_some() {
+            return;
+        }
+        if self.is_alarm(ty) {
+            // After an error there is no program that needs it.
+            if let Ok((start, alarm)) =
+                self.elsewhere(file, pou, |c| c.alarm(declaration, name, ty))
+            {
+                let variable = self.variable_mut(var);
+                (variable.start, variable.alarm) = (start, Some(alarm));
+            }
             return;
         }
         let start = self.elsewhere(file, pou, |c| c.declared_start(declaration, ty));
@@ -1168,6 +1223,19 @@ impl<'a> Checker<'a, '_> {
         let id = self.type_by_index(index, span);
         let start = match (&declaration.body, id) {
             (_, Err(reported)) => Err(reported),
+            // Each variable has a start value of its own, with its text. This one would be lost.
+            (
+                TypeBody::Alias {
+                    start: Some(start), ..
+                },
+                Ok(id),
+            ) if self.is_alarm(id) => self.elsewhere(file, None, |c| {
+                let message = "an ALARM has its start value where the variable is declared, \
+                                   not in a TYPE";
+                let reported = c.report(codes::BAD_PROPERTY, start.span, message);
+                c.help(ALARM_EXAMPLE);
+                Err(reported)
+            }),
             (TypeBody::Alias { ty, start }, Ok(id)) => {
                 self.elsewhere(file, None, |c| match start {
                     Some(start) => c.start_value(start, id, ty),

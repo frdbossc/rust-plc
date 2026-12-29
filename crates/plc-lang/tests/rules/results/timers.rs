@@ -6,10 +6,6 @@ use crate::run::*;
 
 const SCAN: i64 = 10 * MS;
 
-fn yes(value: bool) -> Value {
-    Value::Bool(value)
-}
-
 // R-9.1.1, R-9.1.4, R-9.1.5
 #[test]
 fn the_program_time() {

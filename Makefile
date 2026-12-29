@@ -25,8 +25,7 @@ run:
 	cargo run --release --bin plc-runtime -- --project $(PROJECT) --fieldbus sim --no-rt
 
 bench:
-	cargo run --release --bin plcctl -- build $(PROJECT)
-	cargo run --release --bin plc-runtime -- --project $(PROJECT) --fieldbus sim --no-rt --http off --period-us 500 --duration-s 5
+	cargo xtask bench
 
 clean:
 	cargo clean

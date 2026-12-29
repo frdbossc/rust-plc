@@ -19,8 +19,25 @@ pub use address::{Address, AddressError};
 pub use error::{Problem, ProjectError};
 pub use sources::{SourceError, SourceFile};
 
+/// Parses and validates `machine.toml` text in memory.
+pub fn parse_machine(text: &str) -> Result<MachineConfig, ProjectError> {
+    parse::machine(text)
+}
+
+/// Parses and validates `tags.toml` text in memory.
+pub fn parse_tags(text: &str) -> Result<Vec<Tag>, ProjectError> {
+    parse::tags(text)
+}
+
 const MACHINE_FILE: &str = "machine.toml";
 const TAGS_FILE: &str = "tags.toml";
+
+/// Current format version supported for `machine.toml` and `tags.toml`.
+pub const FORMAT_VERSION: u32 = 1;
+
+fn default_format_version() -> u32 {
+    FORMAT_VERSION
+}
 
 /// A loaded and checked project folder.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,10 +55,30 @@ pub struct Project {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachineConfig {
+    #[serde(default = "default_format_version")]
+    pub format_version: u32,
     pub plc: PlcConfig,
     #[serde(default)]
     pub limits: Limits,
     pub slots: Vec<RackSlot>,
+    #[serde(default)]
+    pub safe_outputs: Vec<SafeOutput>,
+}
+
+/// Safe value applied to an output when the PLC enters `FAULT`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SafeValue {
+    Bool(bool),
+    Int(i16),
+}
+
+/// One entry of `[safe_outputs]` in `machine.toml`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SafeOutput {
+    pub address: Address,
+    pub value: SafeValue,
 }
 
 /// What the program may use (section 12.2 of `docs/language.md`).

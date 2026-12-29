@@ -1,7 +1,7 @@
 //! Compiles a text, runs it, and reads variables by their path.
 
 use plc_lang::{compile, listing, Limits, SourceFile};
-use plc_vm::{Artifact, IoBytes, Machine, Value, VmFault};
+use plc_vm::{plan, Artifact, Filter, IoBytes, Machine, Value, VmFault};
 
 use crate::support::{main_with, source, typed_with};
 
@@ -22,7 +22,7 @@ pub fn compiled(files: &[SourceFile]) -> Artifact {
     let errors: Vec<_> = output
         .diagnostics
         .iter()
-        .filter(|d| d.code != "W0102")
+        .filter(|d| !matches!(d.code, "W0102" | "W0103"))
         .collect();
     let Some(artifact) = output.artifact.filter(|_| errors.is_empty()) else {
         let text = listing(files, &Limits::default()).unwrap_or_default();
@@ -33,8 +33,8 @@ pub fn compiled(files: &[SourceFile]) -> Artifact {
     };
     let read = Artifact::decode(&artifact.encode()).expect("the file");
     assert_eq!(
-        (&read.symbols, &read.lines),
-        (&artifact.symbols, &artifact.lines)
+        (&read.symbols, &read.lines, &read.alarms),
+        (&artifact.symbols, &artifact.lines, &artifact.alarms)
     );
     read
 }
@@ -67,6 +67,14 @@ impl Plc {
     pub fn step(&mut self, path: &str, value: Value, paths: &[&str]) -> String {
         self.set(path, value).scan();
         self.show_all(paths)
+    }
+
+    /// The new program with the values of this one.
+    pub fn change_to(self, mut new: Self, only: Filter) -> Self {
+        let (old, there) = (&self.artifact.symbols, &new.artifact.symbols);
+        let (plan, _) = plan(old, there, only).expect("a plan");
+        new.machine.take_over(&self.machine, &plan);
+        new
     }
 
     pub fn try_scan(&mut self) -> Result<(), VmFault> {
@@ -127,6 +135,10 @@ impl Plc {
         assert!(self.machine.write(at, &bytes), "{path}");
         self
     }
+}
+
+pub fn yes(value: bool) -> Value {
+    Value::Bool(value)
 }
 
 /// A BOOL as in a program, a number as digits, a TIME in nanoseconds, a string in quotes.

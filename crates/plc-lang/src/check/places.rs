@@ -196,11 +196,13 @@ impl<'a> Checker<'a, '_> {
                 Err(self.no_member(name, ty))
             }
             Type::StandardBlock(block) => {
+                let block = *block;
                 let mut members = block.members().iter();
                 let position = members
                     .position(|m| !m.flags.hidden && m.name.eq_ignore_ascii_case(&name.text));
                 let Some(position) = position else {
-                    return Err(self.no_member(name, ty));
+                    let property = self.misplaced_property(block, name);
+                    return Err(property.unwrap_or_else(|| self.no_member(name, ty)));
                 };
                 let member = &block.members()[position];
                 if member.flags.output {
@@ -343,13 +345,16 @@ impl<'a> Checker<'a, '_> {
         reported
     }
 
-    /// An enumeration that has a value with this name.
+    /// An enumeration that has a value with this name: the one that is wanted here, or else one
+    /// of the project, or else the one that each project has.
     fn enumeration_with(&mut self, value: &str) -> Option<String> {
         self.suggestions = self.suggestions.checked_sub(1)?;
-        self.type_infos.iter().find_map(|info| {
-            let Lazy::Done(ty) = info.ty else {
-                return None;
-            };
+        let (standard, own) = self.type_infos.split_at(ALARM_CLASS_INDEX + 1);
+        let types = own.iter().chain(standard).filter_map(|info| match info.ty {
+            Lazy::Done(ty) => Some(ty),
+            _ => None,
+        });
+        self.wanted.into_iter().chain(types).find_map(|ty| {
             let Type::Enumeration(enumeration) = self.types.get(ty) else {
                 return None;
             };

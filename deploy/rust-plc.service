@@ -1,15 +1,20 @@
 [Unit]
 Description=Rust PREEMPT_RT Soft-PLC Runtime
-After=network.target
+After=network-online.target
+Wants=network-online.target
 # Five starts in five minutes are enough. A scan that hangs after every start would otherwise
 # switch the outputs on and off all day.
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+# Systemd software watchdog in addition to the PC's /dev/watchdog hardware watchdog.
+WatchdogSec=15s
 # The project folder needs build/program.plcb: plcctl build /etc/rust-plc/project
-ExecStart=/usr/local/bin/plc-runtime --project /etc/rust-plc/project --cpu 2 --priority 80 --retain-path /var/lib/rust-plc/retain.bin
+# Change --fieldbus to modbus (or remove it to use `fieldbus` from machine.toml) as needed.
+ExecStart=/usr/local/bin/plc-runtime --project /etc/rust-plc/project --fieldbus ethercat --watchdog /dev/watchdog --cpu 2 --priority 80 --retain-path /var/lib/rust-plc/retain.bin
 # Exit codes: 0 a normal end, 1 stopped in a fault, 2 cannot start (wrong project, or it is in
 # use), 3 the scan hung. After 2 only a person can help.
 Restart=on-failure

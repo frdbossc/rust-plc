@@ -4,13 +4,15 @@
 //! [`reported`](super::reported) already makes sure that nothing is left out without an error.
 //! This finds what that can't see, and it knows nothing of how the checker works: it counts.
 
+use plc_vm::Block;
+
 use super::ast::{self, Node, Part, SectionKind, Stmt};
 use super::source::{FileId, Span};
 use super::tree::{
     Argument, Call, Checked, Expression, ExpressionKind, Place, Statement, StatementKind, Step,
-    Target,
+    Target, Variable,
 };
-use super::types::TypeId;
+use super::types::{Type, TypeId};
 use super::Parsed;
 
 /// What there is of something.
@@ -45,8 +47,8 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
                 seen.statements(&made.body);
                 seen.count.variables = made.variables.len();
                 // Everything has a type, or else it was left out somewhere.
-                let types = made.variables.iter().map(|v| v.ty);
-                seen.unknown |= types.into_iter().any(TypeId::is_unknown);
+                let is_unknown = |v: &Variable| is_incomplete(v, checked);
+                seen.unknown |= made.variables.iter().any(is_unknown);
                 if seen.count != source || seen.unknown {
                     let what = format!(
                         "a part of '{}' is missing ({source:?}, {:?}, unknown: {})",
@@ -59,9 +61,18 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
     }
     let first = checked.globals.first().map(|v| (v.file, v.span));
     let (file, span) = first.unwrap_or_default();
-    let unknown = checked.globals.iter().any(|v| v.ty.is_unknown());
+    let unknown = checked.globals.iter().any(|v| is_incomplete(v, checked));
     (checked.globals.len() != globals || unknown)
         .then(|| (file, span, "a global variable is missing".to_string()))
+}
+
+/// Without a type, or an `ALARM` without its text.
+fn is_incomplete(variable: &Variable, checked: &Checked) -> bool {
+    let is_alarm = matches!(
+        checked.types.get(variable.ty),
+        Type::StandardBlock(Block::Alarm)
+    );
+    variable.ty.is_unknown() || is_alarm != variable.alarm.is_some()
 }
 
 /// Each name is a variable, but `VAR_EXTERNAL` only names one of someone else.

@@ -595,3 +595,75 @@ fn limits_of_the_program() {
         assert!(error.starts_with("machine.toml:5: "), "{error}");
     }
 }
+
+#[test]
+fn safe_outputs_are_parsed_and_validated() {
+    let safe = |lines: &str| machine(&format!("{}[safe_outputs]\n{lines}\n", plc("")));
+    assert!(machine(&plc("")).unwrap().safe_outputs.is_empty());
+    assert!(safe("").unwrap().safe_outputs.is_empty());
+
+    let found =
+        safe("\"%QX0.1\" = true\n\"%QX0.3\" = false\n\"%QW64\" = 1000\n\"%QW66\" = -500").unwrap();
+    assert_eq!(
+        found.safe_outputs,
+        vec![
+            SafeOutput {
+                address: Address::Dq { byte: 0, bit: 1 },
+                value: SafeValue::Bool(true),
+            },
+            SafeOutput {
+                address: Address::Dq { byte: 0, bit: 3 },
+                value: SafeValue::Bool(false),
+            },
+            SafeOutput {
+                address: Address::Aq(0),
+                value: SafeValue::Int(1000),
+            },
+            SafeOutput {
+                address: Address::Aq(1),
+                value: SafeValue::Int(-500),
+            },
+        ]
+    );
+
+    // Rejects inputs, wrong types, out-of-range analog values, unknown addresses, and duplicates.
+    for line in [
+        "\"%IX0.0\" = true",
+        "\"%IW64\" = 10",
+        "\"%ID80\" = 0",
+        "\"%QX0.0\" = 1",
+        "\"%QW64\" = true",
+        "\"%QW64\" = 40000",
+        "\"%QW64\" = -40000",
+        "\"%QX9.0\" = true",
+        "\"%QX0.1\" = true\n\"qx0.1\" = false",
+    ] {
+        let error = safe(line).unwrap_err().to_string();
+        assert!(error.starts_with("machine.toml:"), "{line} -> {error}");
+    }
+}
+
+#[test]
+fn format_version_defaults_to_current_and_rejects_unsupported_versions() {
+    assert_eq!(machine(&plc("")).unwrap().format_version, FORMAT_VERSION);
+    assert_eq!(
+        machine(&format!("format_version = 1\n{}", plc("")))
+            .unwrap()
+            .format_version,
+        1
+    );
+    assert!(tags("format_version = 1\n").unwrap().is_empty());
+
+    for bad in [0u32, 2, 99] {
+        let err = machine_error(&format!("format_version = {bad}\n{}", plc("")));
+        assert_eq!(
+            err,
+            format!("machine.toml:1: format_version is {bad}, this tool supports format version {FORMAT_VERSION}")
+        );
+        let err = tags_error(&format!("format_version = {bad}\n"));
+        assert_eq!(
+            err,
+            format!("tags.toml:1: format_version is {bad}, this tool supports format version {FORMAT_VERSION}")
+        );
+    }
+}

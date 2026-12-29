@@ -6,9 +6,11 @@ use plc_lang::tree::Class;
 use crate::support::*;
 
 #[test]
-fn a_program_with_everything_has_no_errors_and_no_warnings() {
+fn a_program_with_everything_has_no_errors() {
     accepted(include_str!("../programs/all_statements.st"));
-    accepted(include_str!("../programs/constants.st"));
+    // It cuts a text on purpose.
+    let constants = include_str!("../programs/constants.st");
+    assert_eq!(errors(constants), [("W0103", 37)]);
 }
 
 const KEYWORDS: &[&str] = &[

@@ -2,7 +2,7 @@
 //! frees something.
 
 use allocation_counter::measure;
-use plc_core::{PlcError, PlcProgram};
+use plc_core::{AxisCommand, PlcError, PlcProgram, SafeOutputs};
 use plc_runtime::desk::Desk;
 use plc_runtime::fault::{Cause, Fault};
 use plc_runtime::host::{Answer, Command, REQUEST_QUEUE};
@@ -209,4 +209,76 @@ fn without_a_bus_each_turn_can_make_a_copy() {
     let (desk, bench) = Bench::starting(&program, machine(&program), State::Run);
     bench.lock().clock_step_ns = 1_000_000;
     assert_eq!(copies(&desk, &bench, 100), 100);
+}
+
+#[test]
+fn overrun_elapsed_time_advances_timers_only_while_running() {
+    let (desk, bench) = Bench::new(&counting(1, 0), State::Run);
+    // `Bench::new` ran 1 scan (t = 0); reading via `desk.variable` runs 1 more 1 ms scan.
+    assert_eq!(desk.variable(&bench, "Main.t.ET").unwrap().value, "T#1ms");
+
+    // Next scan in RUN took 25 ms (an overrun relative to the 1 ms period).
+    bench.lock().elapsed_ns = 25_000_000;
+    bench.turn();
+    bench.lock().elapsed_ns = 0;
+    assert_eq!(desk.variable(&bench, "Main.t.ET").unwrap().value, "T#27ms");
+
+    // Stop the PLC, then let a long elapsed_ns happen while stopped before starting again.
+    // Per R-9.1.3 program time stands still in STOP, so resuming only adds period_ns (1 ms).
+    assert_eq!(bench.command(Command::Stop), Outcome::Accepted);
+    bench.lock().elapsed_ns = 500_000_000;
+    bench.turn();
+    assert_eq!(bench.command(Command::Start), Outcome::Accepted);
+    bench.lock().elapsed_ns = 0;
+    assert_eq!(desk.variable(&bench, "Main.t.ET").unwrap().value, "T#29ms");
+}
+
+#[test]
+fn program_errors_latch_fault_do_not_rerun_apply_safe_outputs_and_stop_axes() {
+    // Configure safe values: %QX0.1 = true, %QW64 = 1200; all other outputs default to off.
+    let mut safe = SafeOutputs::new();
+    safe.dq.set(0, 1, true);
+    safe.aq[0] = 1_200;
+
+    let (desk, bench) = Bench::with_safe_outputs(&dividing(0), State::Stop, safe);
+    // Simulate an active axis command and energized outputs before the fault.
+    {
+        let mut t = bench.lock();
+        t.image.dq.set(0, 0, true);
+        t.image.aq[1] = 500;
+        t.image.axes_out[0] = AxisCommand {
+            control_word: 0x000F,
+            mode_of_op: 8,
+            target_position: 10_000,
+            target_velocity: 500,
+            target_torque: 100,
+        };
+    }
+
+    assert_eq!(bench.command(Command::Start), Outcome::Accepted);
+    let frame = bench.turn();
+    assert_eq!(frame.state, State::Fault);
+    // Safe values applied: %QX0.1 is on (bit 1 = 0x02), %QX0.0 is off, %QW64 = 1200, %QW66 = 0.
+    assert_eq!(frame.image.dq.byte(0), 0b0000_0010);
+    assert_eq!(frame.image.aq[0], 1_200);
+    assert_eq!(frame.image.aq[1], 0);
+    // Axes are stopped.
+    assert_eq!(frame.image.axes_out, [AxisCommand::default(); 2]);
+
+    // Subsequent scans stay latched in FAULT and never re-run the program.
+    for _ in 0..5 {
+        let next = bench.turn();
+        assert_eq!(next.state, State::Fault);
+        assert_eq!(next.fault, frame.fault);
+        assert_eq!(next.image.dq.byte(0), 0b0000_0010);
+        assert_eq!(next.image.aq[0], 1_200);
+        assert_eq!(next.image.axes_out, [AxisCommand::default(); 2]);
+    }
+    // Resetting clears FAULT into STOP, where all outputs are off (not the fault safe state).
+    assert_eq!(bench.command(Command::Reset), Outcome::Accepted);
+    let stopped = bench.turn();
+    assert_eq!(stopped.state, State::Stop);
+    assert_eq!(stopped.image.dq.byte(0), 0);
+    assert_eq!(stopped.image.aq[0], 0);
+    let _ = desk;
 }

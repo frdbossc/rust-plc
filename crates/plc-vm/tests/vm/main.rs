@@ -1,5 +1,6 @@
 //! Tests of the VM on programs that are made by hand or at random.
 
+mod alarms;
 mod builder;
 mod check;
 mod file;

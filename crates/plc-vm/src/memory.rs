@@ -28,6 +28,8 @@ pub const MAX_TABLE: usize = 1 << 16;
 pub const MAX_TYPES: usize = 1 << 16;
 /// Most names of types, variables, members and values of enumerations (R-12.1.9).
 pub const MAX_NAMES: usize = 250_000;
+/// Most alarms of a program (R-12.1.11).
+pub const MAX_ALARMS: u32 = 5_000;
 /// Most values on the stack in one function (R-12.1.3).
 pub const MAX_STACK: usize = 64;
 /// Most functions that are active at the same time, with the PROGRAM (R-12.1.4).

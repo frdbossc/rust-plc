@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use allocation_counter::measure;
-use plc_core::{PlcProgram, ScanContext};
+use plc_core::{PlcProgram, SafeOutputs, ScanContext};
 use plc_rt::{spsc_channel, JitterSnapshot, SpscProducer};
 use plc_runtime::desk::{Desk, Result, Scan};
 use plc_runtime::host::{Answer, Command, Frame, ProgramHost, Request, Requests, REQUEST_QUEUE};
@@ -42,6 +42,7 @@ pub fn artifact(names: Names, file: &str, write: impl FnOnce(&mut Builder, &Symb
         }),
         program: Arc::new(program),
         symbols: Arc::new(symbols),
+        alarms: Arc::default(),
         source_hash: [0; 32],
     };
     // Through the file, so the program has its number and everything is checked.
@@ -142,6 +143,8 @@ pub struct Turning {
     pub clock_ns: u64,
     /// From one turn to the next. So long that no copy has to wait for its turn.
     pub clock_step_ns: u64,
+    /// Real elapsed scan time passed in `ScanContext::elapsed_ns` (`0` = nominal `PERIOD_NS`).
+    pub elapsed_ns: u64,
     /// The scan before the next one ended too late.
     pub is_late: bool,
 }
@@ -152,6 +155,42 @@ pub struct Bench(Mutex<Turning>);
 impl Bench {
     pub fn new(artifact: &Artifact, start: State) -> (Desk, Bench) {
         let (desk, bench) = Self::starting(artifact, machine(artifact), start);
+        bench.lock().host.bus_started();
+        bench.turn();
+        (desk, bench)
+    }
+
+    pub fn with_safe_outputs(
+        artifact: &Artifact,
+        start: State,
+        safe: SafeOutputs<8, 8>,
+    ) -> (Desk, Bench) {
+        let (desk, scan) = Desk::new(artifact.clone(), machine(artifact));
+        let (requests, changes) = spsc_channel();
+        let (stops, stop_reader) = spsc_channel();
+        let lines = Requests {
+            changes,
+            stops: stop_reader,
+        };
+        let host = ProgramHost::with_safe_outputs(scan, lines, States::new(start, false), safe);
+        let image = Image::new();
+        let last = host.frame(0, &image, &JitterSnapshot::default());
+        let bench = Bench(Mutex::new(Turning {
+            host,
+            requests,
+            stops,
+            image,
+            cycle: 0,
+            last_id: 0,
+            last,
+            has_ended: false,
+            ends_in_next_wait: false,
+            turns_before_write: false,
+            clock_ns: 0,
+            clock_step_ns: 1_000_000_000,
+            elapsed_ns: 0,
+            is_late: false,
+        }));
         bench.lock().host.bus_started();
         bench.turn();
         (desk, bench)
@@ -186,6 +225,7 @@ impl Bench {
             turns_before_write: false,
             clock_ns: 0,
             clock_step_ns: 1_000_000_000,
+            elapsed_ns: 0,
             is_late: false,
         }))
     }
@@ -243,6 +283,7 @@ impl Turning {
         let ctx = ScanContext {
             cycle: self.cycle,
             period_ns: PERIOD_NS,
+            elapsed_ns: self.elapsed_ns,
             monotonic_ns: self.clock_ns,
             overrun: self.is_late,
             ..ScanContext::default()

@@ -38,7 +38,7 @@ This is the Structured Text of rust-plc, version 1. It follows IEC 61131-3, edit
 - **R-1.3.3** A name has at most 128 characters (E0306).
 - **R-1.3.4** The SCL forms `#name` and `"name"` are refused (E0108). The message says to write `name`. They are no part of the standard, and one name has one way to write it.
 - **R-1.3.5** A keyword from the table can't be a name (E0303).
-- **R-1.3.6** The names of standard functions and blocks of chapter 9, and of the conversions of chapter 5, can't be the name of a POU or a type (E0303). That includes the conversions that the enumerations of the project bring, such as `Mode_TO_INT`, with every name of the enumeration (R-4.3.6). They can be the name of a variable, a parameter or a member: `Left : BOOL;` is fine, and `LEFT(s, 2)` still calls the function.
+- **R-1.3.6** The names of standard functions, blocks and types of chapter 9, and of the conversions of chapter 5, can't be the name of a POU or a type (E0303). That includes the conversions that the enumerations of the project bring, such as `Mode_TO_INT`, with every name of the enumeration (R-4.3.6). They can be the name of a variable, a parameter or a member: `Left : BOOL;` is fine, and `LEFT(s, 2)` still calls the function. `Alarm : INT;` is fine too. Only a global variable can't be called `AlarmClass`, because that is a type (R-2.2.1).
 
 | Keywords | |
 |---|---|
@@ -49,7 +49,7 @@ This is the Structured Text of rust-plc, version 1. It follows IEC 61131-3, edit
 | Types | `BOOL BYTE WORD DWORD LWORD SINT USINT INT UINT DINT UDINT LINT ULINT REAL LREAL TIME STRING` |
 | Not supported, but reserved | `NON_RETAIN PERSISTENT VAR_ACCESS VAR_CONFIG VAR_INST VAR_STAT CONFIGURATION END_CONFIGURATION RESOURCE END_RESOURCE NAMESPACE END_NAMESPACE CLASS END_CLASS METHOD END_METHOD INTERFACE END_INTERFACE PROPERTY END_PROPERTY EXTENDS IMPLEMENTS THIS SUPER UNION END_UNION POINTER REFERENCE REF_TO NULL CHAR WCHAR WSTRING LTIME DATE LDATE TIME_OF_DAY TOD LTOD DATE_AND_TIME DT LDT AND_THEN OR_ELSE GOTO` |
 
-- **R-1.3.7** A reserved word that isn't supported, as in `METHOD` or `x : LTIME;`, outside a declaration of a name gives E0204, and the message names the feature. As a name it gives E0303.
+- **R-1.3.7** A reserved word that isn't supported, as in `METHOD` or `x : LTIME;`, outside a declaration of a name gives E0204, and the message names the feature. As a name it gives E0303. Only `Class` is also the name of a property of `ALARM` (R-9.10.3), and stands where the name of a member or parameter can.
 
 Words such as `STEP`, `ACTION`, `TASK`, `ON` and `T` aren't keywords here, because they are common names.
 
@@ -195,10 +195,11 @@ END_TYPE
 - **R-3.3.3** Arrays take a list: `[1, 2, 3]`. `n(v)` stands for `n` times `v`: `[1, 3(0), 2]` is `[1, 0, 0, 0, 2]`. `n` is an integer literal or the name of a constant, 1 or more. With several dimensions the last index changes fastest: for `ARRAY[1..2, 1..3]` the list is `[1,1] [1,2] [1,3] [2,1] [2,2] [2,3]`.
 - **R-3.3.4** A shorter list leaves the last elements at the start value of the element type. A longer list is refused (E0406).
 - **R-3.3.5** Structures take names: `(Run := TRUE, Actual := 2.0)`. Members that aren't named keep their own start value, which is the one in the declaration of this structure. An unknown name is E0412, the same name twice E0406.
-- **R-3.3.6** An instance takes the same form, only for its `VAR_INPUT`: `t : TON := (PT := T#5s);`. Another name is refused (E0412).
+- **R-3.3.6** An instance takes the same form, only for its `VAR_INPUT`: `t : TON := (PT := T#5s);`. Another name is refused (E0412). An `ALARM` also takes its properties there (R-9.10.3).
 - **R-3.3.7** Lists and names nest: `[(Run := TRUE), (Actual := 3.0)]`. They can only be used in declarations. In a statement they are refused (E0201).
 - **R-3.3.8** Start values are set once, when the PLC process loads the program, before the first scan. A change from STOP to RUN, and a reset of a fault, keep all values.
 - **R-3.3.9** `VAR_IN_OUT`, `VAR_EXTERNAL` and variables with `AT` can't have a start value (E0309).
+- **R-3.3.10** A start value that is too long for its STRING is cut off (R-5.1.3) and gives the warning W0103, for a constant too: `VAR CONSTANT s : STRING[3] := 'abcde'; END_VAR`.
 
 ### 3.4 Temporary variables
 
@@ -288,7 +289,7 @@ A path is the full name of a variable for the API, scenario files, retained valu
 
 - **R-4.6.1** `TYPE Speed : REAL; END_TYPE` is another name for REAL. Both are the same type.
 - **R-4.6.2** Two arrays have the same type when their bounds are equal in every dimension and their element types are the same. Two `STRING[n]` are the same type when `n` is equal. Structures, enumerations and blocks are the same type only when they have the same name.
-- **R-4.6.3** A block, and an array of blocks, can be the type of a variable in `VAR` of a PROGRAM or FUNCTION_BLOCK, `VAR_GLOBAL`, `VAR_EXTERNAL` and `VAR_IN_OUT`. Everywhere else it is refused (E0305): in `VAR_INPUT`, `VAR_OUTPUT`, `VAR_TEMP`, constants, structures, and as a result or in `VAR` of a FUNCTION. It is never copied: an assignment is refused (E0401).
+- **R-4.6.3** A block, and an array of blocks, can be the type of a variable in `VAR` of a PROGRAM or FUNCTION_BLOCK, `VAR_GLOBAL`, `VAR_EXTERNAL` and `VAR_IN_OUT`. An `ALARM` can't be in an array or a `VAR_IN_OUT` (R-9.10.5). Everywhere else a block is refused (E0305): in `VAR_INPUT`, `VAR_OUTPUT`, `VAR_TEMP`, constants, structures, and as a result or in `VAR` of a FUNCTION. It is never copied: an assignment is refused (E0401).
 
 ## 5. Conversions
 
@@ -588,7 +589,7 @@ END_CASE;
 - **R-8.4.6** An instance that isn't called does nothing and keeps all its values. Its timers use R-9.1.4 at the next call.
 - **R-8.4.7** Two instances never share memory.
 - **R-8.4.8** An element of an array of instances is called with its index: `t[i](IN := a);`. The index is evaluated once, before the arguments.
-- **R-8.4.9** An instance that is called nowhere and isn't passed as `VAR_IN_OUT` gives the warning W0102. An array of instances counts as one.
+- **R-8.4.9** An instance that is called nowhere and isn't passed as `VAR_IN_OUT` gives the warning W0102. An array of instances counts as one. For a global instance only the POUs count that the PROGRAM calls, directly or through others. A call counts also when it never runs, such as after `RETURN` or in `IF FALSE`.
 
 ## 9. Standard library
 
@@ -597,7 +598,7 @@ All names can be used without a declaration or library. They can't be replaced.
 ### 9.1 Program time
 
 - **R-9.1.1** The program time is 0 in the first scan of the PROGRAM. At the start of each later scan the scan time is added. It is the same during a whole scan.
-- **R-9.1.2** The scan time is `scan_period_us` of the project. When the runtime measures the real time between scans (PLAN 2.9), that takes its place.
+- **R-9.1.2** The scan time is `scan_period_us` of the project in simulated tests; in `plc-runtime`, the real elapsed time between scans takes its place.
 - **R-9.1.3** In STOP and FAULT the program time stands still. An online change doesn't change it. R-3.5.4 tells what happens at a restart.
 - **R-9.1.4** Timers use the difference in program time between two calls. So a second call in the same scan adds nothing, and a call after three scans without one adds four scan times.
 - **R-9.1.5** `TIME()` gives the program time, as in TwinCAT. It isn't part of the standard.
@@ -767,6 +768,66 @@ With `raw : INT := 13824;`, `SCALE_X(MIN := 0.0, VALUE := NORM_X(MIN := 0, VALUE
 
 There is no PID block. A PID is a block written in ST, with `TIME()` for the time between two calls.
 
+### 9.10 Alarms
+
+An `ALARM` tells people that something is wrong. It stops nothing by itself: what must stop the machine is a statement in the program.
+
+| | Name | Type | |
+|---|---|---|---|
+| in | `Signal` | BOOL | something is wrong |
+| in | `Delay` | TIME | how long it must be wrong before the alarm comes |
+| in | `Ack` | BOOL | a rising edge acknowledges, such as a reset button |
+| out | `Active` | BOOL | it is wrong now, and has been for `Delay` |
+| out | `Waiting` | BOOL | it came, and nobody has acknowledged it yet |
+
+```iecst
+FUNCTION_BLOCK Valve
+VAR_INPUT
+    Open, IsOpen, Reset : BOOL;
+END_VAR
+VAR
+    Timeout : ALARM := (Text := 'The valve did not open in time');
+    Slow : ALARM := (Text := 'The valve is slow', Class := AlarmClass#Warning);
+END_VAR
+    Timeout(Signal := Open AND NOT IsOpen, Delay := T#2s, Ack := Reset);
+    Slow(Signal := Open AND NOT IsOpen, Delay := T#1s);
+END_FUNCTION_BLOCK
+```
+
+- **R-9.10.1** An `ALARM` is an instance like every other block (8.4): inputs that are left out keep their value, and without a call nothing changes. An `ALARM` that is never called can never come, and gives the warning W0102.
+- **R-9.10.2** Each instance is an alarm of its own, and its name is its path (3.6). With `Valves : ARRAY[1..50] OF Valve;` in the PROGRAM `Main`, `Main.Valves[1].Timeout` to `Main.Valves[50].Timeout` are 50 alarms with the same text.
+- **R-9.10.3** Three **properties** stand in the declaration, next to the start values of the inputs. They are constant expressions (R-3.2.2):
+
+| Name | Type | Without it |
+|---|---|---|
+| `Text` | STRING of 1 to 254 characters, not only blanks, and without control characters such as `$N` (E0313) | refused (E0313) |
+| `Class` | `AlarmClass` | `AlarmClass#Error` |
+| `NeedsAck` | BOOL | TRUE when `Class` is `Error`, FALSE otherwise |
+
+- **R-9.10.4** A property belongs to the declaration. It is no variable and has no path. It can't be read, written or given in a call. An `ALARM` can't have a start value in `TYPE`, also not for its inputs, because each variable needs its own (E0313). After an online change the new properties count at once, while `Active`, `Waiting` and the delay go on (R-14.2.4). An alarm that is waiting stays so until somebody acknowledges it, also when `NeedsAck` is FALSE now.
+- **R-9.10.5** `ARRAY OF ALARM` is refused (E0305), because all of them would have the same text. Put the `ALARM` in a FUNCTION_BLOCK, and make an array of that. `a, b : ALARM := (Text := 'x');` is allowed, and gives two alarms with the same text. As `VAR_IN_OUT` an `ALARM` is refused too (E0305), because the block would not know the properties. A block with an `ALARM` inside can be passed.
+- **R-9.10.6** A call does this, in this order:
+  1. A rising edge of `Ack` makes `Waiting` FALSE. Before the first call `Ack` counts as FALSE.
+  2. `Active` becomes what `Q` of a `TON` would be, with `Signal` as `IN` and `Delay` as `PT` (9.2). So the alarm goes as soon as `Signal` is FALSE, and also when `Delay` gets longer than the time so far.
+  3. When `Active` was FALSE before the call and is TRUE now, and `NeedsAck` is TRUE, `Waiting` becomes TRUE.
+
+Two calls in one scan work one after the other, as with each block. `Active` can then become TRUE and FALSE again in the same scan. The PLC looks at the alarms after the scan, so only `Waiting` tells that such an alarm came.
+
+A button that is held down acknowledges nothing that comes later, and an edge in the scan in which the alarm comes doesn't either. With `Delay := T#20ms`, 10 ms scans and `NeedsAck` TRUE:
+
+| Scan | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `Signal` | TRUE | TRUE | TRUE | FALSE | FALSE | TRUE | TRUE | TRUE | TRUE | TRUE |
+| `Ack` | FALSE | FALSE | FALSE | FALSE | TRUE | TRUE | TRUE | TRUE | FALSE | TRUE |
+| `Active` | FALSE | FALSE | TRUE | FALSE | FALSE | FALSE | FALSE | TRUE | TRUE | TRUE |
+| `Waiting` | FALSE | FALSE | TRUE | TRUE | FALSE | FALSE | FALSE | TRUE | TRUE | FALSE |
+
+- **R-9.10.7** `AlarmClass` is an enumeration that each project has: `(Error, Warning, Info)`. It can do what every enumeration can (4.3).
+
+Not there yet: values in the text, and a text of its own for one instance of a block.
+
+For a number that wavers around a limit, write the hysteresis in the condition: `Hot(Signal := Temp > 80.0 OR Hot.Active AND Temp > 78.0);`.
+
 ## 10. Addresses
 
 ### 10.1 Form
@@ -866,6 +927,7 @@ F0005 is an internal error: the PLC found something that its own checks should h
 - **R-12.1.8** A POU that the PROGRAM doesn't call, directly or through others, isn't in the compiled program. It has to be right, but it doesn't count for R-12.1.3, R-12.1.5 and R-12.2.1. Only a single variable that is larger than the highest limit of R-12.2.1 is refused everywhere (E0603).
 - **R-12.1.9** The variables that have a path (R-3.6.4) can have 65,536 types, and 250,000 names together: of types, variables, members and values of enumerations. More is refused (E0601).
 - **R-12.1.10** A compiled program has at most 65,536 of each of these (E0601): POUs, CASE statements, `VAR_IN_OUT`, and kinds of index, where two indexes are of the same kind when their bounds and the size of what they choose are the same. A place with an index that the compiler has to remember, such as in `a[i](...)`, counts as a `VAR_IN_OUT`.
+- **R-12.1.11** A program has at most 5,000 alarms (R-9.10.2), with those in all elements of arrays. More is refused (E0601).
 
 Other fixed limits are in their own rules: names (R-1.3.3), strings (R-1.6.4, R-4.2.1), dimensions (R-4.5.2), number of inputs (R-9.5.9).
 
@@ -919,6 +981,7 @@ Codes never change their meaning. A retired code isn't used again.
 | E0310 | `VAR_EXTERNAL` doesn't match a global variable |
 | E0311 | `AT` isn't allowed here, or the type doesn't fit the address |
 | E0312 | a POU that calls itself |
+| E0313 | a property or start value of an `ALARM` that is missing, or in the wrong place |
 | E0401 | a value of the wrong type |
 | E0402 | something that can't be written |
 | E0403 | a constant is needed here |
@@ -948,6 +1011,7 @@ Codes never change their meaning. A retired code isn't used again.
 | W0001, W0002 | see `docs/design/phase-1.md` |
 | W0101 | a local name hides a global variable |
 | W0102 | an instance that is never called |
+| W0103 | a start value that is too long for its STRING |
 
 - **R-13.1.1** Each error has a code, a file, a line, a column and a text. A warning doesn't stop the build.
 - **R-13.1.2** One mistake gives one error. What needs something that is wrong gives no error because of that: after `N : INT := 40000;` (E0404), nothing is said about `ARRAY[1..N]` or about what uses such an array.
@@ -1033,5 +1097,6 @@ The keywords of these give E0204 (R-1.3.7).
 | `ROUND`, `CEIL`, `FLOOR` | `REAL_TO_DINT`; the others not there | yes | in libraries |
 | `NORM_X`, `SCALE_X` | yes, `SCALE_X` gives a real | yes, any number type | not there |
 | `s[1]` on a string | not there, use `MID` | first character | second character |
+| Alarms | `ALARM` with its text | `Program_Alarm` | the event logger |
 | `EN`, `ENO` | not there | yes | not in ST |
 | `x += 1` | not there | yes | not there |

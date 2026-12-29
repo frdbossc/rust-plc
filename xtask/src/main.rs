@@ -19,6 +19,7 @@ const CI: &[(&str, Step)] = &[
     ("clippy", clippy),
     ("test", test),
     ("ethercat", ethercat),
+    ("bench", bench),
     ("web", web),
     ("smoke", smoke),
 ];
@@ -48,7 +49,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: cargo xtask <ci|fmt|names|rules|clippy|test|ethercat|web|smoke>");
+    eprintln!("usage: cargo xtask <ci|fmt|names|rules|clippy|test|ethercat|bench|web|smoke>");
     ExitCode::from(2)
 }
 
@@ -113,13 +114,34 @@ fn test(root: &Path) -> Result<(), String> {
 
 /// Tests the web page and the mock of its API. Needs Node 18 or newer.
 fn web(root: &Path) -> Result<(), String> {
+    let dir = root.join("tests").join("web");
+    let entries = fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let mut tests: Vec<PathBuf> = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.ends_with(".test.mjs") || name.ends_with(".test.js"))
+        })
+        .collect();
+    tests.sort();
+    if tests.is_empty() {
+        return Err(format!("no web test files found in {}", dir.display()));
+    }
     run(Command::new("node")
-        .args(["--test", "tests/web/"])
+        .arg("--test")
+        .args(&tests)
         .current_dir(root))
 }
 
 fn ethercat(root: &Path) -> Result<(), String> {
     cargo(root, "build -p plc-runtime --features ethercat")
+}
+
+/// Runs the VM and compiler benchmarks and fails on a clear slowdown.
+fn bench(root: &Path) -> Result<(), String> {
+    cargo(root, "bench -p plc-vm --bench scan -- --check")?;
+    cargo(root, "bench -p plc-lang --bench compile -- --check")
 }
 
 /// Tests, builds and runs each example project with the release programs.
