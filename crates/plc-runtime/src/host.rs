@@ -62,6 +62,8 @@ pub struct Frame {
     pub retry_in: Option<Duration>,
     /// False when the bus is stopped or starts.
     pub scan_runs: bool,
+    /// The outputs that are on have the values of `[safe_outputs]`.
+    pub has_safe_outputs: bool,
     /// How often the bus has started.
     pub bus_starts: u32,
     pub fault: Option<Fault>,
@@ -123,6 +125,7 @@ impl ProgramHost {
             next: self.machine.next(),
             retry_in: self.retry_in,
             scan_runs: self.machine.scan_runs(),
+            has_safe_outputs: self.machine.has_safe_outputs(),
             bus_starts: self.bus_starts,
             fault: self.machine.fault(),
             answer: self.answer,
@@ -251,7 +254,7 @@ impl PlcProgram<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> for ProgramH
     }
 
     fn apply_safe_outputs(&self, image: &mut Image) {
-        if self.machine.state() == State::Fault {
+        if self.machine.has_safe_outputs() {
             image.apply_safe_outputs(&self.safe_outputs);
         } else {
             image.clear_outputs();

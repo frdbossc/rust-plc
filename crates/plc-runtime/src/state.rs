@@ -71,6 +71,8 @@ pub enum To {
     Next,
     /// The state stays, but STOP comes next.
     NextIsStop,
+    /// The state and the fault stay, and the outputs of `[safe_outputs]` go off too.
+    OutputsOff,
 }
 
 /// When a transition is possible.
@@ -99,6 +101,7 @@ pub const TRANSITIONS: &[(State, Event, When, To)] = {
         (S::Fault, E::Reset, BusIsStopped, State(S::Starting)),
         (S::Fault, E::RetryIsDue, RetryIsPlanned, State(S::Starting)),
         (S::Fault, E::Stop, RetryIsPlanned, NextIsStop),
+        (S::Fault, E::Stop, Always, OutputsOff),
         (S::Fault, E::ScanEnded, ScanRuns, State(S::Fault)),
     ]
 };
@@ -112,6 +115,8 @@ pub struct Machine {
     fault: Option<Fault>,
     scan_runs: bool,
     retry_is_planned: bool,
+    /// Somebody gave a stop in FAULT.
+    outputs_are_off: bool,
     /// `after_bus_fault = "restart"` in the project.
     retries: bool,
     /// `--require-rt` blocked entering RUN after real-time setup failed.
@@ -127,6 +132,7 @@ impl Machine {
             fault: None,
             scan_runs: false,
             retry_is_planned: false,
+            outputs_are_off: false,
             retries,
             run_forbidden: false,
         }
@@ -153,6 +159,12 @@ impl Machine {
 
     pub fn retry_is_planned(&self) -> bool {
         self.retry_is_planned
+    }
+
+    /// Whether the outputs have the values of `[safe_outputs]`: after a program error, as long as
+    /// the bus runs and nobody gives a stop. In every other case they are off.
+    pub fn has_safe_outputs(&self) -> bool {
+        self.state == State::Fault && self.scan_runs && !self.outputs_are_off
     }
 
     /// STOP or RUN when the PLC goes there by itself, otherwise `None`.
@@ -214,6 +226,7 @@ impl Machine {
             To::State(state) => self.state = *state,
             To::Next => self.state = self.next,
             To::NextIsStop => self.next = State::Stop,
+            To::OutputsOff => self.outputs_are_off = true,
         }
         if self.state == State::Fault {
             if let Some(fault) = fault {
@@ -222,6 +235,7 @@ impl Machine {
         } else {
             self.fault = None;
             self.retry_is_planned = false;
+            self.outputs_are_off = false;
         }
         true
     }
@@ -312,9 +326,16 @@ mod tests {
             ),
             (
                 "program fault",
-                vec![(Reset, State::Stop), (ScanEnded, State::Fault)],
+                vec![
+                    (Reset, State::Stop),
+                    (Stop, State::Fault),
+                    (ScanEnded, State::Fault),
+                ],
             ),
-            ("bus fault, stays", vec![(Reset, State::Starting)]),
+            (
+                "bus fault, stays",
+                vec![(Reset, State::Starting), (Stop, State::Fault)],
+            ),
             (
                 "bus fault, retries",
                 vec![

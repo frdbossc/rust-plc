@@ -208,7 +208,7 @@ fn a_program_error_is_a_fault_with_outputs_off() {
     }
 
     plc.command("start").refused(409);
-    plc.command("stop").refused(409);
+    plc.command("stop").ok();
 
     // A repaired program is accepted in FAULT, and stays in FAULT.
     let good = compile("%QX0.0 := TRUE;");
@@ -358,6 +358,33 @@ fn program_fault_latches_and_applies_configured_safe_outputs() {
         assert_eq!(io["dq"][0], 2, "{expected_code}: {io}");
         assert_eq!(io["aq"][0], 1234, "{expected_code}: {io}");
         assert_eq!(io["aq"][1], 0, "{expected_code}: {io}");
+
+        // The status says which ones are on, and why. Nobody waits for a confirmation.
+        assert_eq!(status["safe_outputs"], json!(["%QX0.1", "%QW64"]));
+        assert_eq!(status["outputs_off"], false);
+        let text = status["fault"]["message"].as_str().unwrap();
+        assert!(
+            text.ends_with("On by safe_outputs: %QX0.1, %QW64"),
+            "{text}"
+        );
+
+        // A force can't change them. A stop turns them off, and the fault stays.
+        let force =
+            |address: &str| plc.put(&format!("/api/forces/{address}"), json!({ "value": true }));
+        let refused = force("QX0.0").refused(409);
+        assert!(
+            refused.contains("A stop turns all outputs off"),
+            "{refused}"
+        );
+        force("IX0.0").ok();
+        plc.command("stop").ok();
+        let io = plc.get("/api/io");
+        assert_eq!((&io["dq"][0], &io["aq"][0]), (&json!(0), &json!(0)), "{io}");
+        let status = plc.get("/api/status");
+        assert_eq!(status["state"], "FAULT");
+        assert_eq!(status["fault"]["code"], 1);
+        assert_eq!(status["safe_outputs"], json!([]));
+        assert_eq!(status["outputs_off"], true);
         assert!(plc.runtime.shutdown());
     }
 }

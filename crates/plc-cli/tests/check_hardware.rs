@@ -226,80 +226,25 @@ fn explain_supports_w0003() {
 }
 
 #[test]
-fn duplicate_output_write_by_name_and_address_is_rejected() {
-    let project = Folder::project();
-    project.write(
-        "src/main.st",
-        "PROGRAM Main
-VAR
-    Pump AT %QX0.0 : BOOL;
-END_VAR
-    Pump := TRUE;
-    %QX0.0 := FALSE;
-END_PROGRAM
-",
-    );
-    let run = plcctl(&["check", project.arg(), "--json"]);
-    assert_eq!(run.code, 1, "{}", run.stdout);
-    let json = run.json();
-    assert_eq!(json["ok"], false);
-    let problem = &json["problems"][0];
-    assert_eq!(problem["code"], "E0001");
-    assert_eq!(problem["file"], "src/main.st");
-    assert_eq!(problem["line"], 6);
-    assert!(
-        problem["message"].as_str().unwrap().contains("%QX0.0"),
-        "{problem}"
-    );
-}
-
-#[test]
-fn duplicate_output_write_by_two_at_aliases_is_rejected() {
-    let cases = [
-        (
-            "same bit aliases",
-            "PROGRAM Main
-VAR
-    LampA AT %QX0.0 : BOOL;
-    LampB AT %QX0.0 : BOOL;
-END_VAR
-    LampA := TRUE;
-    LampB := FALSE;
-END_PROGRAM
-",
-            "%QX0.0",
-        ),
-        (
-            "overlapping byte and bit aliases",
-            "PROGRAM Main
-VAR
-    OutByte AT %QB0 : BYTE;
-    Valve AT %QX0.3 : BOOL;
-END_VAR
-    OutByte := BYTE#16#01;
-    Valve := TRUE;
-END_PROGRAM
-",
-            "%QX0.3",
-        ),
-    ];
-
-    for (label, source, expected_addr) in cases {
+fn an_output_that_one_pou_writes_in_several_ways_is_no_problem() {
+    for source in [
+        "PROGRAM Main VAR Pump AT %QX0.0 : BOOL; END_VAR Pump := TRUE; %QX0.0 := FALSE; END_PROGRAM",
+        "PROGRAM Main VAR A AT %QX0.0 : BOOL; B AT %QX0.0 : BOOL; END_VAR A := TRUE; B := FALSE; END_PROGRAM",
+        // Clear a byte, and then set some bits.
+        "PROGRAM Main VAR All AT %QB0 : BYTE; Valve AT %QX0.3 : BOOL; END_VAR All := 0; Valve := TRUE; END_PROGRAM",
+        // Nothing calls `Old`, so it isn't in the program.
+        "FUNCTION_BLOCK Old %QX0.0 := TRUE; END_FUNCTION_BLOCK PROGRAM Main %QX0.0 := FALSE; END_PROGRAM",
+    ] {
         let project = Folder::project();
         project.write("src/main.st", source);
         let run = plcctl(&["check", project.arg(), "--json"]);
-        assert_eq!(run.code, 1, "{label}: {}", run.stdout);
-        let problem = &run.json()["problems"][0];
-        assert_eq!(problem["code"], "E0001", "{label}");
-        assert!(
-            problem["message"].as_str().unwrap().contains(expected_addr),
-            "{label}: {problem}"
-        );
+        assert_eq!(run.code, 0, "{source}: {}", run.stdout);
+        assert_eq!(run.json()["problems"], serde_json::json!([]), "{source}");
     }
 }
 
 #[test]
-fn duplicate_output_write_across_two_pous_is_rejected() {
+fn an_output_that_two_pous_write_is_a_warning() {
     // One POU writes by global AT name, the other writes by raw address.
     let project = Folder::project();
     project.write(
@@ -322,9 +267,9 @@ END_PROGRAM
 ",
     );
     let run = plcctl(&["check", project.arg(), "--json"]);
-    assert_eq!(run.code, 1, "{}", run.stdout);
+    assert_eq!(run.code, 0, "{}", run.stdout);
     let problem = &run.json()["problems"][0];
-    assert_eq!(problem["code"], "E0001");
+    assert_eq!(problem["code"], "W0004");
     let msg = problem["message"].as_str().unwrap();
     assert!(
         msg.contains("%QX0.0") && msg.contains("Driver") && msg.contains("Main"),
@@ -352,9 +297,9 @@ END_PROGRAM
 ",
     );
     let run = plcctl(&["check", project.arg(), "--json"]);
-    assert_eq!(run.code, 1, "{}", run.stdout);
+    assert_eq!(run.code, 0, "{}", run.stdout);
     let problem = &run.json()["problems"][0];
-    assert_eq!(problem["code"], "E0001");
+    assert_eq!(problem["code"], "W0004");
     assert!(
         problem["message"].as_str().unwrap().contains("%QX0.1"),
         "{problem}"
@@ -427,36 +372,30 @@ END_PROGRAM
 }
 
 #[test]
-fn duplicate_output_write_via_var_in_out_is_rejected() {
+fn an_output_that_is_passed_to_a_var_in_out_counts_as_written() {
     let project = Folder::project();
     project.write(
         "src/main.st",
-        "FUNCTION Adjust : INT
-VAR_IN_OUT
-    Target : INT;
-END_VAR
-    Target := 10;
-    Adjust := Target;
+        "FUNCTION Adjust : INT VAR_IN_OUT Target : INT; END_VAR
+    Target := 10; Adjust := Target;
 END_FUNCTION
-
-PROGRAM Main
-VAR
-    Cmd AT %QW64 : INT;
-    Res : INT;
-END_VAR
-    Res := Adjust(Cmd);
+FUNCTION_BLOCK Other
     %QW64 := WORD#5;
+END_FUNCTION_BLOCK
+PROGRAM Main VAR Cmd AT %QW64 : INT; Res : INT; o : Other; END_VAR
+    Res := Adjust(Cmd); o();
 END_PROGRAM
 ",
     );
     let run = plcctl(&["check", project.arg(), "--json"]);
-    assert_eq!(run.code, 1, "{}", run.stdout);
+    assert_eq!(run.code, 0, "{}", run.stdout);
     let problem = &run.json()["problems"][0];
-    assert_eq!(problem["code"], "E0001");
-    assert!(
-        problem["message"].as_str().unwrap().contains("%QW64"),
-        "{problem}"
+    assert_eq!(
+        (&problem["code"], &problem["severity"]),
+        (&"W0004".into(), &"warning".into())
     );
+    let message = problem["message"].as_str().unwrap();
+    assert!(message.contains("%QW64"), "{message}");
 }
 
 #[test]

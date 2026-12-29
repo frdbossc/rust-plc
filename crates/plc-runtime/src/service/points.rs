@@ -96,6 +96,11 @@ impl Service {
         let address = parse(address)?;
         let value = typed(address, value)?;
         self.check_scan()?;
+        if !address.is_input() && self.frame().state == State::Fault {
+            return Err(ServiceError::Conflict(format!(
+                "{address} can't be forced while the PLC is in FAULT. A stop turns all outputs off"
+            )));
+        }
         let result = self.change_forces(|forces| set_force(forces, address, &value));
         // Also when the scan did not answer: it finds the force when it goes on.
         let value = value.to_plain(&address_type(address));

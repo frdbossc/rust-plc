@@ -40,6 +40,7 @@ fn read_routes_have_the_fields_of_the_contract() {
             "period_us",
             "program",
             "recovery",
+            "safe_outputs",
             "state",
             "timing",
             "uptime_s"

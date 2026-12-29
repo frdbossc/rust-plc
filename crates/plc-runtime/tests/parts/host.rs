@@ -35,7 +35,7 @@ fn every_command_in_every_state() {
         (State::Run, Stop, Accepted, State::Stop),
         (State::Run, Reset, Refused, State::Run),
         (State::Fault, Start, Refused, State::Fault),
-        (State::Fault, Stop, Refused, State::Fault),
+        (State::Fault, Stop, Accepted, State::Fault),
         // The bus has stopped, so it must start first.
         (State::Fault, Reset, Accepted, State::Starting),
     ];
@@ -276,6 +276,20 @@ fn program_errors_latch_fault_do_not_rerun_apply_safe_outputs_and_stop_axes() {
         assert_eq!(next.image.aq[0], 1_200);
         assert_eq!(next.image.axes_out, [AxisCommand::default(); 2]);
     }
+    // A stop turns them off too, at once, and the fault stays. Also a second one.
+    for _ in 0..2 {
+        assert_eq!(bench.command(Command::Stop), Outcome::Accepted);
+        let off = bench.lock().image;
+        assert_eq!((off.dq.byte(0), off.aq[0]), (0, 0));
+        let frame_after = bench.turn();
+        assert_eq!(frame_after.state, State::Fault);
+        assert_eq!(frame_after.fault, frame.fault);
+        assert_eq!(frame_after.image.dq.byte(0), 0);
+    }
+    assert_eq!(bench.command(Command::Reset), Outcome::Accepted);
+    // The next fault turns them on again.
+    assert_eq!(bench.command(Command::Start), Outcome::Accepted);
+    assert_eq!(bench.turn().image.dq.byte(0), 0b0000_0010);
     // Resetting clears FAULT into STOP, where all outputs are off (not the fault safe state).
     assert_eq!(bench.command(Command::Reset), Outcome::Accepted);
     let stopped = bench.turn();
@@ -283,4 +297,36 @@ fn program_errors_latch_fault_do_not_rerun_apply_safe_outputs_and_stop_axes() {
     assert_eq!(stopped.image.dq.byte(0), 0);
     assert_eq!(stopped.image.aq[0], 0);
     let _ = desk;
+}
+
+fn program_of(source: &str) -> plc_vm::Artifact {
+    let file = plc_lang::SourceFile {
+        path: "src/main.st".to_string(),
+        text: format!("PROGRAM Main {source} END_PROGRAM").into_bytes(),
+    };
+    let output = plc_lang::compile(&[file], &plc_lang::Limits::default());
+    output
+        .artifact
+        .unwrap_or_else(|| panic!("{:?}", output.diagnostics))
+}
+
+#[test]
+fn after_a_lost_bus_a_variable_shows_that_its_output_is_off() {
+    let mut safe = SafeOutputs::new();
+    safe.dq.set(0, 1, true);
+    let source = "VAR Lamp AT %QX0.1 : BOOL; d, x : INT; END_VAR Lamp := TRUE; x := 1 / d;";
+    let (desk, bench) = Bench::with_safe_outputs(&program_of(source), State::Run, safe);
+    assert_eq!(bench.turn().state, State::Fault);
+    assert_eq!(desk.variable(&bench, "Main.Lamp").unwrap().value, true);
+    {
+        let mut turning = bench.lock();
+        turning.host.on_engine_fault(PlcError::CommunicationLost);
+        turning.image.clear_outputs();
+        turning.end_run();
+    }
+    // As while no bus runs: the engine only looks at the requests.
+    for _ in 0..3 {
+        assert_eq!(bench.turn().image.dq.byte(0), 0);
+        assert_eq!(desk.variable(&bench, "Main.Lamp").unwrap().value, false);
+    }
 }
