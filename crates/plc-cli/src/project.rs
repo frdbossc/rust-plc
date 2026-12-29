@@ -5,7 +5,8 @@ mod hardware;
 
 use std::path::Path;
 
-use plc_lang::{codes, compile, Limits, SourceFile};
+use plc_lang::ast::{Part, PouKind};
+use plc_lang::{codes, compile, compile_tasks, parse, FileId, Limits, SourceFile, TaskSpec};
 use plc_project::{Problem, Project, SourceError};
 use plc_vm::Artifact;
 
@@ -56,7 +57,28 @@ pub fn load(dir: &Path) -> Result<Checked, Vec<Diagnostic>> {
         steps_per_slice: project.config.limits.steps_per_slice,
         scan_us: project.config.plc.scan_period_us as u32,
     };
-    let output = compile(&files, &limits);
+    let output = if project.config.tasks.is_empty() {
+        compile(&files, &limits)
+    } else {
+        if let Some(programs) = parsed_program_names(&files) {
+            let names: Vec<&str> = programs.iter().map(String::as_str).collect();
+            let mismatches = project.config.check_programs(&names);
+            if !mismatches.is_empty() {
+                return Err(project_problems(mismatches));
+            }
+        }
+        let tasks: Vec<TaskSpec> = project
+            .config
+            .tasks
+            .iter()
+            .map(|task| TaskSpec {
+                name: task.name.clone(),
+                every_scans: task.every_scans,
+                programs: task.programs.iter().map(|p| p.name.clone()).collect(),
+            })
+            .collect();
+        compile_tasks(&files, &limits, &tasks)
+    };
     let found: Vec<Diagnostic> = output.diagnostics.into_iter().map(From::from).collect();
     let Some(artifact) = output.artifact else {
         return Err(found);
@@ -83,6 +105,28 @@ pub fn load(dir: &Path) -> Result<Checked, Vec<Diagnostic>> {
         bytes,
         warnings,
     })
+}
+
+/// Returns every `PROGRAM` name declared in `files` when all files are valid UTF-8 and parse
+/// without errors, so `MachineConfig::check_programs` can report `E0001` with `machine.toml`
+/// line numbers instead of hiding ST syntax errors.
+fn parsed_program_names(files: &[SourceFile]) -> Option<Vec<String>> {
+    let mut programs = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        let text = std::str::from_utf8(&file.text).ok()?;
+        let parsed = parse(FileId(index as u16), text);
+        if !parsed.problems.is_empty() {
+            return None;
+        }
+        for part in parsed.parts {
+            if let Part::Pou(pou) = part {
+                if pou.kind == PouKind::Program {
+                    programs.push(pou.name.text.into_string());
+                }
+            }
+        }
+    }
+    Some(programs)
 }
 
 /// Adds the problems to the outcome, for people and for `--json`.

@@ -4,7 +4,7 @@ use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use plc_project::Tag;
 use plc_vm::memory::DATA_START;
@@ -13,12 +13,15 @@ use serde_json::Value as Json;
 
 use crate::desk::{Page, Scan, Values, VariableView};
 use crate::events::Severity;
-use crate::host::Command;
+use crate::host::{Command, Frame};
 use crate::lock;
 use crate::program::{Acknowledge, Outcome, ProgramFrame, Write};
 use crate::retain::{summary, Occasion, Told};
 
-use super::{ChangeView, Result, Service, ServiceError, LARGEST_PAGE};
+use super::{no_answer, ChangeView, Result, Service, ServiceError, LARGEST_PAGE};
+
+/// How long `PUT /api/program` waits while an online change is held by open task runs (R-16.7.1).
+const CHANGE_WAIT_LIMIT: Duration = Duration::from_secs(8);
 
 /// What a `.plcb` file has besides the start values of the variables: at most 1,000,000
 /// instructions, their lines, and the names, in 24 MiB; and 5,000 texts of alarms, which have 254
@@ -34,6 +37,40 @@ impl Scan for Service {
     fn wait(&self, done: &dyn Fn(&ProgramFrame) -> bool) -> Result<ProgramFrame> {
         self.wait_until(|frame| done(&frame.program), || self.died.get().is_some())
             .map(|frame| frame.program)
+    }
+
+    fn wait_change(&self, generation: u32) -> Result<ProgramFrame> {
+        let start = Instant::now();
+        let patience = self.patience();
+        let pause = (self.period / 4).clamp(Duration::from_micros(100), Duration::from_millis(5));
+        let mut last_turn = (self.frame().program.turn, start);
+        loop {
+            let ended = self.died.get().is_some()
+                || self.is_stopping()
+                || self.scan_is_over.load(Ordering::Acquire);
+            let frame = self.frame();
+            if frame.program.generation == generation {
+                return Ok(frame.program);
+            }
+            if frame.program.turn != last_turn.0 {
+                last_turn = (frame.program.turn, Instant::now());
+            }
+            if ended {
+                self.check_scan()?;
+                return Err(no_answer());
+            }
+            if frame.program.change_waiting {
+                if last_turn.1.elapsed() >= patience {
+                    return Err(no_answer());
+                }
+                if start.elapsed() >= CHANGE_WAIT_LIMIT {
+                    return Err(self.waiting_change_timeout(&frame));
+                }
+            } else if start.elapsed() >= patience {
+                return Err(no_answer());
+            }
+            thread::sleep(pause);
+        }
     }
 
     fn write(&self, write: Write) -> Result<Outcome> {
@@ -184,6 +221,13 @@ impl Service {
     fn decode(&self, plcb: &[u8]) -> Result<Artifact> {
         let new = Artifact::decode(plcb)
             .map_err(|e: ArtifactError| ServiceError::BadProgram(e.to_string()))?;
+        let period_us = self.period.as_micros() as u64;
+        if u64::from(new.program.scan_us) != period_us {
+            return Err(ServiceError::Conflict(format!(
+                "the program was built for a scan time of {} us, and this PLC runs at {} us",
+                new.program.scan_us, period_us
+            )));
+        }
         let needed = new.program.memory_len.saturating_sub(DATA_START);
         if needed > self.memory_limit {
             return Err(ServiceError::Conflict(format!(
@@ -194,6 +238,29 @@ impl Service {
             )));
         }
         Ok(new)
+    }
+
+    fn waiting_change_timeout(&self, frame: &Frame) -> ServiceError {
+        let tasks = self.desk.task_info(frame.program.generation);
+        let count = usize::from(frame.program.task_count).min(tasks.len());
+        let names: Vec<&str> = tasks[..count]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| (frame.program.change_waits_mask & (1u16 << i)) != 0)
+            .map(|(_, (name, _))| name.as_str())
+            .collect();
+        let text = if names.is_empty() {
+            "the online change is waiting for open runs; a STOP takes it at once. \
+             The change may still happen later"
+                .to_string()
+        } else {
+            format!(
+                "the online change waits for {}; a STOP takes it at once. \
+                 The change may still happen later",
+                names.join(", ")
+            )
+        };
+        ServiceError::NoAnswer(text)
     }
 
     /// `None` when nothing is retained. The scan doesn't need to make a copy then.

@@ -74,10 +74,14 @@ pub fn render(
                 .failures
                 .iter()
                 .map(|f| {
-                    format!(
+                    let mut line = format!(
                         "{}:{}: step {}: {} is {}, expected {}",
                         result.file, f.line, f.step, f.target, f.actual, f.expected
-                    )
+                    );
+                    if let Some(note) = &f.note {
+                        let _ = write!(line, " ({note})");
+                    }
+                    line
                 })
                 .collect();
             let message = if details.len() == 1 {
@@ -203,6 +207,7 @@ mod tests {
                 failures: vec![],
                 error: None,
                 trace: vec![],
+                left_out: vec![],
             },
             ScenarioResult {
                 file: "tests/fail.toml".to_string(),
@@ -215,9 +220,11 @@ mod tests {
                     target: "%QX0.0".to_string(),
                     expected: Reading(Plain::Bool(true)),
                     actual: Reading(Plain::Bool(false)),
+                    note: None,
                 }],
                 error: None,
                 trace: trace.clone(),
+                left_out: vec![],
             },
             ScenarioResult {
                 file: "tests/fault.toml".to_string(),
@@ -227,6 +234,7 @@ mod tests {
                 failures: vec![],
                 error: Some("the program stopped at 1 ms: F0002: division by zero".to_string()),
                 trace,
+                left_out: vec![],
             },
         ];
         let load_errors = vec![(
@@ -284,9 +292,11 @@ mod tests {
                 target: "Main.Msg".to_string(),
                 expected: Reading(Plain::Text("a<b&c>\"d\"'e'".to_string())),
                 actual: Reading(Plain::Text("ok".to_string())),
+                note: Some("PROGRAM Main (task \"main\") has not ended a run in this step".into()),
             }],
             error: None,
             trace: vec![],
+            left_out: vec![],
         }];
         let load_errors = vec![(
             "tests/<bad>.toml".to_string(),
@@ -300,6 +310,9 @@ mod tests {
         assert!(xml.contains("a&lt;b&amp;c&gt;\\&quot;d\\&quot;&apos;e&apos;"));
         assert!(xml.contains("classname=\"tests/&lt;bad&gt;.toml\""));
         assert!(xml.contains("bad &amp; &apos;broken&apos; &quot;quote&quot; &lt;tag&gt;"));
+        assert!(
+            xml.contains("(PROGRAM Main (task &quot;main&quot;) has not ended a run in this step)")
+        );
         assert!(!xml.contains("A & <B>"));
         assert!(!xml.contains("<bad>"));
     }

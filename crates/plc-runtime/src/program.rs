@@ -10,9 +10,10 @@ use plc_rt::{
     monotonic_now_ns, spsc_channel, triple_buffer_of, SpscConsumer, SpscProducer,
     TripleBufferReader, TripleBufferWriter,
 };
-use plc_vm::memory::{DATA_START, INPUTS_START, OUTPUTS_START};
+use plc_vm::memory::{DATA_START, INPUTS_START, MAX_TASKS, OUTPUTS_START};
 use plc_vm::{
-    Alarm, CopyPlan, Elementary, IoBytes, Kind, Machine, Place, Symbols, TypeDef, VmFault,
+    Alarm, CopyPlan, Elementary, IoBytes, Kind, Machine, Place, Symbols, TaskState, TypeDef,
+    VmFault,
 };
 
 use crate::alarms::{self, Event, Follow, Report, Reporter, Reports, Watch};
@@ -65,90 +66,105 @@ pub struct Snapshot {
 
 /// Pre-resolved byte offsets for optional terminal-status BOOL arrays in the program.
 /// Resolved once outside the scan loop so each scan only performs direct byte writes.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct StatusBindings {
-    ai_error: [Option<u32>; AI_CHANNELS],
-    ai_overrange: [Option<u32>; AI_CHANNELS],
-    ai_underrange: [Option<u32>; AI_CHANNELS],
-    enc_error: [Option<u32>; ENCODERS],
+    ai_error: Box<[(u8, u32)]>,
+    ai_overrange: Box<[(u8, u32)]>,
+    ai_underrange: Box<[(u8, u32)]>,
+    enc_error: Box<[(u8, u32)]>,
 }
 
 impl StatusBindings {
     fn resolve(symbols: &Symbols) -> Self {
-        let program = program_name(symbols);
+        let programs = program_names(symbols);
         Self {
-            ai_error: std::array::from_fn(|i| find_bool_offset(symbols, program, "IO_AI_ERROR", i)),
-            ai_overrange: std::array::from_fn(|i| {
-                find_bool_offset(symbols, program, "IO_AI_OVERRANGE", i)
-            }),
-            ai_underrange: std::array::from_fn(|i| {
-                find_bool_offset(symbols, program, "IO_AI_UNDERRANGE", i)
-            }),
-            enc_error: std::array::from_fn(|i| {
-                find_bool_offset(symbols, program, "IO_ENC_ERROR", i)
-            }),
+            ai_error: find_bool_offsets(symbols, &programs, "IO_AI_ERROR", AI_CHANNELS),
+            ai_overrange: find_bool_offsets(symbols, &programs, "IO_AI_OVERRANGE", AI_CHANNELS),
+            ai_underrange: find_bool_offsets(symbols, &programs, "IO_AI_UNDERRANGE", AI_CHANNELS),
+            enc_error: find_bool_offsets(symbols, &programs, "IO_ENC_ERROR", ENCODERS),
         }
     }
 
     /// Writes current terminal status flags directly into VM memory.
     /// Zero allocations, zero locks, zero symbol lookups.
     fn write(&self, machine: &mut Machine, image: &Image) {
-        for (slot, status) in self.ai_error.iter().zip(&image.ai_status) {
-            if let Some(offset) = *slot {
-                machine.write(offset, &[u8::from(status.error)]);
-            }
+        for &(ch, offset) in &self.ai_error {
+            machine.write(offset, &[u8::from(image.ai_status[usize::from(ch)].error)]);
         }
-        for (slot, status) in self.ai_overrange.iter().zip(&image.ai_status) {
-            if let Some(offset) = *slot {
-                machine.write(offset, &[u8::from(status.overrange)]);
-            }
+        for &(ch, offset) in &self.ai_overrange {
+            machine.write(
+                offset,
+                &[u8::from(image.ai_status[usize::from(ch)].overrange)],
+            );
         }
-        for (slot, status) in self.ai_underrange.iter().zip(&image.ai_status) {
-            if let Some(offset) = *slot {
-                machine.write(offset, &[u8::from(status.underrange)]);
-            }
+        for &(ch, offset) in &self.ai_underrange {
+            machine.write(
+                offset,
+                &[u8::from(image.ai_status[usize::from(ch)].underrange)],
+            );
         }
-        for (slot, encoder) in self.enc_error.iter().zip(&image.encoders_in) {
-            if let Some(offset) = *slot {
-                machine.write(offset, &[u8::from(encoder.error)]);
-            }
+        for &(ch, offset) in &self.enc_error {
+            machine.write(
+                offset,
+                &[u8::from(image.encoders_in[usize::from(ch)].error)],
+            );
         }
     }
 }
 
-fn program_name(symbols: &Symbols) -> Option<&str> {
-    symbols.roots.iter().rev().find_map(|root| {
-        matches!(
-            symbols.get(root.ty),
-            Some(TypeDef::Structure {
-                kind: Kind::Program,
-                ..
-            })
-        )
-        .then_some(root.name.as_str())
-    })
+fn program_names(symbols: &Symbols) -> Vec<&str> {
+    symbols
+        .roots
+        .iter()
+        .filter_map(|root| {
+            matches!(
+                symbols.get(root.ty),
+                Some(TypeDef::Structure {
+                    kind: Kind::Program,
+                    ..
+                })
+            )
+            .then_some(root.name.as_str())
+        })
+        .collect()
 }
 
-fn find_bool_offset(
+/// Finds every global or PROGRAM-local `ARRAY[0..N-1] OF BOOL` binding for `array`, so two
+/// different PROGRAMs declaring local terminal-status arrays both receive live updates.
+fn find_bool_offsets(
     symbols: &Symbols,
-    program: Option<&str>,
+    programs: &[&str],
     array: &str,
-    index: usize,
-) -> Option<u32> {
-    let leaf = symbols
-        .find(&format!("{array}[{index}]"))
-        .or_else(|| symbols.find(&format!("{}.{array}[{index}]", program?)))?;
-    let Place::Byte(offset) = leaf.place else {
-        return None;
+    count: usize,
+) -> Box<[(u8, u32)]> {
+    let check = |leaf: plc_vm::Leaf| {
+        let Place::Byte(offset) = leaf.place else {
+            return None;
+        };
+        if offset < DATA_START {
+            return None;
+        }
+        matches!(
+            symbols.get(leaf.ty),
+            Some(TypeDef::Elementary(Elementary::Bool))
+        )
+        .then_some(offset)
     };
-    if offset < DATA_START {
-        return None;
+    let mut out = Vec::new();
+    for index in 0..count {
+        if let Some(offset) = symbols.find(&format!("{array}[{index}]")).and_then(check) {
+            out.push((index as u8, offset));
+        }
+        for program in programs {
+            if let Some(offset) = symbols
+                .find(&format!("{program}.{array}[{index}]"))
+                .and_then(check)
+            {
+                out.push((index as u8, offset));
+            }
+        }
     }
-    matches!(
-        symbols.get(leaf.ty),
-        Some(TypeDef::Elementary(Elementary::Bool))
-    )
-    .then_some(offset)
+    out.into_boxed_slice()
 }
 
 /// A program with everything that belongs to it in the scan.
@@ -266,6 +282,27 @@ pub struct ProgramFrame {
     /// How many alarms are active, and how many wait for somebody.
     pub alarms_active: u16,
     pub alarms_waiting: u16,
+    /// Per-task counters and status in `Program::tasks` order; only the first `task_count` entries
+    /// are valid.
+    pub tasks: [TaskState; MAX_TASKS],
+    pub task_count: u8,
+    /// Longest call of `Machine::scan` in which the slow-task slice was used up, in microseconds.
+    pub full_slice_us: Option<u32>,
+    /// True while an online change is waiting for open task runs to end (R-16.7.1).
+    pub change_waiting: bool,
+    /// Monotonic timestamp (ns) when the waiting online change arrived.
+    pub change_since_ns: u64,
+    /// `Program::id` of the waiting online change, or 0 when none waits.
+    pub change_target_id: u32,
+    /// Bitmask of tasks the waiting online change is waiting for. Kept non-zero on the final
+    /// handoff scan between the last open run ending and the next `begin()` swapping the program.
+    pub change_waits_mask: u16,
+    /// Number of scans the current online change has waited (`0` when none waits, `>= 2` when it
+    /// has waited longer than one scan).
+    pub change_wait_scans: u32,
+    /// Monotonically incremented each time task counters are reset (START or new program), so
+    /// task event tracking never misses a reset between polls.
+    pub stats_epoch: u32,
 }
 
 /// The ends of the lines that stay outside the scan.
@@ -281,6 +318,14 @@ pub struct ScanProgram {
     active: Loaded,
     changes: SpscConsumer<Box<Change>, CHANGES>,
     returned: SpscProducer<Returned, CHANGES>,
+    /// An online change waiting for open task runs to finish (R-16.7.1).
+    waiting: Option<Box<Change>>,
+    /// Monotonic timestamp (ns) when `waiting` arrived.
+    waiting_since_ns: u64,
+    /// How many scans `waiting` has waited so far.
+    waiting_scans: u32,
+    /// Incremented whenever task counters reset (START or online change).
+    stats_epoch: u32,
     /// What found no room on the way back. It is tried again in each turn.
     held: Option<Returned>,
     wanted: Arc<AtomicBool>,
@@ -289,6 +334,10 @@ pub struct ScanProgram {
     is_written: bool,
     /// The program is new in this turn, so its buffers still have the start values.
     is_new: bool,
+    /// Longest call of `Machine::scan` in which the slice was used up, in microseconds.
+    full_slice_us: Option<u32>,
+    /// Bitmask of tasks that ran in the current turn.
+    tasks_run: u16,
     /// When the last copy was made, and how long the next one that somebody asks for has to wait.
     copied_ns: u64,
     pause_ns: u64,
@@ -309,11 +358,17 @@ impl ScanProgram {
             active: program,
             changes,
             returned,
+            waiting: None,
+            waiting_since_ns: 0,
+            waiting_scans: 0,
+            stats_epoch: 0,
             held: None,
             wanted: Arc::clone(&wanted),
             reporter,
             is_written: false,
             is_new: false,
+            full_slice_us: None,
+            tasks_run: 0,
             copied_ns: 0,
             pause_ns: 0,
             frame,
@@ -324,11 +379,73 @@ impl ScanProgram {
             wanted,
         };
         scan.count_alarms();
+        scan.sync_tasks();
         (scan, lines, alarms)
     }
 
     pub fn frame(&self) -> ProgramFrame {
         self.frame
+    }
+
+    /// Bitmask of tasks that ran in the last scan of this turn.
+    pub fn tasks_run(&self) -> u16 {
+        self.tasks_run
+    }
+
+    /// Drops all open task runs (R-16.6.2). Called outside RUN and at engine end.
+    pub fn drop_runs(&mut self) {
+        self.active.machine.drop_runs();
+        self.tasks_run = 0;
+        self.sync_tasks();
+    }
+
+    /// Resets per-task counters and `full_slice_us` on START.
+    pub fn reset_task_stats(&mut self) {
+        self.active.machine.reset_task_stats();
+        self.full_slice_us = None;
+        self.tasks_run = 0;
+        self.stats_epoch = self.stats_epoch.wrapping_add(1);
+        self.sync_tasks();
+    }
+
+    fn sync_tasks(&mut self) {
+        let states = self.active.machine.tasks();
+        let count = states.len().min(MAX_TASKS);
+        self.frame.tasks[..count].copy_from_slice(&states[..count]);
+        for slot in &mut self.frame.tasks[count..] {
+            *slot = TaskState::default();
+        }
+        self.frame.task_count = count as u8;
+        self.frame.full_slice_us = self.full_slice_us;
+        self.frame.change_waiting = self.waiting.is_some();
+        self.frame.change_since_ns = if self.waiting.is_some() {
+            self.waiting_since_ns
+        } else {
+            0
+        };
+        self.frame.change_wait_scans = if self.waiting.is_some() {
+            self.waiting_scans
+        } else {
+            0
+        };
+        self.frame.stats_epoch = self.stats_epoch;
+        self.frame.change_target_id = self
+            .waiting
+            .as_ref()
+            .map_or(0, |change| change.program.machine.program().id);
+        if self.waiting.is_some() {
+            let mut open_mask = 0u16;
+            for (i, state) in self.frame.tasks[..count].iter().enumerate() {
+                if state.open_scans > 0 {
+                    open_mask |= 1u16 << i;
+                }
+            }
+            if open_mask != 0 {
+                self.frame.change_waits_mask = open_mask;
+            }
+        } else {
+            self.frame.change_waits_mask = 0;
+        }
     }
 
     fn count_alarms(&mut self) {
@@ -378,35 +495,69 @@ impl ScanProgram {
         (Outcome::Accepted, count)
     }
 
-    /// The start of a turn. Puts a new program in the place of the active one, when there is
-    /// one. So the change is always between two scans.
-    pub fn begin(&mut self, cycle: u64) {
+    /// The start of a turn. Puts a new program in the place of the active one when no task run is
+    /// open, or holds the change until open runs finish (R-16.7.1).
+    pub fn begin(&mut self, cycle: u64, clock_ns: u64) {
         self.frame.turn = self.frame.turn.wrapping_add(1);
+        self.tasks_run = 0;
         self.give_back();
         if self.is_written {
             self.look_at_alarms(cycle);
         }
         self.reporter.tell_missing(self.report(cycle, 0));
-        if self.held.is_some() {
-            return;
+
+        if self.waiting.is_none() && self.held.is_none() {
+            if let Some(change) = self.changes.try_pop() {
+                if change.from != self.active.generation {
+                    self.held = Some(Returned {
+                        change,
+                        accepted: false,
+                    });
+                    self.give_back();
+                } else if self.active.machine.is_open() {
+                    self.waiting = Some(change);
+                    self.waiting_since_ns = if clock_ns != 0 {
+                        clock_ns
+                    } else {
+                        monotonic_now_ns()
+                    };
+                    self.waiting_scans = 1;
+                } else {
+                    self.apply_change(change, cycle);
+                }
+            }
+        } else if self.waiting.is_some() {
+            if self.held.is_none() && !self.active.machine.is_open() {
+                if let Some(change) = self.waiting.take() {
+                    self.waiting_scans = 0;
+                    self.apply_change(change, cycle);
+                }
+            } else {
+                self.waiting_scans = self.waiting_scans.saturating_add(1);
+            }
         }
-        let Some(mut change) = self.changes.try_pop() else {
-            return;
-        };
-        let accepted = change.from == self.active.generation;
-        if accepted {
-            let new = &mut change.program;
-            new.machine.take_over(&self.active.machine, &change.plan);
-            // The numbers of removed alarms are those of the old program.
-            let report = self.report(cycle, 0);
-            let (alarms, old) = (&mut new.alarms, &self.active.alarms);
-            alarms.take_over(old, &change.alarms, &mut self.reporter, report);
-            std::mem::swap(&mut self.active, new);
-            self.frame.generation = self.active.generation;
-            self.count_alarms();
-            self.is_new = true;
-        }
-        self.held = Some(Returned { change, accepted });
+        self.active.machine.hold(self.waiting.is_some());
+        self.sync_tasks();
+    }
+
+    fn apply_change(&mut self, mut change: Box<Change>, cycle: u64) {
+        self.active.machine.hold(false);
+        let new = &mut change.program;
+        new.machine.take_over(&self.active.machine, &change.plan);
+        // The numbers of removed alarms are those of the old program.
+        let report = self.report(cycle, 0);
+        let (alarms, old) = (&mut new.alarms, &self.active.alarms);
+        alarms.take_over(old, &change.alarms, &mut self.reporter, report);
+        std::mem::swap(&mut self.active, new);
+        self.frame.generation = self.active.generation;
+        self.full_slice_us = None;
+        self.stats_epoch = self.stats_epoch.wrapping_add(1);
+        self.count_alarms();
+        self.is_new = true;
+        self.held = Some(Returned {
+            change,
+            accepted: true,
+        });
         self.give_back();
     }
 
@@ -435,9 +586,17 @@ impl ScanProgram {
     pub fn run(&mut self, cycle: u64, dt_ns: u64, image: &mut Image) -> Result<(), VmFault> {
         self.active.bindings.write(&mut self.active.machine, image);
         let mut bytes = io::from_image(image);
+        let start = monotonic_now_ns();
         let result = self.active.machine.scan(dt_ns, &mut bytes);
+        let took_us =
+            u32::try_from(monotonic_now_ns().saturating_sub(start) / 1_000).unwrap_or(u32::MAX);
+        if self.active.machine.slice_is_used_up() {
+            self.full_slice_us = Some(self.full_slice_us.map_or(took_us, |prev| prev.max(took_us)));
+        }
+        self.tasks_run = self.active.machine.tasks_run();
         io::outputs_to_image(&bytes, image);
         self.look_at_alarms(cycle);
+        self.sync_tasks();
         result
     }
 
@@ -445,6 +604,9 @@ impl ScanProgram {
     /// somebody may wait for a copy that is newer than the last one.
     pub fn finish(&mut self, cycle: u64, image: &Image) {
         self.frame.turn = self.frame.turn.wrapping_add(1);
+        self.active.machine.drop_runs();
+        self.tasks_run = 0;
+        self.sync_tasks();
         self.copy(cycle, false, image);
     }
 

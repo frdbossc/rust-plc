@@ -31,9 +31,11 @@ fn read_routes_have_the_fields_of_the_contract() {
         [
             "active_forces",
             "alarms",
+            "change",
             "cycle",
             "fault",
             "fieldbus",
+            "full_slice_us",
             "lost_frames",
             "name",
             "outputs_off",
@@ -42,6 +44,7 @@ fn read_routes_have_the_fields_of_the_contract() {
             "recovery",
             "safe_outputs",
             "state",
+            "tasks",
             "timing",
             "uptime_s"
         ]
@@ -143,6 +146,7 @@ fn read_routes_have_the_fields_of_the_contract() {
             "dq",
             "exec_us",
             "fault_code",
+            "tasks_run",
             "wakeup_jitter_us"
         ]
     );
@@ -179,10 +183,10 @@ fn text_routes_and_the_page() {
     let mut lines = csv.text.lines();
     let columns = lines.next().unwrap();
     assert!(columns.starts_with("cycle,di0,di1,"));
-    assert!(columns.ends_with(",aq7,fault_code,wakeup_jitter_us,exec_us"));
+    assert!(columns.ends_with(",aq7,fault_code,wakeup_jitter_us,exec_us,tasks_run"));
     let count = |line: &str| line.split(',').count();
-    assert_eq!(count(columns), 36);
-    assert_eq!(count(lines.next().unwrap()), 36);
+    assert_eq!(count(columns), 37);
+    assert_eq!(count(lines.next().unwrap()), 37);
 }
 
 #[test]
@@ -376,6 +380,10 @@ fn tags_are_from_one_scan_and_show_what_is_forced() {
     ]
     .concat();
     project.write("tags.toml", tags.as_bytes());
+    project.set_period_us(
+        &std::fs::read_to_string(project.path().join("src/main.st")).unwrap(),
+        250,
+    );
     let mut options = project.options();
     options.period = Some(Duration::from_micros(250));
     let plc = Plc::start(options);

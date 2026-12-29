@@ -22,6 +22,7 @@ use plc_rt::{
     TripleBufferWriter,
 };
 use plc_sim::SimInputs;
+use plc_vm::memory::MAX_TASKS;
 use plc_vm::{Artifact, Machine as Vm};
 
 use crate::bus::BusKind;
@@ -29,14 +30,17 @@ use crate::desk::Desk;
 use crate::events::{Event, EventLog, Severity};
 use crate::fault::{Cause, Fault};
 use crate::host::{Answer, Command, Frame, ProgramHost, Request, Requests, REQUEST_QUEUE};
-use crate::program::Outcome;
+use crate::program::{Outcome, ProgramFrame};
 use crate::retain::{Occasion, RetainFile};
 use crate::state::{Machine, State};
 use crate::{lock, Forces, Image, Trace, AQ_CHANNELS, DQ_BYTES, ENCODERS};
 
 pub use alarms::{AcknowledgeView, DEFAULT_HISTORY};
 pub use program::Upload;
-pub use views::{ChangeView, ForceView, IoView, SampleView, StatusView, TagView, TraceView};
+pub use views::{
+    ChangeView, ForceView, IoView, Ms, SampleView, StatusView, TagView, TaskView, TraceView,
+    WaitingChangeView,
+};
 
 /// Added to the time of a few scans, for a PC that is busy.
 const PATIENCE: Duration = Duration::from_secs(1);
@@ -111,8 +115,26 @@ struct Frames {
     logged_bus_starts: u32,
     encoders: EncoderLog,
     late: LateLog,
+    tasks: TaskLog,
+    waiting_change: WaitingChangeLog,
     /// The turn of the newest frame, and when it was seen for the first time.
     turn: (u64, Instant),
+}
+
+/// Rate-limited tracking of task starts left out (WARN Tasks).
+#[derive(Default)]
+struct TaskLog {
+    generation: u32,
+    stats_epoch: u32,
+    left_out: [u64; MAX_TASKS],
+    next: Option<Instant>,
+}
+
+/// Tracks whether the current waiting online change has already been logged (INFO Program).
+#[derive(Default)]
+struct WaitingChangeLog {
+    tracking: Option<(u64, u32)>,
+    logged: bool,
 }
 
 /// What the log says about the encoders.
@@ -227,6 +249,8 @@ impl Service {
                     next: Instant::now(),
                 },
                 late: LateLog::default(),
+                tasks: TaskLog::default(),
+                waiting_change: WaitingChangeLog::default(),
                 turn: (0, Instant::now()),
             }),
             changes: Mutex::new(Line {
@@ -303,6 +327,8 @@ impl Service {
         let late = frames
             .late
             .text(frame.jitter.overruns, self.lost_frames(), self.period);
+        let task_left_out = frames.tasks.entries(&frame.program);
+        let waiting_change = frames.waiting_change.check(&frame.program);
         drop(guard); // the log must not hold up others
 
         if has_started {
@@ -329,6 +355,42 @@ impl Service {
         }
         if let Some(text) = late {
             self.events.push(frame.cycle, Severity::Warn, "Scan", text);
+        }
+        if !task_left_out.is_empty() {
+            let info = self.desk.task_info(frame.program.generation);
+            let period_us = self.period.as_micros() as u64;
+            let parts: Vec<String> = task_left_out
+                .into_iter()
+                .filter_map(|(idx, delta, longest_scans)| {
+                    let (name, every) = info.get(idx)?;
+                    let longest_ms = Ms::from_scans(u64::from(longest_scans), period_us);
+                    let every_ms = Ms::from_scans(u64::from(*every), period_us);
+                    Some(format!(
+                        "{name}: {delta} starts left out since the last such message, \
+                         because its run had not ended. Its longest run took {longest_ms} ms, \
+                         and it starts every {every_ms} ms"
+                    ))
+                })
+                .collect();
+            if !parts.is_empty() {
+                self.events
+                    .push(frame.cycle, Severity::Warn, "Tasks", parts.join("; "));
+            }
+        }
+        if let Some((target_id, open)) = waiting_change {
+            let info = self.desk.task_info(frame.program.generation);
+            let names: Vec<&str> = open
+                .into_iter()
+                .filter_map(|idx| info.get(idx).map(|(name, _)| name.as_str()))
+                .collect();
+            if !names.is_empty() {
+                let text = format!(
+                    "Online change to program 0x{target_id:08X} waits for a run of {}",
+                    names.join(", ")
+                );
+                self.events
+                    .push(frame.cycle, Severity::Info, "Program", text);
+            }
         }
         for (severity, text) in encoder_events {
             self.events.push(frame.cycle, severity, "Encoder", text);
@@ -405,7 +467,11 @@ impl Service {
     pub fn status(&self) -> StatusView {
         let frame = self.frame();
         let active_forces = lock(&self.forces).0.active_count();
-        StatusView::new(self, &frame, active_forces, &self.artifact())
+        let artifact = self
+            .desk
+            .artifact_for(frame.program.generation)
+            .unwrap_or_else(|| self.artifact());
+        StatusView::new(self, &frame, active_forces, &artifact)
     }
 
     /// `start`, `stop` or `reset`.
@@ -600,6 +666,59 @@ impl LateLog {
             ));
         }
         Some(texts.join(". "))
+    }
+}
+
+impl TaskLog {
+    fn entries(&mut self, frame: &ProgramFrame) -> Vec<(usize, u64, u32)> {
+        if frame.generation != self.generation || frame.stats_epoch != self.stats_epoch {
+            self.generation = frame.generation;
+            self.stats_epoch = frame.stats_epoch;
+            self.left_out = [0; MAX_TASKS];
+        }
+        let count = usize::from(frame.task_count).min(MAX_TASKS);
+        let has_new = (0..count).any(|i| frame.tasks[i].left_out > self.left_out[i]);
+        let now = Instant::now();
+        if !has_new || self.next.is_some_and(|next| now < next) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for i in 0..count {
+            let cur = frame.tasks[i].left_out;
+            let delta = cur.saturating_sub(self.left_out[i]);
+            if delta > 0 {
+                self.left_out[i] = cur;
+                out.push((i, delta, frame.tasks[i].longest_scans));
+            }
+        }
+        self.next = Some(now + LATE_EVENT_INTERVAL);
+        out
+    }
+}
+
+impl WaitingChangeLog {
+    fn check(&mut self, frame: &ProgramFrame) -> Option<(u32, Vec<usize>)> {
+        if !frame.change_waiting {
+            *self = Self::default();
+            return None;
+        }
+        let key = (frame.change_since_ns, frame.change_target_id);
+        if self.tracking != Some(key) {
+            self.tracking = Some(key);
+            self.logged = false;
+        }
+        if self.logged || frame.change_wait_scans <= 1 {
+            return None;
+        }
+        let count = usize::from(frame.task_count).min(MAX_TASKS);
+        let open: Vec<usize> = (0..count)
+            .filter(|&i| (frame.change_waits_mask & (1u16 << i)) != 0)
+            .collect();
+        if open.is_empty() {
+            return None;
+        }
+        self.logged = true;
+        Some((frame.change_target_id, open))
     }
 }
 

@@ -171,6 +171,9 @@ impl ProgramHost {
     pub fn bus_started(&mut self) {
         self.machine.handle(Event::BusStarted);
         self.bus_starts = self.bus_starts.wrapping_add(1);
+        if self.machine.state() == State::Run {
+            self.program.reset_task_stats();
+        }
     }
 
     pub fn bus_did_not_start(&mut self, error: PlcError) {
@@ -207,7 +210,12 @@ impl PlcProgram<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> for ProgramH
         if let Some(request) = self.requests.stops.try_pop() {
             self.stop_answer = self.answer(&request);
         }
-        self.program.begin(self.cycle);
+        if self.machine.state() != State::Run {
+            self.program.drop_runs();
+        } else if !was_running {
+            self.program.reset_task_stats();
+        }
+        self.program.begin(self.cycle, ctx.monotonic_ns);
 
         for (i, encoder) in image.encoders_in.iter().enumerate() {
             if encoder.error != self.encoder_errors[i] {
@@ -263,6 +271,10 @@ impl PlcProgram<DI_BYTES, DQ_BYTES, AI_CHANNELS, AQ_CHANNELS, AXES> for ProgramH
 
     fn fault_code(&self) -> u16 {
         self.machine.fault().map_or(0, |fault| fault.cause.code())
+    }
+
+    fn tasks_run(&self) -> u16 {
+        self.program.tasks_run()
     }
 
     fn on_engine_fault(&mut self, error: PlcError) {

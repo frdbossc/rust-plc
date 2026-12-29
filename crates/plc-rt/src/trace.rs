@@ -21,6 +21,7 @@ pub struct TraceSample<const DI: usize, const DO: usize, const AI: usize, const 
     pub fault_code: u16,
     pub wakeup_jitter_us: i32,
     pub exec_us: u32,
+    pub tasks_run: u16,
 }
 
 impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize>
@@ -36,6 +37,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize>
             fault_code: 0,
             wakeup_jitter_us: 0,
             exec_us: 0,
+            tasks_run: 0,
         }
     }
 
@@ -45,6 +47,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize>
         fault_code: u16,
         wakeup_jitter_ns: i64,
         exec_ns: u64,
+        tasks_run: u16,
     ) -> Self {
         let jitter_us = wakeup_jitter_ns / 1_000;
         Self {
@@ -56,6 +59,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize>
             fault_code,
             wakeup_jitter_us: jitter_us.clamp(i32::MIN.into(), i32::MAX.into()) as i32,
             exec_us: u32::try_from(exec_ns / 1_000).unwrap_or(u32::MAX),
+            tasks_run,
         }
     }
 }
@@ -241,9 +245,12 @@ mod tests {
         image.dq.set(0, 0, true);
         image.ai[0] = -5;
         image.aq[1] = 6;
-        let s = TraceSample::of_scan(9, &image, 3, -2_500, 7_999);
+        let s = TraceSample::of_scan(9, &image, 3, -2_500, 7_999, 0b101);
         assert_eq!((s.cycle, s.di, s.dq), (9, [0, 128], [1]));
         assert_eq!((s.ai, s.aq), ([-5], [0, 6]));
-        assert_eq!((s.fault_code, s.wakeup_jitter_us, s.exec_us), (3, -2, 7));
+        assert_eq!(
+            (s.fault_code, s.wakeup_jitter_us, s.exec_us, s.tasks_run),
+            (3, -2, 7, 0b101)
+        );
     }
 }

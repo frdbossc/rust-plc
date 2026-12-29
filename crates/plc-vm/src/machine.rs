@@ -229,12 +229,30 @@ impl Machine {
     /// Drops all open runs (R-16.6.2). The next scan is scan 1 again (`tick = 0`).
     /// Does not allocate.
     pub fn drop_runs(&mut self) {
+        self.drop_open_runs();
+        self.tasks_run = 0;
+    }
+
+    /// Drops open runs on a fault inside `scan` without clearing `tasks_run`, so the trace on
+    /// the fault-triggering scan still records which tasks executed before the fault.
+    fn drop_open_runs(&mut self) {
         for (task, state) in self.tasks.iter_mut().zip(self.states.iter_mut()) {
             task.open = false;
             state.open_scans = 0;
         }
         self.tick = 0;
         self.slice_used_up = false;
+    }
+
+    /// Resets per-task counters (`starts`, `ends`, `left_out`, `open_scans`, `longest_scans`,
+    /// `longest_steps`) without allocating. Called on START so task statistics restart on each
+    /// START while remaining preserved after a FAULT for inspection.
+    pub fn reset_task_stats(&mut self) {
+        for state in &mut self.states {
+            *state = TaskState::default();
+        }
+        self.slice_used_up = false;
+        self.tasks_run = 0;
     }
 
     /// While `waits` is true, an online change is waiting (R-16.7.1): slow tasks stop starting
@@ -373,7 +391,7 @@ impl Machine {
                     if can_start {
                         let task = &mut self.tasks[idx];
                         let Some(regs) = init_program(&self.program, idx, 0, &mut task.refs) else {
-                            self.drop_runs();
+                            self.drop_open_runs();
                             return Err(VmFault {
                                 error: VmError::Internal,
                                 pc: 0,
@@ -422,7 +440,7 @@ impl Machine {
             let limit_scans = (10 * u64::from(self.program.tasks[idx].every)).max(min_scans);
             if u64::from(open_scans) >= limit_scans {
                 let at = self.tasks[idx].at;
-                self.drop_runs();
+                self.drop_open_runs();
                 return Err(VmFault {
                     error: VmError::TaskTooLong,
                     pc: at.pc as u32,
@@ -449,7 +467,7 @@ impl Machine {
         rest[..OUTPUT_BYTES].copy_from_slice(&io.outputs);
 
         let Some(regs) = init_program(&self.program, 0, 0, &mut self.tasks[0].refs) else {
-            self.drop_runs();
+            self.drop_open_runs();
             return Err(VmFault {
                 error: VmError::Internal,
                 pc: 0,
@@ -494,7 +512,7 @@ impl Machine {
             }
             Ok(StepOutcome::BudgetExhausted { regs, .. }) => {
                 self.memory[OUTPUTS_START as usize..IO_BYTES].copy_from_slice(&io.outputs);
-                self.drop_runs();
+                self.drop_open_runs();
                 Err(VmFault {
                     error: VmError::TooManySteps,
                     pc: regs.pc as u32,
@@ -505,7 +523,7 @@ impl Machine {
             }
             Ok(StepOutcome::Paused { regs, .. }) => {
                 self.memory[OUTPUTS_START as usize..IO_BYTES].copy_from_slice(&io.outputs);
-                self.drop_runs();
+                self.drop_open_runs();
                 Err(VmFault {
                     error: VmError::Internal,
                     pc: regs.pc as u32,
@@ -517,7 +535,7 @@ impl Machine {
             Err(mut fault) => {
                 self.memory[OUTPUTS_START as usize..IO_BYTES].copy_from_slice(&io.outputs);
                 fault.task = 0;
-                self.drop_runs();
+                self.drop_open_runs();
                 Err(fault)
             }
         }
@@ -539,7 +557,7 @@ impl Machine {
                 let Some(regs) =
                     init_program(&self.program, idx, prog_slot, &mut self.tasks[idx].refs)
                 else {
-                    self.drop_runs();
+                    self.drop_open_runs();
                     return Err(VmFault {
                         error: VmError::Internal,
                         pc: 0,
@@ -576,7 +594,7 @@ impl Machine {
                     self.tasks[idx].run_steps += u64::from(steps_used);
                 }
                 Ok(StepOutcome::BudgetExhausted { regs, .. }) => {
-                    self.drop_runs();
+                    self.drop_open_runs();
                     return Err(VmFault {
                         error: VmError::TooManySteps,
                         pc: regs.pc as u32,
@@ -586,7 +604,7 @@ impl Machine {
                     });
                 }
                 Ok(StepOutcome::Paused { regs, .. }) => {
-                    self.drop_runs();
+                    self.drop_open_runs();
                     return Err(VmFault {
                         error: VmError::Internal,
                         pc: regs.pc as u32,
@@ -597,7 +615,7 @@ impl Machine {
                 }
                 Err(mut fault) => {
                     fault.task = idx as u8;
-                    self.drop_runs();
+                    self.drop_open_runs();
                     return Err(fault);
                 }
             }
@@ -652,7 +670,7 @@ impl Machine {
                         let Some(regs) =
                             init_program(&self.program, idx, next_slot, &mut self.tasks[idx].refs)
                         else {
-                            self.drop_runs();
+                            self.drop_open_runs();
                             return Err(VmFault {
                                 error: VmError::Internal,
                                 pc: 0,
@@ -735,7 +753,7 @@ impl Machine {
                                     next_slot,
                                     &mut self.tasks[idx].refs,
                                 ) else {
-                                    self.drop_runs();
+                                    self.drop_open_runs();
                                     return Err(VmFault {
                                         error: VmError::Internal,
                                         pc: 0,
@@ -755,7 +773,7 @@ impl Machine {
                             }
                         }
                         Ok(StepOutcome::BudgetExhausted { regs, .. }) => {
-                            self.drop_runs();
+                            self.drop_open_runs();
                             return Err(VmFault {
                                 error: VmError::TooManySteps,
                                 pc: regs.pc as u32,
@@ -766,13 +784,13 @@ impl Machine {
                         }
                         Err(mut fault) => {
                             fault.task = idx as u8;
-                            self.drop_runs();
+                            self.drop_open_runs();
                             return Err(fault);
                         }
                     }
                 }
                 Ok(StepOutcome::Paused { regs, .. }) => {
-                    self.drop_runs();
+                    self.drop_open_runs();
                     return Err(VmFault {
                         error: VmError::Internal,
                         pc: regs.pc as u32,
@@ -783,7 +801,7 @@ impl Machine {
                 }
                 Err(mut fault) => {
                     fault.task = idx as u8;
-                    self.drop_runs();
+                    self.drop_open_runs();
                     return Err(fault);
                 }
             }
@@ -821,6 +839,7 @@ impl Machine {
         self.now_ns = old.now_ns;
         self.started = old.started;
         self.tick = old.tick;
+        self.holding = false;
     }
 }
 

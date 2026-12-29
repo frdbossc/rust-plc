@@ -20,6 +20,7 @@ impl Service {
             fault_code: s.fault_code,
             wakeup_jitter_us: s.wakeup_jitter_us,
             exec_us: s.exec_us,
+            tasks_run: s.tasks_run,
         });
         TraceView {
             // After a panic the scan had no chance to freeze it.
@@ -36,7 +37,7 @@ impl Service {
                 let _ = write!(out, ",{area}{i}");
             }
         }
-        out.push_str(",fault_code,wakeup_jitter_us,exec_us\n");
+        out.push_str(",fault_code,wakeup_jitter_us,exec_us,tasks_run\n");
         for s in self.trace().samples {
             let bytes = s.di.into_iter().chain(s.dq).map(i32::from);
             let _ = write!(out, "{}", s.cycle);
@@ -45,8 +46,8 @@ impl Service {
             }
             let _ = writeln!(
                 out,
-                ",{},{},{}",
-                s.fault_code, s.wakeup_jitter_us, s.exec_us
+                ",{},{},{},{}",
+                s.fault_code, s.wakeup_jitter_us, s.exec_us, s.tasks_run
             );
         }
         out

@@ -29,6 +29,20 @@ impl From<Failure> for String {
     }
 }
 
+/// Per-task runtime counters from `GET /api/status`.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
+pub struct TaskStatus {
+    pub name: String,
+    pub every_ms: f64,
+    pub starts: u64,
+    pub ends: u64,
+    pub left_out: u64,
+    pub open_ms: Option<f64>,
+    pub longest_ms: f64,
+    pub longest_steps: u64,
+}
+
 /// What `plcctl` needs of `GET /api/status`.
 pub struct Status {
     pub name: String,
@@ -42,6 +56,14 @@ pub struct Status {
     pub period_us: Option<u64>,
     /// The checksum of the program that runs.
     pub crc: u64,
+    /// Per-task counters (empty when omitted by an older server).
+    pub tasks: Vec<TaskStatus>,
+    /// Longest scan in which the slow-task slice was used up, in microseconds.
+    pub full_slice_us: Option<u64>,
+    /// True while an online change is waiting for open slow tasks to finish.
+    pub change_waiting: bool,
+    /// Names of tasks that a waiting online change is waiting for.
+    pub change_waits_for: Vec<String>,
 }
 
 impl Status {
@@ -51,6 +73,34 @@ impl Status {
         if !matches!(state, "STARTING" | "STOP" | "RUN" | "FAULT") {
             return None;
         }
+        let tasks = answer["tasks"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|item| {
+                        Some(TaskStatus {
+                            name: item["name"].as_str()?.to_string(),
+                            every_ms: item["every_ms"].as_f64().unwrap_or(0.0),
+                            starts: item["starts"].as_u64().unwrap_or(0),
+                            ends: item["ends"].as_u64().unwrap_or(0),
+                            left_out: item["left_out"].as_u64().unwrap_or(0),
+                            open_ms: item["open_ms"].as_f64(),
+                            longest_ms: item["longest_ms"].as_f64().unwrap_or(0.0),
+                            longest_steps: item["longest_steps"].as_u64().unwrap_or(0),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let change_waiting = answer["change"].is_object();
+        let change_waits_for = answer["change"]["waits_for"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
         Some(Status {
             name: answer["name"].as_str()?.to_string(),
             state: state.to_string(),
@@ -59,6 +109,10 @@ impl Status {
             outputs_off: answer["outputs_off"] != false,
             period_us: answer["period_us"].as_u64(),
             crc: answer["program"]["crc"].as_u64()?,
+            tasks,
+            full_slice_us: answer["full_slice_us"].as_u64(),
+            change_waiting,
+            change_waits_for,
         })
     }
 

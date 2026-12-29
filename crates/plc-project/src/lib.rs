@@ -180,17 +180,6 @@ impl Project {
     pub fn load(dir: &Path) -> Result<Project, ProjectError> {
         let machine = read(dir, MACHINE_FILE).map_err(|e| io_error(MACHINE_FILE, &e))?;
         let config = parse::machine(&machine)?;
-        // Until the PLC has tasks. A slow one would run in every scan, and nobody would notice.
-        if let Some(task) = config.tasks.first() {
-            let text = "tasks don't work yet. Without [[tasks]] the PROGRAM runs in every scan";
-            return Err(ProjectError {
-                problems: vec![Problem {
-                    file: MACHINE_FILE.to_string(),
-                    line: Some(task.line),
-                    message: text.to_string(),
-                }],
-            });
-        }
         let tags = match read(dir, TAGS_FILE) {
             Ok(text) => parse::tags(&text)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),

@@ -33,7 +33,7 @@ pub fn status(s: &Value) -> String {
         (then, Some(wait)) => format!("{}, next attempt in {wait:.0} s", word(then)),
     };
     let timing = &s["timing"];
-    [
+    let mut lines = vec![
         format!("name      {}", word(&s["name"])),
         format!("state     {}", word(&s["state"])),
         format!("fault     {fault}"),
@@ -63,8 +63,48 @@ pub fn status(s: &Value) -> String {
             word(&timing["overruns"])
         ),
         format!("uptime    {} s", word(&s["uptime_s"])),
-    ]
-    .join("\n")
+    ];
+    if let Some(us) = s["full_slice_us"].as_u64() {
+        lines.push(format!("slice     {us} us max full slice"));
+    }
+    if s["change"].is_object() {
+        let waits_for: Vec<String> = items(&s["change"]["waits_for"]).iter().map(word).collect();
+        let waited = if waits_for.is_empty() {
+            "-".to_string()
+        } else {
+            waits_for.join(", ")
+        };
+        lines.push(format!(
+            "change    waiting for {waited} ({} ms)",
+            word(&s["change"]["since_ms"])
+        ));
+    }
+    let tasks = items(&s["tasks"]);
+    if !tasks.is_empty() {
+        let width = tasks
+            .iter()
+            .map(|t| word(&t["name"]).chars().count())
+            .max()
+            .unwrap_or(0);
+        lines.push("tasks".to_string());
+        for task in tasks {
+            let open = match &task["open_ms"] {
+                Value::Null => String::new(),
+                ms => format!(", open {} ms", word(ms)),
+            };
+            lines.push(format!(
+                "  {:<width$}  every {} ms, {} starts, {} ends, {} left out, longest {} ms ({} steps){open}",
+                word(&task["name"]),
+                word(&task["every_ms"]),
+                word(&task["starts"]),
+                word(&task["ends"]),
+                word(&task["left_out"]),
+                word(&task["longest_ms"]),
+                word(&task["longest_steps"]),
+            ));
+        }
+    }
+    lines.join("\n")
 }
 
 pub fn variables(page: &Value) -> String {
@@ -183,8 +223,12 @@ pub fn trace(trace: &Value) -> String {
         word(&trace["trigger_cycle"])
     )];
     for s in &samples[samples.len().saturating_sub(TRACE_LINES)..] {
+        let tasks = match s["tasks_run"].as_u64() {
+            Some(mask) if mask != 0 => format!("  tasks 0x{mask:x}"),
+            _ => String::new(),
+        };
         lines.push(format!(
-            "cycle {:<10} in {}  out {}  fault {}  exec {} us",
+            "cycle {:<10} in {}  out {}  fault {}  exec {} us{tasks}",
             word(&s["cycle"]),
             bits_on("IX", &s["di"]),
             bits_on("QX", &s["dq"]),

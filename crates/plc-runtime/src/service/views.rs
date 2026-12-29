@@ -1,8 +1,11 @@
 //! The answers of the service, in the shapes of `docs/design/phase-1.md`.
 
+use std::fmt;
+
 use plc_project::Address;
+use plc_rt::monotonic_now_ns;
 use plc_vm::{Artifact, ChangeReport};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::Value as Json;
 
 use crate::host::Frame;
@@ -34,7 +37,67 @@ pub struct StatusView {
     pub alarms: AlarmCountView,
     pub program: ProgramView,
     pub timing: TimingView,
+    pub tasks: Vec<TaskView>,
+    pub full_slice_us: Option<u32>,
+    pub change: Option<WaitingChangeView>,
     pub uptime_s: u64,
+}
+
+/// Milliseconds derived from a scan count and `scan_us`. Whole milliseconds serialize as an
+/// integer (e.g. `1`, `20`, `43`); fractional ones serialize as a float (e.g. `0.5`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Ms {
+    us: u64,
+}
+
+impl Ms {
+    pub fn from_scans(scans: u64, scan_us: u64) -> Self {
+        Self {
+            us: scans.saturating_mul(scan_us),
+        }
+    }
+
+    pub fn as_seconds(self) -> f64 {
+        self.us as f64 / 1_000_000.0
+    }
+}
+
+impl Serialize for Ms {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.us.is_multiple_of(1_000) {
+            serializer.serialize_u64(self.us / 1_000)
+        } else {
+            serializer.serialize_f64(self.us as f64 / 1_000.0)
+        }
+    }
+}
+
+impl fmt::Display for Ms {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.us.is_multiple_of(1_000) {
+            write!(f, "{}", self.us / 1_000)
+        } else {
+            write!(f, "{}", self.us as f64 / 1_000.0)
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct TaskView {
+    pub name: String,
+    pub every_ms: Ms,
+    pub starts: u64,
+    pub ends: u64,
+    pub left_out: u64,
+    pub open_ms: Option<Ms>,
+    pub longest_ms: Ms,
+    pub longest_steps: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WaitingChangeView {
+    pub waits_for: Vec<String>,
+    pub since_ms: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -116,6 +179,37 @@ impl StatusView {
                 message,
             }
         });
+        let period_us = service.period.as_micros() as u64;
+        let task_count = usize::from(frame.program.task_count).min(artifact.program.tasks.len());
+        let tasks: Vec<TaskView> = artifact.program.tasks[..task_count]
+            .iter()
+            .zip(&frame.program.tasks[..task_count])
+            .map(|(info, state)| TaskView {
+                name: info.name.clone(),
+                every_ms: Ms::from_scans(u64::from(info.every), period_us),
+                starts: state.starts,
+                ends: state.ends,
+                left_out: state.left_out,
+                open_ms: (state.open_scans > 0)
+                    .then(|| Ms::from_scans(u64::from(state.open_scans), period_us)),
+                longest_ms: Ms::from_scans(u64::from(state.longest_scans), period_us),
+                longest_steps: state.longest_steps,
+            })
+            .collect();
+        let change = frame.program.change_waiting.then(|| {
+            let waits_for = artifact.program.tasks[..task_count]
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| (frame.program.change_waits_mask & (1u16 << i)) != 0)
+                .map(|(_, info)| info.name.clone())
+                .collect();
+            let since_ms =
+                monotonic_now_ns().saturating_sub(frame.program.change_since_ns) / 1_000_000;
+            WaitingChangeView {
+                waits_for,
+                since_ms,
+            }
+        });
         Self {
             name: service.name.clone(),
             state: frame.state.as_str(),
@@ -127,7 +221,7 @@ impl StatusView {
                 in_s: frame.retry_in.map(|left| left.as_secs_f64()),
             }),
             cycle: frame.cycle,
-            period_us: service.period.as_micros() as u64,
+            period_us,
             fieldbus: service.bus.as_str(),
             lost_frames: service.lost_frames(),
             active_forces,
@@ -147,6 +241,9 @@ impl StatusView {
                 max_jitter_us: us(frame.jitter.max_abs_jitter_ns),
                 overruns: frame.jitter.overruns,
             },
+            tasks,
+            full_slice_us: frame.program.full_slice_us,
+            change,
             uptime_s: service.started.elapsed().as_secs(),
         }
     }
@@ -252,6 +349,25 @@ impl StatusView {
             "Time since the start",
             self.uptime_s.to_string(),
         );
+        if !self.tasks.is_empty() {
+            out += "# HELP plc_task_left_out_total Starts of a task that were left out because its last run had not ended\n";
+            out += "# TYPE plc_task_left_out_total counter\n";
+            for task in &self.tasks {
+                out += &format!(
+                    "plc_task_left_out_total{{task=\"{}\"}} {}\n",
+                    task.name, task.left_out
+                );
+            }
+            out += "# HELP plc_task_longest_seconds Longest run of a task\n";
+            out += "# TYPE plc_task_longest_seconds gauge\n";
+            for task in &self.tasks {
+                out += &format!(
+                    "plc_task_longest_seconds{{task=\"{}\"}} {}\n",
+                    task.name,
+                    task.longest_ms.as_seconds()
+                );
+            }
+        }
         out
     }
 }
@@ -377,4 +493,37 @@ pub struct SampleView {
     pub fault_code: u16,
     pub wakeup_jitter_us: i32,
     pub exec_us: u32,
+    pub tasks_run: u16,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Ms;
+
+    #[test]
+    fn ms_serializes_whole_as_integer_and_fractional_as_float() {
+        assert_eq!(
+            serde_json::to_string(&Ms::from_scans(1, 1_000)).unwrap(),
+            "1"
+        );
+        assert_eq!(
+            serde_json::to_string(&Ms::from_scans(20, 1_000)).unwrap(),
+            "20"
+        );
+        assert_eq!(
+            serde_json::to_string(&Ms::from_scans(43, 1_000)).unwrap(),
+            "43"
+        );
+        assert_eq!(
+            serde_json::to_string(&Ms::from_scans(1, 500)).unwrap(),
+            "0.5"
+        );
+        assert_eq!(
+            serde_json::to_string(&Ms::from_scans(3, 250)).unwrap(),
+            "0.75"
+        );
+        assert_eq!(serde_json::to_string(&Ms::from_scans(4, 250)).unwrap(), "1");
+        assert_eq!(Ms::from_scans(20, 1_000).to_string(), "20");
+        assert_eq!(Ms::from_scans(1, 500).to_string(), "0.5");
+    }
 }

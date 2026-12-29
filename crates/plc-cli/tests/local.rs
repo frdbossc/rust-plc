@@ -624,3 +624,121 @@ fn fmt_checks_formats_and_refuses_syntax_errors() {
         broken
     );
 }
+
+#[test]
+fn multi_task_project_checks_builds_and_tests_and_reports_task_mismatches() {
+    let project = Folder::empty();
+    project.write(
+        "machine.toml",
+        r#"[plc]
+name = "Multi"
+scan_period_us = 1000
+
+[[tasks]]
+name = "fast"
+every_ms = 1
+programs = ["Fast"]
+
+[[tasks]]
+name = "slow"
+every_ms = 5
+programs = ["Slow"]
+"#,
+    );
+    project.write(
+        "src/fast.st",
+        r#"PROGRAM Fast
+VAR
+    Ticks : DINT;
+    Out AT %QX0.0 : BOOL;
+END_VAR
+    Ticks := Ticks + 1;
+    Out := %IX0.0;
+END_PROGRAM
+"#,
+    );
+    project.write(
+        "src/slow.st",
+        r#"PROGRAM Slow
+VAR
+    Runs : DINT;
+    SlowOut AT %QX0.1 : BOOL;
+END_VAR
+    Runs := Runs + 1;
+    SlowOut := Runs >= 2;
+END_PROGRAM
+"#,
+    );
+    project.write(
+        "tests/tasks.toml",
+        r#"name = "fast and slow tasks"
+
+[[step]]
+set = { "%IX0.0" = true }
+run_ms = 4
+expect = { "Fast.Ticks" = 4, "%QX0.0" = true, "Slow.Runs" = 1, "%QX0.1" = false }
+
+[[step]]
+run_ms = 2
+expect = { "Fast.Ticks" = 6, "Slow.Runs" = 2, "%QX0.1" = true }
+"#,
+    );
+
+    let run = plcctl(&["check", project.arg()]);
+    assert_eq!(
+        (run.code, run.stderr.as_str()),
+        (0, ""),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+
+    let run = plcctl(&["build", project.arg()]);
+    assert_eq!(
+        (run.code, run.stderr.as_str()),
+        (0, ""),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(project.path().join("build/program.plcb").is_file());
+
+    let run = plcctl(&["test", project.arg()]);
+    assert_eq!(
+        (run.code, run.stderr.as_str()),
+        (0, ""),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+
+    // Unknown or missing PROGRAM in [[tasks]] is E0001 with machine.toml line number (R-16.1.4).
+    project.write(
+        "machine.toml",
+        r#"[plc]
+name = "Multi"
+scan_period_us = 1000
+
+[[tasks]]
+name = "fast"
+every_ms = 1
+programs = ["Fast", "Ghost"]
+"#,
+    );
+    let run = plcctl(&["check", project.arg(), "--json"]);
+    assert_eq!(run.code, 1);
+    let problems = run.json()["problems"].as_array().unwrap().clone();
+    assert!(
+        problems.iter().any(|p| p["code"] == "E0001"
+            && p["file"] == "machine.toml"
+            && p["line"] == 8
+            && p["message"].as_str().unwrap().contains("Ghost")),
+        "{problems:?}"
+    );
+    assert!(
+        problems.iter().any(|p| p["code"] == "E0001"
+            && p["file"] == "machine.toml"
+            && p["message"].as_str().unwrap().contains("Slow")),
+        "{problems:?}"
+    );
+}

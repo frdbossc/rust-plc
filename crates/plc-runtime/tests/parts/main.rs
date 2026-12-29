@@ -7,4 +7,5 @@ mod desk;
 mod exchange;
 mod host;
 mod retain;
+mod tasks;
 mod vm;

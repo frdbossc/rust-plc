@@ -94,6 +94,18 @@ impl Runtime {
         let period = options
             .period
             .unwrap_or(Duration::from_micros(project.config.plc.scan_period_us));
+        let period_us = period.as_micros() as u64;
+        if u64::from(artifact.program.scan_us) != period_us {
+            return Err(format!(
+                "{} is made for a scan time of {} us, and --period-us is {} us. \
+                 Set scan_period_us = {} in machine.toml and run: plcctl build {}",
+                project.artifact_path().display(),
+                artifact.program.scan_us,
+                period_us,
+                period_us,
+                project.root.display()
+            ));
+        }
         let scan_settings = ScanSettings {
             period,
             watchdog_timeout: (period * 20)
