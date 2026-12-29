@@ -306,6 +306,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
         // From the planned start of the last scan to that of this one, in scan times. Always whole
         // ones, so that a timer takes as many scans as in a scenario.
         let mut scan_times = 1;
+        let mut is_first = true;
         let mut next_deadline_ns = monotonic_now_ns().saturating_add(period_ns);
 
         while !stop.load(Ordering::Relaxed) {
@@ -322,7 +323,10 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
             let whole_periods = |ns: u64| if skips { ns / period_ns } else { 0 };
             let missed = whole_periods(scan_start_ns.saturating_sub(next_deadline_ns));
             let planned_start_ns = next_deadline_ns.saturating_add(missed * period_ns);
-            let elapsed_ns = (scan_times + missed).saturating_mul(period_ns);
+            // Nothing ran before the first scan, so nothing was lost.
+            let lost = if is_first { 0 } else { missed };
+            is_first = false;
+            let elapsed_ns = (scan_times + lost).saturating_mul(period_ns);
             let wakeup_jitter_ns =
                 i64::try_from(i128::from(scan_start_ns) - i128::from(next_deadline_ns))
                     .unwrap_or(i64::MAX);
