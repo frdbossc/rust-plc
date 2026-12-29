@@ -14,12 +14,18 @@ use super::{SourceFile, Sources};
 
 const INDENT: &str = "    ";
 const MAX_LINE_WIDTH: usize = 100;
+/// Two are enough for nearly every text.
+const MAX_ROUNDS: usize = 10;
 
 /// Formats one Structured Text source file into the canonical layout.
 ///
 /// Returns `Err(diagnostics)` if the file has any lexical or syntax errors, so broken source is
 /// never overwritten.
 pub fn format(path: &str, text: &str) -> Result<String, Vec<Diagnostic>> {
+    format_again(path, text, MAX_ROUNDS)
+}
+
+fn format_again(path: &str, text: &str, rounds: usize) -> Result<String, Vec<Diagnostic>> {
     let files = [SourceFile {
         path: path.to_string(),
         text: text.as_bytes().to_vec(),
@@ -36,7 +42,14 @@ pub fn format(path: &str, text: &str) -> Result<String, Vec<Diagnostic>> {
 
     let mut formatter = Formatter::new(text, &parsed.tokens);
     formatter.format_file(&parsed.parts);
-    Ok(formatter.finish())
+    let once = formatter.finish();
+    // A comment in an unusual place can move, and then another rule places it. Twice must give
+    // the same as once, so go on until nothing moves.
+    match rounds {
+        0 => Ok(once),
+        _ if once == text => Ok(once),
+        _ => format_again(path, &once, rounds - 1),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1010,7 +1023,18 @@ impl<'a> Formatter<'a> {
                     buf.push_str(&name.text);
                 }
                 Step::Bit(_) => {
-                    buf.push_str(&self.text[step.span.range()].to_ascii_uppercase());
+                    // A comment can stand between the point and the number. It comes later.
+                    let range = step.span.range();
+                    let inside = self.tokens.iter().filter(|token| {
+                        let at = token.span().range();
+                        at.start >= range.start && at.end <= range.end
+                    });
+                    for token in inside {
+                        if !token.kind.is_blank() && token.kind != TokenKind::Comment {
+                            let word = &self.text[token.span().range()];
+                            buf.push_str(&word.to_ascii_uppercase());
+                        }
+                    }
                 }
                 Step::Index(indexes) => {
                     buf.push('[');
