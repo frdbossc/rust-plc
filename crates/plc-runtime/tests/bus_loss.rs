@@ -60,7 +60,9 @@ fn a_lost_bus_is_a_fault_and_the_api_stays_up() {
     });
     assert_eq!(status["recovery"], Json::Null);
     plc.command("start").refused(409);
-    plc.command("stop").refused(409);
+    // The outputs are off already, and somebody who presses stop hears no objection.
+    plc.command("stop").ok();
+    assert_eq!(plc.get("/api/status")["fault"]["code"], 4);
 
     // What was there can still be read.
     assert_eq!(plc.variable("Main.Seen"), 100);
@@ -76,7 +78,8 @@ fn a_lost_bus_is_a_fault_and_the_api_stays_up() {
     plc.put("/api/variables/Main.Seen", json!({ "value": 1 }))
         .ok();
     assert_eq!(plc.variable("Main.Seen"), 1);
-    plc.put("/api/forces/QX0.2", json!({ "value": true })).ok();
+    plc.put("/api/forces/QX0.2", json!({ "value": true }))
+        .refused(409);
     let program = common::compile("VAR RETAIN Seen : WORD; END_VAR %QX0.0 := FALSE;");
     plc.call("PUT", "/api/program", &program.encode()).ok();
     plc.call("POST", "/api/trace/rearm", b"").ok();

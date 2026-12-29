@@ -598,7 +598,7 @@ All names can be used without a declaration or library. They can't be replaced.
 ### 9.1 Program time
 
 - **R-9.1.1** The program time is 0 in the first scan of the PROGRAM. At the start of each later scan the scan time is added. It is the same during a whole scan.
-- **R-9.1.2** The scan time is `scan_period_us` of the project in simulated tests; in `plc-runtime`, the real elapsed time between scans takes its place.
+- **R-9.1.2** The scan time is `scan_period_us` of the project in simulated tests; in `plc-runtime` too, from one planned start of a scan to the next. When a scan takes so long that others can't start, the next one adds the scan times that were lost. So one long scan moves all timers on at once, in one step. The step has a limit: a scan that takes longer than the watchdog time of the PLC, or that starts longer than that after the end of the last one, is a fault. That time is 20 scan times and at least 20 ms, or at least 500 ms with `--no-rt`.
 - **R-9.1.3** In STOP and FAULT the program time stands still. An online change doesn't change it. R-3.5.4 tells what happens at a restart.
 - **R-9.1.4** Timers use the difference in program time between two calls. So a second call in the same scan adds nothing, and a call after three scans without one adds four scan times.
 - **R-9.1.5** `TIME()` gives the program time, as in TwinCAT. It isn't part of the standard.
@@ -887,7 +887,7 @@ Give these a name with a type with a sign. `%ID80` alone is a DWORD, so `%ID80 >
 
 ## 11. Errors while the program runs
 
-- **R-11.1.1** An error stops the program at that place. The PLC goes to FAULT in the same scan, with all outputs off. Variables keep what was written before the error.
+- **R-11.1.1** An error stops the program at that place. The PLC goes to FAULT in the same scan. The outputs go off, except those with a value in `[safe_outputs]` of `machine.toml`. Variables keep what was written before the error.
 - **R-11.1.2** The message has the code, what was wrong, the file, the line and the POU, and for a block the path of the instance:
 
 ```text

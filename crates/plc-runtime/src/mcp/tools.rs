@@ -87,8 +87,8 @@ pub fn list() -> Json {
         tool(
             "plc_force",
             false,
-            "Forces an input or output to a value until it is removed. Outside RUN outputs \
-             are off, also when forced",
+            "Forces an input or output to a value until it is removed. It counts for outputs \
+             only in RUN, and in FAULT an output can't be forced",
             json!({ "address": address, "value": {
                 "type": ["boolean", "integer"],
                 "description": "true or false for IX and QX, a whole number for the others",
@@ -105,7 +105,8 @@ pub fn list() -> Json {
         tool(
             "plc_command",
             false,
-            "start (from STOP), stop (from RUN, STARTING, or FAULT with a recovery planned) or reset \
+            "start (from STOP), stop (from RUN, STARTING or FAULT: turns all outputs off, also those \
+             of safe_outputs that stay on after a program error; FAULT stays) or reset \
              (from FAULT, goes to STOP and starts the fieldbus first when it is stopped)",
             json!({ "command": { "type": "string", "enum": ["start", "stop", "reset"] } }),
             &["command"],

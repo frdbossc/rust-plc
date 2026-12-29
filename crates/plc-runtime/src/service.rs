@@ -287,6 +287,7 @@ impl Service {
             frame.next = None;
             frame.retry_in = None;
             frame.scan_runs = false;
+            frame.has_safe_outputs = false;
             frame.fault.get_or_insert(Fault::at(frame.cycle, *cause));
             frame.image.clear_outputs();
         } else if self.is_stopping() && frame.state == State::Run {
