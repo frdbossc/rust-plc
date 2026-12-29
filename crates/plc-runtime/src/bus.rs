@@ -152,6 +152,9 @@ fn terminals(config: &MachineConfig) -> Vec<Terminal> {
         .map(|slot| Terminal {
             slot: slot.slot,
             name: slot.module.trim().to_string(),
+            vendor_id: slot.vendor_id,
+            product_code: slot.product_code,
+            revision: slot.revision,
         })
         .collect()
 }

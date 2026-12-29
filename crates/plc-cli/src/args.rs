@@ -43,6 +43,11 @@ pub enum Command {
         #[arg(long)]
         check: bool,
     },
+    /// Hardware discovery and diagnostics
+    Hw {
+        #[command(subcommand)]
+        command: HwCommand,
+    },
     /// Build, test, then send the program to the PLC
     Deploy {
         dir: PathBuf,
@@ -60,6 +65,19 @@ pub enum Command {
     },
     #[command(flatten)]
     Remote(Remote),
+}
+
+#[derive(Subcommand)]
+pub enum HwCommand {
+    /// Scan a connected EtherCAT bus and write hardware.toml with start addresses filled in
+    Scan {
+        /// Linux network interface for EtherCAT (e.g. eth0, enp2s0)
+        #[arg(long)]
+        interface: String,
+        /// Write the generated TOML to this file instead of stdout
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+    },
 }
 
 #[derive(Args)]
