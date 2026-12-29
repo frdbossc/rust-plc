@@ -322,6 +322,16 @@ impl<'a> Interpreter<'a> {
                 let ty = self.checked.pous[pou].variables[i as usize].ty;
                 (self.variable(i as usize), ty)
             }
+            Base::Program(pou, i) => {
+                let p = &self.checked.pous[pou.0 as usize];
+                let variable = &p.variables[i as usize];
+                let found = Ref {
+                    root: variable.at.map_or(Root::Main(i as usize), Root::Io),
+                    path: Vec::new(),
+                    name: format!("{}.{}", p.name, variable.name),
+                };
+                (found, variable.ty)
+            }
             Base::Io(address) => {
                 let found = Ref {
                     root: Root::Io(address),
@@ -423,6 +433,7 @@ impl<'a> Interpreter<'a> {
                 let class = pou.variables[i as usize].class;
                 format!("{class:?} of a {:?}", pou.kind)
             }
+            Base::Program(..) => "a variable of a PROGRAM".to_string(),
         };
         self.saw(&format!("{what} {base}"));
         self.saw(&format!("{what} type {}", self.type_name(place.ty)));
@@ -450,7 +461,12 @@ impl<'a> Interpreter<'a> {
         self.left = 20_000;
         self.frames.clear();
         let pou = self.main_pou();
-        self.run(pou, None, BTreeMap::new(), Vec::new()).map(|_| ())
+        let before = self.outputs;
+        let result = self.run(pou, None, BTreeMap::new(), Vec::new()).map(|_| ());
+        if result.is_err() {
+            self.outputs = before;
+        }
+        result
     }
 
     /// Runs a POU, and gives its variables at the end.
@@ -655,6 +671,7 @@ impl<'a> Interpreter<'a> {
             Base::Local(i) => {
                 &self.checked.pous[self.frames.last().expect("a frame").pou].variables[i as usize]
             }
+            Base::Program(pou, i) => &self.checked.pous[pou.0 as usize].variables[i as usize],
             Base::Io(_) => panic!("an alarm with an address"),
         };
         variable.alarm.as_ref().expect("its properties").needs_ack

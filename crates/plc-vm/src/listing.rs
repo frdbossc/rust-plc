@@ -10,12 +10,34 @@ impl fmt::Display for Program {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "memory {}, variables up to {}, frames from {}, {} steps",
-            self.memory_len, self.data_end, self.frames, self.steps_per_scan
+            "memory {}, variables up to {}, frames from {}, scan {} us, {} steps, slice {}",
+            self.memory_len,
+            self.data_end,
+            self.frames,
+            self.scan_us,
+            self.steps_per_scan,
+            self.steps_per_slice,
         )?;
+        for task in &self.tasks {
+            write!(f, "task {}: every {}, programs [", task.name, task.every)?;
+            for (i, &p) in task.programs.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                match self.functions.get(usize::from(p)) {
+                    Some(func) => f.write_str(&func.name)?,
+                    None => write!(f, "#{p}")?,
+                }
+            }
+            writeln!(f, "], frame of {} bytes, {} refs", task.frames, task.refs)?;
+        }
         for (number, function) in self.functions.iter().enumerate() {
             write!(f, "\n{}: ", function.name)?;
-            if number + 1 == self.functions.len() {
+            let is_program = self
+                .tasks
+                .iter()
+                .any(|task| task.programs.contains(&(number as u16)));
+            if is_program {
                 f.write_str("program")?;
             } else if function.this_size > 0 {
                 write!(f, "block {number}, {} bytes", function.this_size)?;
@@ -30,7 +52,8 @@ impl fmt::Display for Program {
             let range = function.start as usize..function.end as usize;
             let code = self.code.get(range).unwrap_or_default();
             for (pc, op) in (function.start..).zip(code) {
-                write!(f, "{pc:5}  {op}")?;
+                let mark = if self.is_mark(pc as usize) { '*' } else { ' ' };
+                write!(f, "{pc:5}{mark} {op}")?;
                 self.note(function, op, f)?;
                 writeln!(f)?;
             }

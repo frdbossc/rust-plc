@@ -158,6 +158,13 @@ impl<'a> Checker<'a, '_> {
                 self.types.get(found.place.ty),
                 Type::Block(..) | Type::StandardBlock(_)
             ) {
+                if found.read_only == Some(super::places::Reason::OtherProgram) {
+                    let message = format!(
+                        "only its own PROGRAM can call '{}'",
+                        self.source_text(call.target.name.span)
+                    );
+                    return Err(self.report(codes::NO_SUCH_MEMBER, call.target.name.span, message));
+                }
                 return Ok(Callee::Instance(found.place));
             }
             let text = self.types.name(found.place.ty);
@@ -326,6 +333,7 @@ impl<'a> Checker<'a, '_> {
         let var = match place.base {
             tree::Base::Global(i) => VarRef::Global(i as usize),
             tree::Base::Local(i) => VarRef::Local(self.pou.unwrap_or(0), i as usize),
+            tree::Base::Program(pou, i) => VarRef::Local(pou.0 as usize, i as usize),
             tree::Base::Io(_) => return,
         };
         let caller = self.pou.unwrap_or(0);

@@ -16,6 +16,7 @@ mod expressions;
 mod graph;
 mod places;
 mod statements;
+mod tasks;
 
 use std::collections::{HashMap, HashSet};
 
@@ -32,17 +33,26 @@ use super::reported::{Outcome, Reported, Reports};
 use super::source::{FileId, Problem, Span};
 use super::tree::{self, Checked, Class, PouId};
 use super::types::{Start, TypeId, TypeTable};
-use super::{Parsed, Sources};
+use super::{Parsed, Sources, TaskSpec};
 
-/// Checks a whole project. `sources` and `parsed` belong together.
+/// Checks a whole project without tasks (expects one PROGRAM).
 pub fn check(sources: &Sources<'_>, parsed: &[Parsed]) -> (Checked, Vec<Problem>) {
+    check_with_tasks(sources, parsed, &[])
+}
+
+/// Checks a whole project with the configured `[[tasks]]`.
+pub fn check_with_tasks(
+    sources: &Sources<'_>,
+    parsed: &[Parsed],
+    tasks: &[TaskSpec],
+) -> (Checked, Vec<Problem>) {
     let mut checker = Checker::new(sources);
     checker.declare(parsed);
     checker.declare_variables();
     checker.start_values();
     checker.statements();
-    checker.call_order(parsed);
-    checker.finish()
+    checker.call_order(parsed, tasks);
+    checker.finish(tasks)
 }
 
 /// What a name of the project is.
@@ -361,7 +371,7 @@ impl<'a, 's> Checker<'a, 's> {
     // The end
 
     /// Which POU calls which: recursion, depth and order.
-    fn call_order(&mut self, parsed: &[Parsed]) {
+    fn call_order(&mut self, parsed: &[Parsed], tasks: &[TaskSpec]) {
         let programs: Vec<usize> = (0..self.pous.len())
             .filter(|i| self.pous[*i].ast.kind == PouKind::Program)
             .collect();
@@ -371,16 +381,62 @@ impl<'a, 's> Checker<'a, 's> {
             self.report(codes::NOT_ONE_PROGRAM, Span::default(), message);
             self.help("one file under src needs PROGRAM Main ... END_PROGRAM");
         }
-        for extra in programs.iter().skip(1) {
-            let (first, extra) = (&self.pous[programs[0]], &self.pous[*extra]);
-            self.file = extra.file;
-            let place = self.place_text(first.file, first.ast.name.span);
-            let message = format!(
-                "there is already a PROGRAM: '{}' on {place}. Make this a FUNCTION_BLOCK and call \
-                 it from there",
-                first.ast.name.text
-            );
-            self.report(codes::NOT_ONE_PROGRAM, extra.ast.name.span, message);
+        if tasks.is_empty() {
+            for extra in programs.iter().skip(1) {
+                let (first, extra) = (&self.pous[programs[0]], &self.pous[*extra]);
+                self.file = extra.file;
+                let place = self.place_text(first.file, first.ast.name.span);
+                let message = format!(
+                    "there is already a PROGRAM: '{}' on {place}. Make this a FUNCTION_BLOCK or \
+                     put each PROGRAM in [[tasks]] in machine.toml",
+                    first.ast.name.text
+                );
+                self.report(codes::NOT_ONE_PROGRAM, extra.ast.name.span, message);
+            }
+        } else {
+            for extra in programs.iter().skip(plc_vm::memory::MAX_PROGRAMS) {
+                let extra = &self.pous[*extra];
+                self.file = extra.file;
+                let message = format!(
+                    "PROGRAM '{}' is one too many; a project has at most {} PROGRAMs",
+                    extra.ast.name.text,
+                    plc_vm::memory::MAX_PROGRAMS
+                );
+                self.report(codes::NOT_ONE_PROGRAM, extra.ast.name.span, message);
+            }
+            let mut in_tasks: HashSet<String> = HashSet::new();
+            let prog_names: HashSet<String> = programs
+                .iter()
+                .map(|&i| self.pous[i].ast.name.text.to_ascii_lowercase())
+                .collect();
+            for task in tasks {
+                for name in &task.programs {
+                    let key = name.to_ascii_lowercase();
+                    if !prog_names.contains(&key) {
+                        self.file = FileId(0);
+                        let message = format!(
+                            "task '{}' names PROGRAM '{name}', which is not in the sources",
+                            task.name
+                        );
+                        self.report(codes::NOT_ONE_PROGRAM, Span::default(), message);
+                    } else if !in_tasks.insert(key) {
+                        self.file = FileId(0);
+                        let message = format!("PROGRAM '{name}' stands in the tasks twice");
+                        self.report(codes::NOT_ONE_PROGRAM, Span::default(), message);
+                    }
+                }
+            }
+            for &prog in &programs {
+                let p = &self.pous[prog];
+                if !in_tasks.contains(&p.ast.name.text.to_ascii_lowercase()) {
+                    self.file = p.file;
+                    let message = format!(
+                        "PROGRAM '{}' stands in no task, so it would never run",
+                        p.ast.name.text
+                    );
+                    self.report(codes::NOT_ONE_PROGRAM, p.ast.name.span, message);
+                }
+            }
         }
 
         let edges: Vec<Vec<usize>> = self
@@ -425,7 +481,7 @@ impl<'a, 's> Checker<'a, 's> {
             .collect();
     }
 
-    fn finish(mut self) -> (Checked, Vec<Problem>) {
+    fn finish(mut self, tasks: &[TaskSpec]) -> (Checked, Vec<Problem>) {
         let has_errors = self
             .problems
             .iter()
@@ -474,7 +530,11 @@ impl<'a, 's> Checker<'a, 's> {
             types: self.types,
             order: self.order,
         };
-        (checked, self.problems.into_vec())
+        let mut problems = self.problems.into_vec();
+        if !has_errors && tasks.len() > 1 {
+            problems.extend(tasks::check_tasks(&checked, tasks));
+        }
+        (checked, problems)
     }
 
     /// Every variable has been looked at, also when something is wrong.

@@ -108,6 +108,19 @@ const CLI_AND_VM: &[Entry] = &[
                  Fix: please report the `.st` program and fault message as an issue.\n\
                  See docs/language.md: chapter 11.",
     },
+    Entry {
+        code: "F0008",
+        kind: "fault",
+        summary: "a run of a task took too long",
+        detail: "A task whose period is longer than the scan time did not finish its run within\n\
+                 ten times its `every_ms` period (and at least 100 ms). The PLC stopped all tasks\n\
+                 and entered FAULT. Outputs go off, or to `[safe_outputs]`.\n\n\
+                 This usually indicates an endless loop in a slow task, or a slice (`steps_per_slice`)\n\
+                 too small for the work scheduled in the task.\n\n\
+                 Fix: check loop termination conditions in the task's PROGRAMs, reduce work per run,\n\
+                 or raise `steps_per_slice` / `every_ms` in `machine.toml`.\n\
+                 See docs/language.md: R-16.2.6.",
+    },
 ];
 
 fn lookup(code: &str) -> Option<Entry> {

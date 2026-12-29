@@ -78,6 +78,11 @@ impl<'a> Emitter<'a> {
                 let variable = match place.base {
                     Base::Global(i) => self.checked.globals.get(i as usize),
                     Base::Local(i) => self.current().variables.get(i as usize),
+                    Base::Program(pou, i) => self
+                        .checked
+                        .pous
+                        .get(pou.0 as usize)
+                        .and_then(|pou| pou.variables.get(i as usize)),
                     Base::Io(_) => None,
                 };
                 match variable.and_then(|variable| variable.alarm.as_ref()) {

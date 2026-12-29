@@ -9,7 +9,7 @@ use crate::literal::{Address, AddressSize};
 use crate::tree::{self, Base, Place};
 use crate::types::{is_bits, is_integer, Type};
 
-/// Why something can't be written (R-7.2.4).
+/// Why something can't be written (R-7.2.4, R-16.1.5).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Reason {
     Constant,
@@ -17,6 +17,8 @@ pub(super) enum Reason {
     /// `%I`.
     Input,
     BlockOutput,
+    /// A variable of another PROGRAM (R-16.1.5).
+    OtherProgram,
 }
 
 /// A place in the memory, and what can be done with it.
@@ -50,24 +52,73 @@ impl<'a> Checker<'a, '_> {
     /// The place of a variable. Reports what is wrong.
     pub(super) fn place(&mut self, variable: &'a ast::Variable) -> Outcome<Found> {
         let name = &variable.name;
-        let var = match self.find_variable(&name.text)? {
-            Some(var) => var,
-            None => return Err(self.undeclared(variable)),
+        let (mut found, rest) = match self.find_variable(&name.text)? {
+            Some(var) => {
+                let found = self.base(var, name).inspect_err(|_| {
+                    self.check_step_indexes(&variable.steps);
+                })?;
+                (found, &variable.steps[..])
+            }
+            None => match self.item(&name.text)? {
+                Some(Item::Pou(prog))
+                    if self.pous[prog].ast.kind == PouKind::Program
+                        && !variable.steps.is_empty() =>
+                {
+                    let (first, rest) = (&variable.steps[0], &variable.steps[1..]);
+                    let found = self.program_member(prog, first).inspect_err(|_| {
+                        self.check_step_indexes(rest);
+                    })?;
+                    (found, rest)
+                }
+                _ => return Err(self.undeclared(variable)),
+            },
         };
-        let mut found = self.base(var, name).inspect_err(|_| {
-            // What is in the brackets has nothing to do with it.
-            let indexes = variable.steps.iter().filter_map(|step| match &step.value {
-                Step::Index(indexes) => Some(indexes),
-                Step::Member(_) | Step::Bit(_) => None,
-            });
-            indexes.flatten().for_each(|index| self.check_only(index));
-        })?;
-        for step in &variable.steps {
+        for step in rest {
             // A member or element can have an error in its type.
             found.place.ty.known()?;
             self.step(&mut found, step, name)?;
         }
         found.place.ty.known()?;
+        Ok(found)
+    }
+
+    fn check_step_indexes(&mut self, steps: &'a [Node<Step>]) {
+        let indexes = steps.iter().filter_map(|step| match &step.value {
+            Step::Index(indexes) => Some(indexes),
+            Step::Member(_) | Step::Bit(_) => None,
+        });
+        indexes.flatten().for_each(|index| self.check_only(index));
+    }
+
+    /// `ProgramName.VarName` (R-16.1.5).
+    fn program_member(&mut self, prog: usize, step: &'a Node<Step>) -> Outcome<Found> {
+        let owner = self.pous[prog].ast.name.text.clone();
+        let Step::Member(member) = &step.value else {
+            let message = format!("PROGRAM '{owner}' expects a variable name after '.'");
+            return Err(self.report(codes::NO_SUCH_MEMBER, step.span, message));
+        };
+        let position = match self.pous[prog].names.get(&NoCase(&member.text)) {
+            Some(Local::Variable(position)) => *position,
+            Some(Local::Wrong(reported, _)) => return Err(*reported),
+            _ => {
+                let message = format!("PROGRAM '{owner}' has no variable '{}'", member.text);
+                return Err(self.report(codes::NO_SUCH_MEMBER, member.span, message));
+            }
+        };
+        let class = self.pous[prog].variables[position].class;
+        if class == Class::Temp {
+            let message = format!(
+                "'{}' is VAR_TEMP of PROGRAM '{owner}', so only '{owner}' itself can use it",
+                member.text
+            );
+            return Err(self.report(codes::NO_SUCH_MEMBER, member.span, message));
+        }
+        let mut found = self.base(VarRef::Local(prog, position), member)?;
+        if self.pou != Some(prog) {
+            found.place.base = Base::Program(PouId(prog as u32), position as u32);
+            found.is_loop_variable = false;
+            found.read_only.get_or_insert(Reason::OtherProgram);
+        }
         Ok(found)
     }
 
@@ -313,12 +364,9 @@ impl<'a> Checker<'a, '_> {
                         format!("declare an instance: x : {};", name.text),
                     ),
                     PouKind::Program => (
-                        codes::NO_SUCH_MEMBER,
-                        format!(
-                            "variables of the PROGRAM '{}' can't be used outside it",
-                            name.text
-                        ),
-                        "use VAR_GLOBAL, or an input of this POU".to_string(),
+                        codes::TYPE_MISMATCH,
+                        format!("'{}' is a PROGRAM, not a variable", name.text),
+                        format!("read one of its variables: {}.Name", name.text),
                     ),
                 };
                 Some((code, message, help))

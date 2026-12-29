@@ -360,6 +360,18 @@ const EXPLANATIONS: &[Explanation] = &[
          See docs/language.md: R-9.10.3, R-9.10.4."
     ),
     entry!(
+        codes::SHARED_TASK_RESOURCE,
+        Error,
+        "an output or an instance that two tasks use",
+        "Two tasks write the same output bit (`%Q`), or two tasks call or pass the same\n\
+         function-block/standard-block instance by name.\n\n\
+         If two tasks shared an output bit, their delayed commits would overwrite each other.\n\
+         If two tasks called the same instance, a faster task could interrupt a slower task\n\
+         mid-call and see half-updated instance state.\n\n\
+         Fix: assign each output bit and each block instance to a single task.\n\
+         See docs/language.md: R-16.3.4, R-16.4.4."
+    ),
+    entry!(
         codes::TYPE_MISMATCH,
         Error,
         "a value of the wrong type",
@@ -709,6 +721,28 @@ const EXPLANATIONS: &[Explanation] = &[
          compiler keeps the first `n` bytes and truncates the rest.\n\n\
          Fix: shorten the string literal or increase the declared `STRING[n]` length (up to 254).\n\
          See docs/language.md: R-3.3.10."
+    ),
+    entry!(
+        codes::SHARED_TASK_WRITE,
+        Warning,
+        "a variable that two tasks write",
+        "Two different tasks write to the same global variable (directly or through a called\n\
+         FUNCTION). Because a faster task can run between statements of a slower task, concurrent\n\
+         writes can overwrite each other.\n\n\
+         Fix: give each shared variable a single writer task and have other tasks only read it.\n\
+         See docs/language.md: R-16.3.2, R-16.3.3."
+    ),
+    entry!(
+        codes::TORN_TASK_READ,
+        Warning,
+        "parts of a variable are read one after the other, while a faster task can replace it",
+        "A faster task replaces a whole variable in one assignment (for example `Last := Now;`),\n\
+         while a slower task that can be paused between statements reads parts of that variable\n\
+         at more than one place (or inside a loop). The faster task can run between those reads,\n\
+         so the parts may come from two different moments.\n\n\
+         Fix: copy the whole variable into a local variable in one assignment first, then read\n\
+         parts of the copy.\n\
+         See docs/language.md: R-16.3.6."
     ),
 ];
 

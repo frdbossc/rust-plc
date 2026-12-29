@@ -27,6 +27,10 @@ pub struct Line {
 #[derive(Default)]
 pub struct Code {
     pub ops: Vec<Op>,
+    /// Bitset of statement and loop-pass marks (R-16.3.1), 1 bit per instruction.
+    marks: Vec<u8>,
+    /// Whether the next emitted instruction gets a mark bit.
+    mark_pending: bool,
     pub lines: Vec<LineEntry>,
     pub numbers: Vec<u64>,
     pub indexes: Vec<IndexTable>,
@@ -55,7 +59,23 @@ impl Code {
         self.labels.clear();
         self.start = (self.ops.len(), self.cases.len());
         self.reachable = true;
+        self.mark_pending = false;
         self.depth = 0;
+    }
+
+    /// Marks the next emitted instruction as a valid task pause point (R-16.3.1).
+    pub fn mark_next(&mut self) {
+        if self.reachable {
+            self.mark_pending = true;
+        }
+    }
+
+    /// Packed mark bitset covering `0..self.ops.len()`.
+    pub fn marks_bytes(&self) -> Box<[u8]> {
+        let len = self.ops.len().div_ceil(8);
+        let mut out = self.marks.clone();
+        out.resize(len, 0);
+        out.into_boxed_slice()
     }
 
     /// Fills in the jumps of the POU. False when one goes nowhere, which is a mistake in the
@@ -103,6 +123,14 @@ impl Code {
                 file: self.line.file,
                 line: self.line.line,
             });
+        }
+        let pc = self.ops.len();
+        if std::mem::take(&mut self.mark_pending) {
+            let byte = pc >> 3;
+            if self.marks.len() <= byte {
+                self.marks.resize(byte + 1, 0);
+            }
+            self.marks[byte] |= 1 << (pc & 7);
         }
         self.ops.push(op);
         let effect = op.effect();

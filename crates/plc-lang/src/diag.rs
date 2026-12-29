@@ -44,6 +44,7 @@ codes! {
     BAD_AT = "E0311", "`AT` isn't allowed here, or the type doesn't fit the address";
     RECURSION = "E0312", "a POU that calls itself";
     BAD_PROPERTY = "E0313", "a property or start value of an `ALARM` that is missing, or in the wrong place";
+    SHARED_TASK_RESOURCE = "E0314", "an output or an instance that two tasks use";
     TYPE_MISMATCH = "E0401", "a value of the wrong type";
     NOT_WRITABLE = "E0402", "something that can't be written";
     NOT_CONSTANT = "E0403", "a constant is needed here";
@@ -72,6 +73,8 @@ codes! {
     HIDES_GLOBAL = "W0101", "a local name hides a global variable";
     NEVER_CALLED = "W0102", "an instance that is never called";
     TEXT_IS_CUT = "W0103", "a start value that is too long for its STRING";
+    SHARED_TASK_WRITE = "W0106", "a variable that two tasks write";
+    TORN_TASK_READ = "W0107", "parts of a variable are read one after the other, while a faster task can replace it";
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

@@ -126,6 +126,11 @@ impl<'a> Emitter<'a> {
                 let home = self.homes.pous[self.pou][i];
                 (home, Some(self.pou), &self.current().variables[i])
             }
+            Base::Program(pou, position) => {
+                let (p, i) = (pou.0 as usize, position as usize);
+                let home = self.homes.pous[p][i];
+                (home, Some(p), &self.checked.pous[p].variables[i])
+            }
         };
         match home {
             Home::Memory(at) => Spot::at(at),
@@ -137,7 +142,9 @@ impl<'a> Emitter<'a> {
             Home::Ref(slot) => Spot::on_ref(slot),
             Home::Io(address) => self.base_spot(Base::Io(address)),
             Home::Constant => {
-                let (Base::Global(position) | Base::Local(position)) = base else {
+                let (Base::Global(position) | Base::Local(position) | Base::Program(_, position)) =
+                    base
+                else {
                     return self.no_place();
                 };
                 let key = (key, position);
@@ -168,6 +175,7 @@ impl<'a> Emitter<'a> {
         let mut ty = match place.base {
             Base::Global(i) => checked.globals[i as usize].ty,
             Base::Local(i) => self.current().variables[i as usize].ty,
+            Base::Program(pou, i) => checked.pous[pou.0 as usize].variables[i as usize].ty,
             Base::Io(_) => place.ty,
         };
         for step in &place.steps {
@@ -339,7 +347,7 @@ impl<'a> Emitter<'a> {
     pub fn is_ref(&self, base: Base) -> bool {
         match base {
             Base::Local(i) => self.current().variables[i as usize].class == Class::InOut,
-            Base::Global(_) | Base::Io(_) => false,
+            Base::Global(_) | Base::Program(..) | Base::Io(_) => false,
         }
     }
 }

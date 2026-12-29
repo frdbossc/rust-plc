@@ -53,6 +53,8 @@ pub fn load(dir: &Path) -> Result<Checked, Vec<Diagnostic>> {
     let limits = Limits {
         memory: project.config.limits.memory_kib * 1024,
         steps_per_scan: project.config.limits.steps_per_scan,
+        steps_per_slice: project.config.limits.steps_per_slice,
+        scan_us: project.config.plc.scan_period_us as u32,
     };
     let output = compile(&files, &limits);
     let found: Vec<Diagnostic> = output.diagnostics.into_iter().map(From::from).collect();

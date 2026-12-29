@@ -134,6 +134,11 @@ fn validate(schema: &Value, instance: &Value, path: &str) -> Result<(), String> 
                 return Err(format!("{path}: fewer than {min_items} items"));
             }
         }
+        if let Some(max_items) = schema.get("maxItems").and_then(Value::as_u64) {
+            if (arr.len() as u64) > max_items {
+                return Err(format!("{path}: more than {max_items} items"));
+            }
+        }
         if let Some(item_schema) = schema.get("items") {
             for (i, item) in arr.iter().enumerate() {
                 validate(item_schema, item, &format!("{path}[{i}]"))?;
@@ -217,6 +222,57 @@ fn schemas_reject_invalid_documents() {
     assert!(validate(
         &machine_schema,
         &serde_json::json!({ "format_version": 2, "plc": { "name": "A" } }),
+        "$"
+    )
+    .is_err());
+
+    // Valid tasks, steps_per_slice, and call_memory_kib pass; invalid ones fail.
+    assert!(validate(
+        &machine_schema,
+        &serde_json::json!({
+            "plc": { "name": "A", "scan_period_us": 1000 },
+            "limits": { "steps_per_slice": 50000, "call_memory_kib": 64 },
+            "tasks": [
+                { "name": "fast", "every_ms": 1, "programs": ["Main"] },
+                { "name": "slow", "every_ms": 20.0, "programs": ["Quality", "Recipes"] }
+            ]
+        }),
+        "$"
+    )
+    .is_ok());
+    assert!(validate(
+        &machine_schema,
+        &serde_json::json!({
+            "plc": { "name": "A" },
+            "limits": { "steps_per_slice": 500 }
+        }),
+        "$"
+    )
+    .is_err());
+    assert!(validate(
+        &machine_schema,
+        &serde_json::json!({
+            "plc": { "name": "A" },
+            "limits": { "call_memory_kib": 8 }
+        }),
+        "$"
+    )
+    .is_err());
+    assert!(validate(
+        &machine_schema,
+        &serde_json::json!({
+            "plc": { "name": "A" },
+            "tasks": [{ "name": "empty", "every_ms": 1, "programs": [] }]
+        }),
+        "$"
+    )
+    .is_err());
+    assert!(validate(
+        &machine_schema,
+        &serde_json::json!({
+            "plc": { "name": "A" },
+            "tasks": [{ "name": "bad", "every_ms": 1, "programs": ["Main"], "priority": 1 }]
+        }),
         "$"
     )
     .is_err());

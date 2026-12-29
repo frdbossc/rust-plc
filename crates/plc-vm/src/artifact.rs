@@ -14,11 +14,13 @@ use core::fmt;
 use sha2::{Digest, Sha256};
 
 use super::check::SymbolError;
-use super::memory::{MAX_ALARMS, MAX_NAMES, MAX_OPS, MAX_TABLE, MAX_TYPES};
+use super::memory::{
+    MAX_ALARMS, MAX_NAMES, MAX_OPS, MAX_PROGRAMS, MAX_TABLE, MAX_TASKS, MAX_TYPES, OUTPUT_BYTES,
+};
 use super::{
     op, verify, AlarmClass, AlarmText, Alarms, CaseRange, CaseTable, Elementary, Flags, Function,
-    IndexTable, Kind, LineEntry, Lines, Op, Place, Program, Symbol, Symbols, TypeDef, TypeId,
-    VerifyError,
+    IndexTable, Kind, LineEntry, Lines, Op, Place, Program, Symbol, Symbols, TaskInfo, TypeDef,
+    TypeId, VerifyError,
 };
 
 /// What the compiler makes and the runtime needs. Copies are cheap.
@@ -52,7 +54,7 @@ pub fn source_hash(files: &[(String, Vec<u8>)]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-pub const FORMAT_VERSION: u16 = 4;
+pub const FORMAT_VERSION: u16 = 5;
 const MAGIC: [u8; 4] = *b"PLCB";
 
 /// Why a file is refused.
@@ -344,13 +346,84 @@ macro_rules! fields {
         }
     )*};
 }
-fields! {
-    Program {
-        steps_per_scan: u32, memory_len: u32, data_end: u32, frames: u32, ref_places: u32,
-        code: Box<[Op]>, functions: Box<[Function]>, numbers: Box<[u64]>,
-        indexes: Box<[IndexTable]>, cases: Box<[CaseTable]>, image: Box<[u8]>,
-        written: [u8; 80]; id: 0
+fn take_bounded<T: Part>(from: &mut Reader, most: usize) -> Option<Box<[T]>> {
+    let count = u32::take(from)? as usize;
+    if count > most.min(T::MOST) || count > from.bytes.len() / T::MIN {
+        return None;
     }
+    let mut items = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        items.push(T::take(from)?);
+    }
+    Some(items.into_boxed_slice())
+}
+
+impl Part for Program {
+    const MIN: usize = 6 * <u32 as Part>::MIN + 8 * <Vec<u8> as Part>::MIN + OUTPUT_BYTES;
+    fn put(&self, out: &mut Vec<u8>) {
+        self.scan_us.put(out);
+        self.steps_per_scan.put(out);
+        self.steps_per_slice.put(out);
+        self.memory_len.put(out);
+        self.data_end.put(out);
+        self.frames.put(out);
+        self.code.put(out);
+        self.marks.put(out);
+        self.functions.put(out);
+        self.tasks.put(out);
+        self.numbers.put(out);
+        self.indexes.put(out);
+        self.cases.put(out);
+        self.image.put(out);
+        self.written.put(out);
+    }
+    fn take(from: &mut Reader) -> Option<Self> {
+        Some(Self {
+            id: 0,
+            scan_us: Part::take(from)?,
+            steps_per_scan: Part::take(from)?,
+            steps_per_slice: Part::take(from)?,
+            memory_len: Part::take(from)?,
+            data_end: Part::take(from)?,
+            frames: Part::take(from)?,
+            code: Part::take(from)?,
+            marks: take_bounded(from, MAX_OPS.div_ceil(8))?,
+            functions: Part::take(from)?,
+            tasks: Part::take(from)?,
+            numbers: Part::take(from)?,
+            indexes: Part::take(from)?,
+            cases: Part::take(from)?,
+            image: Part::take(from)?,
+            written: Part::take(from)?,
+        })
+    }
+}
+
+impl Part for TaskInfo {
+    const MIN: usize =
+        String::MIN + 3 * <u32 as Part>::MIN + <Box<[u16]> as Part>::MIN + OUTPUT_BYTES;
+    const MOST: usize = MAX_TASKS;
+    fn put(&self, out: &mut Vec<u8>) {
+        self.name.put(out);
+        self.every.put(out);
+        self.programs.put(out);
+        self.written.put(out);
+        self.frames.put(out);
+        self.refs.put(out);
+    }
+    fn take(from: &mut Reader) -> Option<Self> {
+        Some(Self {
+            name: Part::take(from)?,
+            every: Part::take(from)?,
+            programs: take_bounded(from, MAX_PROGRAMS)?,
+            written: Part::take(from)?,
+            frames: Part::take(from)?,
+            refs: Part::take(from)?,
+        })
+    }
+}
+
+fields! {
     Function [MAX_TABLE] {
         name: String, start: u32, end: u32, this_size: u32, window: u32, in_outs: u32,
         refs: Box<[u32]>

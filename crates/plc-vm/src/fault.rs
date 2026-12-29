@@ -18,15 +18,18 @@ pub enum VmError {
     TooManySteps,
     /// Something that the verifier has made impossible.
     Internal,
+    /// A run of a task stayed open too long (R-16.2.6).
+    TaskTooLong,
 }
 
 impl VmError {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::IndexOutOfBounds,
         Self::DivisionByZero,
         Self::LoopStepIsZero,
         Self::TooManySteps,
         Self::Internal,
+        Self::TaskTooLong,
     ];
 
     /// The code that a user sees.
@@ -37,6 +40,7 @@ impl VmError {
             Self::LoopStepIsZero => "F0003",
             Self::TooManySteps => "F0004",
             Self::Internal => "F0005",
+            Self::TaskTooLong => "F0008",
         }
     }
 }
@@ -49,6 +53,7 @@ impl fmt::Display for VmError {
             Self::LoopStepIsZero => "the step of a FOR is 0",
             Self::TooManySteps => "the program took too many steps in one scan",
             Self::Internal => "internal error in the PLC",
+            Self::TaskTooLong => "a run of a task took too long",
         })
     }
 }
@@ -61,10 +66,12 @@ pub struct VmFault {
     pub error: VmError,
     /// The instruction that failed.
     pub pc: u32,
-    /// Address of the current instance. 0 in a FUNCTION or the PROGRAM.
+    /// Address of the current instance. 0 in a FUNCTION or a PROGRAM.
     pub this: u32,
-    /// The index for `IndexOutOfBounds`, otherwise 0.
+    /// The index for `IndexOutOfBounds`, open scans for `TaskTooLong`, otherwise 0.
     pub value: i64,
+    /// 0-based index into [`Program::tasks`].
+    pub task: u8,
 }
 
 impl VmFault {
@@ -72,13 +79,25 @@ impl VmFault {
     /// `F0002: division by zero, at src/mixer.st:31 in Mixer (Main.mixers[2])`.
     /// The other parts are those of the program that stopped.
     pub fn message(&self, program: &Program, symbols: &Symbols, lines: &Lines) -> String {
-        let error = match program.code.get(self.pc as usize) {
-            Some(Op::Index { table }) if self.error == VmError::IndexOutOfBounds => {
-                program.indexes.get(usize::from(*table)).map(|table| {
-                    let high = i64::from(table.low) + i64::from(table.count) - 1;
-                    format!("index {} is outside {}..{high}", self.value, table.low)
-                })
-            }
+        let task_name = program
+            .tasks
+            .get(usize::from(self.task))
+            .map(|t| t.name.as_str());
+        let error = match self.error {
+            VmError::IndexOutOfBounds => match program.code.get(self.pc as usize) {
+                Some(Op::Index { table }) => {
+                    program.indexes.get(usize::from(*table)).map(|table| {
+                        let high = i64::from(table.low) + i64::from(table.count) - 1;
+                        format!("index {} is outside {}..{high}", self.value, table.low)
+                    })
+                }
+                _ => None,
+            },
+            VmError::TaskTooLong => task_name.map(|name| {
+                let us = self.value.max(0) as u64 * u64::from(program.scan_us);
+                let duration = format_ms(us);
+                format!("task '{name}' did not finish within {duration}")
+            }),
             _ => None,
         };
         let error = error.unwrap_or_else(|| self.error.to_string());
@@ -95,6 +114,25 @@ impl VmFault {
                 }
             }
         }
+        if self.error != VmError::TaskTooLong && program.tasks.len() > 1 {
+            if let Some(name) = task_name {
+                text += &format!(", in task {name}");
+            }
+        }
         text
+    }
+}
+
+fn format_ms(us: u64) -> String {
+    let whole = us / 1_000;
+    let frac = us % 1_000;
+    if frac == 0 {
+        format!("{whole} ms")
+    } else {
+        let mut decimals = format!("{frac:03}");
+        while decimals.ends_with('0') {
+            decimals.pop();
+        }
+        format!("{whole}.{decimals} ms")
     }
 }

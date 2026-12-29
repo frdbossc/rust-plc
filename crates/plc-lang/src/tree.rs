@@ -170,6 +170,8 @@ pub enum Base {
     Global(u32),
     /// Position in [`Pou::variables`]. The class tells where it is.
     Local(u32),
+    /// A `VAR` of another PROGRAM: `(pou, variable)` (R-16.1.5). Read-only outside its PROGRAM.
+    Program(PouId, u32),
     /// An address without a name. For a bit, [`Place::bit`] is `None` and the type BOOL.
     Io(Address),
 }

@@ -541,9 +541,19 @@ FUNCTION_BLOCK Big VAR a : ARRAY[1..1000000] OF LINT; END_VAR a[1] := 1; END_FUN
 PROGRAM Main END_PROGRAM
 @accepted
 
-=== inst program var other pou
+=== read program var other pou
 FUNCTION F : INT F := Main.x; END_FUNCTION
-PROGRAM Main VAR x : INT; END_VAR END_PROGRAM
+PROGRAM Main VAR x : INT := 7; y : INT; END_VAR y := F(); END_PROGRAM
+@then Main.y = 7
+
+=== write program var other pou
+FUNCTION F Main.x := 1; END_FUNCTION
+PROGRAM Main VAR x : INT; END_VAR F(); END_PROGRAM
+@errors E0402
+
+=== call program instance other pou
+FUNCTION F Main.t(IN := TRUE); END_FUNCTION
+PROGRAM Main VAR t : TON; END_VAR F(); END_PROGRAM
 @errors E0412
 
 === local same as type and pou in declaration

@@ -139,6 +139,23 @@ impl<'a> Checker<'a, '_> {
                 if self.variable(var).class != Class::Constant {
                     return self.not_constant(span, "a variable changes while the program runs");
                 }
+            } else if let Ok(Some(Item::Pou(prog))) = self.item(&variable.name.text) {
+                if self.pous[prog].ast.kind == PouKind::Program {
+                    if let Some(ast::Step::Member(member)) =
+                        variable.steps.first().map(|s| &s.value)
+                    {
+                        if let Some(Local::Variable(pos)) =
+                            self.pous[prog].names.get(&NoCase(&member.text))
+                        {
+                            if self.pous[prog].variables[*pos].class != Class::Constant {
+                                return self.not_constant(
+                                    span,
+                                    "a variable changes while the program runs",
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
         let found = match self.place(variable) {
@@ -153,6 +170,7 @@ impl<'a> Checker<'a, '_> {
         let var = match found.place.base {
             Base::Global(i) => VarRef::Global(i as usize),
             Base::Local(i) => VarRef::Local(self.pou.unwrap_or(0), i as usize),
+            Base::Program(pou, i) => VarRef::Local(pou.0 as usize, i as usize),
             Base::Io(_) => return self.load(found, span),
         };
         let is_constant = self.variable(var).class == Class::Constant;
@@ -1095,6 +1113,9 @@ impl<'a> Checker<'a, '_> {
             Reason::Input => format!("'{name}' is an input %I and can't be written"),
             Reason::BlockOutput => {
                 format!("'{name}' is an output of an instance; only the block itself writes it")
+            }
+            Reason::OtherProgram => {
+                format!("'{name}' belongs to another PROGRAM; only that PROGRAM can write it")
             }
         }
     }

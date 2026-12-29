@@ -16,12 +16,33 @@ use super::{blocks, int, CaseTable, Function, MemType, Op, Program};
 /// An open call: what its instructions count from.
 #[derive(Copy, Clone, Default)]
 pub(super) struct Call {
-    /// The current instance. 0 in a FUNCTION and the PROGRAM.
-    this: u32,
-    frame: u32,
+    /// The current instance. 0 in a FUNCTION and a PROGRAM.
+    pub this: u32,
+    pub frame: u32,
     /// Its first reference, and the first one after them. The next call has its own from there.
-    refs: u32,
-    refs_end: u32,
+    pub refs: u32,
+    pub refs_end: u32,
+}
+
+/// Everything that a paused task needs to resume at the exact instruction where it stopped.
+#[derive(Copy, Clone, Default)]
+pub(super) struct Registers {
+    pub pc: usize,
+    pub call: Call,
+    /// Number of values on the value stack (low bits of [`Stack::count`]).
+    pub stack_depth: usize,
+    /// Number of open caller frames in `callers`.
+    pub calls: usize,
+}
+
+/// How one invocation of [`run`] stopped (other than a fault).
+pub(super) enum StepOutcome {
+    /// Current PROGRAM executed `RET` at call depth 0.
+    Done { steps_used: u32 },
+    /// The hook asked to pause right BEFORE executing `regs.pc`.
+    Paused { regs: Registers, steps_used: u32 },
+    /// Step budget ran out right BEFORE executing `regs.pc`.
+    BudgetExhausted { regs: Registers, steps_used: u32 },
 }
 
 /// What `RET` goes back to.
@@ -50,9 +71,15 @@ impl Entry {
     }
 }
 
-/// Receives each instruction address that executes during a scan.
+/// Receives each instruction address before it executes.
 pub(super) trait Hook {
-    fn on_pc(&mut self, pc: usize);
+    /// Called before executing `pc`. Return `true` to pause right BEFORE `pc`.
+    fn on_pc(&mut self, pc: usize) -> bool;
+
+    /// Called only on the cold path when `pc` ran out of step budget before executing
+    /// (so a mark counter does not double-count if Phase 2 retries `pc`).
+    #[inline(always)]
+    fn undo_pc(&mut self, _pc: usize) {}
 }
 
 /// Default hook for normal scans. Compiles away completely.
@@ -60,7 +87,9 @@ pub(super) struct NoHook;
 
 impl Hook for NoHook {
     #[inline(always)]
-    fn on_pc(&mut self, _: usize) {}
+    fn on_pc(&mut self, _: usize) -> bool {
+        false
+    }
 }
 
 /// Marks each executed instruction address in a caller-provided slice.
@@ -68,10 +97,76 @@ pub(super) struct PcRecorder<'a>(pub &'a mut [bool]);
 
 impl Hook for PcRecorder<'_> {
     #[inline(always)]
-    fn on_pc(&mut self, pc: usize) {
+    fn on_pc(&mut self, pc: usize) -> bool {
         if let Some(slot) = self.0.get_mut(pc) {
             *slot = true;
         }
+        false
+    }
+}
+
+/// Counts marks executed by a task in the current scan, without pausing.
+pub(super) struct MarkCounter<'a> {
+    pub marks: &'a [u8],
+    pub count: Option<&'a mut u64>,
+}
+
+impl Hook for MarkCounter<'_> {
+    #[inline(always)]
+    fn on_pc(&mut self, pc: usize) -> bool {
+        if let Some(count) = self.count.as_deref_mut() {
+            if self
+                .marks
+                .get(pc >> 3)
+                .is_some_and(|byte| (byte >> (pc & 7)) & 1 != 0)
+            {
+                *count += 1;
+            }
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn undo_pc(&mut self, pc: usize) {
+        if let Some(count) = self.count.as_deref_mut() {
+            if self
+                .marks
+                .get(pc >> 3)
+                .is_some_and(|byte| (byte >> (pc & 7)) & 1 != 0)
+            {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// Phase-2 hook for slow tasks: pauses right BEFORE the next marked instruction, once
+/// `can_pause` is true, so even with `steps_per_slice = 1` a task always advances at least one
+/// instruction/statement per slice and never livelocks.
+pub(super) struct PauseAtMark<'a, H> {
+    pub marks: &'a [u8],
+    pub inner: &'a mut H,
+    pub can_pause: bool,
+}
+
+impl<H: Hook> Hook for PauseAtMark<'_, H> {
+    #[inline(always)]
+    fn on_pc(&mut self, pc: usize) -> bool {
+        if self.can_pause
+            && self
+                .marks
+                .get(pc >> 3)
+                .is_some_and(|byte| (byte >> (pc & 7)) & 1 != 0)
+        {
+            return true;
+        }
+        self.can_pause = true;
+        self.inner.on_pc(pc)
+    }
+
+    #[inline(always)]
+    fn undo_pc(&mut self, pc: usize) {
+        self.inner.undo_pc(pc);
     }
 }
 
@@ -103,6 +198,15 @@ struct Stack<'a> {
 
 /// One step in [`Stack::count`]. Below it is room for one value more than the stack has places.
 const STEP: i64 = 2 * STACK_PLACES as i64;
+const STEP_SHIFT: u32 = STEP.trailing_zeros();
+const _: () = assert!((STEP as u64).is_power_of_two());
+
+#[inline(always)]
+fn steps_used(budget: u32, count: i64, failed_steps: u32) -> u32 {
+    let remaining =
+        ((count >> STEP_SHIFT) + i64::from(failed_steps)).clamp(0, i64::from(budget)) as u32;
+    budget - remaining
+}
 
 impl Stack<'_> {
     /// Takes steps from the budget. `None` when there aren't enough.
@@ -333,13 +437,16 @@ fn text_op(op: Op, places: &mut [u64; STACK_PLACES], count: i64, memory: &mut [u
     Some(stack.count)
 }
 
-/// Runs the PROGRAM once, notifying `hook` of every executed instruction.
+/// Runs instructions from `regs` with at most `budget` steps, notifying `hook` before each
+/// instruction.
 pub(super) fn run<H: Hook>(
     program: &Program,
     parts: Parts<'_>,
     now_ns: i64,
+    budget: u32,
+    regs: Registers,
     hook: &mut H,
-) -> Result<(), VmFault> {
+) -> Result<StepOutcome, VmFault> {
     let Parts {
         entries,
         memory,
@@ -348,16 +455,11 @@ pub(super) fn run<H: Hook>(
         callers,
         call,
     } = parts;
-    let count = i64::from(program.steps_per_scan) * STEP;
+    let count = i64::from(budget) * STEP + regs.stack_depth as i64;
     let mut stack = Stack { places, count };
-    let mut calls = 0;
-    *call = Call {
-        this: 0,
-        frame: program.frames,
-        refs: 0,
-        refs_end: program.functions.last().map_or(0, |f| f.refs.len() as u32),
-    };
-    let mut next = program.functions.last().map_or(0, |f| f.start as usize);
+    let mut calls = regs.calls;
+    *call = regs.call;
+    let mut next = regs.pc;
 
     loop {
         let pc = next;
@@ -368,6 +470,7 @@ pub(super) fn run<H: Hook>(
                     pc: pc as u32,
                     this: call.this,
                     value: $value,
+                    task: 0,
                 })
             };
         }
@@ -380,24 +483,57 @@ pub(super) fn run<H: Hook>(
                 }
             };
         }
-        macro_rules! take_steps {
-            ($count:expr) => {
-                if stack.take_steps($count).is_none() {
-                    stop!(TooManySteps, 0);
+        macro_rules! take_extra_steps {
+            ($op:expr) => {
+                let total = $op.steps();
+                if stack.take_steps(total - 1).is_none() {
+                    hook.undo_pc(pc);
+                    return Ok(StepOutcome::BudgetExhausted {
+                        regs: Registers {
+                            pc,
+                            call: *call,
+                            stack_depth: (stack.count & (STEP - 1)) as usize,
+                            calls,
+                        },
+                        steps_used: steps_used(budget, stack.count, total),
+                    });
                 }
             };
         }
 
+        if hook.on_pc(pc) {
+            return Ok(StepOutcome::Paused {
+                regs: Registers {
+                    pc,
+                    call: *call,
+                    stack_depth: (stack.count & (STEP - 1)) as usize,
+                    calls,
+                },
+                steps_used: steps_used(budget, stack.count, 0),
+            });
+        }
         let op = *sure!(program.code.get(pc));
         next = pc + 1;
         // One for each instruction. Those that cost more take the rest themselves.
-        take_steps!(1);
-        hook.on_pc(pc);
+        if stack.take_steps(1).is_none() {
+            hook.undo_pc(pc);
+            return Ok(StepOutcome::BudgetExhausted {
+                regs: Registers {
+                    pc,
+                    call: *call,
+                    stack_depth: (stack.count & (STEP - 1)) as usize,
+                    calls,
+                },
+                steps_used: steps_used(budget, stack.count, 1),
+            });
+        }
 
         match op {
             Op::Ret => {
                 if calls == 0 {
-                    return Ok(());
+                    return Ok(StepOutcome::Done {
+                        steps_used: steps_used(budget, stack.count, 0),
+                    });
                 }
                 calls -= 1;
                 let caller = sure!(callers.get(calls));
@@ -427,7 +563,7 @@ pub(super) fn run<H: Hook>(
                 }
             }
             Op::Case { table } => {
-                take_steps!(op.steps() - 1);
+                take_extra_steps!(op);
                 let table = sure!(program.cases.get(usize::from(table)));
                 next = case(table, stack.pop_int());
             }
@@ -527,13 +663,13 @@ pub(super) fn run<H: Hook>(
                 sure!(store(memory, ty, at, stack.pop()));
             }
             Op::Copy { len } => {
-                take_steps!(op.steps() - 1);
+                take_extra_steps!(op);
                 let target = stack.pop_address();
                 let source = stack.pop_address();
                 sure!(copy(memory, source, target, len));
             }
             Op::Zero { len } => {
-                take_steps!(op.steps() - 1);
+                take_extra_steps!(op);
                 let target = memory.get_mut(stack.pop_address() as usize..);
                 sure!(target.and_then(|rest| rest.get_mut(..len as usize))).fill(0);
             }
@@ -674,22 +810,22 @@ pub(super) fn run<H: Hook>(
             Op::Now => stack.push_int(now_ns),
 
             Op::Math1F { math } => {
-                take_steps!(op.steps() - 1);
+                take_extra_steps!(op);
                 let v = stack.pop_f32();
                 stack.push_f32(math1_32(math, v));
             }
             Op::Math1D { math } => {
-                take_steps!(op.steps() - 1);
+                take_extra_steps!(op);
                 let v = stack.pop_f64();
                 stack.push_f64(math1_64(math, v));
             }
             Op::Math2F { math } => {
-                take_steps!(op.steps() - 1);
+                take_extra_steps!(op);
                 let (b, a) = (stack.pop_f32(), stack.pop_f32());
                 stack.push_f32(math2_32(math, a, b));
             }
             Op::Math2D { math } => {
-                take_steps!(op.steps() - 1);
+                take_extra_steps!(op);
                 let (b, a) = (stack.pop_f64(), stack.pop_f64());
                 stack.push_f64(math2_64(math, a, b));
             }
@@ -744,12 +880,12 @@ pub(super) fn run<H: Hook>(
             }
 
             Op::RunBlock { block } => {
-                take_steps!(op.steps() - 1);
+                take_extra_steps!(op);
                 let instance = memory.get_mut(stack.pop_address() as usize..);
                 blocks::run(block, sure!(instance), now_ns);
             }
             Op::RunAlarm { needs_ack } => {
-                take_steps!(op.steps() - 1);
+                take_extra_steps!(op);
                 let instance = memory.get_mut(stack.pop_address() as usize..);
                 blocks::run_alarm(sure!(instance), now_ns, needs_ack);
             }
@@ -773,7 +909,7 @@ pub(super) fn run<H: Hook>(
             | Op::StrToB { .. }
             | Op::StrToF { .. }
             | Op::StrToD { .. } => {
-                take_steps!(op.steps() - 1);
+                take_extra_steps!(op);
                 stack.count = sure!(text_op(op, stack.places, stack.count, memory));
             }
         }

@@ -907,6 +907,7 @@ These are the only errors. String functions, conversions, REAL arithmetic and in
 | **R-11.2.2** | F0002 | an integer or TIME divided by an integer 0, or `MOD` 0 |
 | **R-11.2.3** | F0003 | a FOR with a step of 0 |
 | **R-11.2.4** | F0004 | the scan needed more steps than the limit (R-12.2.2) |
+| | F0008 | a run of a task took ten times its time, and at least 100 ms (R-16.2.6) |
 
 F0005 is an internal error: the PLC found something that its own checks should have made impossible. It is a bug in rust-plc. The program stops in the same way.
 
@@ -982,6 +983,7 @@ Codes never change their meaning. A retired code isn't used again.
 | E0311 | `AT` isn't allowed here, or the type doesn't fit the address |
 | E0312 | a POU that calls itself |
 | E0313 | a property or start value of an `ALARM` that is missing, or in the wrong place |
+| E0314 | an output or an instance that two tasks use |
 | E0401 | a value of the wrong type |
 | E0402 | something that can't be written |
 | E0403 | a constant is needed here |
@@ -1012,6 +1014,8 @@ Codes never change their meaning. A retired code isn't used again.
 | W0101 | a local name hides a global variable |
 | W0102 | an instance that is never called |
 | W0103 | a start value that is too long for its STRING |
+| W0106 | a variable that two tasks write |
+| W0107 | parts of a variable are read one after the other, while a faster task can replace it |
 
 - **R-13.1.1** Each error has a code, a file, a line, a column and a text. A warning doesn't stop the build.
 - **R-13.1.2** One mistake gives one error. What needs something that is wrong gives no error because of that: after `N : INT := 40000;` (E0404), nothing is said about `ARRAY[1..N]` or about what uses such an array.

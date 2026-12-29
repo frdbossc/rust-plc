@@ -6,24 +6,49 @@ use alloc::string::String;
 use super::memory::{INPUT_BYTES, OUTPUT_BYTES};
 use super::Op;
 
+/// A task: when it starts, which PROGRAMs it runs, which outputs it writes, and how much frame
+/// memory and reference space its open calls need.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskInfo {
+    pub name: String,
+    /// Starts a run every `every` scans (`1..=MAX_TASK_EVERY`).
+    pub every: u32,
+    /// Indices into `Program::functions` for the PROGRAMs of this task, in run order.
+    pub programs: Box<[u16]>,
+    /// Bits of `%Q` that this task can write, by byte of `%Q`.
+    pub written: [u8; OUTPUT_BYTES],
+    /// Bytes of frame memory reserved for this task (multiple of 8).
+    pub frames: u32,
+    /// Most references that all open calls of this task have together.
+    pub refs: u32,
+}
+
 /// A program. The verifier must have accepted it before it runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
     /// CRC-32 of the `.plcb` file. The compiler leaves it 0; `encode` and `decode` know it.
     pub id: u32,
+    /// Scan time in microseconds (`MIN_SCAN_US..=MAX_SCAN_US`).
+    pub scan_us: u32,
     /// 1 to [`MAX_STEPS_PER_SCAN`](super::memory::MAX_STEPS_PER_SCAN).
     pub steps_per_scan: u32,
+    /// Shared step budget per scan for slow tasks (`every > 1`),
+    /// 1 to [`MAX_STEPS_PER_SCAN`](super::memory::MAX_STEPS_PER_SCAN).
+    pub steps_per_slice: u32,
     /// Bytes of the whole memory, from the inputs to the end of the frames.
     pub memory_len: u32,
     /// The first byte after the variables that keep their value.
     pub data_end: u32,
-    /// Where the frame of the PROGRAM starts. The frames of the functions that it calls follow.
+    /// Where the frames area starts. Each task gets its own slice of `task.frames` bytes here.
     pub frames: u32,
-    /// The most references that all open calls have together.
-    pub ref_places: u32,
     pub code: Box<[Op]>,
-    /// Each one only calls functions before it. The last one is the PROGRAM.
+    /// Bitset, 1 bit per instruction: `marks.len() == code.len().div_ceil(8)`,
+    /// bit `pc & 7` of `marks[pc >> 3]`.
+    pub marks: Box<[u8]>,
+    /// Each one only calls functions before it.
     pub functions: Box<[Function]>,
+    /// Tasks in `machine.toml` order (1 to [`MAX_TASKS`](super::memory::MAX_TASKS)).
+    pub tasks: Box<[TaskInfo]>,
     /// For `PUSH_I64` and `PUSH_D`: the bits of the number.
     pub numbers: Box<[u64]>,
     pub indexes: Box<[IndexTable]>,
@@ -31,7 +56,7 @@ pub struct Program {
     /// The start of the memory from `DATA_START` on: start values of the variables, then the
     /// constants. What follows, with the frames, starts as 0.
     pub image: Box<[u8]>,
-    /// Bits of the outputs that the program can write, by byte of `%Q`.
+    /// Bits of the outputs that the program can write, by byte of `%Q` (union of all tasks).
     pub written: [u8; OUTPUT_BYTES],
 }
 
@@ -40,6 +65,24 @@ impl Program {
     pub fn function_at(&self, pc: u32) -> Option<&Function> {
         let after = self.functions.partition_point(|f| f.end <= pc);
         self.functions.get(after)
+    }
+
+    /// Whether instruction `pc` is a mark where a slow task may pause (R-16.3.1).
+    pub fn is_mark(&self, pc: usize) -> bool {
+        self.marks
+            .get(pc >> 3)
+            .is_some_and(|byte| (byte >> (pc & 7)) & 1 != 0)
+    }
+
+    /// Where the frame slice of `task` starts in memory.
+    pub fn task_frame_start(&self, task: usize) -> u32 {
+        let offset = self
+            .tasks
+            .get(..task)
+            .unwrap_or(&self.tasks)
+            .iter()
+            .fold(0u32, |sum, info| sum.wrapping_add(info.frames));
+        self.frames.wrapping_add(offset)
     }
 }
 

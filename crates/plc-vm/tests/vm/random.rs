@@ -32,7 +32,7 @@ struct Callee {
 struct Generator<'a> {
     rng: &'a mut Rng,
     b: Builder,
-    memory_len: u32,
+    frames: u32,
     numbers: u32,
     /// Bytes of all elements, from one to the next, and the instruction.
     arrays: Vec<(u32, u32, Op)>,
@@ -59,7 +59,8 @@ pub fn random_program(rng: &mut Rng) -> Program {
     let mut image = vec![0; 80 + rng.below(300)];
     rng.fill(&mut image);
     b.var(&image);
-    let memory_len = b.var(&[]) + FRAMES;
+    let frames = b.var(&[]);
+    let memory_len = frames + FRAMES;
     let numbers = 1 + rng.below(6) as u32;
     for n in 0..numbers {
         let bits = [rng.next(), n.into(), u64::MAX, 1 << 63, f64::NAN.to_bits()];
@@ -75,7 +76,7 @@ pub fn random_program(rng: &mut Rng) -> Program {
     let mut generator = Generator {
         rng,
         b,
-        memory_len,
+        frames,
         numbers,
         arrays,
         callees: Vec::new(),
@@ -296,7 +297,7 @@ impl Generator<'_> {
             let below = |end: u32| random % end;
             match &mut op {
                 Op::Load { ty, at } | Op::Store { ty, at } => {
-                    *at = below(self.memory_len - ty.size() + 1);
+                    *at = below(self.frames - ty.size() + 1);
                 }
                 Op::LoadFrame { ty, offset } | Op::StoreFrame { ty, offset } => {
                     match self.window.checked_sub(ty.size()) {
@@ -310,7 +311,7 @@ impl Generator<'_> {
                         None => return Op::Now,
                     }
                 }
-                Op::Addr { at } => *at = below(self.memory_len),
+                Op::Addr { at } => *at = below(self.frames),
                 Op::AddrFrame { .. } if self.window == 0 => return Op::Now,
                 Op::AddrFrame { offset } => *offset = below(self.window),
                 // Only stands before a call.
@@ -397,7 +398,7 @@ impl Generator<'_> {
                     let offset = self.rng.below((self.window - needed + 1) as usize) as u32;
                     Op::AddrFrame { offset }
                 } else {
-                    let at = self.rng.below((self.memory_len - needed + 1) as usize) as u32;
+                    let at = self.rng.below((self.frames - needed + 1) as usize) as u32;
                     Op::Addr { at }
                 }
             }
@@ -441,7 +442,7 @@ impl Generator<'_> {
                 Give::Is(slot) => Ty::Value(slot),
                 Give::Any => taken[any.unwrap()],
                 Give::Address(reach) => Ty::Address(match reach {
-                    Reach::Memory(at) => self.memory_len - at,
+                    Reach::Memory(at) => self.frames - at,
                     Reach::Frame(offset) => self.window - offset,
                     Reach::This(offset) => self.this_size - offset,
                     Reach::Rest(offset) => behind - offset,
@@ -528,7 +529,7 @@ fn valid_programs_run() {
         let text = program.to_string();
         assert_eq!(
             text.lines().count(),
-            program.code.len() + 1 + 2 * program.functions.len()
+            program.code.len() + 1 + program.tasks.len() + 2 * program.functions.len()
         );
         let program = Arc::new(program);
         for end in run(&mut rng, &program) {
@@ -615,9 +616,17 @@ fn change(rng: &mut Rng, program: &mut Program) {
                 _ => table.stride = *rng.pick(&near(table.stride)),
             }
         }
-        9 => match rng.below(2) {
+        9 => match rng.below(5) {
             0 => program.frames = *rng.pick(&near(program.frames)),
-            _ => program.ref_places = *rng.pick(&near(program.ref_places)),
+            1 => program.tasks[0].refs = *rng.pick(&near(program.tasks[0].refs)),
+            2 => program.tasks[0].frames = *rng.pick(&near(program.tasks[0].frames)),
+            3 => program.tasks[0].every = *rng.pick(&near(program.tasks[0].every)),
+            _ => {
+                if !program.marks.is_empty() {
+                    let idx = rng.below(program.marks.len());
+                    program.marks[idx] ^= rng.next() as u8;
+                }
+            }
         },
         10 if !program.cases.is_empty() => {
             let table = rng.below(program.cases.len());
@@ -658,7 +667,7 @@ fn changed_programs_are_refused_or_run() {
         // A refused program never runs. If it did, it could end with F0005, but not panic.
         let has_areas = (192..1 << 20).contains(&program.memory_len)
             && program.data_end >= 192
-            && program.ref_places < 1 << 20;
+            && program.tasks.iter().all(|t| t.refs < 1 << 20);
         if result.is_err() && !has_areas {
             continue;
         }
@@ -700,6 +709,7 @@ fn random_instructions_are_refused_or_run() {
         code.push(Op::Ret);
         let mut program = empty.clone();
         program.functions[1].end = code.len() as u32;
+        program.marks = vec![0; code.len().div_ceil(8)].into();
         program.code = code.into();
         program.steps_per_scan = 500;
         if verify(&program).is_ok() {

@@ -286,3 +286,51 @@ fn a_message_shows_no_strange_characters() {
     let text = symbols.check(end).unwrap_err().to_string();
     assert_eq!(text, "\"a\\n\\u{202e}b\": this name isn't allowed");
 }
+
+#[test]
+fn multiple_programs_are_checked() {
+    let make = |count: usize, overlap: bool| {
+        let mut n = Names::new();
+        let int = n.elementary(Elementary::Int);
+        n.global("g", int, RETAIN);
+        let mut sym = n.build();
+        sym.roots.pop(); // remove default Main
+        sym.types.pop();
+        let mut addr = 194u32;
+        for i in 0..count {
+            let var_addr = if overlap && i == 1 { 194 } else { addr };
+            addr += 2;
+            let ty = TypeId(sym.types.len() as u32);
+            let name = format!("Prog{i}");
+            sym.types.push(TypeDef::Structure {
+                name: name.clone(),
+                kind: Kind::Program,
+                size: 0,
+                members: vec![Symbol {
+                    name: format!("x{i}"),
+                    ty: int,
+                    place: Place::Byte(var_addr),
+                    flags: Flags::NONE,
+                }],
+            });
+            sym.roots.push(Symbol {
+                name,
+                ty,
+                place: Place::Byte(0),
+                flags: Flags::NONE,
+            });
+        }
+        (sym, addr)
+    };
+    let (sym, end) = make(2, false);
+    assert_eq!(sym.check(end), Ok(()));
+    let (sym, end) = make(64, false);
+    assert_eq!(sym.check(end), Ok(()));
+    let (sym, end) = make(65, false);
+    assert_eq!(sym.check(end).unwrap_err().reason, "too many PROGRAMs");
+    let (sym, end) = make(2, true);
+    assert_eq!(
+        sym.check(end).unwrap_err().reason,
+        "two variables share memory"
+    );
+}

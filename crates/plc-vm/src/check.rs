@@ -10,8 +10,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use super::memory::{
-    Area, DATA_START, INPUTS_START, INPUT_BYTES, MAX_DIMENSIONS, MAX_MEMORY, MAX_TEXT,
-    MAX_TYPE_DEPTH, OUTPUTS_START, OUTPUT_BYTES,
+    Area, DATA_START, INPUTS_START, INPUT_BYTES, MAX_DIMENSIONS, MAX_MEMORY, MAX_PROGRAMS,
+    MAX_TEXT, MAX_TYPE_DEPTH, OUTPUTS_START, OUTPUT_BYTES,
 };
 use super::symbols::is_name;
 use super::{Block, Elementary, Kind, Place, Symbol, Symbols, TypeDef, TypeId};
@@ -60,31 +60,53 @@ impl Symbols {
             types.push(checked);
         }
 
-        // The PROGRAM is the last root, and nothing else has its kind.
+        // 1..=MAX_PROGRAMS PROGRAMs stand at the end of `roots`, each at Place::Byte(0).
         let error = |name: &str, reason| SymbolError {
             name: name.to_string(),
             reason,
         };
         let no_program = || error("", "there is no PROGRAM at the end");
-        let (program, globals) = self.roots.split_last().ok_or_else(no_program)?;
-        let members = match self.types.get(program.ty.0 as usize) {
-            Some(TypeDef::Structure {
-                kind: Kind::Program,
-                members,
-                ..
-            }) if program.place == Place::Byte(0) => members,
-            _ => return Err(no_program()),
+        let is_program_root = |root: &Symbol| {
+            root.place == Place::Byte(0)
+                && matches!(
+                    self.types.get(root.ty.0 as usize),
+                    Some(TypeDef::Structure {
+                        kind: Kind::Program,
+                        ..
+                    })
+                )
         };
+        let first_program = self
+            .roots
+            .iter()
+            .rposition(|root| !is_program_root(root))
+            .map_or(0, |last_global| last_global + 1);
+        let (globals, programs) = self.roots.split_at(first_program);
+        if programs.is_empty() {
+            return Err(no_program());
+        }
+        ensure(programs.len() <= MAX_PROGRAMS, "too many PROGRAMs")
+            .map_err(|reason| error("", reason))?;
         unique_names(&self.roots).map_err(|reason| error("", reason))?;
-        // It has a path, so it isn't hidden.
-        let is_shown = check_symbol(program)
-            .and_then(|()| ensure(!program.flags.hidden, "the PROGRAM can't be hidden"));
-        is_shown.map_err(|reason| error(&program.name, reason))?;
 
         let mut used = Vec::new();
-        for symbol in globals.iter().chain(members) {
+        for symbol in globals {
             let place = check_variable(symbol, self, &types, data_end);
             used.extend(place.map_err(|reason| error(&symbol.name, reason))?);
+        }
+        for program in programs {
+            // It has a path, so it isn't hidden.
+            let is_shown = check_symbol(program)
+                .and_then(|()| ensure(!program.flags.hidden, "the PROGRAM can't be hidden"));
+            is_shown.map_err(|reason| error(&program.name, reason))?;
+            let Some(TypeDef::Structure { members, .. }) = self.types.get(program.ty.0 as usize)
+            else {
+                return Err(no_program());
+            };
+            for symbol in members {
+                let place = check_variable(symbol, self, &types, data_end);
+                used.extend(place.map_err(|reason| error(&symbol.name, reason))?);
+            }
         }
         apart(used).map_err(|reason| error("", reason))
     }
