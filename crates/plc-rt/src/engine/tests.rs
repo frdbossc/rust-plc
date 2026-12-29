@@ -464,20 +464,18 @@ fn a_second_run_goes_on_where_the_first_ended() {
     assert_eq!(good.written[0].dq.as_bytes(), &[1, 8]);
 }
 
-#[test]
-fn elapsed_time_reflects_real_overrun_duration() {
-    struct Recorder {
-        samples: Vec<(u64, f64)>,
-    }
-    impl PlcProgram<2, 2, 1, 1, 1> for Recorder {
+/// Runs a program that only looks at the time, and gives its samples.
+fn times(
+    cfg: EngineConfig,
+    stop: &AtomicBool,
+    each_scan: impl FnMut(&ScanContext),
+) -> EngineReport {
+    struct Looks<F>(F);
+    impl<F: FnMut(&ScanContext)> PlcProgram<2, 2, 1, 1, 1> for Looks<F> {
         fn step(&mut self, ctx: &ScanContext, _image: &mut Image) {
-            self.samples.push((ctx.elapsed_ns, ctx.dt_secs));
-            if ctx.cycle == 1 {
-                std::thread::sleep(Duration::from_millis(30));
-            }
+            (self.0)(ctx);
         }
     }
-
     let (frames, _) = triple_buffer(Image::new());
     let (trace, _) = triple_buffer(Capture::default());
     let mut channels = ScanChannels {
@@ -486,30 +484,98 @@ fn elapsed_time_reflects_real_overrun_duration() {
         trace,
         trace_rearm: Arc::new(AtomicBool::new(false)),
     };
-    let mut bus = TestBus::default();
-    let mut program = Recorder {
-        samples: Vec::new(),
-    };
-    let cfg = EngineConfig {
-        period: Duration::from_millis(1),
-        watchdog_timeout: Duration::from_secs(10),
-        max_cycles: Some(4),
-        max_consecutive_overruns: None,
-        ..EngineConfig::default()
-    };
-    let report = engine(cfg).run(
-        &mut bus,
-        &mut program,
-        &AtomicBool::new(false),
+    engine(cfg).run(
+        &mut TestBus::default(),
+        &mut Looks(each_scan),
+        stop,
         HardwareWatchdog::disabled,
         &mut channels,
         |_, image, _, _| *image,
+    )
+}
+
+fn patient(period: Duration, max_cycles: u64) -> EngineConfig {
+    EngineConfig {
+        period,
+        watchdog_timeout: Duration::from_secs(10),
+        max_cycles: Some(max_cycles),
+        max_consecutive_overruns: None,
+        ..EngineConfig::default()
+    }
+}
+
+#[test]
+fn after_an_overrun_the_scan_times_that_were_lost_count() {
+    const PERIOD: u64 = 2_000_000;
+    let mut samples = Vec::new();
+    let mut starts = Vec::new();
+    let report = times(
+        patient(Duration::from_nanos(PERIOD), 40),
+        &AtomicBool::new(false),
+        |ctx| {
+            samples.push(ctx.elapsed_ns);
+            starts.push(ctx.monotonic_ns);
+            if ctx.cycle == 1 {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        },
     );
     assert_eq!(report.exit_error, None);
-    assert_eq!(program.samples.len(), 4);
-    assert_eq!(program.samples[0].0, 1_000_000);
-    // Scan 1 slept 30 ms, so scan 2 sees real elapsed time >= 25 ms.
-    let (overrun_ns, overrun_secs) = program.samples[2];
-    assert!(overrun_ns >= 25_000_000, "got {overrun_ns} ns");
-    assert!(overrun_secs >= 0.025, "got {overrun_secs} s");
+    assert_eq!(samples[0], PERIOD);
+    assert!(samples[2] >= 15 * PERIOD, "{samples:?}");
+    assert!(samples.iter().all(|ns| ns % PERIOD == 0), "{samples:?}");
+    // Together it is the real time, up to one late start.
+    let counted: u64 = samples[1..].iter().sum();
+    let real = starts[39] - starts[0];
+    assert!(counted.abs_diff(real) < 20 * PERIOD, "{counted} {real}");
+}
+
+/// What a scenario says is also what the PLC does: 0, 1 and 2 scan times, so 3 scans.
+#[test]
+fn a_timer_of_two_scans_takes_three_scans_on_a_busy_pc() {
+    const PERIOD: u64 = 1_000_000;
+    let busy = Arc::new(AtomicBool::new(true));
+    let cores = std::thread::available_parallelism().map_or(4, usize::from);
+    let hogs: Vec<_> = (0..cores)
+        .map(|_| {
+            let busy = Arc::clone(&busy);
+            std::thread::spawn(move || while busy.load(Ordering::Relaxed) {})
+        })
+        .collect();
+    let done = AtomicBool::new(false);
+    let mut timer = plc_core::fb::Ton::new(2 * PERIOD);
+    let (mut scans, mut lost, mut good) = (0, 0, 0);
+    let mut wrong = Vec::new();
+    let report = times(
+        patient(Duration::from_nanos(PERIOD), 60_000),
+        &done,
+        |ctx| {
+            scans += 1;
+            // The first scan of a timer adds nothing.
+            lost += if scans > 1 {
+                ctx.elapsed_ns / PERIOD - 1
+            } else {
+                0
+            };
+            let dt = if scans > 1 { ctx.elapsed_ns } else { 0 };
+            if timer.update(true, dt) {
+                // A scan time that the PC really took away is one scan less.
+                match (scans, lost) {
+                    (3, 0) => {
+                        good += 1;
+                        done.store(good >= 1_000, Ordering::Relaxed);
+                    }
+                    (_, 0) => wrong.push(scans),
+                    _ => {}
+                }
+                timer.update(false, 0);
+                (scans, lost) = (0, 0);
+            }
+        },
+    );
+    busy.store(false, Ordering::Relaxed);
+    hogs.into_iter().for_each(|hog| hog.join().unwrap());
+    assert_eq!(report.exit_error, None);
+    assert_eq!(wrong, [0; 0]);
+    assert!(good >= 1_000, "only {good} timers without a lost scan");
 }

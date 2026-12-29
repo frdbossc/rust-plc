@@ -21,7 +21,8 @@ const BUS_STOP_LIMIT: Duration = Duration::from_secs(60);
 /// Policy when a scan cycle finishes past its next scheduled deadline.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum OverrunPolicy {
-    /// Reset the next deadline to `now + period` (prevents burst catch-up storms).
+    /// Go on at the next planned start that is still to come. The scans in between are lost, and
+    /// the time of the next one counts them.
     SkipMissedCycles,
     /// Keep advancing `next_deadline += period` to preserve long-term phase.
     CatchUp,
@@ -302,7 +303,9 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
         let mut prev_overrun = false;
         let mut consecutive_overruns: u32 = 0;
         let mut last_end_ns = None;
-        let mut last_scan_start_ns: Option<u64> = None;
+        // From the planned start of the last scan to that of this one, in scan times. Always whole
+        // ones, so that a timer takes as many scans as in a scenario.
+        let mut scan_times = 1;
         let mut next_deadline_ns = monotonic_now_ns().saturating_add(period_ns);
 
         while !stop.load(Ordering::Relaxed) {
@@ -314,9 +317,12 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
             sleep_until_ns(next_deadline_ns);
             self.pulse.beat();
             let scan_start_ns = monotonic_now_ns();
-            let elapsed_ns = last_scan_start_ns
-                .map_or(period_ns, |prev| scan_start_ns.saturating_sub(prev).max(1));
-            last_scan_start_ns = Some(scan_start_ns);
+            // The PC can have held up this scan for so long that others should have started since.
+            let skips = self.cfg.overrun_policy == OverrunPolicy::SkipMissedCycles;
+            let whole_periods = |ns: u64| if skips { ns / period_ns } else { 0 };
+            let missed = whole_periods(scan_start_ns.saturating_sub(next_deadline_ns));
+            let planned_start_ns = next_deadline_ns.saturating_add(missed * period_ns);
+            let elapsed_ns = (scan_times + missed).saturating_mul(period_ns);
             let wakeup_jitter_ns =
                 i64::try_from(i128::from(scan_start_ns) - i128::from(next_deadline_ns))
                     .unwrap_or(i64::MAX);
@@ -402,9 +408,12 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
                 .clock_sync_offset()
                 .adjust_ns
                 .clamp(-max_dc_steer_ns, max_dc_steer_ns);
-            next_deadline_ns = match (overrun, self.cfg.overrun_policy) {
-                (true, OverrunPolicy::SkipMissedCycles) => scan_end_ns.saturating_add(period_ns),
-                _ => planned_next.saturating_add_signed(dc_adjust_ns),
+            (next_deadline_ns, scan_times) = if overrun && skips {
+                // The next planned start that is still to come.
+                let times = whole_periods(scan_end_ns.saturating_sub(planned_start_ns)) + 1;
+                (planned_start_ns.saturating_add(times * period_ns), times)
+            } else {
+                (planned_next.saturating_add_signed(dc_adjust_ns), 1)
             };
             prev_overrun = overrun;
             self.cycle = cycle.saturating_add(1);
