@@ -101,10 +101,13 @@ impl<'a> Emitter<'a> {
                 let max = text.max.min(max);
                 return Text { max, ..text };
             }
-            ExpressionKind::Call(call) => match self.call(call) {
-                Some(spot) => Text { spot, max },
-                None => return self.no_text(),
-            },
+            // No other call changes a result.
+            ExpressionKind::Call(call) => {
+                return match self.call(call) {
+                    Some(spot) => Text { spot, max },
+                    None => self.no_text(),
+                };
+            }
             ExpressionKind::Standard {
                 function: Function::Move,
                 arguments,
@@ -303,13 +306,13 @@ impl<'a> Emitter<'a> {
     pub fn whole(&mut self, e: &'a Expression, later: bool) -> Spot {
         let spot = match &e.kind {
             ExpressionKind::Load(place) => self.spot(place),
-            ExpressionKind::Call(call) => match self.call(call) {
-                Some(spot) => spot,
-                None => {
+            // No other call changes a result.
+            ExpressionKind::Call(call) => {
+                return self.call(call).unwrap_or_else(|| {
                     self.broken();
-                    return Spot::at(0);
-                }
-            },
+                    Spot::at(0)
+                });
+            }
             _ => {
                 self.broken();
                 return Spot::at(0);

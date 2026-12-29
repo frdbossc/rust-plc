@@ -11,13 +11,43 @@ use super::num::{
     math3_64, trunc32, trunc64,
 };
 use super::text::{self, Buffer, Text};
-use super::{blocks, int, CaseTable, MemType, Op, Program};
+use super::{blocks, int, CaseTable, Function, MemType, Op, Program};
+
+/// An open call: what its instructions count from.
+#[derive(Copy, Clone, Default)]
+pub(super) struct Call {
+    /// The current instance. 0 in a FUNCTION and the PROGRAM.
+    this: u32,
+    frame: u32,
+    /// Its first reference, and the first one after them. The next call has its own from there.
+    refs: u32,
+    refs_end: u32,
+}
 
 /// What `RET` goes back to.
 #[derive(Copy, Clone, Default)]
 pub(super) struct Caller {
-    pc: usize,
-    this: u32,
+    call: Call,
+    pc: u32,
+}
+
+/// A function, for the instructions that call it.
+#[derive(Copy, Clone)]
+pub(super) struct Entry {
+    start: u32,
+    in_outs: u32,
+    /// With the `VAR_IN_OUT`.
+    refs: u32,
+}
+
+impl Entry {
+    pub fn new(function: &Function) -> Self {
+        Self {
+            start: function.start,
+            in_outs: function.in_outs,
+            refs: function.refs.len() as u32,
+        }
+    }
 }
 
 /// Receives each instruction address that executes during a scan.
@@ -45,33 +75,60 @@ impl Hook for PcRecorder<'_> {
     }
 }
 
-/// Everything that a scan changes, except the program time.
+/// Everything that a scan changes, except the program time, and what it needs besides the
+/// program.
 pub(super) struct Parts<'a> {
+    pub entries: &'a [Entry],
     pub memory: &'a mut [u8],
     pub refs: &'a mut [u32],
     pub stack: &'a mut [u64; STACK_PLACES],
     pub callers: &'a mut [Caller; MAX_CALLS],
+    /// The call that runs. Few instructions need it. As variables of [`run`] it would take the
+    /// registers that every instruction needs.
+    pub call: &'a mut Call,
 }
 
 /// Values without their types: a BOOL is 0 or 1, an integer has 64 bits, a REAL has its bits in
 /// the low half.
 struct Stack<'a> {
     places: &'a mut [u64; STACK_PLACES],
-    /// Values on the stack. Only its low bits count, which saves a check for each access.
-    len: usize,
+    /// The number of values on the stack in the low bits, and the steps that are left from
+    /// [`STEP`] on. Every instruction changes both. In one variable they stay in one register,
+    /// and in two the steps don't: each instruction then waited for the one before to store them.
+    ///
+    /// It has a sign, so that it also ends when a program takes a value that isn't there. The
+    /// verifier refuses such a program, but a loop without an end is too much to bet on that.
+    count: i64,
 }
 
+/// One step in [`Stack::count`]. Below it is room for one value more than the stack has places.
+const STEP: i64 = 2 * STACK_PLACES as i64;
+
 impl Stack<'_> {
+    /// Takes steps from the budget. `None` when there aren't enough.
+    #[inline(always)]
+    fn take_steps(&mut self, steps: u32) -> Option<()> {
+        self.count = self.count.wrapping_sub(i64::from(steps) * STEP);
+        (self.count >= 0).then_some(())
+    }
+
+    /// A place, by the number of values below it. Only the low bits count, which saves a check
+    /// for each access.
+    #[inline(always)]
+    fn place(&mut self, below: i64) -> &mut u64 {
+        &mut self.places[below as usize % STACK_PLACES]
+    }
+
     #[inline(always)]
     fn push(&mut self, value: u64) {
-        self.places[self.len % STACK_PLACES] = value;
-        self.len = self.len.wrapping_add(1);
+        *self.place(self.count) = value;
+        self.count = self.count.wrapping_add(1);
     }
 
     #[inline(always)]
     fn pop(&mut self) -> u64 {
-        self.len = self.len.wrapping_sub(1);
-        self.places[self.len % STACK_PLACES]
+        self.count = self.count.wrapping_sub(1);
+        *self.place(self.count)
     }
 
     #[inline(always)]
@@ -258,16 +315,11 @@ fn text_target(op: Op, stack: &mut Stack, memory: &mut [u8]) -> Option<()> {
     Some(())
 }
 
-/// Everything about strings. It stands apart, so that its buffer and the copy of the length of
-/// the stack don't slow down the other instructions. Gives the new length.
+/// Everything about strings. It stands apart, so that its buffer and the copy of the count of the
+/// stack don't slow down the other instructions. Gives the new count.
 #[inline(never)]
-fn text_op(
-    op: Op,
-    places: &mut [u64; STACK_PLACES],
-    len: usize,
-    memory: &mut [u8],
-) -> Option<usize> {
-    let mut stack = Stack { places, len };
+fn text_op(op: Op, places: &mut [u64; STACK_PLACES], count: i64, memory: &mut [u8]) -> Option<i64> {
+    let mut stack = Stack { places, count };
     match op {
         Op::StrCmp { .. }
         | Op::StrFind { .. }
@@ -278,31 +330,33 @@ fn text_op(
         | Op::StrToD { .. } => text_value(op, &mut stack, memory)?,
         _ => text_target(op, &mut stack, memory)?,
     }
-    Some(stack.len)
-}
-
-/// Runs the PROGRAM once.
-pub(super) fn run(program: &Program, parts: Parts<'_>, now_ns: i64) -> Result<(), VmFault> {
-    run_with_hook(program, parts, now_ns, &mut NoHook)
+    Some(stack.count)
 }
 
 /// Runs the PROGRAM once, notifying `hook` of every executed instruction.
-pub(super) fn run_with_hook<H: Hook>(
+pub(super) fn run<H: Hook>(
     program: &Program,
     parts: Parts<'_>,
     now_ns: i64,
     hook: &mut H,
 ) -> Result<(), VmFault> {
     let Parts {
+        entries,
         memory,
         refs,
         stack: places,
         callers,
+        call,
     } = parts;
-    let mut stack = Stack { places, len: 0 };
+    let count = i64::from(program.steps_per_scan) * STEP;
+    let mut stack = Stack { places, count };
     let mut calls = 0;
-    let mut steps = program.steps_per_scan;
-    let mut this = 0;
+    *call = Call {
+        this: 0,
+        frame: program.frames,
+        refs: 0,
+        refs_end: program.functions.last().map_or(0, |f| f.refs.len() as u32),
+    };
     let mut next = program.functions.last().map_or(0, |f| f.start as usize);
 
     loop {
@@ -312,7 +366,7 @@ pub(super) fn run_with_hook<H: Hook>(
                 return Err(VmFault {
                     error: VmError::$error,
                     pc: pc as u32,
-                    this,
+                    this: call.this,
                     value: $value,
                 })
             };
@@ -328,9 +382,8 @@ pub(super) fn run_with_hook<H: Hook>(
         }
         macro_rules! take_steps {
             ($count:expr) => {
-                match steps.checked_sub($count) {
-                    Some(left) => steps = left,
-                    None => stop!(TooManySteps, 0),
+                if stack.take_steps($count).is_none() {
+                    stop!(TooManySteps, 0);
                 }
             };
         }
@@ -348,7 +401,7 @@ pub(super) fn run_with_hook<H: Hook>(
                 }
                 calls -= 1;
                 let caller = sure!(callers.get(calls));
-                (next, this) = (caller.pc, caller.this);
+                (next, *call) = (caller.pc as usize, caller.call);
             }
             Op::Jump { to } => next = to as usize,
             Op::JumpF { to } => {
@@ -378,12 +431,23 @@ pub(super) fn run_with_hook<H: Hook>(
                 let table = sure!(program.cases.get(usize::from(table)));
                 next = case(table, stack.pop_int());
             }
-            Op::Call { function } | Op::CallFb { function } => {
-                let callee = sure!(program.functions.get(usize::from(function)));
-                *sure!(callers.get_mut(calls)) = Caller { pc: next, this };
+            Op::Call { function, by } | Op::CallFb { function, by } => {
+                let callee = *sure!(entries.get(usize::from(function)));
+                *sure!(callers.get_mut(calls)) = Caller {
+                    call: *call,
+                    pc: next as u32,
+                };
                 calls += 1;
+                call.frame = call.frame.wrapping_add(by);
+                call.refs = call.refs_end;
+                call.refs_end = call.refs.wrapping_add(callee.refs);
+                // Another function may have left an address with less memory behind it here.
+                if callee.refs > callee.in_outs {
+                    let hidden = call.refs.wrapping_add(callee.in_outs) as usize;
+                    sure!(refs.get_mut(hidden..call.refs_end as usize)).fill(0);
+                }
                 next = callee.start as usize;
-                this = match op {
+                call.this = match op {
                     Op::CallFb { .. } => stack.pop_address(),
                     _ => 0,
                 };
@@ -396,7 +460,8 @@ pub(super) fn run_with_hook<H: Hook>(
                 stack.push(*sure!(program.numbers.get(number as usize)));
             }
             Op::Addr { at } => stack.push(u64::from(at)),
-            Op::AddrThis { offset } => stack.push(u64::from(this.wrapping_add(offset))),
+            Op::AddrThis { offset } => stack.push(u64::from(call.this.wrapping_add(offset))),
+            Op::AddrFrame { offset } => stack.push(u64::from(call.frame.wrapping_add(offset))),
             Op::Offset { offset } => {
                 let address = stack.pop_address();
                 stack.push(u64::from(address.wrapping_add(offset)));
@@ -414,10 +479,16 @@ pub(super) fn run_with_hook<H: Hook>(
                 stack.push(u64::from(address.wrapping_add(offset)));
             }
             Op::RefGet { slot } => {
-                stack.push(u64::from(*sure!(refs.get(usize::from(slot)))));
+                let place = call.refs as usize + usize::from(slot);
+                stack.push(u64::from(*sure!(refs.get(place))));
             }
             Op::RefSet { slot } => {
-                *sure!(refs.get_mut(usize::from(slot))) = stack.pop_address();
+                let place = call.refs as usize + usize::from(slot);
+                *sure!(refs.get_mut(place)) = stack.pop_address();
+            }
+            Op::RefArg { slot } => {
+                let place = call.refs_end as usize + usize::from(slot);
+                *sure!(refs.get_mut(place)) = stack.pop_address();
             }
             Op::Drop => {
                 stack.pop();
@@ -425,7 +496,10 @@ pub(super) fn run_with_hook<H: Hook>(
 
             Op::Load { ty, at } => stack.push(sure!(load(memory, ty, at))),
             Op::LoadThis { ty, offset } => {
-                stack.push(sure!(load(memory, ty, this.wrapping_add(offset))));
+                stack.push(sure!(load(memory, ty, call.this.wrapping_add(offset))));
+            }
+            Op::LoadFrame { ty, offset } => {
+                stack.push(sure!(load(memory, ty, call.frame.wrapping_add(offset))));
             }
             Op::LoadAt { ty } => {
                 let at = stack.pop_address();
@@ -433,7 +507,20 @@ pub(super) fn run_with_hook<H: Hook>(
             }
             Op::Store { ty, at } => sure!(store(memory, ty, at, stack.pop())),
             Op::StoreThis { ty, offset } => {
-                sure!(store(memory, ty, this.wrapping_add(offset), stack.pop()));
+                sure!(store(
+                    memory,
+                    ty,
+                    call.this.wrapping_add(offset),
+                    stack.pop()
+                ));
+            }
+            Op::StoreFrame { ty, offset } => {
+                sure!(store(
+                    memory,
+                    ty,
+                    call.frame.wrapping_add(offset),
+                    stack.pop()
+                ));
             }
             Op::StoreAt { ty } => {
                 let at = stack.pop_address();
@@ -564,11 +651,11 @@ pub(super) fn run_with_hook<H: Hook>(
                 stack.push(if chosen { when_true } else { when_false });
             }
             Op::Mux { inputs } => {
-                let first = stack.len.wrapping_sub(usize::from(inputs));
-                let k = stack.places[first.wrapping_sub(1) % STACK_PLACES] as i64;
-                let k = k.clamp(0, i64::from(inputs.max(1)) - 1) as usize;
-                let value = stack.places[first.wrapping_add(k) % STACK_PLACES];
-                stack.len = first.wrapping_sub(1);
+                let first = stack.count.wrapping_sub(inputs.into());
+                let k = *stack.place(first.wrapping_sub(1)) as i64;
+                let k = k.clamp(0, i64::from(inputs.max(1)) - 1);
+                let value = *stack.place(first.wrapping_add(k));
+                stack.count = first.wrapping_sub(1);
                 stack.push(value);
             }
             Op::LoopTest { ty } => {
@@ -687,7 +774,7 @@ pub(super) fn run_with_hook<H: Hook>(
             | Op::StrToF { .. }
             | Op::StrToD { .. } => {
                 take_steps!(op.steps() - 1);
-                stack.len = sure!(text_op(op, stack.places, stack.len, memory));
+                stack.count = sure!(text_op(op, stack.places, stack.count, memory));
             }
         }
     }

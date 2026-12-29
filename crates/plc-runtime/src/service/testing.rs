@@ -48,6 +48,7 @@ pub fn setup(artifact: Artifact) -> Setup {
                 after_bus_fault: AfterBusFault::Stay,
             },
             limits: Limits::default(),
+            tasks: Vec::new(),
             slots: Vec::new(),
             safe_outputs: Vec::new(),
         },

@@ -10,7 +10,7 @@ use plc_vm::{
     verify, CaseRange, CaseTable, Function, IndexTable, IntType, MemType, Op, Program, VerifyError,
 };
 
-use crate::builder::{load, store, Builder};
+use crate::builder::{call, call_fb, load, store, Builder, FRAMES, WINDOW};
 
 /// The first instruction of the code under test, in `block` and in `main`.
 const START: u32 = 2;
@@ -23,13 +23,17 @@ fn function(name: &str, start: u32, end: u32, this_size: u32) -> Function {
         start,
         end,
         this_size,
+        window: WINDOW,
+        in_outs: 0,
+        refs: Box::new([8, 1]),
     }
 }
 
 /// `Fun` is function 0, `Block` with 16 bytes is function 1. There are two entries in each
-/// table: arrays of 4 * 8 and 3 * 5 bytes, references of 8 bytes and 1 byte.
+/// table: arrays of 4 * 8 and 3 * 5 bytes. Each function has references of 8 bytes and 1 byte.
 fn program(tested: &[Op], in_block: bool) -> Program {
     let mut builder = Builder::new();
+    builder.var(&[0; 2_000]);
     builder.op(Op::Ret);
     let mut program = builder.build();
     let end = START + tested.len() as u32;
@@ -51,9 +55,10 @@ fn program(tested: &[Op], in_block: bool) -> Program {
     };
     program.code = code.into();
     program.functions = functions.into();
+    // Those of two functions.
+    program.ref_places = 4;
     program.numbers = Box::new([1, 2]);
     program.indexes = Box::new([index(1, 4, 8), index(-1, 3, 5)]);
-    program.refs = Box::new([8, 1]);
     program.cases = Box::new([case(START + 2), case(START + 4)]);
     program
 }
@@ -113,6 +118,8 @@ const EFFECTS: &[(&str, &str)] = &[
     ("REF_GET", ">ref"),
     ("REF_SET", "Aref>"),
     ("DROP", "x>"),
+    ("ADDR_FRAME", ">frame-1"),
+    ("REF_ARG", "A1>"),
     ("LOAD", ">I"),
     ("LOAD_THIS", ">I"),
     ("LOAD_AT", "A1>I"),
@@ -121,6 +128,8 @@ const EFFECTS: &[(&str, &str)] = &[
     ("STORE_AT", "I A1>"),
     ("COPY", "A1 A1>"),
     ("ZERO", "A1>"),
+    ("LOAD_FRAME", ">I"),
+    ("STORE_FRAME", "I>"),
     ("ADD", "I I>I"),
     ("SUB", "I I>I"),
     ("MUL", "I I>I"),
@@ -193,20 +202,20 @@ const EFFECTS: &[(&str, &str)] = &[
     ("ALARM", "A32>"),
 ];
 
-/// The instruction with this code. Entries of tables, places and types have number 1, and maximum
+/// The instruction with this code and 5 bytes of operands, or 6 for a call. Entries of tables, places and types have number 1, and maximum
 /// lengths of strings are 2, 3 and 4 in the order of the file. `MUX` has 3 inputs.
 fn example(code: u8, next: u32) -> Op {
     let to = next.to_le_bytes();
     let operands: [u8; 5] = match code {
         0x01..=0x05 => [to[0], to[1], to[2], to[3], 0],
-        0x06 | 0x07 => [0; 5],
+        0x06 | 0x07 | 0x1D => [0; 5],
         0x71 => [3, 0, 0, 0, 0],
         0x81 => [0, 2, 3, 0, 0],
         0x80..=0x8A => [2, 3, 4, 0, 0],
         0x8B..=0x92 => [2, 0, 0, 0, 0],
         _ => [1, 0, 0, 0, 0],
     };
-    let bytes = [&[code], &operands[..]].concat();
+    let bytes = [&[code], &operands[..], &[0]].concat();
     Op::decode(&mut bytes.as_slice()).unwrap()
 }
 
@@ -227,6 +236,7 @@ fn the_effect_of_every_instruction() {
         Give::Any => "x".to_string(),
         Give::Address(Reach::Memory(at)) => format!("memory-{at}"),
         Give::Address(Reach::This(offset)) => format!("this-{offset}"),
+        Give::Address(Reach::Frame(offset)) => format!("frame-{offset}"),
         Give::Address(Reach::Rest(offset)) => format!("rest-{offset}"),
         Give::Address(Reach::Element(_)) => "element".to_string(),
         Give::Address(Reach::Ref(_)) => "ref".to_string(),
@@ -419,6 +429,19 @@ fn addresses_stay_in_the_memory_and_the_instance() {
         }
         // The PROGRAM has no instance.
         assert_eq!(main(&ops(0)), refused(0, Reason::OutsideInstance));
+
+        let last = WINDOW - ty.size();
+        let ops = |offset| {
+            let [load, store] = [Op::LoadFrame { ty, offset }, Op::StoreFrame { ty, offset }];
+            [load, store, RET]
+        };
+        assert_eq!(main(&ops(last)), Ok(()));
+        assert_eq!(block(&ops(last)), Ok(()));
+        for offset in [last + 1, WINDOW, u32::MAX] {
+            let outside = Reason::OutsideFrame;
+            assert_eq!(main(&ops(offset)), refused(0, outside));
+            assert_eq!(main(&[value, ops(offset)[1], RET]), refused(1, outside));
+        }
     }
 
     let zero = Op::Zero { len: 1 };
@@ -429,6 +452,9 @@ fn addresses_stay_in_the_memory_and_the_instance() {
     assert_eq!(block(&this(THIS - 1)), Ok(()));
     assert_eq!(block(&this(THIS)), refused(0, Reason::OutsideInstance));
     assert_eq!(main(&this(0)), refused(0, Reason::OutsideInstance));
+    let frame = |offset| [Op::AddrFrame { offset }, zero, RET];
+    assert_eq!(main(&frame(WINDOW - 1)), Ok(()));
+    assert_eq!(main(&frame(WINDOW)), refused(0, Reason::OutsideFrame));
 }
 
 /// How many bytes are behind an address, after each way to make one.
@@ -438,6 +464,7 @@ fn the_memory_behind_an_address() {
     for (make, in_block, len) in [
         (vec![address(20)], false, 20),
         (vec![Op::AddrThis { offset: 4 }], true, THIS - 4),
+        (vec![Op::AddrFrame { offset: 4 }], true, WINDOW - 4),
         (vec![address(20), Op::Offset { offset: 19 }], false, 1),
         (vec![address(20), Op::Offset { offset: 0 }], false, 20),
         // The last of 4 elements of 8 bytes.
@@ -467,20 +494,222 @@ fn the_memory_behind_an_address() {
 
 #[test]
 fn calls() {
-    assert_eq!(main(&[Op::Call { function: 0 }, RET]), Ok(()));
-    let call = |function, len| [address(len), Op::CallFb { function }, RET];
-    assert_eq!(main(&call(1, 16)), Ok(()));
-    assert_eq!(main(&call(1, 15)), refused(1, Reason::TooShort));
-    assert_eq!(main(&call(0, 16)), refused(1, Reason::CallKind));
-    let ops = [Op::Call { function: 1 }, RET];
+    assert_eq!(main(&[call(0), RET]), Ok(()));
+    let block_with = |function, len| [address(len), call_fb(function), RET];
+    assert_eq!(main(&block_with(1, 16)), Ok(()));
+    assert_eq!(main(&block_with(1, 15)), refused(1, Reason::TooShort));
+    assert_eq!(main(&block_with(0, 16)), refused(1, Reason::CallKind));
+    let ops = [call(1), RET];
     assert_eq!(main(&ops), refused(0, Reason::CallKind));
     // Itself, a later one, and one that doesn't exist.
     for function in [2, 3, u16::MAX] {
-        let ops = [address(200), Op::CallFb { function }, RET];
+        let ops = [address(200), call_fb(function), RET];
         assert_eq!(block(&ops), refused(1, Reason::CallOrder));
-        let ops = [Op::Call { function }, RET];
+        let ops = [call(function), RET];
         assert_eq!(block(&ops), refused(0, Reason::CallOrder));
     }
+}
+
+/// `tested` as the PROGRAM, with functions that take references: `Two` one of 8 bytes and one of
+/// 1 byte, and the block `One` one of 8 bytes. Both have a hidden one too.
+fn with_in_outs(tested: &[Op]) -> Result<(), VerifyError> {
+    let mut program = program(tested, false);
+    for (function, in_outs, refs) in [(0, 2, &[8, 1, 99][..]), (1, 1, &[8, 99])] {
+        program.functions[function].in_outs = in_outs;
+        program.functions[function].refs = refs.into();
+    }
+    program.ref_places = 5;
+    verify(&program)
+}
+
+#[test]
+fn a_call_gets_its_references() {
+    let give = |slot| Op::RefArg { slot };
+    let two = |a, b| [address(a), give(0), address(b), give(1), call(0), RET];
+    let one = |a| [address(a), give(0), address(16), call_fb(1), RET];
+    assert_eq!(with_in_outs(&two(8, 1)), Ok(()));
+    assert_eq!(with_in_outs(&two(99, 99)), Ok(()));
+    assert_eq!(with_in_outs(&one(8)), Ok(()));
+    assert_eq!(with_in_outs(&two(7, 1)), refused(4, Reason::TooShort));
+    assert_eq!(with_in_outs(&two(1, 8)), refused(4, Reason::TooShort));
+    assert_eq!(with_in_outs(&one(7)), refused(3, Reason::TooShort));
+    // A reference of the caller, and something in its frame.
+    let ops = [
+        Op::RefGet { slot: 0 },
+        give(0),
+        Op::AddrFrame { offset: 63 },
+        give(1),
+        call(0),
+        RET,
+    ];
+    assert_eq!(with_in_outs(&ops), Ok(()));
+
+    // Too few, too many, and in another order.
+    let missing = Reason::Given;
+    assert_eq!(with_in_outs(&[call(0), RET]), refused(0, missing));
+    let ops = [address(8), give(0), call(0), RET];
+    assert_eq!(with_in_outs(&ops), refused(2, missing));
+    let ops = [
+        address(8),
+        give(0),
+        address(8),
+        give(1),
+        address(16),
+        call_fb(1),
+        RET,
+    ];
+    assert_eq!(with_in_outs(&ops), refused(5, missing));
+    let order = Reason::GivenOrder;
+    let ops = [address(8), give(1), RET];
+    assert_eq!(with_in_outs(&ops), refused(1, order));
+    let ops = [address(8), give(0), address(8), give(0), RET];
+    assert_eq!(with_in_outs(&ops), refused(3, order));
+    let ops = [I, give(0), RET];
+    assert_eq!(with_in_outs(&ops), refused(1, Reason::WrongType));
+
+    // Another call in between would write over them.
+    let ops = [
+        address(8),
+        give(0),
+        address(8),
+        give(1),
+        address(16),
+        call_fb(1),
+        address(1),
+        give(1),
+        call(0),
+        RET,
+    ];
+    assert_eq!(with_in_outs(&ops), refused(5, missing));
+    // Calculations are fine, but what stands below isn't in reach.
+    let ops = [
+        address(8),
+        give(0),
+        I,
+        DROP,
+        address(1),
+        give(1),
+        call(0),
+        RET,
+    ];
+    assert_eq!(with_in_outs(&ops), Ok(()));
+    let ops = [I, address(8), give(0), DROP, RET];
+    assert_eq!(with_in_outs(&ops), refused(3, Reason::WrongType));
+    let ops = [
+        address(8),
+        give(0),
+        I,
+        address(1),
+        give(1),
+        call(0),
+        DROP,
+        RET,
+    ];
+    assert_eq!(with_in_outs(&ops), refused(5, missing));
+
+    // None is left at the end, and no way leads around one.
+    let ops = [address(8), give(0), RET];
+    assert_eq!(with_in_outs(&ops), refused(2, Reason::StackLeft));
+    let to = |target: u32| START + target;
+    let ops = [
+        B,
+        Op::JumpF { to: to(4) },
+        address(8),
+        give(0),
+        address(1),
+        give(1),
+        call(0),
+        RET,
+    ];
+    assert_eq!(with_in_outs(&ops), refused(4, Reason::StackDiffers));
+    let ops = [
+        address(8),
+        give(0),
+        address(1),
+        give(1),
+        call(0),
+        B,
+        Op::JumpT { to: to(2) },
+        RET,
+    ];
+    assert_eq!(with_in_outs(&ops), refused(6, Reason::JumpBack));
+    // Two ways with the same reference meet.
+    let ops = |a, b| {
+        [
+            B,
+            Op::JumpF { to: to(5) },
+            address(a),
+            give(0),
+            Op::Jump { to: to(7) },
+            address(b),
+            give(0),
+            address(1),
+            give(1),
+            call(0),
+            RET,
+        ]
+    };
+    assert_eq!(with_in_outs(&ops(8, 8)), Ok(()));
+    assert_eq!(with_in_outs(&ops(8, 9)), refused(7, Reason::StackDiffers));
+}
+
+/// They take no place on the real stack.
+#[test]
+fn a_call_gets_many_references() {
+    let with = |count: u16| {
+        let mut ops: Vec<_> = (0..count)
+            .flat_map(|slot| [address(8), Op::RefArg { slot }])
+            .collect();
+        ops.extend([call(0), RET]);
+        let mut program = program(&ops, false);
+        program.functions[0].in_outs = count.into();
+        program.functions[0].refs = vec![8; count.into()].into();
+        program.ref_places = u32::from(count) + 2;
+        program
+    };
+    assert_eq!(verify(&with(60_000)), Ok(()));
+    let mut short = with(60_000);
+    short.ref_places -= 1;
+    assert_eq!(verify(&short).unwrap_err().reason, Reason::RefPlaces);
+}
+
+/// `F0` with a frame of 10 bytes, `F1` with 20 bytes that calls it 30 bytes further, and the
+/// PROGRAM with 5 bytes that calls `F1` after `by` bytes and then `F0` after 100 bytes.
+#[test]
+fn the_memory_for_frames() {
+    let needs = |by| {
+        let mut b = Builder::new();
+        b.op(RET);
+        b.function_with("F0", 0, 10, 0);
+        b.op(Op::Call {
+            function: 0,
+            by: 30,
+        })
+        .op(RET);
+        b.function_with("F1", 0, 20, 0);
+        b.op(Op::Call { function: 1, by });
+        b.op(Op::Call {
+            function: 0,
+            by: 100,
+        })
+        .op(RET);
+        b.build_with(5)
+    };
+    for (by, bytes) in [(5, 110), (69, 110), (70, 110), (71, 111), (1_000, 1_040)] {
+        for (len, ok) in [(bytes, true), (bytes - 1, false)] {
+            let mut program = needs(by);
+            program.memory_len = program.frames + len;
+            let expected = match ok {
+                true => Ok(()),
+                false => Err(VerifyError {
+                    pc: None,
+                    reason: Reason::Frames,
+                }),
+            };
+            assert_eq!(verify(&program), expected, "{by} {len}");
+        }
+    }
+    assert_eq!(verify(&needs(u32::MAX)).unwrap_err().reason, Reason::Frames);
 }
 
 /// A chain of functions that call each other, with the PROGRAM.
@@ -489,7 +718,7 @@ fn chain(depth: u16) -> Program {
     for number in 0..depth {
         if let Some(function) = number.checked_sub(1) {
             // The other way round for the second call: the deepest one counts.
-            b.op(Op::Call { function }).op(Op::Call { function: 0 });
+            b.op(call(function)).op(call(0));
         }
         b.op(RET);
         if number + 1 < depth {
@@ -668,6 +897,7 @@ fn case_tables() {
 fn tables() {
     let base = || program(&[RET], false);
     let memory = base().memory_len;
+    let frames = base().frames;
     let index = |low, count, stride| {
         move |p: &mut Program| p.indexes[1] = IndexTable { low, count, stride }
     };
@@ -677,23 +907,31 @@ fn tables() {
     let accepted: Vec<Change> = vec![
         Box::new(|p| p.steps_per_scan = 1),
         Box::new(|p| p.steps_per_scan = MAX_STEPS_PER_SCAN),
-        Box::new(|p| p.memory_len = 192),
+        Box::new(|p| (p.frames, p.memory_len) = (192, 192 + WINDOW)),
+        Box::new(|p| p.memory_len = p.frames + WINDOW),
         Box::new(|p| p.memory_len = MAX_MEMORY_LEN),
-        Box::new(move |p| p.image = vec![0; memory as usize - 192].into()),
+        Box::new(move |p| p.image = vec![0; frames as usize - 192].into()),
+        Box::new(|p| p.frames = p.memory_len - WINDOW),
+        Box::new(|p| p.frames = 192 + p.image.len() as u32),
         Box::new(index(i32::MAX, 1, memory)),
         Box::new(index(i32::MIN, memory, 1)),
         Box::new(index(i32::MAX - 3, 4, 1)),
-        Box::new(move |p| p.refs[1] = memory),
+        Box::new(move |p| p.functions[0].refs[1] = memory),
+        Box::new(f(0, |f| f.in_outs = 2)),
+        Box::new(f(2, |f| f.window = 0)),
+        Box::new(f(2, |f| f.window = FRAMES)),
+        Box::new(|p| p.ref_places = 2),
+        Box::new(|p| p.ref_places = MAX_TABLE as u32),
         Box::new(move |p| p.functions[1].this_size = memory),
         Box::new(f(0, |f| f.name = "_a".to_string())),
         Box::new(f(0, |f| f.name = "a".repeat(128))),
-        Box::new(|p| p.refs = vec![1; MAX_TABLE].into()),
+        Box::new(|p| p.functions[0].refs = vec![1; MAX_TABLE - 4].into()),
     ];
     for (number, change) in accepted.iter().enumerate() {
         let mut program = base();
         change(&mut program);
         // The entries that a smaller memory doesn't hold.
-        if program.memory_len == 192 {
+        if program.frames == 192 {
             program.image = Box::new([]);
             program.data_end = 192;
         }
@@ -712,7 +950,11 @@ fn tables() {
         ),
         (
             Reason::TooLarge,
-            Box::new(|p| p.refs = vec![1; MAX_TABLE + 1].into()),
+            Box::new(|p| p.functions[0].refs = vec![1; MAX_TABLE - 3].into()),
+        ),
+        (
+            Reason::TooLarge,
+            Box::new(|p| p.ref_places = MAX_TABLE as u32 + 1),
         ),
         (
             Reason::TooLarge,
@@ -732,11 +974,16 @@ fn tables() {
             Box::new(|p| p.memory_len = MAX_MEMORY_LEN + 1),
         ),
         (Reason::Areas, Box::new(|p| p.data_end = 191)),
-        (Reason::Areas, Box::new(|p| p.data_end = 193)),
+        (
+            Reason::Areas,
+            Box::new(|p| p.data_end = 193 + p.image.len() as u32),
+        ),
+        (Reason::Areas, Box::new(|p| p.frames = p.memory_len + 1)),
+        (Reason::Areas, Box::new(|p| p.frames = 191)),
         (Reason::Areas, Box::new(|p| p.data_end = u32::MAX)),
         (
             Reason::Areas,
-            Box::new(move |p| p.image = vec![0; memory as usize - 191].into()),
+            Box::new(move |p| p.image = vec![0; frames as usize - 191].into()),
         ),
         (Reason::Functions, Box::new(|p| p.functions = Box::new([]))),
         (Reason::Functions, Box::new(f(0, |f| f.start = 1))),
@@ -747,12 +994,24 @@ fn tables() {
         (Reason::Functions, Box::new(f(2, |f| f.end = 4))),
         (Reason::Functions, Box::new(f(2, |f| f.end = u32::MAX))),
         (Reason::NoProgram, Box::new(f(2, |f| f.this_size = 1))),
+        (Reason::NoProgram, Box::new(f(2, |f| f.in_outs = 1))),
+        (Reason::InOuts, Box::new(f(1, |f| f.in_outs = 3))),
+        (Reason::Frames, Box::new(f(2, |f| f.window = FRAMES + 1))),
+        (Reason::Frames, Box::new(f(0, |f| f.window = u32::MAX))),
+        (
+            Reason::Frames,
+            Box::new(|p| p.memory_len = p.frames + WINDOW - 1),
+        ),
+        (Reason::RefPlaces, Box::new(|p| p.ref_places = 1)),
         (
             Reason::InstanceSize,
             Box::new(move |p| p.functions[1].this_size = memory + 1),
         ),
-        (Reason::RefLength, Box::new(|p| p.refs[1] = 0)),
-        (Reason::RefLength, Box::new(move |p| p.refs[1] = memory + 1)),
+        (Reason::RefLength, Box::new(f(0, |f| f.refs[1] = 0))),
+        (
+            Reason::RefLength,
+            Box::new(move |p| p.functions[0].refs[1] = memory + 1),
+        ),
         (Reason::IndexTable, Box::new(index(0, 0, 1))),
         (Reason::IndexTable, Box::new(index(0, 1, 0))),
         (Reason::IndexTable, Box::new(index(0, memory + 1, 1))),
@@ -813,6 +1072,7 @@ fn the_largest_program_is_accepted() {
     code.extend([DROP; 60]);
     code.push(RET);
     let mut builder = Builder::new();
+    builder.var(&[0; 2_000]);
     builder.op(RET);
     let mut program = builder.build();
     program.functions[0].end = code.len() as u32;

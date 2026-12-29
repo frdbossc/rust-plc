@@ -13,6 +13,14 @@
 //! The checks of one instruction stand in [`Checker::instruction`], in this order: its own
 //! operands, its entries in tables, the memory it names, what it takes and gives, and where it
 //! goes. Each step only uses what the steps before it have proven.
+//!
+//! A `VAR_IN_OUT` that `REF_ARG` hands on isn't on the real stack, but it is on the one here, as
+//! [`Known::Given`], until the call takes it. So every rule about jumps, loops and `RET` also
+//! holds for a call that is half prepared.
+//!
+//! The functions are looked at from the first to the last, and a call only goes to one before. So
+//! each one has a [`Needs`] when it is called, and that of the PROGRAM is what the whole program
+//! needs. Nothing has to be checked for that when it runs.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -24,7 +32,7 @@ use super::int::order;
 use super::memory::{
     DATA_START, MAX_CALLS, MAX_MEMORY_LEN, MAX_OPS, MAX_STACK, MAX_STEPS_PER_SCAN, MAX_TABLE,
 };
-use super::op::{Flow, Give, Need, Reach, Slot, Take};
+use super::op::{Flow, Give, Need, Reach, Slot, Take, Within};
 use super::symbols::is_name;
 use super::{CaseTable, Function, IndexTable, Op, Program};
 
@@ -59,9 +67,12 @@ reasons! {
     Areas "the areas don't fit in the memory",
     Functions "the functions don't cover the code one after the other",
     FunctionName "a function has a name that isn't allowed",
-    NoProgram "the last function is a block and not a PROGRAM",
+    NoProgram "the last function is a block or has VAR_IN_OUT, so it isn't a PROGRAM",
     InstanceSize "an instance is larger than the memory",
     RefLength "a reference has a length of 0 or more than the memory",
+    InOuts "a function has more VAR_IN_OUT than references",
+    Frames "the calls need more memory for their frames than there is",
+    RefPlaces "the calls have more references than there are places",
     IndexTable "an array is empty, larger than the memory, or has bounds outside DINT",
     CaseTable "the ranges of a CASE aren't sorted, or overlap",
 
@@ -69,10 +80,13 @@ reasons! {
     NoEntry "a table doesn't have this entry",
     OutsideMemory "the address is outside the memory",
     OutsideInstance "the address is outside the instance",
+    OutsideFrame "the address is outside the frame",
     CallOrder "a call of a function that doesn't stand before this one",
     CallKind "CALL needs a function and CALL_FB a block",
     CallDepth "calls are nested too deep",
     CaseTwice "a second CASE uses the same table",
+    GivenOrder "REF_ARG doesn't give the next VAR_IN_OUT",
+    Given "a call doesn't get the VAR_IN_OUT that it needs, or too many",
 
     StackEmpty "a value is missing on the stack",
     WrongType "a value on the stack has the wrong type",
@@ -107,12 +121,19 @@ pub fn verify(program: &Program) -> Result<(), VerifyError> {
         stacks: Stacks::default(),
         before: vec![None; program.code.len()],
         used_cases: vec![false; program.cases.len()],
-        depths: Vec::with_capacity(program.functions.len()),
+        needs: Vec::with_capacity(program.functions.len()),
     };
     for function in &program.functions {
         checker.function(function)?;
     }
-    Ok(())
+    let needs = checker.needs.last().copied().unwrap_or_default();
+    let frames = u64::from(program.memory_len - program.frames);
+    ensure(needs.frames <= frames, Reason::Frames)
+        .and(ensure(
+            needs.refs <= program.ref_places as usize,
+            Reason::RefPlaces,
+        ))
+        .map_err(|reason| VerifyError { pc: None, reason })
 }
 
 fn ensure(holds: bool, reason: Reason) -> Result<(), Reason> {
@@ -129,7 +150,8 @@ fn tables(program: &Program) -> Result<(), Reason> {
         program.functions.len(),
         program.indexes.len(),
         program.cases.len(),
-        program.refs.len(),
+        program.functions.iter().map(|f| f.refs.len()).sum(),
+        program.ref_places as usize,
     ];
     ensure(
         program.code.len() <= MAX_OPS && counts.iter().all(|count| *count <= MAX_TABLE),
@@ -141,7 +163,8 @@ fn tables(program: &Program) -> Result<(), Reason> {
     ensure(
         DATA_START <= program.data_end
             && u64::from(program.data_end) <= image_end
-            && image_end <= u64::from(memory)
+            && image_end <= u64::from(program.frames)
+            && program.frames <= memory
             && memory <= MAX_MEMORY_LEN,
         Reason::Areas,
     )?;
@@ -155,13 +178,17 @@ fn tables(program: &Program) -> Result<(), Reason> {
         end = function.end;
         ensure(is_name(&function.name), Reason::FunctionName)?;
         ensure(function.this_size <= memory, Reason::InstanceSize)?;
+        ensure(function.window <= memory, Reason::Frames)?;
+        let refs = &function.refs;
+        ensure(function.in_outs as usize <= refs.len(), Reason::InOuts)?;
+        let refs_fit = refs.iter().all(|len| (1..=memory).contains(len));
+        ensure(refs_fit, Reason::RefLength)?;
     }
     ensure(end as usize == program.code.len(), Reason::Functions)?;
     let last = program.functions.last().ok_or(Reason::Functions)?;
-    ensure(last.this_size == 0, Reason::NoProgram)?;
+    let is_program = last.this_size == 0 && last.in_outs == 0;
+    ensure(is_program, Reason::NoProgram)?;
 
-    let refs_fit = program.refs.iter().all(|len| (1..=memory).contains(len));
-    ensure(refs_fit, Reason::RefLength)?;
     for table in &program.indexes {
         ensure(
             table.count > 0
@@ -194,6 +221,18 @@ enum Known {
     Value(Slot),
     /// An address with this many bytes of memory behind it, 1 or more.
     Address(u32),
+    /// The same, but handed on to the next call. It takes no place on the real stack.
+    Given(u32),
+}
+
+/// What a function needs, with everything that it calls.
+#[derive(Copy, Clone, Default)]
+struct Needs {
+    /// Bytes from the start of its frame.
+    frames: u64,
+    refs: usize,
+    /// Functions that are active at the same time.
+    calls: usize,
 }
 
 /// A whole stack as one number. Two stacks with the same values have the same number.
@@ -207,8 +246,10 @@ impl Stack {
 struct Node {
     top: Known,
     below: Stack,
-    /// Values in this stack.
+    /// Values on the real stack.
     depth: usize,
+    /// How many are [`Known::Given`]. Number `n` is reference `n` of the next call.
+    given: usize,
 }
 
 /// All stacks of one function. Stack `n` is node `n - 1`: its top value, and the stack below.
@@ -231,13 +272,26 @@ impl Stacks {
     }
 
     fn push(&mut self, below: Stack, top: Known) -> Result<Stack, Reason> {
-        let depth = self.node(below).map_or(0, |node| node.depth) + 1;
+        let (mut depth, mut given) = self.node(below).map_or((0, 0), |n| (n.depth, n.given));
+        match top {
+            Known::Given(_) => given += 1,
+            Known::Value(_) | Known::Address(_) => depth += 1,
+        }
         ensure(depth <= MAX_STACK, Reason::StackFull)?;
         let nodes = &mut self.nodes;
         Ok(*self.numbers.entry((top, below)).or_insert_with(|| {
-            nodes.push(Node { top, below, depth });
+            nodes.push(Node {
+                top,
+                below,
+                depth,
+                given,
+            });
             Stack(nodes.len() as u32)
         }))
+    }
+
+    fn given(&self, stack: Stack) -> usize {
+        self.node(stack).map_or(0, |node| node.given)
     }
 
     /// The top value, and the stack without it.
@@ -255,14 +309,18 @@ struct Checker<'a> {
     /// Each table belongs to one `CASE`, so that the work here stays in line with the size of
     /// the program.
     used_cases: Vec<bool>,
-    /// For each function that is ready, how many are active at most when it runs.
-    depths: Vec<usize>,
+    /// For each function that is ready.
+    needs: Vec<Needs>,
 }
 
 impl Checker<'_> {
     fn function(&mut self, function: &Function) -> Result<(), VerifyError> {
         self.stacks.clear();
-        self.depths.push(1);
+        self.needs.push(Needs {
+            frames: function.window.into(),
+            refs: function.refs.len(),
+            calls: 1,
+        });
         // The stack that the instruction before hands on. `None` when it never does.
         let mut handed_on = Some(Stack::EMPTY);
         for pc in function.start..function.end {
@@ -296,12 +354,12 @@ impl Checker<'_> {
     ) -> Result<Option<Stack>, Reason> {
         let op = self.program.code[pc as usize];
         ensure(op.operands_ok(), Reason::Operand)?;
-        self.entries(&op)?;
+        self.entries(function, &op)?;
         if let Some(access) = op.static_access() {
-            let (len, reason) = if access.this {
-                (function.this_size, Reason::OutsideInstance)
-            } else {
-                (self.program.memory_len, Reason::OutsideMemory)
+            let (len, reason) = match access.within {
+                Within::Memory => (self.program.memory_len, Reason::OutsideMemory),
+                Within::This => (function.this_size, Reason::OutsideInstance),
+                Within::Frame => (function.window, Reason::OutsideFrame),
             };
             let end = u64::from(access.at) + u64::from(access.len);
             ensure(end <= u64::from(len), reason)?;
@@ -341,7 +399,7 @@ impl Checker<'_> {
 
     /// Every entry of a table that the instruction names must exist. A call must go to a
     /// function that is ready, of the right kind, and not too deep.
-    fn entries(&mut self, op: &Op) -> Result<(), Reason> {
+    fn entries(&mut self, function: &Function, op: &Op) -> Result<(), Reason> {
         let program = self.program;
         let exists = |entry: usize, count: usize| ensure(entry < count, Reason::NoEntry);
         match *op {
@@ -349,7 +407,7 @@ impl Checker<'_> {
                 exists(number as usize, program.numbers.len())
             }
             Op::Index { table } => exists(table.into(), program.indexes.len()),
-            Op::RefGet { slot } | Op::RefSet { slot } => exists(slot.into(), program.refs.len()),
+            Op::RefGet { slot } | Op::RefSet { slot } => exists(slot.into(), function.refs.len()),
             Op::Case { table } => {
                 let used = self.used_cases.get_mut(usize::from(table));
                 let used = used.ok_or(Reason::NoEntry)?;
@@ -357,14 +415,17 @@ impl Checker<'_> {
                 *used = true;
                 Ok(())
             }
-            Op::Call { function } | Op::CallFb { function } => {
-                let callee = usize::from(function);
-                let Some((caller, ready)) = self.depths.split_last_mut() else {
+            Op::Call { function: n, by } | Op::CallFb { function: n, by } => {
+                let callee = usize::from(n);
+                let Some((caller, ready)) = self.needs.split_last_mut() else {
                     return Err(Reason::CallOrder);
                 };
-                let depth = ready.get(callee).ok_or(Reason::CallOrder)? + 1;
-                *caller = depth.max(*caller);
-                ensure(depth <= MAX_CALLS, Reason::CallDepth)?;
+                let needs = ready.get(callee).ok_or(Reason::CallOrder)?;
+                // At most 32 times 2^32 bytes, so this fits in 64 bits.
+                caller.frames = caller.frames.max(u64::from(by) + needs.frames);
+                caller.refs = caller.refs.max(function.refs.len() + needs.refs);
+                caller.calls = caller.calls.max(1 + needs.calls);
+                ensure(caller.calls <= MAX_CALLS, Reason::CallDepth)?;
                 let is_block = program.functions[callee].this_size > 0;
                 let wants_block = matches!(op, Op::CallFb { .. });
                 ensure(is_block == wants_block, Reason::CallKind)
@@ -377,7 +438,7 @@ impl Checker<'_> {
     fn effect(&mut self, function: &Function, op: &Op, before: Stack) -> Result<Stack, Reason> {
         let program = self.program;
         let index = |table: u16| &program.indexes[usize::from(table)];
-        let ref_len = |slot: u16| program.refs[usize::from(slot)];
+        let ref_len = |slot: u16| function.refs[usize::from(slot)];
 
         let effect = op.effect();
         let mut stack = before;
@@ -419,6 +480,7 @@ impl Checker<'_> {
                 Give::Address(reach) => Known::Address(match reach {
                     Reach::Memory(at) => program.memory_len - at,
                     Reach::This(offset) => function.this_size - offset,
+                    Reach::Frame(offset) => function.window - offset,
                     Reach::Rest(offset) => behind - offset,
                     Reach::Element(table) => {
                         let IndexTable { count, stride, .. } = *index(table);
@@ -428,6 +490,33 @@ impl Checker<'_> {
                 }),
             };
             stack = self.stacks.push(stack, top)?;
+        }
+
+        match *op {
+            Op::RefArg { slot } => {
+                let next = self.stacks.given(stack);
+                ensure(usize::from(slot) == next, Reason::GivenOrder)?;
+                self.stacks.push(stack, Known::Given(behind))
+            }
+            Op::Call { function, .. } | Op::CallFb { function, .. } => {
+                self.take_given(&program.functions[usize::from(function)], stack)
+            }
+            _ => Ok(stack),
+        }
+    }
+
+    /// The stack without the `VAR_IN_OUT` of a call. None may be left for another one: the
+    /// references of this call lie at the same place.
+    fn take_given(&self, callee: &Function, mut stack: Stack) -> Result<Stack, Reason> {
+        let in_outs = callee.in_outs as usize;
+        ensure(self.stacks.given(stack) == in_outs, Reason::Given)?;
+        for needed in callee.refs[..in_outs].iter().rev() {
+            let (top, below) = self.stacks.pop(stack)?;
+            let Known::Given(len) = top else {
+                return Err(Reason::Given);
+            };
+            ensure(*needed <= len, Reason::TooShort)?;
+            stack = below;
         }
         Ok(stack)
     }

@@ -107,3 +107,16 @@ fn errors_in_files_reach_the_caller() {
     ]);
     assert_eq!(folder.error(), "tags.toml:2: tag name is empty");
 }
+
+/// Until the PLC has them. A slow task would run in every scan.
+#[test]
+fn a_project_with_tasks_is_refused() {
+    let machine =
+        b"[plc]\nname = \"P\"\n[[tasks]]\nname = \"t\"\nevery_ms = 100\nprograms = [\"Main\"]\n";
+    let folder = Folder::new(&[("machine.toml", machine)]);
+    let error = folder.error();
+    assert!(
+        error.starts_with("machine.toml:4: tasks don't work yet"),
+        "{error}"
+    );
+}

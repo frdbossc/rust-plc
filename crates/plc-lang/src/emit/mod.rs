@@ -30,7 +30,7 @@ use code::{Code, Label, Line};
 use places::Spot;
 
 use super::ast::PouKind;
-use super::layout::{Bump, Home, Homes, Layouts, Starts, WORK};
+use super::layout::{Bump, Home, Homes, Layouts, Starts};
 use super::literal::Value;
 use super::source::Span;
 use super::tree::{Checked, Class, Expression, Pou, PouId, Statement, StatementKind, Variable};
@@ -74,6 +74,13 @@ enum StartSource {
     Constant(u32),
 }
 
+/// For the frames of all calls that are open at the same time.
+#[derive(Copy, Clone, Default)]
+struct Needs {
+    bytes: u64,
+    refs: usize,
+}
+
 /// What is in use at the start of a statement or value.
 #[derive(Copy, Clone)]
 struct Mark {
@@ -97,11 +104,16 @@ struct Emitter<'a> {
     input_lists: HashMap<usize, Rc<[usize]>>,
     /// The constant structures and arrays that have an address.
     placed: HashMap<(Option<usize>, u32), u32>,
-    /// The hidden temporary variables that are in use, from the start of the work area.
+    /// What is in use of the frame of this POU: its variables, hidden temporary ones, and the
+    /// parameters of the FUNCTIONs that it calls.
     temps: Bump,
     /// How far they came.
-    work_end: u64,
-    /// Length of each reference.
+    window: u64,
+    /// The most that this POU and all that it calls need, from the start of its frame on.
+    needs: Needs,
+    /// The same for each POU that is ready, by its position.
+    all_needs: Vec<Needs>,
+    /// Length of each reference of this POU.
     refs: Vec<u32>,
     /// The hidden references of this POU: in use, and free.
     used_refs: Vec<u16>,
@@ -174,10 +186,14 @@ pub fn emit(
         });
         Some(at_main(codes::TOO_MUCH_MEMORY, message, help))
     };
-    if let Some(problem) = needs(homes.data.saturating_add(homes.work.end)) {
+    // The largest frame alone, so that no list of start values becomes larger than the limit.
+    let frames = homes.frames.iter();
+    let largest_frame = frames.map(|frame| frame.variables.end).max().unwrap_or(0);
+    if let Some(problem) = needs(homes.data.saturating_add(largest_frame)) {
         return Err(vec![problem]);
     }
-    if order.len() > MAX_TABLE || homes.refs.len() > MAX_TABLE {
+    let in_outs: usize = homes.frames.iter().map(|frame| frame.in_outs.len()).sum();
+    if order.len() > MAX_TABLE || in_outs > MAX_TABLE {
         return Err(vec![too_large()]);
     }
 
@@ -205,9 +221,11 @@ pub fn emit(
         inputs: HashMap::new(),
         input_lists: HashMap::new(),
         placed: HashMap::new(),
-        temps: homes.work,
-        work_end: homes.work.end,
-        refs: homes.refs.clone(),
+        temps: Bump::default(),
+        window: 0,
+        needs: Needs::default(),
+        all_needs: vec![Needs::default(); checked.pous.len()],
+        refs: Vec::new(),
         used_refs: Vec::new(),
         free_refs: HashMap::new(),
         pou: 0,
@@ -218,21 +236,33 @@ pub fn emit(
         is_broken: false,
     };
     let mut functions = Vec::with_capacity(order.len());
+    let mut refs = 0;
+    let mut most = Needs::default();
     for position in order {
         let start = emitter.code.ops.len() as u32;
         emitter.pou(position);
         let pou = &checked.pous[position];
+        refs += emitter.refs.len();
+        // Every emitted function has its window, instance size, refs, and index tables checked
+        // against `memory_len`, also when its only call was skipped as unreachable. The last one
+        // is the PROGRAM, whose `refs` are what `PROGRAM` can hold at once.
+        let need = emitter.all_needs[position];
+        most.bytes = most.bytes.max(need.bytes);
+        most.refs = need.refs;
         functions.push(Function {
             name: pou.name.clone(),
             start,
             end: emitter.code.ops.len() as u32,
             this_size: pou.block.map_or(0, |block| layouts.size(block)),
+            window: u32::try_from(emitter.window).unwrap_or(u32::MAX),
+            in_outs: homes.frames[position].in_outs.len() as u32,
+            refs: std::mem::take(&mut emitter.refs).into(),
         });
-        if emitter.code.is_too_large || emitter.refs.len() > MAX_TABLE {
+        if emitter.code.is_too_large || refs > MAX_TABLE {
             return Err(vec![too_large()]);
         }
         let constants = emitter.constants.wanted();
-        if let Some(problem) = needs(homes.data + constants + emitter.work_end) {
+        if let Some(problem) = needs(homes.data + constants + most.bytes) {
             return Err(vec![problem]);
         }
         // The rest of this POU was left out, so there must be an error.
@@ -256,7 +286,7 @@ pub fn emit(
     let position = checked.order.last().map_or(0, |id| id.0 as usize);
     let of_main = main.variables.iter().zip(&homes.pous[position]);
     for (variable, home) in all.chain(of_main) {
-        if let (Home::Memory(at @ DATA_START..WORK), Class::Var) = (home, variable.class) {
+        if let (Home::Memory(at), Class::Var) = (home, variable.class) {
             let at = (at - DATA_START) as usize;
             let len = layouts.size(variable.ty) as usize;
             let starts = &emitter.starts;
@@ -267,15 +297,20 @@ pub fn emit(
         image.resize((emitter.constants_start - DATA_START) as usize, 0);
         image.extend_from_slice(&emitter.constants.bytes);
     }
-    let work = (DATA_START + image.len() as u32).next_multiple_of(8);
-    for op in &mut emitter.code.ops {
-        if let Op::Load { at, .. } | Op::Store { at, .. } | Op::Addr { at } = op {
-            if *at >= WORK {
-                *at = *at - WORK + work;
-            }
-        }
+    let frames = (DATA_START + image.len() as u32).next_multiple_of(8);
+    // The frame of the PROGRAM is always at the same place. A fixed address is faster than one
+    // that counts from the start of the frame. `needs` below finds an address that is too large.
+    let main = functions.last().map_or(0, |f| f.start as usize);
+    for op in &mut emitter.code.ops[main..] {
+        let at = |offset: u32| frames.saturating_add(offset);
+        *op = match *op {
+            Op::LoadFrame { ty, offset } => Op::Load { ty, at: at(offset) },
+            Op::StoreFrame { ty, offset } => Op::Store { ty, at: at(offset) },
+            Op::AddrFrame { offset } => Op::Addr { at: at(offset) },
+            other => other,
+        };
     }
-    let memory_len = u64::from(work) + emitter.work_end;
+    let memory_len = u64::from(frames) + most.bytes;
     if let Some(problem) = needs(memory_len - u64::from(DATA_START)) {
         return Err(vec![problem]);
     }
@@ -305,12 +340,13 @@ pub fn emit(
             steps_per_scan: limits.steps_per_scan.clamp(1, MAX_STEPS_PER_SCAN),
             memory_len: memory_len as u32,
             data_end,
+            frames,
+            ref_places: most.refs as u32,
             code: code.ops.into(),
             functions: functions.into(),
             numbers: code.numbers.into(),
             indexes: code.indexes.into(),
             cases: code.cases.into(),
-            refs: emitter.refs.into(),
             image: image.into(),
             written: emitter.written,
         }
@@ -393,11 +429,22 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// A hidden temporary variable with this many bytes.
+    /// A hidden temporary variable with this many bytes: where it starts in the frame.
+    fn take_temp(&mut self, ty: super::types::Layout) -> u32 {
+        let start = self.temps.add(ty);
+        self.window = self.window.max(self.temps.end);
+        start
+    }
+
     fn temp(&mut self, ty: super::types::Layout) -> Spot {
-        let at = self.temps.add(ty);
-        self.work_end = self.work_end.max(self.temps.end);
-        Spot::at(at.saturating_add(WORK).max(WORK))
+        Spot::in_frame(self.take_temp(ty))
+    }
+
+    /// A call of the POU at this position, with its frame `by` bytes behind this one.
+    fn calls(&mut self, pou: usize, by: u32) {
+        let callee = self.all_needs[pou];
+        self.needs.bytes = self.needs.bytes.max(u64::from(by) + callee.bytes);
+        self.needs.refs = self.needs.refs.max(callee.refs);
     }
 
     /// A hidden temporary variable for a value of this type.
@@ -445,8 +492,11 @@ impl<'a> Emitter<'a> {
     fn pou(&mut self, position: usize) {
         self.pou = position;
         let pou = self.current();
-        // What a POU keeps while it calls others must stay, so no two of them share anything.
-        self.temps.end = self.work_end;
+        let frame = &self.homes.frames[position];
+        self.temps = frame.variables;
+        self.window = frame.variables.end;
+        self.needs = Needs::default();
+        self.refs = frame.in_outs.clone();
         self.used_refs.clear();
         self.free_refs.clear();
         self.code.begin();
@@ -457,6 +507,10 @@ impl<'a> Emitter<'a> {
         if !self.code.finish() {
             self.broken();
         }
+        self.all_needs[position] = Needs {
+            bytes: self.needs.bytes.max(self.window),
+            refs: self.refs.len() + self.needs.refs,
+        };
     }
 
     /// R-3.4.1.
@@ -472,12 +526,16 @@ impl<'a> Emitter<'a> {
         let mut others = Vec::new();
         let mut has_zeros = false;
         for (variable, home) in variables.filter(|(v, _)| is_new(v)) {
-            let Home::Memory(at) = *home else {
+            let Home::Frame(at) = *home else {
                 return self.broken();
             };
             let end = at + self.layouts.size(variable.ty);
-            // They stand one after the other.
-            range = Some((range.map_or(at, |(start, _)| start), end));
+            // Sections may come in any order (R-3.1.3), while the layout puts parameters before
+            // locals. All initialized frame variables still form one contiguous piece.
+            range = Some(match range {
+                Some((start, last)) => (start.min(at), last.max(end)),
+                None => (at, end),
+            });
             let bytes = self.starts.bytes(variable.ty, &variable.start);
             if bytes.iter().all(|byte| *byte == 0) {
                 has_zeros = true;
@@ -486,12 +544,12 @@ impl<'a> Emitter<'a> {
             }
         }
         if let (Some((start, end)), true) = (range, has_zeros) {
-            self.code.op(Op::Addr { at: start });
+            self.code.op(Op::AddrFrame { offset: start });
             self.code.op(Op::Zero { len: end - start });
         }
         for (at, variable, bytes) in others {
             let source = self.start_source(variable, bytes);
-            self.start_value(Spot::at(at), variable, source);
+            self.start_value(Spot::in_frame(at), variable, source);
         }
     }
 

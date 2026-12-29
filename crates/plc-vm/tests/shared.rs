@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use allocation_counter::measure;
 use plc_vm::memory::*;
-use plc_vm::op::{Flow, Give, Need, Reach, Slot, StaticAccess, Take, MAX_TAKES, OPS};
+use plc_vm::op::{Flow, Give, Need, Reach, Slot, StaticAccess, Take, Within, MAX_TAKES, OPS};
 use plc_vm::*;
 
 // Instructions
@@ -218,7 +218,7 @@ fn flow_and_static_places() {
     assert_eq!(Op::Ret.flow(), Flow::Return);
     assert_eq!(Op::Jump { to: 9 }.flow(), Flow::Jump(9));
     assert_eq!(Op::Case { table: 4 }.flow(), Flow::Case(4));
-    assert_eq!(Op::Call { function: 1 }.flow(), Flow::Next);
+    assert_eq!(Op::Call { function: 1, by: 0 }.flow(), Flow::Next);
     let branch = |keeps| Flow::Branch { to: 9, keeps };
     assert_eq!(Op::JumpF { to: 9 }.flow(), branch(false));
     assert_eq!(Op::JumpT { to: 9 }.flow(), branch(false));
@@ -226,14 +226,48 @@ fn flow_and_static_places() {
     assert_eq!(Op::OrJump { to: 9 }.flow(), branch(true));
 
     let ty = MemType::I32;
-    let place = |this, len| Some(StaticAccess { this, at: 200, len });
-    assert_eq!(Op::Load { ty, at: 200 }.static_access(), place(false, 4));
-    assert_eq!(Op::Store { ty, at: 200 }.static_access(), place(false, 4));
+    let place = |within, len| {
+        Some(StaticAccess {
+            within,
+            at: 200,
+            len,
+        })
+    };
+    assert_eq!(
+        Op::Load { ty, at: 200 }.static_access(),
+        place(Within::Memory, 4)
+    );
+    assert_eq!(
+        Op::Store { ty, at: 200 }.static_access(),
+        place(Within::Memory, 4)
+    );
     let offset = 200;
-    assert_eq!(Op::LoadThis { ty, offset }.static_access(), place(true, 4));
-    assert_eq!(Op::StoreThis { ty, offset }.static_access(), place(true, 4));
-    assert_eq!(Op::Addr { at: 200 }.static_access(), place(false, 1));
-    assert_eq!(Op::AddrThis { offset }.static_access(), place(true, 1));
+    assert_eq!(
+        Op::LoadThis { ty, offset }.static_access(),
+        place(Within::This, 4)
+    );
+    assert_eq!(
+        Op::StoreThis { ty, offset }.static_access(),
+        place(Within::This, 4)
+    );
+    assert_eq!(
+        Op::Addr { at: 200 }.static_access(),
+        place(Within::Memory, 1)
+    );
+    assert_eq!(
+        Op::AddrThis { offset }.static_access(),
+        place(Within::This, 1)
+    );
+    let frame = Within::Frame;
+    assert_eq!(
+        Op::LoadFrame { ty, offset }.static_access(),
+        place(frame, 4)
+    );
+    assert_eq!(
+        Op::StoreFrame { ty, offset }.static_access(),
+        place(frame, 4)
+    );
+    assert_eq!(Op::AddrFrame { offset }.static_access(), place(frame, 1));
     assert_eq!(Op::LoadAt { ty }.static_access(), None);
 }
 
@@ -524,17 +558,21 @@ fn program(image: &[u8], data: u32) -> Arc<Program> {
         steps_per_scan: 1_000,
         memory_len: DATA_START + image.len() as u32 + 16,
         data_end: DATA_START + data,
+        frames: DATA_START + image.len() as u32,
+        ref_places: 0,
         code: Box::new([Op::Ret]),
         functions: Box::new([Function {
             name: "Main".to_string(),
             start: 0,
             end: 1,
             this_size: 0,
+            window: 16,
+            in_outs: 0,
+            refs: Box::new([]),
         }]),
         numbers: Box::new([]),
         indexes: Box::new([]),
         cases: Box::new([]),
-        refs: Box::new([]),
         image: image.into(),
         written: [0; OUTPUT_BYTES],
     })

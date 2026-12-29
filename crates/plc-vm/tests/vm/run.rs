@@ -6,7 +6,7 @@ use allocation_counter::measure;
 use plc_vm::memory::{MAX_CALLS, OUTPUTS_START};
 use plc_vm::{verify, Cmp, IntType, IoBytes, Machine, MemType, Op, Program, VmError, VmFault};
 
-use crate::builder::{load, store, Builder};
+use crate::builder::{call, call_fb, load, store, Builder};
 use crate::Rng;
 
 const BOOL: MemType = MemType::Bool;
@@ -77,7 +77,7 @@ fn every_type_goes_through_the_memory() {
         b.op(Op::Addr { at: source }).op(Op::LoadAt { ty });
         b.op(Op::Addr { at: behind }).op(Op::StoreAt { ty });
         b.op(load(ty, source)).op(store(ty, instance));
-        b.op(Op::Addr { at: instance }).op(Op::CallFb { function });
+        b.op(Op::Addr { at: instance }).op(call_fb(function));
         b.op(Op::Ret);
         let mut machine = start(b.build());
 
@@ -205,16 +205,128 @@ fn references_keep_their_address() {
     b.op(Op::RefGet { slot: x }).op(Op::StoreAt { ty });
     b.op(Op::RefGet { slot: y }).op(Op::StoreAt { ty });
     b.op(Op::Ret);
-    let function = b.function("Swap", 0);
+    let function = b.function_with("Swap", 0, 0, 2);
     let element = b.index(1, 3, 4);
     b.op(Op::Addr { at: a }).op(load(DINT, i)).op(element);
-    b.op(Op::RefSet { slot: x });
-    b.op(Op::Addr { at: c }).op(Op::RefSet { slot: y });
-    b.op(Op::Call { function }).op(Op::Ret);
+    b.op(Op::RefArg { slot: x });
+    b.op(Op::Addr { at: c }).op(Op::RefArg { slot: y });
+    b.op(call(function)).op(Op::Ret);
     let mut machine = start(b.build());
     scan(&mut machine).unwrap();
     let values = [0, 4, 8].map(|offset| dint(&machine, a + offset));
     assert_eq!((values, dint(&machine, c)), ([10, 99, 30], 20));
+}
+
+/// `Inner` fills its frame, while `Outer` and the PROGRAM have values in theirs. Its parameter
+/// is in the frame of the caller before the call, and its result is there after it.
+#[test]
+fn each_open_call_has_its_own_frame() {
+    let ty = DINT;
+    let at = |offset| Op::LoadFrame { ty, offset };
+    let to = |offset| Op::StoreFrame { ty, offset };
+    let plus = Op::Add { ty: IntType::I32 };
+    let mut b = Builder::new();
+    // Result at 4, parameter at 0: 10 times the parameter. The rest of the frame becomes 7.
+    b.op(at(0)).op(push(10)).op(Op::Mul { ty: IntType::I32 });
+    b.op(to(4));
+    b.ops((2..16).flat_map(|n| [push(7), to(4 * n)]));
+    b.op(Op::Ret);
+    let inner = b.function_with("Inner", 0, 64, 0);
+    // Inner(x) + x, with a call at two places of the frame.
+    b.op(at(0)).op(to(8));
+    b.op(at(0)).op(to(16));
+    b.op(Op::Call {
+        function: inner,
+        by: 16,
+    });
+    b.op(at(20)).op(at(8)).op(plus).op(to(4));
+    b.op(push(5)).op(to(40));
+    b.op(Op::Call {
+        function: inner,
+        by: 40,
+    });
+    b.op(at(4)).op(at(44)).op(plus).op(to(4));
+    b.op(Op::Ret);
+    let outer = b.function_with("Outer", 0, 48, 0);
+
+    let [sum, first] = [0; 2].map(|_| b.var(&[0; 4]));
+    b.op(push(1)).op(to(0));
+    b.op(push(3)).op(to(8));
+    b.op(Op::Call {
+        function: outer,
+        by: 8,
+    });
+    b.op(at(12)).op(store(DINT, sum));
+    b.op(at(0)).op(store(DINT, first)).op(Op::Ret);
+    let mut program = b.build_with(16);
+    // The PROGRAM, `Outer` 8 bytes further, and `Inner` 40 bytes after that.
+    program.memory_len = program.frames + 8 + 40 + 64;
+    let mut machine = start(program);
+    for _ in 0..2 {
+        scan(&mut machine).unwrap();
+        assert_eq!((dint(&machine, sum), dint(&machine, first)), (83, 1));
+    }
+}
+
+/// `Long` reads its hidden reference before it sets it. `Short` had the same place in the list
+/// for something with less memory behind it.
+#[test]
+fn a_hidden_reference_starts_at_address_0() {
+    let mut b = Builder::new();
+    let last = b.var(&[1; 16]) + 15;
+    let found = b.var(&[1; 8]);
+    let slot = b.reference(1);
+    b.op(Op::Addr { at: last }).op(Op::RefSet { slot });
+    b.op(Op::Ret);
+    let short = b.function("Short", 0);
+    let slot = b.reference(8);
+    b.op(Op::RefGet { slot }).op(Op::LoadAt { ty: LINT });
+    b.op(store(LINT, found)).op(Op::Ret);
+    let long = b.function("Long", 0);
+    b.op(call(short)).op(call(long)).op(Op::Ret);
+    let mut machine = start(b.build());
+    let mut io = IoBytes::default();
+    io.inputs[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    machine.scan(0, &mut io).unwrap();
+    assert_eq!(bytes(&machine, found), [1, 2, 3, 4, 5, 6, 7, 8]);
+}
+
+/// The references of a function are still there after a call that had its own.
+#[test]
+fn each_open_call_has_its_own_references() {
+    let mut b = Builder::new();
+    let ty = DINT;
+    let give = |slot| Op::RefArg { slot };
+    let x = b.reference(4);
+    b.op(push(5))
+        .op(Op::RefGet { slot: x })
+        .op(Op::StoreAt { ty });
+    b.op(Op::Ret);
+    let set = b.function_with("Set", 0, 0, 1);
+    // Set(a), Set(hidden), and then a := a + 1.
+    let (a, hidden) = (b.reference(4), b.reference(4));
+    let other = b.var(&[0; 4]);
+    b.op(Op::Addr { at: other }).op(Op::RefSet { slot: hidden });
+    for slot in [a, hidden] {
+        b.op(Op::RefGet { slot }).op(give(0)).op(call(set));
+    }
+    b.op(Op::RefGet { slot: a }).op(Op::LoadAt { ty });
+    b.op(push(1)).op(Op::Add { ty: IntType::I32 });
+    b.op(Op::RefGet { slot: a })
+        .op(Op::StoreAt { ty })
+        .op(Op::Ret);
+    let middle = b.function_with("Middle", 0, 0, 1);
+    // Something in the frame of the PROGRAM.
+    let result = b.var(&[0; 4]);
+    b.op(Op::AddrFrame { offset: 60 })
+        .op(give(0))
+        .op(call(middle));
+    b.op(Op::LoadFrame { ty, offset: 60 })
+        .op(store(DINT, result));
+    b.op(Op::Ret);
+    let mut machine = start(b.build());
+    scan(&mut machine).unwrap();
+    assert_eq!((dint(&machine, result), dint(&machine, other)), (6, 5));
 }
 
 #[test]
@@ -407,18 +519,14 @@ fn blocks_work_on_their_own_instance() {
     let function = b.function("Fun", 0);
 
     // Counts, and calls the function in between.
-    b.op(Op::LoadThis { ty, offset: 0 })
-        .op(Op::Call { function });
+    b.op(Op::LoadThis { ty, offset: 0 }).op(call(function));
     b.op(push(1)).op(Op::Add { ty: IntType::I32 });
     b.op(Op::StoreThis { ty, offset: 0 }).op(Op::Ret);
     let inner = b.function("Inner", 4);
 
-    b.op(Op::AddrThis { offset: 4 })
-        .op(Op::CallFb { function: inner });
-    b.op(Op::AddrThis { offset: 8 })
-        .op(Op::CallFb { function: inner });
-    b.op(Op::AddrThis { offset: 8 })
-        .op(Op::CallFb { function: inner });
+    b.op(Op::AddrThis { offset: 4 }).op(call_fb(inner));
+    b.op(Op::AddrThis { offset: 8 }).op(call_fb(inner));
+    b.op(Op::AddrThis { offset: 8 }).op(call_fb(inner));
     b.op(push(7))
         .op(Op::StoreThis { ty, offset: 0 })
         .op(Op::Ret);
@@ -426,7 +534,7 @@ fn blocks_work_on_their_own_instance() {
 
     let instances = b.var(&[0; 24]);
     for at in [instances, instances + 12, instances + 12] {
-        b.op(Op::Addr { at }).op(Op::CallFb { function: outer });
+        b.op(Op::Addr { at }).op(call_fb(outer));
     }
     b.op(Op::Ret);
     let mut machine = start(b.build());
@@ -453,11 +561,10 @@ fn a_fault_tells_the_instance() {
         .op(push(0))
         .op(Op::Mod { ty: IntType::I32 })
         .op(Op::Drop);
-    b.place(to).op(Op::Call { function }).op(Op::Ret);
+    b.place(to).op(call(function)).op(Op::Ret);
     let block = b.function("Block", 1);
     let instance = b.var(&[1]);
-    b.op(Op::Addr { at: instance })
-        .op(Op::CallFb { function: block });
+    b.op(Op::Addr { at: instance }).op(call_fb(block));
     b.op(Op::Ret);
     let mut machine = start(b.build());
     let place = |fault: VmFault| (fault.error, fault.pc, fault.this);
@@ -477,7 +584,7 @@ fn the_deepest_calls_with_the_fullest_stack() {
         b.ops((0..63).map(|n| push(depth * n)));
         if depth > 1 {
             let function = depth as u16 - 2;
-            b.op(Op::Call { function });
+            b.op(call(function));
         }
         b.op(push(1));
         b.ops((0..63).map(|_| Op::Add { ty: IntType::I32 }));
@@ -588,7 +695,6 @@ fn inputs_come_in_and_outputs_go_out() {
 #[test]
 fn the_text_of_a_program() {
     let mut b = Builder::new();
-    let slot = b.reference(4);
     b.op(Op::LoadThis {
         ty: BOOL,
         offset: 1,
@@ -597,15 +703,17 @@ fn the_text_of_a_program() {
     .op(Op::Ret);
     let block = b.function("Motor", 24);
     b.op(Op::Ret);
-    let function = b.function("Empty", 0);
+    b.reference(8);
+    let function = b.function_with("Empty", 0, 0, 1);
+    let slot = b.reference(4);
     let m = b.var(&[0; 96]);
     let [first, other] = [0; 2].map(|_| b.label());
     let element = b.index(1, 4, 24);
     let numbers = [(-5i64) as u64, 0.1f64.to_bits()].map(|bits| b.number(bits));
     let case = b.case(false, &[(-1, 3, first)], other);
     b.op(Op::Addr { at: m }).op(push(2)).op(element);
-    b.op(Op::CallFb { function: block })
-        .op(Op::Call { function });
+    b.op(call_fb(block)).op(Op::AddrFrame { offset: 8 });
+    b.op(Op::RefArg { slot: 0 }).op(call(function));
     b.op(Op::Addr { at: m }).op(Op::RefSet { slot });
     b.op(Op::PushF {
         bits: 1.5f32.to_bits(),
@@ -622,33 +730,35 @@ fn the_text_of_a_program() {
         .place(other)
         .op(Op::Jump { to: first });
     let expected = "\
-memory 1312, variables up to 288, 100000 steps
+memory 4384, variables up to 288, frames from 288, 100000 steps
 
-Motor: block 0, 24 bytes
+Motor: block 0, 24 bytes, frame of 64 bytes
     0  LOAD_THIS BOOL 1
     1  DROP
     2  RET
 
-Empty: function 1
+Empty: function 1, frame of 0 bytes, 1 VAR_IN_OUT
     3  RET
 
-Main: program
+Main: program, frame of 64 bytes
     4  ADDR 192
     5  PUSH_I 2
     6  INDEX 0 ; 1..4, 24 bytes
-    7  CALL_FB 0 ; Motor
-    8  CALL 1 ; Empty
-    9  ADDR 192
-   10  REF_SET 0 ; 4 bytes
-   11  PUSH_F 1069547520 ; 1.5
-   12  DROP
-   13  PUSH_D 1 ; 0.1
+    7  CALL_FB 0 64 ; Motor
+    8  ADDR_FRAME 8
+    9  REF_ARG 0
+   10  CALL 1 64 ; Empty
+   11  ADDR 192
+   12  REF_SET 0 ; 4 bytes
+   13  PUSH_F 1069547520 ; 1.5
    14  DROP
-   15  CMP_I LE TRUE
-   16  PUSH_I64 0 ; -5
-   17  CASE 0 ; -1..3 to 18, other to 19
-   18  RET
-   19  JUMP 18
+   15  PUSH_D 1 ; 0.1
+   16  DROP
+   17  CMP_I LE TRUE
+   18  PUSH_I64 0 ; -5
+   19  CASE 0 ; -1..3 to 20, other to 21
+   20  RET
+   21  JUMP 20
 ";
     assert_eq!(b.build().to_string(), expected);
 }
@@ -664,7 +774,7 @@ fn a_scan_does_not_allocate() {
     b.op(Op::Ret);
     let function = b.function("Empty", 0);
     let element = b.index(1, 100, 4);
-    b.op(Op::Call { function }).op(load(DINT, i));
+    b.op(call(function)).op(load(DINT, i));
     b.op(Op::Addr { at: values }).op(load(DINT, i)).op(element);
     b.op(Op::StoreAt { ty: DINT });
     b.op(Op::Addr { at: values })

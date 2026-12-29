@@ -10,13 +10,13 @@ use super::Emitter;
 use crate::ast::PouKind;
 use crate::layout::Home;
 use crate::tree::{Argument, Base, Call, Class, Expression, Output, Place, Target};
-use crate::types::TypeId;
+use crate::types::{Layout, TypeId};
 
 /// Where the parameters of a call are.
 #[derive(Copy, Clone)]
 enum Callee {
-    /// Position of a FUNCTION.
-    Function(usize),
+    /// Position of a FUNCTION, and where its frame starts in this one.
+    Function(usize, u32),
     /// An instance, with its type. For a block of the program also its position.
     Instance(Spot, TypeId, Option<usize>),
 }
@@ -27,15 +27,21 @@ enum Pending {
     /// The address of a string with at most this many characters.
     Text(Spot, TypeId, u8),
     Whole(Spot, TypeId),
-    Reference(u16),
 }
 
 impl<'a> Emitter<'a> {
-    /// Calls it. Gives the place of the result, which the next call of the same FUNCTION
-    /// changes.
+    /// Calls it. Gives the place of the result.
+    ///
+    /// The parameters of a FUNCTION are the start of its frame, and lie in this one like a hidden
+    /// temporary variable, until [`Emitter::release`]. A call that comes in between, also one in
+    /// its own arguments, has its frame behind them.
     pub fn call(&mut self, call: &'a Call) -> Option<Spot> {
         let (callee, instance) = match &call.target {
-            Target::Function(pou) => (Callee::Function(pou.0 as usize), None),
+            Target::Function(pou) => {
+                let pou = pou.0 as usize;
+                let start = self.frame_start(self.homes.frames[pou].parameters);
+                (Callee::Function(pou, start), None)
+            }
             Target::Block(pou, place) => {
                 let spot = self.instance(place);
                 let callee = Callee::Instance(spot, place.ty, Some(pou.0 as usize));
@@ -46,17 +52,25 @@ impl<'a> Emitter<'a> {
                 (Callee::Instance(spot, place.ty, None), Some(place))
             }
         };
-        self.arguments_of(&call.arguments, callee, instance);
+        let in_outs = self.arguments_of(&call.arguments, callee, instance);
         match (callee, &call.target) {
-            (Callee::Function(pou), _) => {
-                self.missing_inputs(pou, &call.arguments);
+            (Callee::Function(pou, by), _) => {
+                self.missing_inputs(pou, by, &call.arguments);
+                self.give(pou, in_outs);
                 let function = self.numbers[pou];
-                self.code.op(Op::Call { function });
+                self.calls(pou, by);
+                self.code.op(Op::Call { function, by });
+                // What the arguments needed isn't there any more: the function has used it.
+                self.temps.end = u64::from(by) + u64::from(self.homes.frames[pou].parameters);
             }
             (Callee::Instance(spot, ..), Target::Block(pou, _)) => {
+                let pou = pou.0 as usize;
+                self.give(pou, in_outs);
                 self.push(spot);
-                let function = self.numbers[pou.0 as usize];
-                self.code.op(Op::CallFb { function });
+                let function = self.numbers[pou];
+                let by = self.frame_start(0);
+                self.calls(pou, by);
+                self.code.op(Op::CallFb { function, by });
             }
             (Callee::Instance(spot, ..), Target::Standard(Block::Alarm, place)) => {
                 self.push(spot);
@@ -83,6 +97,27 @@ impl<'a> Emitter<'a> {
         self.outputs(call, callee)
     }
 
+    /// Where the frame of a call starts, with room for its parameters.
+    fn frame_start(&mut self, parameters: u32) -> u32 {
+        self.take_temp(Layout {
+            size: parameters.into(),
+            align: 8,
+            depth: 0,
+        })
+    }
+
+    /// Hands the `VAR_IN_OUT` on, just before the call.
+    fn give(&mut self, pou: usize, mut in_outs: Vec<(u16, Spot)>) {
+        in_outs.sort_unstable_by_key(|(slot, _)| *slot);
+        if in_outs.len() != self.homes.frames[pou].in_outs.len() {
+            self.broken();
+        }
+        for (slot, spot) in in_outs {
+            self.push(spot);
+            self.code.op(Op::RefArg { slot });
+        }
+    }
+
     /// The instance of a call. A variable index is evaluated here, once (R-8.4.8).
     fn instance(&mut self, place: &'a Place) -> Spot {
         let spot = self.spot(place);
@@ -92,8 +127,8 @@ impl<'a> Emitter<'a> {
     /// The place of a parameter, except of a `VAR_IN_OUT`.
     fn parameter(&mut self, callee: Callee, variable: u32) -> Spot {
         match callee {
-            Callee::Function(pou) => match self.homes.pous[pou][variable as usize] {
-                Home::Memory(at) => Spot::at(at),
+            Callee::Function(pou, start) => match self.homes.pous[pou][variable as usize] {
+                Home::Frame(offset) => Spot::in_frame(start.saturating_add(offset)),
                 _ => {
                     self.broken();
                     Spot::at(0)
@@ -106,7 +141,7 @@ impl<'a> Emitter<'a> {
     fn parameter_type(&mut self, callee: Callee, variable: u32) -> TypeId {
         let i = variable as usize;
         match callee {
-            Callee::Function(pou) | Callee::Instance(_, _, Some(pou)) => {
+            Callee::Function(pou, _) | Callee::Instance(_, _, Some(pou)) => {
                 self.checked.pous[pou].variables[i].ty
             }
             Callee::Instance(_, ty, None) => match self.checked.types.get(ty) {
@@ -120,13 +155,14 @@ impl<'a> Emitter<'a> {
     }
 
     /// Evaluates all arguments in the order of the source, and then writes them. An argument is
-    /// written at once when nobody can see that, so that a long list doesn't fill the stack.
+    /// written at once when nobody can see that, so that a long list doesn't fill the stack. Gives
+    /// the number and place of each `VAR_IN_OUT`. None of these needs the stack.
     fn arguments_of(
         &mut self,
         arguments: &'a [Argument],
         callee: Callee,
         instance: Option<&'a Place>,
-    ) {
+    ) -> Vec<(u16, Spot)> {
         // For each argument, what those behind it do.
         let mut behind = vec![(true, false); arguments.len()];
         for i in (1..arguments.len()).rev() {
@@ -143,20 +179,25 @@ impl<'a> Emitter<'a> {
             behind[i - 1] = (behind[i].0 && is_quiet, behind[i].1 || calls);
         }
         let mut pending = Vec::new();
+        let mut in_outs = Vec::new();
         for (argument, (is_quiet, calls_later)) in arguments.iter().zip(behind) {
             let next = match argument {
                 Argument::InOut { variable, place } => {
+                    let len = self.layouts.size(place.ty);
                     let spot = self.spot(place);
-                    self.writes(spot, self.layouts.size(place.ty));
-                    self.push(spot);
-                    let pou = match callee {
-                        Callee::Function(pou) | Callee::Instance(_, _, Some(pou)) => pou,
-                        Callee::Instance(..) => return self.broken(),
+                    self.writes(spot, len);
+                    let spot = self.off_stack(spot, len);
+                    let home = match callee {
+                        Callee::Function(pou, _) | Callee::Instance(_, _, Some(pou)) => {
+                            self.homes.pous[pou].get(*variable as usize)
+                        }
+                        Callee::Instance(..) => None,
                     };
-                    match self.homes.pous[pou][*variable as usize] {
-                        Home::Ref(slot) => Pending::Reference(slot),
-                        _ => return self.broken(),
+                    match home {
+                        Some(Home::Ref(slot)) => in_outs.push((*slot, spot)),
+                        _ => self.broken(),
                     }
+                    continue;
                 }
                 Argument::Input { variable, value } => {
                     let to = self.parameter(callee, *variable);
@@ -189,6 +230,7 @@ impl<'a> Emitter<'a> {
         while let Some(argument) = pending.pop() {
             self.write_argument(argument);
         }
+        in_outs
     }
 
     /// Takes an argument from the stack.
@@ -204,7 +246,6 @@ impl<'a> Emitter<'a> {
                 self.push(to);
                 self.copy(ty);
             }
-            Pending::Reference(slot) => self.code.op(Op::RefSet { slot }),
         }
     }
 
@@ -247,7 +288,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// The inputs of a FUNCTION that the call leaves out (R-8.3.2).
-    fn missing_inputs(&mut self, pou: usize, arguments: &[Argument]) {
+    fn missing_inputs(&mut self, pou: usize, start: u32, arguments: &[Argument]) {
         let variables = &self.checked.pous[pou].variables;
         // A FUNCTION can have many more variables than inputs, and many calls.
         let inputs = self.input_lists.entry(pou).or_insert_with(|| {
@@ -265,9 +306,7 @@ impl<'a> Emitter<'a> {
             .collect();
         for position in inputs.iter().copied().filter(|i| !given.contains(i)) {
             let variable = &variables[position];
-            let Home::Memory(at) = self.homes.pous[pou][position] else {
-                return self.broken();
-            };
+            let to = self.parameter(Callee::Function(pou, start), position as u32);
             let key = (pou, position);
             let source = match self.inputs.get(&key) {
                 Some(source) => *source,
@@ -278,24 +317,26 @@ impl<'a> Emitter<'a> {
                     source
                 }
             };
-            self.start_value(Spot::at(at), variable, source);
+            self.start_value(to, variable, source);
         }
     }
 
     /// Copies the outputs with `=>` (R-8.1.6). Gives the place of the result.
     fn outputs(&mut self, call: &'a Call, callee: Callee) -> Option<Spot> {
         let result = match callee {
-            Callee::Function(pou) => {
+            Callee::Function(pou, _) => {
                 let called = &self.checked.pous[pou];
                 debug_assert_eq!(called.kind, PouKind::Function);
                 let first = called.variables.first();
                 let first = first.filter(|v| v.class == Class::Result);
-                first.map(|v| (self.parameter(callee, 0), v.ty))
+                first.map(|_| self.parameter(callee, 0))
             }
             Callee::Instance(..) => None,
         };
-        // An index may call the same POU again, which changes what isn't copied yet.
-        let is_changed = call.outputs.iter().any(|output| place_has_call(&output.to));
+        // An index may call something that calls the same instance again, which changes what isn't
+        // copied yet. The outputs of a FUNCTION are only those of this call.
+        let is_changed = matches!(callee, Callee::Instance(..))
+            && call.outputs.iter().any(|output| place_has_call(&output.to));
         let mut from: Vec<Spot> = Vec::with_capacity(call.outputs.len());
         for output in &call.outputs {
             let spot = self.parameter(callee, output.variable);
@@ -308,10 +349,6 @@ impl<'a> Emitter<'a> {
             };
             from.push(spot);
         }
-        let result = result.map(|(spot, ty)| match is_changed {
-            true => self.kept(spot, ty),
-            false => spot,
-        });
         for (output, from) in call.outputs.iter().zip(from) {
             self.copy_output(output, from);
         }

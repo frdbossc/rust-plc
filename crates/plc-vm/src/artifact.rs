@@ -52,7 +52,7 @@ pub fn source_hash(files: &[(String, Vec<u8>)]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-pub const FORMAT_VERSION: u16 = 3;
+pub const FORMAT_VERSION: u16 = 4;
 const MAGIC: [u8; 4] = *b"PLCB";
 
 /// Why a file is refused.
@@ -346,11 +346,15 @@ macro_rules! fields {
 }
 fields! {
     Program {
-        steps_per_scan: u32, memory_len: u32, data_end: u32, code: Box<[Op]>,
-        functions: Box<[Function]>, numbers: Box<[u64]>, indexes: Box<[IndexTable]>,
-        cases: Box<[CaseTable]>, refs: Box<[u32]>, image: Box<[u8]>, written: [u8; 80]; id: 0
+        steps_per_scan: u32, memory_len: u32, data_end: u32, frames: u32, ref_places: u32,
+        code: Box<[Op]>, functions: Box<[Function]>, numbers: Box<[u64]>,
+        indexes: Box<[IndexTable]>, cases: Box<[CaseTable]>, image: Box<[u8]>,
+        written: [u8; 80]; id: 0
     }
-    Function [MAX_TABLE] { name: String, start: u32, end: u32, this_size: u32 }
+    Function [MAX_TABLE] {
+        name: String, start: u32, end: u32, this_size: u32, window: u32, in_outs: u32,
+        refs: Box<[u32]>
+    }
     IndexTable { low: i32, count: u32, stride: u32 }
     CaseTable [MAX_TABLE] { unsigned: bool, ranges: Box<[CaseRange]>, other: u32 }
     CaseRange { low: i64, high: i64, to: u32 }

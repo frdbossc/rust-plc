@@ -9,7 +9,7 @@ use plc_vm::memory::MAX_CALLS;
 use plc_vm::op::{Flow, Give, Need, Reach, Slot, Take, OPS};
 use plc_vm::{verify, IoBytes, Machine, Op, Program, VmError};
 
-use crate::builder::{Builder, WORK};
+use crate::builder::{Builder, FRAMES};
 use crate::Rng;
 
 /// What the generator believes to be on the stack. It is written without a look at the verifier.
@@ -21,6 +21,9 @@ enum Ty {
 
 struct Callee {
     this_size: u32,
+    in_outs: Vec<u32>,
+    /// Bytes for its frame and those of everything that it calls.
+    needs: u32,
     /// With itself.
     depth: usize,
 }
@@ -33,10 +36,14 @@ struct Generator<'a> {
     numbers: u32,
     /// Bytes of all elements, from one to the next, and the instruction.
     arrays: Vec<(u32, u32, Op)>,
-    refs: Vec<u32>,
     callees: Vec<Callee>,
 
     this_size: u32,
+    window: u32,
+    /// Of this function.
+    refs: Vec<u32>,
+    /// With everything that it calls.
+    needs: u32,
     depth: usize,
     stack: Vec<Ty>,
     /// Labels without a place, each with the stack that it needs.
@@ -48,10 +55,11 @@ struct Generator<'a> {
 /// A valid program of up to about 300 instructions.
 pub fn random_program(rng: &mut Rng) -> Program {
     let mut b = Builder::new();
-    let mut image = vec![0; 8 + rng.below(300)];
+    // With the inputs and outputs, room for the longest string.
+    let mut image = vec![0; 80 + rng.below(300)];
     rng.fill(&mut image);
     b.var(&image);
-    let memory_len = b.var(&[]) + WORK;
+    let memory_len = b.var(&[]) + FRAMES;
     let numbers = 1 + rng.below(6) as u32;
     for n in 0..numbers {
         let bits = [rng.next(), n.into(), u64::MAX, 1 << 63, f64::NAN.to_bits()];
@@ -64,21 +72,17 @@ pub fn random_program(rng: &mut Rng) -> Program {
             (count * stride, stride, b.index(low, count, stride))
         })
         .collect();
-    let refs: Vec<_> = (0..1 + rng.below(4))
-        .map(|_| 1 + rng.below(64) as u32)
-        .collect();
-    for len in &refs {
-        b.reference(*len);
-    }
     let mut generator = Generator {
         rng,
         b,
         memory_len,
         numbers,
         arrays,
-        refs,
         callees: Vec::new(),
         this_size: 0,
+        window: 0,
+        refs: Vec::new(),
+        needs: 0,
         depth: 1,
         stack: Vec::new(),
         waiting: Vec::new(),
@@ -92,12 +96,21 @@ pub fn random_program(rng: &mut Rng) -> Program {
             0
         };
         generator.function(this_size);
-        generator.b.function(&format!("F{number}"), this_size);
-        let depth = generator.depth;
-        generator.callees.push(Callee { this_size, depth });
+        let in_outs = generator.rng.below(generator.refs.len() + 1);
+        let (window, count) = (generator.window, in_outs as u32);
+        let name = format!("F{number}");
+        generator.b.function_with(&name, this_size, window, count);
+        generator.callees.push(Callee {
+            this_size,
+            in_outs: generator.refs[..in_outs].to_vec(),
+            needs: generator.needs,
+            depth: generator.depth,
+        });
     }
     generator.function(0);
-    let mut program = generator.b.build();
+    let (window, needs) = (generator.window, generator.needs);
+    let mut program = generator.b.build_with(window);
+    assert!(needs <= FRAMES && memory_len == program.memory_len);
     program.steps_per_scan = 1 + rng.below(3_000) as u32;
     program
 }
@@ -105,6 +118,14 @@ pub fn random_program(rng: &mut Rng) -> Program {
 impl Generator<'_> {
     fn function(&mut self, this_size: u32) {
         self.this_size = this_size;
+        self.window = self.rng.below(100) as u32;
+        self.needs = self.window;
+        self.refs = (0..1 + self.rng.below(4))
+            .map(|_| 1 + self.rng.below(64) as u32)
+            .collect();
+        for len in &self.refs {
+            self.b.reference(*len);
+        }
         self.depth = 1;
         self.behind.clear();
         for _ in 0..2 + self.rng.below(40) {
@@ -170,8 +191,21 @@ impl Generator<'_> {
     /// One instruction with this code, and whatever it needs before it.
     fn instruction(&mut self, code: u8, len: usize) {
         let mut op = self.operands(code, len);
+        let in_outs = match op {
+            Op::Call { function, .. } | Op::CallFb { function, .. } => {
+                self.callees[usize::from(function)].in_outs.clone()
+            }
+            _ => Vec::new(),
+        };
+        // They go before the instance.
+        for (slot, len) in (0..).zip(&in_outs) {
+            self.push(&Take::Address(Need::Bytes(*len)), Slot::I);
+            let give = Op::RefArg { slot };
+            self.b.op(give);
+            self.apply(&give);
+        }
         // Sometimes with what is there already.
-        if !(self.rng.one_in(2) && self.fits(&op)) {
+        if !(in_outs.is_empty() && self.rng.one_in(2) && self.fits(&op)) {
             let effect = op.effect();
             let any = *self.rng.pick(&[Slot::B, Slot::I, Slot::F, Slot::D]);
             for take in effect.takes() {
@@ -227,9 +261,10 @@ impl Generator<'_> {
                 let other = self.new_label(after);
                 op = self.b.case(unsigned, &ranges, other);
             }
-            Op::Call { function } | Op::CallFb { function } => {
-                let depth = self.callees[usize::from(*function)].depth + 1;
-                self.depth = self.depth.max(depth);
+            Op::Call { function, by } | Op::CallFb { function, by } => {
+                let callee = &self.callees[usize::from(*function)];
+                self.depth = self.depth.max(callee.depth + 1);
+                self.needs = self.needs.max(*by + callee.needs);
             }
             _ => {}
         }
@@ -263,6 +298,12 @@ impl Generator<'_> {
                 Op::Load { ty, at } | Op::Store { ty, at } => {
                     *at = below(self.memory_len - ty.size() + 1);
                 }
+                Op::LoadFrame { ty, offset } | Op::StoreFrame { ty, offset } => {
+                    match self.window.checked_sub(ty.size()) {
+                        Some(last) => *offset = below(last + 1),
+                        None => return Op::Now,
+                    }
+                }
                 Op::LoadThis { ty, offset } | Op::StoreThis { ty, offset } => {
                     match self.this_size.checked_sub(ty.size()) {
                         Some(last) => *offset = below(last + 1),
@@ -270,6 +311,10 @@ impl Generator<'_> {
                     }
                 }
                 Op::Addr { at } => *at = below(self.memory_len),
+                Op::AddrFrame { .. } if self.window == 0 => return Op::Now,
+                Op::AddrFrame { offset } => *offset = below(self.window),
+                // Only stands before a call.
+                Op::RefArg { .. } => return Op::Now,
                 Op::AddrThis { .. } if self.this_size == 0 => return Op::Now,
                 Op::AddrThis { offset } => *offset = below(self.this_size),
                 Op::Offset { offset } => *offset %= 40,
@@ -278,7 +323,8 @@ impl Generator<'_> {
                 Op::RefGet { slot } | Op::RefSet { slot } => {
                     *slot = below(self.refs.len() as u32) as u16;
                 }
-                Op::Call { function } | Op::CallFb { function } => {
+                Op::Call { function, by } | Op::CallFb { function, by } => {
+                    *by = below(200);
                     let wants_block = code == 0x08;
                     let fits = |callee: &&(usize, &Callee)| {
                         (callee.1.this_size > 0) == wants_block && callee.1.depth < MAX_CALLS
@@ -347,6 +393,9 @@ impl Generator<'_> {
                 } else if self.this_size >= needed && self.rng.one_in(2) {
                     let offset = self.rng.below((self.this_size - needed + 1) as usize) as u32;
                     Op::AddrThis { offset }
+                } else if self.window >= needed && self.rng.one_in(2) {
+                    let offset = self.rng.below((self.window - needed + 1) as usize) as u32;
+                    Op::AddrFrame { offset }
                 } else {
                     let at = self.rng.below((self.memory_len - needed + 1) as usize) as u32;
                     Op::Addr { at }
@@ -393,6 +442,7 @@ impl Generator<'_> {
                 Give::Any => taken[any.unwrap()],
                 Give::Address(reach) => Ty::Address(match reach {
                     Reach::Memory(at) => self.memory_len - at,
+                    Reach::Frame(offset) => self.window - offset,
                     Reach::This(offset) => self.this_size - offset,
                     Reach::Rest(offset) => behind - offset,
                     Reach::Element(table) => {
@@ -540,10 +590,19 @@ fn change(rng: &mut Rng, program: &mut Program) {
         7 => {
             let function = rng.below(program.functions.len());
             let function = &mut program.functions[function];
-            let field = match rng.below(3) {
+            let field = match rng.below(6) {
                 0 => &mut function.start,
                 1 => &mut function.end,
-                _ => &mut function.this_size,
+                2 => &mut function.this_size,
+                3 => &mut function.window,
+                4 => {
+                    function.in_outs = *rng.pick(&near(function.in_outs));
+                    return;
+                }
+                _ => {
+                    let slot = rng.below(function.refs.len());
+                    &mut function.refs[slot]
+                }
             };
             *field = *rng.pick(&near(*field));
         }
@@ -556,10 +615,10 @@ fn change(rng: &mut Rng, program: &mut Program) {
                 _ => table.stride = *rng.pick(&near(table.stride)),
             }
         }
-        9 => {
-            let slot = rng.below(program.refs.len());
-            program.refs[slot] = *rng.pick(&near(program.refs[slot]));
-        }
+        9 => match rng.below(2) {
+            0 => program.frames = *rng.pick(&near(program.frames)),
+            _ => program.ref_places = *rng.pick(&near(program.ref_places)),
+        },
         10 if !program.cases.is_empty() => {
             let table = rng.below(program.cases.len());
             let table = &mut program.cases[table];
@@ -597,7 +656,9 @@ fn changed_programs_are_refused_or_run() {
         }
         let result = verify(&program);
         // A refused program never runs. If it did, it could end with F0005, but not panic.
-        let has_areas = (192..1 << 20).contains(&program.memory_len) && program.data_end >= 192;
+        let has_areas = (192..1 << 20).contains(&program.memory_len)
+            && program.data_end >= 192
+            && program.ref_places < 1 << 20;
         if result.is_err() && !has_areas {
             continue;
         }
@@ -621,6 +682,10 @@ fn changed_programs_are_refused_or_run() {
 fn random_instructions_are_refused_or_run() {
     let mut rng = Rng(3);
     let mut b = Builder::new();
+    b.op(Op::RefGet { slot: 0 }).op(Op::Zero { len: 8 });
+    b.op(Op::Ret);
+    b.reference(8);
+    b.function_with("Fun", 0, 8, 1);
     b.var(&[7; 40]);
     b.index(0, 4, 8);
     b.reference(8);
@@ -630,10 +695,11 @@ fn random_instructions_are_refused_or_run() {
 
     let mut accepted = 0;
     for _ in 0..2_000_000 {
-        let mut code: Vec<_> = (0..1 + rng.below(4)).map(|_| small(&mut rng)).collect();
+        let mut code = empty.code[..3].to_vec();
+        code.extend((0..1 + rng.below(4)).map(|_| small(&mut rng)));
         code.push(Op::Ret);
         let mut program = empty.clone();
-        program.functions[0].end = code.len() as u32;
+        program.functions[1].end = code.len() as u32;
         program.code = code.into();
         program.steps_per_scan = 500;
         if verify(&program).is_ok() {

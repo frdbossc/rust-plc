@@ -221,7 +221,7 @@ flowchart LR
 - [x] 2.9 Timers use real elapsed time, so they stay correct after an overrun. *Proof: `crates/plc-runtime/src/scan/tests.rs` (`timers_use_real_elapsed_time_after_an_overrun`), `crates/plc-runtime/tests/parts/host.rs` (`overrun_elapsed_time_advances_timers_only_while_running`).*
 - [x] 2.10 Replace the hand-written JSON and HTTP code. Limit size and nesting depth, so a request can't crash the PLC. Refuse requests from foreign web pages (`Origin` and `Host` check, no `Access-Control-Allow-Origin: *`). Listening on `127.0.0.1` alone doesn't stop a web page open on that PC.
 - [x] 2.11 Correct the systemd service: project path, fieldbus, hardware watchdog, restart policy, `sd_notify`. *Proof: `crates/plc-runtime/src/systemd.rs` (`systemd_unit_configures_notify_project_watchdog_and_restart`, `sends_ready_watchdog_and_stopping_datagrams_to_notify_socket`).*
-- [ ] 2.12 Run several tasks with their own scan time and priority, as set in `plc.toml`.
+- [ ] 2.12 Run several tasks with their own scan time and priority, as set in `machine.toml`. Part of the full language, see 3.19.
 - [x] 2.13 Add tools for the critical parts: `loom` and `miri` for the lock-free buffers, `cargo fuzz` for every parser. *Proof: `verification/loom/` (`spsc`, `triple_buffer`), `crates/plc-rt/src/{spsc,triple_buffer}.rs` (Miri-checked), `fuzz/fuzz_targets/` (`lang_compile`, `vm_decode`, `project_parse`, `scenario_parse`, `retain_decode`), `.github/workflows/ci.yml` (`verify` job).*
 
 **Gate 2**
@@ -260,7 +260,9 @@ flowchart LR
 - [ ] 3.17 Language server and a VS Code extension: errors while typing, completion, go to definition, rename.
 - [x] 3.18 Rewrite both examples in standard ST, then remove the old dialect. That includes `%ENC0`, and `%IW2` meaning channel 2 instead of byte 2.
 
-*After 1.0:* methods and interfaces, import of TIA SCL and TwinCAT files, translation to native code if the VM turns out too slow.
+- [ ] 3.19 The full language: several PROGRAMs and tasks, methods, properties, inheritance, interfaces, references, namespaces and dates. The plan, step by step, with how each one is tested: [docs/design/full-language-plan.md](docs/design/full-language-plan.md). *Step 1.1, frames for calls, is written.*
+
+*After 1.0:* import of TIA SCL and TwinCAT files, translation to native code if the VM turns out too slow.
 
 **Gate 3**
 - Every rule in `docs/language.md` has a passing test.

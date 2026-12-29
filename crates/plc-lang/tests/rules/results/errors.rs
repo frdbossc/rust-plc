@@ -258,7 +258,7 @@ fn too_many_of_one_kind() {
     let cases =
         |count: usize| in_functions(count, "i : INT;", &|_| "CASE i OF 1: ; END_CASE\n".into());
     let in_outs = |count: usize| {
-        // Two FUNCTIONs with half of them each.
+        // One FUNCTION with all of them, and for too many two with half of them each.
         let function = |name: &str, count: usize| {
             let names: Vec<_> = (0..count).map(|i| format!("a{i}")).collect();
             let given = vec!["x"; count].join(", ");
@@ -266,8 +266,12 @@ fn too_many_of_one_kind() {
             let text = format!("FUNCTION {name} VAR_IN_OUT {names} : BOOL; END_VAR END_FUNCTION");
             (text, format!("{name}({given});\n"))
         };
-        let (first, call_first) = function("F", count / 2);
-        let (second, call_second) = function("G", count - count / 2);
+        let half = if count == 65_536 { 0 } else { count / 2 };
+        let (first, call_first) = function("F", count - half);
+        let (second, call_second) = match half {
+            0 => (String::new(), String::new()),
+            _ => function("G", half),
+        };
         let main = main_with("x : BOOL;", &(call_first + &call_second));
         vec![first, second, main]
     };
@@ -357,6 +361,35 @@ fn the_memory_of_a_program() {
         assert_eq!(refused(text, limits), [("E0603", 1)], "{text}");
         assert!(compile(&[source("src/a.st", text)], &Limits::default()).artifact.is_some());
     }
+}
+
+/// Temporary variables only need memory while their call is open. So those of two FUNCTIONs that
+/// are called one after the other share it.
+// R-12.2.1
+#[test]
+fn the_memory_of_calls() {
+    let function = |name: &str, calls: &str| {
+        format!("FUNCTION {name} VAR a : ARRAY[1..40000] OF BYTE; END_VAR a[1] := 1; {calls} END_FUNCTION\n")
+    };
+    let limits = Limits {
+        memory: 64 * 1024,
+        ..Limits::default()
+    };
+    let bytes = |text: &str| {
+        let output = compile(&[source("src/a.st", text)], &limits);
+        let artifact = output.artifact?;
+        assert_eq!(Artifact::decode(&artifact.encode()).map(drop), Ok(()));
+        Some(artifact.program.memory_len - artifact.program.frames)
+    };
+    let beside = function("F", "") + &function("G", "") + "PROGRAM Main F(); G(); F(); END_PROGRAM";
+    assert_eq!(bytes(&beside), Some(40_000));
+    let inside = function("F", "G();") + &function("G", "") + "PROGRAM Main F(); END_PROGRAM";
+    assert_eq!(bytes(&inside), None);
+    assert_eq!(refused(&inside, limits), [("E0603", 3)]);
+    // The parameters of `H`, 2 and 4 bytes, stand behind the variable of the PROGRAM.
+    let small = "FUNCTION H : DINT VAR_INPUT n : INT; END_VAR VAR t : LINT; END_VAR H := n; END_FUNCTION
+        PROGRAM Main VAR x : DINT; END_VAR VAR_TEMP b : BOOL; END_VAR x := H(1) + H(2); END_PROGRAM";
+    assert_eq!(bytes(small), Some(8 + 16));
 }
 
 #[test]

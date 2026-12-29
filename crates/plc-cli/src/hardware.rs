@@ -15,7 +15,7 @@ use plc_lang::{parse, FileId, LineIndex, Parsed, SourceFile};
 use plc_project::rack::{self, Module};
 use plc_project::{Address as ProjectAddress, Project};
 use plc_vm::memory::{Area, DATA_START, INPUT_BYTES, OUTPUTS_START, OUTPUT_BYTES};
-use plc_vm::{Artifact, MemType, Op};
+use plc_vm::{Artifact, MemType, Op, Program};
 use serde::Deserialize;
 use toml::Spanned;
 
@@ -269,6 +269,19 @@ impl RackLayout {
     }
 }
 
+/// Bytes of `VAR_IN_OUT` number `slot` of the next call after the instruction `pc`.
+fn in_out_len(program: &Program, pc: usize, slot: u16) -> usize {
+    let mut rest = program.code.iter().skip(pc);
+    let callee = rest.find_map(|op| match *op {
+        Op::Call { function, .. } | Op::CallFb { function, .. } => Some(function),
+        _ => None,
+    });
+    callee
+        .and_then(|callee| program.functions.get(usize::from(callee)))
+        .and_then(|callee| callee.refs.get(usize::from(slot)))
+        .map_or(1, |len| *len as usize)
+}
+
 fn check_rack_hardware(
     project: &Project,
     parsed_files: &[ParsedFile<'_>],
@@ -323,12 +336,7 @@ fn check_rack_hardware(
             }
             Op::Addr { at } if at < DATA_START => {
                 let len = match code.get(pc + 1) {
-                    Some(Op::RefSet { slot }) => artifact
-                        .program
-                        .refs
-                        .get(usize::from(*slot))
-                        .copied()
-                        .unwrap_or(1) as usize,
+                    Some(Op::RefArg { slot }) => in_out_len(&artifact.program, pc, *slot),
                     Some(Op::LoadAt { ty } | Op::StoreAt { ty }) => ty.size() as usize,
                     _ => 1,
                 };

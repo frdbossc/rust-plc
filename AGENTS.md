@@ -24,6 +24,8 @@ Emergency stop and guarding stay in hardwired or certified safety devices, never
 
 ## Work on this repository
 
+Who builds the full language (tasks, methods, interfaces, references) starts with [docs/design/full-language-plan.md](docs/design/full-language-plan.md).
+
 1. `cargo xtask ci` must pass. It is what CI runs.
 2. No names of a machine in `crates/`. `cargo xtask names` checks some.
 3. No allocation, lock, file or socket in the scan: `PlcProgram::step`, `Fieldbus::read_inputs` and `write_outputs`, and the engine loop. The tests in `crates/plc-runtime/tests/parts` and `crates/plc-vm/tests` count allocations, also while programs are exchanged.

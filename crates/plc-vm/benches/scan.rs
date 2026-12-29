@@ -14,8 +14,9 @@ use plc_vm::{
 };
 
 #[path = "../tests/vm/builder.rs"]
+#[allow(dead_code)]
 mod builder;
-use builder::{load, store, Builder};
+use builder::{call_fb, load, store, Builder};
 
 const STATEMENTS: u32 = 10_000;
 const SCANS: usize = 2_000;
@@ -417,6 +418,7 @@ fn cases(b: &mut Builder) {
 /// of the timer.
 struct Motor {
     function: u16,
+    /// A hidden reference of the PROGRAM.
     reference: u16,
 }
 
@@ -459,7 +461,7 @@ impl Motor {
         b.op(load(BOOL, on))
             .op(Op::RefGet { slot })
             .op(Op::StoreAt { ty: BOOL });
-        b.op(Op::RefGet { slot }).op(Op::CallFb { function });
+        b.op(Op::RefGet { slot }).op(call_fb(function));
     }
 }
 
