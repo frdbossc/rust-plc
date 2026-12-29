@@ -1,8 +1,7 @@
 //! Hardware-to-program checks (`machine.toml`, `tags.toml`, and Structured Text):
 //! - Addresses without matching hardware in the rack (`E0001`).
 //! - Installed I/O or encoder slots that are completely unused (`W0003`).
-//! - Duplicate writes to the same output address across POUs, via alias + direct address,
-//!   or via two overlapping `AT %Q...` aliases (`E0001`).
+//! - Outputs that more than one POU of the program writes (`W0004`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -20,7 +19,7 @@ use plc_vm::{Artifact, MemType, Op};
 use serde::Deserialize;
 use toml::Spanned;
 
-use crate::diagnostic::{Diagnostic, Severity, PROJECT_FILE, UNUSED_HARDWARE};
+use crate::diagnostic::{Diagnostic, Severity, PROJECT_FILE, SHARED_OUTPUT, UNUSED_HARDWARE};
 
 /// Diagnostics produced by hardware and duplicate-output checks.
 pub struct Report {
@@ -51,7 +50,7 @@ pub fn check(project: &Project, files: &[SourceFile], artifact: &Artifact) -> Re
         })
         .collect();
 
-    check_duplicate_outputs(&parsed_files, &mut errors);
+    check_shared_outputs(&parsed_files, artifact, &mut warnings);
     check_rack_hardware(project, &parsed_files, artifact, &mut errors, &mut warnings);
 
     Report { errors, warnings }
@@ -618,14 +617,8 @@ fn format_lang_address(addr: LangAddress) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Duplicate output write checks (E0001)
+// Outputs that several POUs write (W0004)
 // ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug)]
-struct AtBinding {
-    display_name: String,
-    addr: LangAddress,
-}
 
 #[derive(Clone, Debug, Default)]
 struct PouInOutInfo {
@@ -634,26 +627,23 @@ struct PouInOutInfo {
     positional_inouts: Vec<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum WriteVia {
-    Direct(String),
-    Var(String),
-}
-
 struct OutputWrite {
     pou_name: String,
-    pou_key: String,
-    via: WriteVia,
-    via_display: String,
     file: String,
     line: usize,
     column: u32,
     bytes: Vec<(u8, u8)>,
 }
 
-fn check_duplicate_outputs(parsed_files: &[ParsedFile<'_>], errors: &mut Vec<Diagnostic>) {
+/// Only a warning: two blocks of which one runs at a time, such as hand and automatic, are right.
+/// What one POU writes several times is its own business.
+fn check_shared_outputs(
+    parsed_files: &[ParsedFile<'_>],
+    artifact: &Artifact,
+    warnings: &mut Vec<Diagnostic>,
+) {
     // Pass 1: Collect global AT %Q bindings, global variable types, and POU VAR_IN_OUT signatures.
-    let mut global_at: HashMap<String, AtBinding> = HashMap::new();
+    let mut global_at: HashMap<String, LangAddress> = HashMap::new();
     let mut global_var_types: HashMap<String, String> = HashMap::new();
     let mut pou_inouts: HashMap<String, PouInOutInfo> = HashMap::new();
 
@@ -698,13 +688,20 @@ fn check_duplicate_outputs(parsed_files: &[ParsedFile<'_>], errors: &mut Vec<Dia
         }
     }
 
-    // Pass 2: Walk every POU body and collect all writes to `%Q` outputs.
+    // Pass 2: Walk the bodies of the POUs that are in the program (R-12.1.8).
+    let is_compiled = |pou: &Pou| {
+        let mut functions = artifact.program.functions.iter();
+        functions.any(|f| f.name.eq_ignore_ascii_case(&pou.name.text))
+    };
     let mut writes: Vec<OutputWrite> = Vec::new();
     for pf in parsed_files {
         for part in &pf.parsed.parts {
             let Part::Pou(pou) = part else {
                 continue;
             };
+            if !is_compiled(pou) {
+                continue;
+            }
             collect_pou_writes(
                 pf,
                 pou,
@@ -718,7 +715,7 @@ fn check_duplicate_outputs(parsed_files: &[ParsedFile<'_>], errors: &mut Vec<Dia
 
     // Pass 3: Detect conflicts per output bit.
     let mut first_writer: [[Option<usize>; 8]; OUTPUT_BYTES] = [[None; 8]; OUTPUT_BYTES];
-    let mut reported_pairs: HashSet<(String, WriteVia, String, WriteVia)> = HashSet::new();
+    let mut reported: HashSet<(&str, &str, String)> = HashSet::new();
 
     for (idx, current) in writes.iter().enumerate() {
         for &(byte, mask) in &current.bytes {
@@ -734,41 +731,27 @@ fn check_duplicate_outputs(parsed_files: &[ParsedFile<'_>], errors: &mut Vec<Dia
                     None => first_writer[b][usize::from(bit)] = Some(idx),
                     Some(prev_idx) => {
                         let prev = &writes[prev_idx];
-                        if prev.pou_key == current.pou_key && prev.via == current.via {
+                        if prev.pou_name == current.pou_name {
                             continue;
                         }
-                        let pair = (
-                            prev.pou_key.clone(),
-                            prev.via.clone(),
-                            current.pou_key.clone(),
-                            current.via.clone(),
+                        let address = format_overlap_address(prev, current, byte, bit);
+                        let pair = (&*prev.pou_name, &*current.pou_name, address.clone());
+                        if !reported.insert(pair) {
+                            continue;
+                        }
+                        let message = format!(
+                            "output {address} is written in both {} and {} (first at {}:{}); the \
+                             last one in a scan wins",
+                            prev.pou_name, current.pou_name, prev.file, prev.line
                         );
-                        if !reported_pairs.insert(pair) {
-                            continue;
-                        }
-                        let overlap_addr = format_overlap_address(prev, current, byte, bit);
-                        let message = if prev.pou_key != current.pou_key {
-                            format!(
-                                "output {overlap_addr} is written in both {} and {} (first written at {}:{})",
-                                prev.pou_name, current.pou_name, prev.file, prev.line
-                            )
-                        } else {
-                            format!(
-                                "output {overlap_addr} is written through both {} and {} (first written at {}:{})",
-                                prev.via_display, current.via_display, prev.file, prev.line
-                            )
-                        };
-                        errors.push(Diagnostic {
-                            severity: Severity::Error,
+                        warnings.push(Diagnostic {
+                            severity: Severity::Warning,
                             file: current.file.clone(),
                             line: Some(current.line),
                             column: Some(current.column),
-                            code: PROJECT_FILE,
+                            code: SHARED_OUTPUT,
                             message,
-                            help: Some(
-                                "write each output from a single POU using one variable or address"
-                                    .to_string(),
-                            ),
+                            help: Some("write each output in one POU".to_string()),
                         });
                     }
                 }
@@ -779,7 +762,7 @@ fn check_duplicate_outputs(parsed_files: &[ParsedFile<'_>], errors: &mut Vec<Dia
 
 fn collect_at_and_types(
     declarations: &[Declaration],
-    at_map: &mut HashMap<String, AtBinding>,
+    at_map: &mut HashMap<String, LangAddress>,
     var_types: &mut HashMap<String, String>,
 ) {
     for decl in declarations {
@@ -794,13 +777,7 @@ fn collect_at_and_types(
             }) = &decl.at
             {
                 if addr.area == Area::Output {
-                    at_map.insert(
-                        key,
-                        AtBinding {
-                            display_name: name.text.to_string(),
-                            addr: *addr,
-                        },
-                    );
+                    at_map.insert(key, *addr);
                 }
             }
         }
@@ -818,11 +795,10 @@ fn extract_named_type(ty: &TypeExpr) -> Option<String> {
 struct PouWalker<'a> {
     pf: &'a ParsedFile<'a>,
     pou_name: String,
-    pou_key: String,
-    local_at: HashMap<String, AtBinding>,
+    local_at: HashMap<String, LangAddress>,
     shadowed: HashSet<String>,
     local_var_types: HashMap<String, String>,
-    global_at: &'a HashMap<String, AtBinding>,
+    global_at: &'a HashMap<String, LangAddress>,
     global_var_types: &'a HashMap<String, String>,
     pou_inouts: &'a HashMap<String, PouInOutInfo>,
     writes: &'a mut Vec<OutputWrite>,
@@ -831,7 +807,7 @@ struct PouWalker<'a> {
 fn collect_pou_writes(
     pf: &ParsedFile<'_>,
     pou: &Pou,
-    global_at: &HashMap<String, AtBinding>,
+    global_at: &HashMap<String, LangAddress>,
     global_var_types: &HashMap<String, String>,
     pou_inouts: &HashMap<String, PouInOutInfo>,
     writes: &mut Vec<OutputWrite>,
@@ -861,7 +837,6 @@ fn collect_pou_writes(
     let mut walker = PouWalker {
         pf,
         pou_name: pou.name.text.to_string(),
-        pou_key: pou.name.text.to_ascii_lowercase(),
         local_at,
         shadowed,
         local_var_types,
@@ -1016,12 +991,8 @@ impl<'a> PouWalker<'a> {
                 if bytes.is_empty() {
                     return;
                 }
-                let text = format_lang_address(*addr);
                 self.writes.push(OutputWrite {
                     pou_name: self.pou_name.clone(),
-                    pou_key: self.pou_key.clone(),
-                    via: WriteVia::Direct(text.clone()),
-                    via_display: text,
                     file: self.pf.source.path.clone(),
                     line: line as usize,
                     column,
@@ -1046,19 +1017,12 @@ impl<'a> PouWalker<'a> {
                 let Some(binding) = binding else {
                     return;
                 };
-                let bytes = output_bytes_of(binding.addr, bit_step);
+                let bytes = output_bytes_of(*binding, bit_step);
                 if bytes.is_empty() {
                     return;
                 }
                 self.writes.push(OutputWrite {
                     pou_name: self.pou_name.clone(),
-                    pou_key: self.pou_key.clone(),
-                    via: WriteVia::Var(key),
-                    via_display: format!(
-                        "{} ({})",
-                        binding.display_name,
-                        format_lang_address(binding.addr)
-                    ),
                     file: self.pf.source.path.clone(),
                     line: line as usize,
                     column,
