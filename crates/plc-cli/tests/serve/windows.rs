@@ -90,8 +90,8 @@ fn every_request(service: &Service, path: &str) -> Vec<Reply> {
 
 #[track_caller]
 fn links_are_refused(folder: &Folder, outside: &Folder, links: &[&str], closed: &[&str]) {
-    let service = Service::start(folder.path(), NO_PLC);
     let before = (all(outside.path()), all(folder.path()));
+    let service = Service::start(folder.path(), NO_PLC);
     for path in links {
         for reply in every_request(&service, path) {
             assert_eq!(reply.status, 400, "{path}: {}", reply.body);
