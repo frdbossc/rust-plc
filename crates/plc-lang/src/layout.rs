@@ -10,18 +10,16 @@ use super::literal::{Address, Value};
 use super::tree::{Checked, Class, Variable};
 use super::types::{Layout, Packer, Start, Type, TypeId, TypeTable};
 
-/// Addresses from here on count from the start of the work area. Where that is, is only known
-/// when all constants are there. Far above the largest memory.
-pub const WORK: u32 = 1 << 31;
-
 /// Where a variable is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Home {
-    /// An address in the memory, or from [`WORK`] on in the work area.
+    /// An address in the memory.
     Memory(u32),
+    /// Bytes from the start of the frame of its POU.
+    Frame(u32),
     /// Bytes from the start of the current instance.
     This(u32),
-    /// A `VAR_IN_OUT`: the number of its reference.
+    /// A `VAR_IN_OUT`: the number of its reference in the POU.
     Ref(u16),
     Io(Address),
     /// A constant. It gets a place in the memory when a structure or array is used.
@@ -132,14 +130,24 @@ pub struct Homes {
     pub pous: Vec<Vec<Home>>,
     /// Bytes of the data: the variables that keep their value.
     pub data: u64,
-    /// What is used of the work area.
-    pub work: Bump,
-    /// The length of each reference.
-    pub refs: Vec<u32>,
+    /// The frame of each POU.
+    pub frames: Vec<Frame>,
+}
+
+/// What is in the frame of a POU, as far as the source text says it.
+#[derive(Clone, Default)]
+pub struct Frame {
+    /// Bytes from the start that the caller sees: the inputs, the result and the outputs of a
+    /// FUNCTION.
+    pub parameters: u32,
+    /// Its variables, with the parameters.
+    pub variables: Bump,
+    /// The length of each `VAR_IN_OUT`.
+    pub in_outs: Vec<u32>,
 }
 
 impl Homes {
-    /// `is_used` tells for each POU whether it needs a work area.
+    /// `is_used` tells for each POU whether it needs a frame.
     pub fn new(checked: &Checked, layouts: &Layouts, is_used: &[bool]) -> Self {
         let mut data = Bump::default();
         let mut keep = |variable: &Variable| match (variable.class, variable.at) {
@@ -148,33 +156,40 @@ impl Homes {
             _ => Home::Memory(data.add(layouts.of(variable.ty)).saturating_add(DATA_START)),
         };
         let globals = checked.globals.iter().map(&mut keep).collect();
-        let mut work = Bump::default();
-        let mut refs = Vec::new();
+        let mut frames = vec![Frame::default(); checked.pous.len()];
         let mut pous = Vec::with_capacity(checked.pous.len());
-        for (pou, is_used) in checked.pous.iter().zip(is_used) {
+        for ((pou, is_used), frame) in checked.pous.iter().zip(is_used).zip(&mut frames) {
             let mut homes = vec![Home::Constant; pou.variables.len()];
             if !is_used {
                 pous.push(homes);
                 continue;
             }
-            // The inputs of a FUNCTION stand before what gets a start value in each call, so
-            // that this is one piece.
-            for inputs in [true, false] {
+            // The parameters come first, for the caller. The inputs of a FUNCTION stand before
+            // what gets a start value in each call, so that this is one piece.
+            let part = |class| match class {
+                Class::Input => 0,
+                Class::Result | Class::Output => 1,
+                _ => 2,
+            };
+            for number in 0..3 {
                 for (home, variable) in homes.iter_mut().zip(&pou.variables) {
-                    if (variable.class == Class::Input) != inputs {
+                    if part(variable.class) != number {
                         continue;
                     }
                     *home = match (pou.kind, variable.class) {
                         (_, Class::Constant) => Home::Constant,
                         (_, Class::InOut) => {
-                            refs.push(layouts.size(variable.ty));
+                            frame.in_outs.push(layouts.size(variable.ty));
                             // Too many of them are refused before this number is used.
-                            Home::Ref((refs.len() - 1) as u16)
+                            Home::Ref((frame.in_outs.len() - 1) as u16)
                         }
                         (PouKind::Program, Class::Var) => keep(variable),
                         (PouKind::FunctionBlock, _) if is_member(variable) => Home::This(0),
-                        _ => Home::Memory(work.add(layouts.of(variable.ty)).saturating_add(WORK)),
+                        _ => Home::Frame(frame.variables.add(layouts.of(variable.ty))),
                     };
+                }
+                if number == 1 {
+                    frame.parameters = small(frame.variables.end);
                 }
             }
             if let Some(block) = pou.block {
@@ -190,8 +205,7 @@ impl Homes {
             globals,
             pous,
             data: data.end,
-            work,
-            refs,
+            frames,
         }
     }
 }

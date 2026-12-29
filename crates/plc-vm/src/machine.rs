@@ -6,16 +6,19 @@ use alloc::vec;
 use core::hint::black_box;
 
 use super::memory::{DATA_START, MAX_CALLS, OUTPUTS_START, STACK_PLACES};
-use super::run::{run, run_with_hook, Caller, Parts, PcRecorder};
+use super::run::{run, Call, Caller, Entry, Hook, NoHook, Parts, PcRecorder};
 use super::{CopyPlan, IoBytes, Program, VmFault};
 
 pub struct Machine {
     program: Arc<Program>,
+    /// What a call needs of each function, close together.
+    entries: Box<[Entry]>,
     memory: Box<[u8]>,
-    /// The address of each reference. `REF_SET` writes them; 0 is fine before that.
+    /// The addresses of the references of all open calls, one call after the other.
     refs: Box<[u32]>,
     stack: Box<[u64; STACK_PLACES]>,
     callers: [Caller; MAX_CALLS],
+    call: Call,
     /// The program time (R-9.1.1).
     now_ns: i64,
     /// Whether there was a scan. The first one adds nothing to the program time.
@@ -35,10 +38,13 @@ impl Machine {
         for (byte, value) in start.zip(&program.image) {
             *byte = *value;
         }
+        let entries = program.functions.iter().map(Entry::new).collect();
         Self {
-            refs: vec![0; program.refs.len()].into_boxed_slice(),
+            entries,
+            refs: vec![0; program.ref_places as usize].into_boxed_slice(),
             stack: Box::new([0; STACK_PLACES]),
             callers: [Caller::default(); MAX_CALLS],
+            call: Call::default(),
             program,
             memory,
             now_ns: 0,
@@ -101,16 +107,7 @@ impl Machine {
     ///
     /// It doesn't allocate, lock or panic.
     pub fn scan(&mut self, dt_ns: u64, io: &mut IoBytes) -> Result<(), VmFault> {
-        self.prepare_scan(dt_ns, io);
-        let parts = Parts {
-            memory: &mut self.memory,
-            refs: &mut self.refs,
-            stack: &mut self.stack,
-            callers: &mut self.callers,
-        };
-        let result = run(&self.program, parts, self.now_ns);
-        self.finish_scan(io);
-        result
+        self.scan_with(dt_ns, io, &mut NoHook)
     }
 
     /// Runs the PROGRAM once, marking every executed instruction address in `executed_pcs`.
@@ -123,25 +120,15 @@ impl Machine {
         io: &mut IoBytes,
         executed_pcs: &mut [bool],
     ) -> Result<(), VmFault> {
-        self.prepare_scan(dt_ns, io);
-        let parts = Parts {
-            memory: &mut self.memory,
-            refs: &mut self.refs,
-            stack: &mut self.stack,
-            callers: &mut self.callers,
-        };
-        let result = run_with_hook(
-            &self.program,
-            parts,
-            self.now_ns,
-            &mut PcRecorder(executed_pcs),
-        );
-        self.finish_scan(io);
-        result
+        self.scan_with(dt_ns, io, &mut PcRecorder(executed_pcs))
     }
 
-    #[inline(always)]
-    fn prepare_scan(&mut self, dt_ns: u64, io: &IoBytes) {
+    fn scan_with<H: Hook>(
+        &mut self,
+        dt_ns: u64,
+        io: &mut IoBytes,
+        hook: &mut H,
+    ) -> Result<(), VmFault> {
         if self.started {
             self.now_ns = self.now_ns.saturating_add_unsigned(dt_ns);
         }
@@ -153,14 +140,22 @@ impl Machine {
         for (byte, (output, written)) in rest.iter_mut().zip(written) {
             *byte = output & written;
         }
-    }
 
-    #[inline(always)]
-    fn finish_scan(&self, io: &mut IoBytes) {
+        let parts = Parts {
+            entries: &self.entries,
+            memory: &mut self.memory,
+            refs: &mut self.refs,
+            stack: &mut self.stack,
+            callers: &mut self.callers,
+            call: &mut self.call,
+        };
+        let result = run(&self.program, parts, self.now_ns, hook);
+
         let outputs = self.memory.iter().skip(OUTPUTS_START as usize);
         for (output, byte) in io.outputs.iter_mut().zip(outputs) {
             *output = *byte;
         }
+        result
     }
 
     /// Continues where `old` stopped: takes the values in `plan` and the program time. Runs in

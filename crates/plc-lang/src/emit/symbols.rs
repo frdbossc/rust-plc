@@ -88,7 +88,7 @@ impl<'a> Builder<'a> {
                         _ => Place::Byte(at),
                     }
                 }
-                Home::This(_) | Home::Ref(_) | Home::Constant => continue,
+                Home::This(_) | Home::Frame(_) | Home::Ref(_) | Home::Constant => continue,
             };
             alarms.extend(variable.alarm.as_ref().map(|alarm| (found.len(), alarm)));
             found.push(Symbol {

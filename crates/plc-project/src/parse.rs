@@ -11,11 +11,11 @@ use serde::Deserialize;
 use toml::Spanned;
 
 use crate::{
-    rack, Address, AfterBusFault, Limits, MachineConfig, PlcConfig, Problem, ProjectError,
+    rack, tasks, Address, AfterBusFault, Limits, MachineConfig, PlcConfig, Problem, ProjectError,
     RackSlot, SafeOutput, SafeValue, Tag, FORMAT_VERSION, MACHINE_FILE, TAGS_FILE,
 };
 
-const DEFAULT_SCAN_PERIOD_US: u64 = 1000;
+pub const DEFAULT_SCAN_PERIOD_US: u64 = 1000;
 const DEFAULT_FIELDBUS: &str = "sim";
 const FIELDBUSES: [&str; 3] = ["sim", "ethercat", "modbus"];
 /// Of a tag. An enumeration is a STRING here: its value is a name.
@@ -31,6 +31,8 @@ struct MachineFile {
     plc: PlcFile,
     #[serde(default)]
     limits: LimitsFile,
+    #[serde(default)]
+    tasks: Vec<tasks::TaskFile>,
     #[serde(default)]
     rack: RackFile,
     #[serde(default)]
@@ -57,6 +59,8 @@ struct PlcFile {
 struct LimitsFile {
     memory_kib: Option<Spanned<u32>>,
     steps_per_scan: Option<Spanned<u32>>,
+    steps_per_slice: Option<Spanned<u32>>,
+    call_memory_kib: Option<Spanned<u32>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -106,7 +110,7 @@ struct TagFile {
 }
 
 /// Collects the problems of one file.
-struct Checks<'a> {
+pub struct Checks<'a> {
     file: &'a str,
     text: &'a str,
     problems: Vec<Problem>,
@@ -121,8 +125,12 @@ impl<'a> Checks<'a> {
         }
     }
 
-    fn add<T>(&mut self, at: &Spanned<T>, message: String) {
+    pub fn add<T>(&mut self, at: &Spanned<T>, message: String) {
         self.add_at(at.span().start, message);
+    }
+
+    pub fn line<T>(&self, at: &Spanned<T>) -> usize {
+        line_of(self.text, at.span().start)
     }
 
     fn add_at(&mut self, position: usize, message: String) {
@@ -182,9 +190,11 @@ pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
     if plc.name.get_ref().trim().is_empty() {
         checks.add(&plc.name, "PLC name is empty".to_string());
     }
+    let mut scan_us = Some(DEFAULT_SCAN_PERIOD_US);
     if let Some(period) = &plc.scan_period_us {
         let us = *period.get_ref();
-        if !(250..=1_000_000).contains(&us) {
+        scan_us = (250..=1_000_000).contains(&us).then_some(us);
+        if scan_us.is_none() {
             let message = format!("scan_period_us is {us}, it must be 250 to 1000000");
             checks.add(period, message);
         }
@@ -226,7 +236,7 @@ pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
             }
             value
         };
-    let default = Limits::default();
+    let default = Limits::of_scan_time(scan_us.unwrap_or(DEFAULT_SCAN_PERIOD_US));
     let limits = Limits {
         memory_kib: limit(
             "memory_kib",
@@ -240,7 +250,20 @@ pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
             default.steps_per_scan,
             1_000..=100_000_000,
         ),
+        steps_per_slice: limit(
+            "steps_per_slice",
+            file.limits.steps_per_slice,
+            default.steps_per_slice,
+            1_000..=100_000_000,
+        ),
+        call_memory_kib: limit(
+            "call_memory_kib",
+            file.limits.call_memory_kib,
+            default.call_memory_kib,
+            16..=1_024,
+        ),
     };
+    let tasks = tasks::check(file.tasks, scan_us, &mut checks);
 
     // Where each slot is in the file: its number, and its module if it has one.
     let mut places = Vec::new();
@@ -345,6 +368,7 @@ pub(crate) fn machine(text: &str) -> Result<MachineConfig, ProjectError> {
             after_bus_fault,
         },
         limits,
+        tasks,
         slots,
         safe_outputs,
     };

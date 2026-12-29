@@ -1,4 +1,6 @@
 use super::*;
+use crate::tasks::NAME;
+use crate::{Task, TaskProgram};
 
 fn machine_error(text: &str) -> String {
     machine(text).unwrap_err().to_string()
@@ -29,6 +31,14 @@ scan_period_us = 500
 fieldbus = "ethercat"
 interface = "eth0"
 dc_sync0 = true
+
+[limits]
+steps_per_slice = 5000
+
+[[tasks]]
+name = "fast"
+every_ms = 0.5
+programs = ["Main"]
 
 [[rack.slots]]
 slot = 0
@@ -569,27 +579,37 @@ fn deep_nesting_is_an_error() {
 
 #[test]
 fn limits_of_the_program() {
-    let limits = |lines: &str| machine(&format!("{}[limits]\n{lines}\n", plc("")));
-    let of = |memory_kib, steps_per_scan| Limits {
-        memory_kib,
-        steps_per_scan,
+    let limits = |lines: &str| {
+        let config = machine(&format!("{}[limits]\n{lines}\n", plc("")))?;
+        let l = config.limits;
+        let steps = (l.steps_per_scan, l.steps_per_slice);
+        Ok::<_, ProjectError>((l.memory_kib, steps, l.call_memory_kib))
     };
-    assert_eq!(machine(&plc("")).unwrap().limits, of(1_024, 1_000_000));
-    assert_eq!(limits("").unwrap().limits, of(1_024, 1_000_000));
-    let found = limits("memory_kib = 64\nsteps_per_scan = 1_000").unwrap();
-    assert_eq!(found.limits, of(64, 1_000));
-    let found = limits("memory_kib = 16384\nsteps_per_scan = 100_000_000").unwrap();
-    assert_eq!(found.limits, of(16_384, 100_000_000));
+    let default = (1_024, (1_000_000, 100_000), 64);
+    assert_eq!(machine(&plc("")).unwrap().limits, Limits::default());
+    assert_eq!(limits("").unwrap(), default);
+    let lowest = "memory_kib = 64\nsteps_per_scan = 1_000\nsteps_per_slice = 1000\n\
+                  call_memory_kib = 16";
+    assert_eq!(limits(lowest).unwrap(), (64, (1_000, 1_000), 16));
+    let highest = "memory_kib = 16384\nsteps_per_scan = 100_000_000\n\
+                   steps_per_slice = 100_000_000\ncall_memory_kib = 1024";
+    let most = 100_000_000;
+    assert_eq!(limits(highest).unwrap(), (16_384, (most, most), 1_024));
 
-    let error = limits("memory_kib = 63\nsteps_per_scan = 999").unwrap_err();
+    let wrong = "memory_kib = 63\nsteps_per_scan = 999\nsteps_per_slice = 999\n\
+                 call_memory_kib = 15";
     assert_eq!(
-        error.to_string(),
+        limits(wrong).unwrap_err().to_string(),
         "machine.toml:5: memory_kib is 63, it must be 64 to 16384\n\
-         machine.toml:6: steps_per_scan is 999, it must be 1000 to 100000000"
+         machine.toml:6: steps_per_scan is 999, it must be 1000 to 100000000\n\
+         machine.toml:7: steps_per_slice is 999, it must be 1000 to 100000000\n\
+         machine.toml:8: call_memory_kib is 15, it must be 16 to 1024"
     );
     for lines in [
         "memory_kib = 16385",
         "steps_per_scan = 100000001",
+        "steps_per_slice = 100000001",
+        "call_memory_kib = 1025",
         "memory_kib = -1",
         "memory_kib = 1.5",
         "stack = 5",
@@ -730,4 +750,203 @@ revision = 4294967295
         let err = machine_error(&invalid);
         assert!(err.starts_with("machine.toml:"), "{bad} -> {err}");
     }
+}
+
+/// 100 steps for each microsecond.
+#[test]
+fn the_slice_follows_the_scan_time() {
+    for (us, steps) in [(250, 25_000), (1_000, 100_000), (1_000_000, 100_000_000)] {
+        let config = machine(&plc(&format!("scan_period_us = {us}"))).unwrap();
+        assert_eq!(config.limits.steps_per_slice, steps);
+    }
+}
+
+fn task(name: &str, every_ms: &str, programs: &str) -> String {
+    format!("[[tasks]]\nname = \"{name}\"\nevery_ms = {every_ms}\nprograms = [{programs}]\n")
+}
+
+/// The tasks start at line 4.
+fn tasks_error(us: u32, tasks: &str) -> String {
+    machine_error(&format!(
+        "{}{tasks}",
+        plc(&format!("scan_period_us = {us}"))
+    ))
+}
+
+#[test]
+fn tasks_have_a_name_a_time_and_programs() {
+    let two = task("fast", "1", r#""Main""#) + &task("slow", "100.0", r#""Vision", "Recipes""#);
+    let tasks = machine(&(plc("") + &two)).unwrap().tasks;
+    let program = |name: &str, line| TaskProgram {
+        name: name.to_string(),
+        line,
+    };
+    let task = |name: &str, every_scans, programs, line| Task {
+        name: name.to_string(),
+        every_scans,
+        programs,
+        line,
+    };
+    let expected = [
+        task("fast", 1, vec![program("Main", 7)], 5),
+        task(
+            "slow",
+            100,
+            vec![program("Vision", 11), program("Recipes", 11)],
+            9,
+        ),
+    ];
+    assert_eq!(tasks, expected);
+    assert_eq!(machine(&plc("")).unwrap().tasks, []);
+}
+
+#[test]
+fn every_ms_is_a_number_of_scans() {
+    let every = |us: u32, ms: &str| {
+        let text = plc(&format!("scan_period_us = {us}")) + &task("t", ms, r#""Main""#);
+        machine(&text).map(|config| config.tasks[0].every_scans)
+    };
+    for (us, ms, scans) in [
+        (250, "0.25", 1),
+        (250, "0.5", 2),
+        (300, "2.7", 9),
+        (1_000, "3600000", 3_600_000),
+        (250, "3_600_000.0", 14_400_000),
+        (1_000_000, "1000", 1),
+    ] {
+        assert_eq!(every(us, ms), Ok(scans), "{us} {ms}");
+    }
+    // Every number of microseconds that can be written.
+    for us in (250..200_000).step_by(37) {
+        let ms = format!("{}.{:03}", us / 1_000, us % 1_000);
+        assert_eq!(every(us, &ms), Ok(1), "{ms}");
+    }
+    for (us, ms, text) in [
+        (
+            1_000,
+            "1.5",
+            "a multiple of the scan time of 1 ms, such as 1 or 2",
+        ),
+        (
+            250,
+            "0.3",
+            "a multiple of the scan time of 0.25 ms, such as 0.25 or 0.5",
+        ),
+        (
+            300,
+            "1",
+            "a multiple of the scan time of 0.3 ms, such as 0.9 or 1.2",
+        ),
+        (
+            7_000,
+            "3600000",
+            "a multiple of the scan time of 7 ms, such as 3599995",
+        ),
+        (
+            1_000,
+            "1.0000001",
+            "a multiple of the scan time of 1 ms, such as 1 or 2",
+        ),
+        (1_000, "0.5", "1 (the scan time) to 3600000"),
+        (1_000, "0", "1 (the scan time) to 3600000"),
+        (1_000, "-5", "1 (the scan time) to 3600000"),
+        (1_000, "3600001", "1 (the scan time) to 3600000"),
+        (1_000, "nan", "1 (the scan time) to 3600000"),
+        (1_000, "inf", "1 (the scan time) to 3600000"),
+    ] {
+        let error = every(us, ms).unwrap_err().to_string();
+        let start = "machine.toml:6: task \"t\": every_ms is ";
+        assert!(error.starts_with(start) && error.ends_with(text), "{error}");
+    }
+    let error = tasks_error(1_000, &task("t", "\"1\"", r#""Main""#));
+    assert!(error.starts_with("machine.toml:6: "), "{error}");
+    assert!(error.contains("a number of milliseconds"), "{error}");
+    // Only the scan time is wrong. Nobody knows of what the time must be a multiple.
+    let error = tasks_error(0, &task("t", "1", r#""Main""#));
+    assert_eq!(
+        error,
+        "machine.toml:3: scan_period_us is 0, it must be 250 to 1000000"
+    );
+}
+
+#[test]
+fn mistakes_in_tasks_have_their_line() {
+    let main = r#""Main""#;
+    let all = [
+        task("fast", "1", r#""Main", "main""#),
+        task("FAST", "2", r#""MAIN", "2nd""#),
+        task("", "3", ""),
+    ];
+    assert_eq!(
+        tasks_error(1_000, &all.concat()),
+        format!(
+            "machine.toml:7: program main stands in the tasks twice (case is ignored)\n\
+             machine.toml:9: task name \"FAST\" is used twice (case is ignored)\n\
+             machine.toml:11: program MAIN stands in the tasks twice (case is ignored)\n\
+             machine.toml:11: program name \"2nd\": {NAME}\n\
+             machine.toml:13: task name \"\": {NAME}\n\
+             machine.toml:15: task \"\" has no program"
+        )
+    );
+    for (name, is_right) in [
+        ("_a", true),
+        ("a__b", true),
+        ("a_", true),
+        ("_", false),
+        ("a b", false),
+        ("é", false),
+        ("a-b", false),
+        (&"a".repeat(128), true),
+        (&"a".repeat(129), false),
+    ] {
+        let found = machine(&(plc("") + &task(name, "1", main)));
+        assert_eq!(found.is_ok(), is_right, "{name}");
+    }
+
+    let many = |count: usize| -> String {
+        let one = |n| task(&format!("t{n}"), "1", &format!("\"P{n}\""));
+        (0..count).map(one).collect()
+    };
+    assert_eq!(machine(&(plc("") + &many(16))).unwrap().tasks.len(), 16);
+    let error = tasks_error(1_000, &many(17));
+    let last = 4 + 16 * 4 + 1;
+    assert_eq!(
+        error,
+        format!("machine.toml:{last}: task \"t16\" is one too many, there are at most 16")
+    );
+    let programs = |count: usize| {
+        let names: Vec<_> = (0..count).map(|n| format!("\"P{n}\"")).collect();
+        task("t", "1", &names.join(", "))
+    };
+    assert!(machine(&(plc("") + &programs(64))).is_ok());
+    let error = tasks_error(1_000, &programs(65));
+    assert_eq!(
+        error,
+        "machine.toml:7: program P64 is one too many, there are at most 64"
+    );
+
+    for lines in ["name = \"a\"", "name = \"a\"\nevery_ms = 1", "every_us = 5"] {
+        let error = tasks_error(1_000, &format!("[[tasks]]\n{lines}\n"));
+        assert!(error.starts_with("machine.toml:"), "{error}");
+    }
+}
+
+#[test]
+fn each_program_stands_in_one_task() {
+    let two = task("fast", "1", r#""Main""#) + &task("slow", "9", r#""Vision", "Recipe""#);
+    let config = machine(&(plc("") + &two)).unwrap();
+    let check = |programs: &[&str]| -> Vec<String> {
+        let problems = config.check_programs(programs);
+        problems.iter().map(ToString::to_string).collect()
+    };
+    assert_eq!(check(&["VISION", "main", "Recipe"]), [""; 0]);
+    assert_eq!(
+        check(&["Main", "Vision", "Recipes"]),
+        [
+            "machine.toml:11: there is no PROGRAM Recipe in src",
+            "machine.toml:5: PROGRAM Recipes stands in no task, so it would never run",
+        ]
+    );
+    let without = machine(&plc("")).unwrap();
+    assert_eq!(without.check_programs(&["A", "B"]), []);
 }

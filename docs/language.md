@@ -1100,3 +1100,506 @@ The keywords of these give E0204 (R-1.3.7).
 | Alarms | `ALARM` with its text | `Program_Alarm` | the event logger |
 | `EN`, `ENO` | not there | yes | not in ST |
 | `x += 1` | not there | yes | not there |
+
+# Part 2: what comes next
+
+The rules of chapters 16 to 20 aren't built yet. They are complete, so that everybody can build against them. `docs/rules-pending.txt` lists those without a test. Until a chapter is built, its words give E0204 (R-1.3.7), and the rules of part 1 hold. Where a chapter changes rules of part 1 on that day, a table at its start tells which.
+
+New codes stand in their chapter until then, and move to the tables of chapters 11 and 13.
+
+## 16. Programs and tasks
+
+| Rule of part 1 | Becomes |
+|---|---|
+| R-2.3.1 one PROGRAM | R-16.1.1 |
+| R-2.3.2 once per scan | R-16.2.1 |
+| R-3.6.1 path of a variable of the PROGRAM | each PROGRAM has paths with its own name |
+| R-9.1.1 program time | also R-16.5.1 |
+| R-11.1.3 after a reset | all tasks start at their first statement (R-16.6.2) |
+| R-12.1.4, R-12.1.8 calls, and what is in the program | count for each PROGRAM |
+| R-14.2.7 no scan is left out | also R-16.7.1 |
+
+### 16.1 More than one PROGRAM
+
+- **R-16.1.1** A project has 1 to 64 PROGRAMs. With one, nothing else is needed: it runs in every scan. It may also stand in a task. With more, `machine.toml` puts each one in a task (R-16.1.3); without tasks this is refused (E0307).
+- **R-16.1.2** Each PROGRAM has its own variables, with paths such as `Main.Count` and `Vision.Count`. All of them see the global variables.
+- **R-16.1.3** Tasks stand in `machine.toml`:
+
+```toml
+[[tasks]]
+name = "fast"
+every_ms = 1
+programs = ["Main"]
+
+[[tasks]]
+name = "slow"
+every_ms = 100
+programs = ["Vision", "Recipes"]
+```
+
+- **R-16.1.4** `every_ms` is a multiple of the scan time of the project, and may have decimals: `0.5` with a scan time of 250 us. It is at most 3,600,000. There are at most 16 tasks, each with a name (R-1.3.1) of its own. Every PROGRAM stands in exactly one task. Anything else is an error in `machine.toml`, with its line (E0001).
+- **R-16.1.5** Every POU can read a variable of a PROGRAM with the name of that in front: `IF Vision.PartOk THEN`. Only the PROGRAM itself can write it (E0402), call its instances (E0412) or pass it as `VAR_IN_OUT` (E0509). What more than one writes stands in `VAR_GLOBAL`, or the PROGRAM gives out a reference to it (19.5). A local variable with the name of a PROGRAM hides it (R-3.1.8). TwinCAT allows all of it from everywhere.
+
+### 16.2 When a task runs
+
+- **R-16.2.1** A **run** of a task is one pass through its programs, in the order of `machine.toml`. A task starts a run in the first scan after a START, and then every `every_ms`, counted from that scan. The time is a number of scans. So when scans come late, a task starts later too, while its timers use the real time (R-9.1.2).
+- **R-16.2.2** In each scan, tasks with a shorter `every_ms` go first, and with the same one the order of `machine.toml` counts.
+- **R-16.2.3** A task whose `every_ms` is the scan time always finishes its run in the same scan. All of these together have the limit `steps_per_scan` (F0004).
+- **R-16.2.4** The other tasks share a number of steps in each scan, the **slice**. When it is used up, the task that runs is put aside, and goes on in the next scan where it was. So a long run spreads over many scans, and no scan gets longer than its fast tasks and one slice, with the statement that is running then. The slice is `steps_per_slice` in `[limits]`: 1,000 to 100,000,000. Without it, it is 100 steps for each microsecond of the scan time, about a fifth of the scan.
+- **R-16.2.5** When a task should start and its last run isn't finished, this start is left out. The PLC counts it and gives a warning. The next start is at the next multiple of `every_ms`. While an online change waits (R-16.7.1), no start counts as left out.
+- **R-16.2.6** A run that is still open ten times `every_ms` after its start stops the program (F0008), but never before 100 ms. An endless loop in a slow task ends in this way.
+- **R-16.2.7** The watchdog and the overrun limit of the PLC look at whole scans, and not at tasks: the tasks of R-16.2.3 and one slice together. When that takes longer than the scan time, it is an overrun, as with one PROGRAM. Then make the slice smaller or the scan time longer. A slow task that takes many scans is no overrun.
+
+With a scan of 1 ms, `fast` every 1 ms and `slow` every 4 ms, where `slow` needs two and a half slices:
+
+| Scan | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|
+| first | `fast` | `fast` | `fast` | `fast` | `fast` | `fast` |
+| then | `slow` starts | `slow` goes on | `slow` ends | | `slow` starts | `slow` goes on |
+
+Steps are counted, and no clock is read. So the same inputs always give the same order, also in the tests of a project.
+
+### 16.3 What tasks see of each other
+
+- **R-16.3.1** A task is put aside only just before a statement begins, or a new pass of a loop. What stands between two of these places is never cut in two. That holds for a whole assignment, also of a structure or an array, for a condition behind IF, ELSIF, WHILE and UNTIL, and for the first line of a FOR or CASE.
+
+| Statement in the slow task | Can the fast task run in the middle? |
+|---|---|
+| `Count := Count + 1;` | no |
+| `Recipe := NewRecipe;` with 10,000 bytes | no |
+| `IF Level > 10 AND Level < 20 THEN` | no |
+| `a := Speed; b := Speed;` | yes, between the two, so `a` and `b` can differ |
+| `x := x + F();` | only inside `F`, before each statement in there. `x` was read before that |
+
+- **R-16.3.2** So data that belongs together stands in one structure, and goes from one task to the other with one assignment. No lock is needed, and there is none. Edition 4 of the standard and TwinCAT have them; then a fast task can wait for a slow one.
+- **R-16.3.3** A variable that two tasks write gives the warning W0106. A statement in a FUNCTION counts for every task that calls it. For this rule a global variable counts as a whole, with all its members and elements. What is written through a reference or a `VAR_IN_OUT` of a block isn't seen.
+- **R-16.3.4** An instance that two tasks use by its name is refused (E0314): the fast call would find it half way. To use it is to call its body or a method, or to pass it as `VAR_IN_OUT`. A call through a reference or an interface isn't seen here. Its statements then mix as in R-16.3.1.
+- **R-16.3.5** Writes from outside, such as from the API or a screen, come between two scans. So a task that is put aside can find them between two of its statements.
+- **R-16.3.6** When one task writes a variable as a whole, its parts belong together. A task that can be put aside, and that reads parts of it at more than one place, can get them from two different moments. That gives the warning W0107, when the task that writes goes before the one that reads (R-16.2.2). A place is a statement or a condition; one in a loop counts as two, and of the branches of an IF or CASE only the one with the most counts. Reading the whole variable is no such place, so a copy first is the answer:
+
+```iecst
+FOR i := 1 TO 200 DO Sum := Sum + LastStroke.Force[i]; END_FOR;                    // W0107
+Mine := LastStroke; FOR i := 1 TO 200 DO Sum := Sum + Mine.Force[i]; END_FOR;      // right
+```
+
+### 16.4 Inputs and outputs
+
+- **R-16.4.1** A run sees all inputs as they were when it started, however long it takes.
+- **R-16.4.2** What a run writes to outputs goes to the terminals when the run ends, all of it together. Until then the terminals and the other tasks have the values of before. After a START all outputs are off, so those of a slow task stay off until its first run ends.
+- **R-16.4.3** A run that reads an output of another task gets the value that it had when the run started.
+- **R-16.4.4** A bit of an output that statements of two tasks write is refused (E0314). Every statement counts that the task can reach, and for a call through an interface or a reference the methods of all blocks that fit. TwinCAT and TIA let the last one win.
+
+### 16.5 Time, alarms and copies
+
+- **R-16.5.1** `TIME()`, timers and `ALARM` use the program time of the scan in which the run started. It is the same during the whole run.
+- **R-16.5.2** The PLC looks at the alarms after each scan, also when a task is put aside.
+- **R-16.5.3** What readers get and what is saved is a copy at the end of a scan. A task that is put aside is seen as it is then, between two statements.
+
+### 16.6 Errors and states
+
+- **R-16.6.1** An error in any task stops all of them, and the PLC goes to FAULT (R-11.1.1).
+- **R-16.6.2** A run that isn't finished at a STOP, at an error or when the bus stops is dropped. Its outputs aren't sent. At the next start every task begins at the first statement of its first program, in the same scan.
+
+### 16.7 Online change
+
+- **R-16.7.1** An online change happens between two scans when no run is open. While one waits, open runs go on to their end, and the tasks stop starting new ones from the slowest to the fastest: a task starts no new run as soon as no slower task has an open one. For the same `every_ms` the later one in `machine.toml` counts as slower. Tasks of R-16.2.3 go on in every scan. So a task of 10 ms doesn't stand still while one of 10 s finishes. The change waits at most for one run of each task, and R-16.2.6 limits those.
+- **R-16.7.2** After the change each task starts at its next multiple of `every_ms`, counted from the first scan after the last START. Starts that were left out while the change waited aren't made up for.
+- **R-16.7.3** Tasks can be added, removed and changed by an online change. A PROGRAM may move to another task. Its variables stay, because the path is the same. Of `machine.toml` only `[[tasks]]` goes with the program, and the scan time has to be that of the PLC. At its next start the PLC compares the program with the `machine.toml` in its folder, and refuses it when `[[tasks]]` is another one there.
+
+| New code | Meaning |
+|---|---|
+| E0314 | an output or an instance that two tasks use |
+| W0106 | a variable that two tasks write |
+| W0107 | parts of a variable are read one after the other, while a faster task can replace it |
+| F0008 | a run of a task took ten times its time, and at least 100 ms |
+
+| Subject | Here | TIA Portal | TwinCAT 3 |
+|---|---|---|---|
+| Where a task stands | `machine.toml` | cyclic interrupt OB | task configuration |
+| A fast task interrupts a slow one | before a statement | between two instructions | anywhere |
+| Data for two tasks | one assignment of a structure | copy in and out, or disable alarms | `FB_IecCriticalSection`, `TestAndSet`, buffers |
+| Inputs and outputs of a task | as in 16.4 | process image partition | image of the task |
+| A task that isn't ready in time | start left out, counted | OB 80, or STOP | exceed counter |
+
+## 17. Methods, properties and inheritance
+
+| Rule of part 1 | Becomes |
+|---|---|
+| R-2.4.7 a POU doesn't call itself | R-17.6.1 |
+| R-3.1.1 sections | also R-17.1.3 |
+| R-8.1.1 a name before `(` | an instance, then a method of the block, then a function |
+| R-8.2.3 exactly the same type | for a block also one that extends it (R-17.3.8) |
+| R-8.4.4 `VAR` from outside | methods and properties can be reached (R-17.1.6) |
+| R-12.1.4 calls that go deep | also R-17.6.2 |
+| R-12.1.8 what is in the program | also R-17.5.3 |
+
+### 17.1 Methods
+
+```iecst
+FUNCTION_BLOCK Motor
+VAR_OUTPUT
+    Running : BOOL;
+END_VAR
+VAR
+    Starts : UDINT;
+END_VAR
+
+METHOD Start : BOOL                    // TRUE when it could start
+VAR_INPUT
+    Speed : REAL := 50.0;
+END_VAR
+    IF Speed <= 0.0 THEN
+        RETURN;
+    END_IF;
+    Running := TRUE;
+    Starts := Starts + 1;
+    Start := TRUE;
+END_METHOD
+
+METHOD PRIVATE Log
+    ;
+END_METHOD
+
+    // the body of the block, for inst(...)
+END_FUNCTION_BLOCK
+```
+
+- **R-17.1.1** `METHOD Name : Type ... END_METHOD` stands in a FUNCTION_BLOCK, behind its sections and before its first statement (E0201). A block has any number of methods, and may have methods, a body or both. A PROGRAM and a FUNCTION have no methods (E0204).
+- **R-17.1.2** A method has a result or none, as a FUNCTION (R-2.4.2, R-2.4.3). Inside, its name is the variable with the result.
+- **R-17.1.3** It can have `VAR_INPUT`, `VAR_OUTPUT`, `VAR_IN_OUT`, `VAR`, `VAR_TEMP`, `VAR CONSTANT` and `VAR_EXTERNAL`. All of them get their start value in each call, except `VAR_IN_OUT`: a method keeps nothing between two calls. What must stay belongs in `VAR` of the block. `RETAIN` is refused (E0309), and `VAR_INST` too (E0204). An instance can't be one of its variables (E0305), as in a FUNCTION (R-3.4.2).
+- **R-17.1.4** A method can use the inputs, outputs, `VAR`, constants, methods and properties of its block without a prefix. The inputs can only be read there, as in the body (R-7.2.4). The `VAR_TEMP` and `VAR_IN_OUT` of the block only exist while its body runs, so a method can't use them (E0412).
+- **R-17.1.5** Methods, properties and variables of a block share one list of names (E0302). A variable of a method may have the name of a variable of the block, and hides it (W0105). `THIS.Name` reaches the hidden one.
+- **R-17.1.6** One word in front of the name tells who can use it. Another use is refused (E0412):
+
+| Word | Who |
+|---|---|
+| `PUBLIC`, or no word | everybody |
+| `PROTECTED` | the block and those that extend it |
+| `PRIVATE` | the block alone |
+| `INTERNAL` | the namespace of the block (20.1). Without namespaces that is the whole project |
+
+  In the standard no word means `PROTECTED`, in TwinCAT `PUBLIC`. Here it is `PUBLIC`: every program that is right with the rule of the standard is also right with this one, and code from TwinCAT works.
+- **R-17.1.7** `inst.Start(Speed := 30.0)` calls it. Inside the block `Start()` and `THIS.Start()` do the same. The rules of 8.1 to 8.3 hold as for a FUNCTION: with or without names, inputs that are left out get their start value, and a result may be dropped. The method doesn't run the body of the block.
+- **R-17.1.8** The instance stands in front, with its indexes evaluated once and before the arguments: `m[i].Start()`.
+- **R-17.1.9** A call of a method counts for the warning W0102: such an instance is used.
+- **R-17.1.10** `PUBLIC PRIVATE PROTECTED INTERNAL OVERRIDE FINAL ABSTRACT GET SET` have a meaning only at the places of this chapter, and are names everywhere else. `END_GET` and `END_SET` become reserved words (E0303). In front of a name they may stand in any order, each once, and at most one of the first four (E0315).
+
+### 17.2 Properties
+
+A property with `Get` and `Set` is what TwinCAT has. There each part is a window of its own. The text around them, with `END_GET` and `END_SET`, is ours.
+
+```iecst
+PROPERTY Speed : REAL
+GET
+    Speed := Raw / 10.0;
+END_GET
+SET
+    Raw := LIMIT(0.0, Speed, 100.0) * 10.0;
+END_SET
+END_PROPERTY
+```
+
+- **R-17.2.1** A property looks like a variable from outside, and runs code. `x := inst.Speed;` runs `GET`, and `inst.Speed := 5.0;` runs `SET`. It stands where a method can.
+- **R-17.2.2** In both parts the name of the property is a variable of its type. `GET` gives what is in it at the end, and it starts with the start value of the type. In `SET` it is the new value, and can only be read (E0402).
+- **R-17.2.3** `GET` or `SET` may be missing, but not both (E0201). Then the property can only be written, or only be read (E0412, E0402).
+- **R-17.2.4** Each part can have `VAR`, `VAR_TEMP` and `VAR CONSTANT` before its first statement. The words of R-17.1.6 stand behind `PROPERTY`, and may stand behind `GET` or `SET` to allow less for that part: `SET PRIVATE`.
+- **R-17.2.5** The type can be every type except a block. A member, an element or a bit can't be reached directly, as with the result of a function: `inst.Limits.Max` is refused (E0201). Assign it to a variable first.
+- **R-17.2.6** A property is no variable. It can't be passed as `VAR_IN_OUT` (E0509), take an output with `=>` (E0402), or have a reference (E0317). It has no path, so tools don't show it.
+
+### 17.3 Inheritance
+
+```iecst
+FUNCTION_BLOCK Belt EXTENDS Motor
+VAR
+    Length : REAL := 2.0;
+END_VAR
+
+METHOD OVERRIDE Start : BOOL
+VAR_INPUT
+    Speed : REAL := 50.0;
+END_VAR
+    Start := SUPER.Start(Speed := Speed * 0.5);
+END_METHOD
+
+    SUPER();          // runs the body of Motor
+END_FUNCTION_BLOCK
+```
+
+- **R-17.3.1** `FUNCTION_BLOCK B EXTENDS A` gives `B` all variables, methods and properties of `A`. There is one block behind `EXTENDS`, and it isn't a standard block (E0305). A block can't extend itself, directly or through others (E0308), and the row has at most 16 blocks (E0203).
+- **R-17.3.2** `B` can use the inputs, outputs, `VAR` and constants of `A`, but not its `VAR_TEMP` (E0412). The inputs, outputs and `VAR_IN_OUT` of `A` are also those of `B`: a call of the body of `B` gives them all. The timers, alarms and other instances in `A` are in each instance of `B`.
+- **R-17.3.3** A variable of `B` can't have a name that `A` has, and a method or property of `B` not that of a variable of `A` (E0302). A method or property of the same name is another version, see below.
+- **R-17.3.4** The body of `A` isn't inherited. `SUPER();` runs it, with the inputs and `VAR_IN_OUT` as they are. It takes no arguments (E0507). When `A` has statements and no statement of `B` calls `SUPER()`, that gives the warning W0104. TwinCAT is silent about this.
+- **R-17.3.5** `METHOD OVERRIDE Start` replaces a method of `A`. Its inputs, outputs, `VAR_IN_OUT` and result must be the same: names, types, order and start values (E0316). The word that tells who can use it is the same too, or left out. Without `OVERRIDE` it is refused (E0315), and also with `OVERRIDE` when `A` has no such method, or when it is `PRIVATE` there. A property works in the same way, and a part that isn't there comes from `A`.
+- **R-17.3.6** `FINAL` in front of a method or property, or behind `FUNCTION_BLOCK`, forbids to replace or extend it (E0315). It doesn't go together with `ABSTRACT`, and `ABSTRACT` not with `PRIVATE` (E0315). `ABSTRACT` in front of a method or property gives it no statements (E0315), and each block that isn't abstract must have one of its own or from a block in between (E0316).
+- **R-17.3.7** A block with an abstract method is written `FUNCTION_BLOCK ABSTRACT Name` (E0315). A variable can't have it as its type (E0305). It can be the type of a `VAR_IN_OUT` or behind `REF_TO`.
+- **R-17.3.8** An instance of `B` can stand for a `VAR_IN_OUT` of type `A`, and `REF_TO A` can point to it. Arrays of them don't fit, because their elements have other sizes (E0509, E0401).
+
+### 17.4 THIS and SUPER
+
+- **R-17.4.1** `THIS` is the instance itself, in the body, methods and properties of a block. `THIS.Name` is a variable, method or property of it. `THIS` alone can be assigned to an interface (18.2), stand in `REF(THIS)` (19.1), and be passed as `VAR_IN_OUT`. Outside a block it is refused (E0301).
+- **R-17.4.2** `SUPER.Name(...)` and `SUPER.Property` call the version of the block behind `EXTENDS`, and `SUPER()` its body. Without `EXTENDS` it is refused (E0301). `SUPER.Name` of a variable is refused (E0412), because there is only one.
+- **R-17.4.3** The forms of TwinCAT, `THIS^.Name`, `SUPER^.Name()` and `SUPER^()`, mean the same.
+
+### 17.5 Which version runs
+
+- **R-17.5.1** The instance decides, and not the type of the name for it. When a method of `A` calls `Start()`, and the instance is a `Belt`, the `Start` of `Belt` runs. The same holds for a `VAR_IN_OUT` and a reference, and for the body: `r^()` runs the body of the block that the instance has. Only `SUPER` always means the block behind `EXTENDS`.
+
+| Call | With `c : Belt` | Version |
+|---|---|---|
+| `c.Start()` | | `Belt` |
+| `m.Start()`, `m` is a `VAR_IN_OUT` of type `Motor` | `m := c` | `Belt` |
+| `Start()` in a method `Restart` of `Motor` | `c.Restart()` | `Belt` |
+| `SUPER.Start()` in `Belt` | | `Motor` |
+
+- **R-17.5.2** The body can't be called through a `VAR_IN_OUT` or a reference of type `A` when a block of the project that extends `A` adds a `VAR_IN_OUT` (E0501): nobody would give it. The message names that block.
+- **R-17.5.3** For R-12.1.8, R-14.2.6 and the checks of chapter 16, a call through a `VAR_IN_OUT`, a reference or an interface counts as a call of every version of a block that fits and has an instance in the program.
+
+### 17.6 Calls that come back
+
+- **R-17.6.1** A POU, method or property that calls itself is refused (E0312), directly or through others, when each call on the way names a FUNCTION, an instance, `THIS` or `SUPER`. For `THIS` this is looked at with the versions that each block has. When a call through a `VAR_IN_OUT`, a reference or an interface is on the way, it is allowed, because that is normally another instance: a device that starts the next one, or a node that asks its branches.
+- **R-17.6.2** The compiler follows all calls, with every version that fits (R-17.5.3). When none can come back to itself, it knows how deep they go: at most 32 (R-12.1.4), and nothing can happen when the program runs. When one can come back, at most 128 calls can be open at the same time in a task, with the PROGRAM as the first, and their variables can use `call_memory_kib` of `[limits]`: 64 by default, 16 to 1,024. More stops the program (F0007). Each task that can reach such a call gets this memory, and it counts for R-12.2.1. The build prints which call can come back.
+- **R-17.6.3** Each open call has its own variables. When a call comes back to an instance that is in the middle of a method, it finds the variables of the block as they are at that moment.
+
+### 17.7 Paths and online change
+
+- **R-17.7.1** The variables of `A` have the path of the instance and their own name: `Main.c.Starts`. Which block declares them doesn't show.
+- **R-17.7.2** So for R-14.1.1 the type of the instance is `Belt`, and all variables are compared by name. A variable that moves from `B` to `A` keeps its value.
+- **R-17.7.3** An online change can change, add and remove methods, properties and `EXTENDS`.
+
+| New code | Meaning |
+|---|---|
+| E0315 | `OVERRIDE`, `FINAL` or `ABSTRACT` is missing, or doesn't fit |
+| E0316 | a method or property that a block must have is missing, or has other parameters |
+| W0104 | the body of the block behind `EXTENDS` is never run |
+| W0105 | a name in a method hides one of the block |
+| F0007 | too many calls are open |
+
+| Subject | Here | TwinCAT 3 |
+|---|---|---|
+| A method without a word such as `PUBLIC` | everybody | everybody |
+| A method that replaces another | needs `OVERRIDE` | `OVERRIDE` may be left out |
+| `FB_init`, `FB_exit`, `FB_reinit` | not there; start values, and a method that the program calls | called by the system |
+| `VAR_INST` | not there; `VAR` of the block | yes |
+| Methods of a PROGRAM, `ACTION` | not there | yes |
+| `SUPER^`, `THIS^` | the `^` may be left out | pointers |
+
+TIA Portal SCL has none of this chapter.
+
+## 18. Interfaces
+
+### 18.1 Declaration
+
+```iecst
+INTERFACE Device
+    METHOD Start : BOOL
+    END_METHOD
+    METHOD Stop
+    END_METHOD
+    PROPERTY Ready : BOOL
+        GET
+        END_GET
+    END_PROPERTY
+END_INTERFACE
+
+FUNCTION_BLOCK Pump IMPLEMENTS Device
+    // METHOD Start, METHOD Stop and PROPERTY Ready
+END_FUNCTION_BLOCK
+```
+
+- **R-18.1.1** `INTERFACE Name ... END_INTERFACE` stands where a POU can, and has methods and properties without statements and without `VAR`. Statements are refused (E0201). Everything in it is public, and a word such as `PRIVATE` is refused (E0315).
+- **R-18.1.2** `INTERFACE C EXTENDS A, B` has everything of `A` and `B` too. The same name with other parameters is refused (E0316). An interface can't extend itself (E0308), and the row has at most 16 (E0203).
+- **R-18.1.3** `FUNCTION_BLOCK X EXTENDS Y IMPLEMENTS A, B` must have every method and property of `A` and `B`, public and with the same inputs, outputs, `VAR_IN_OUT` and result: names, types, order and start values (E0316). They may come from `Y`. An abstract block may leave some out; the blocks that extend it must have them.
+  A method that only an interface asks for is new in the block, so it has no `OVERRIDE` (E0315).
+- **R-18.1.4** A block that extends `Y` also implements everything that `Y` does.
+- **R-18.1.5** One method can serve two interfaces, when both ask for the same.
+- **R-18.1.6** A block has at most 32 interfaces, counted with those behind `EXTENDS` (E0601).
+
+### 18.2 Variables of an interface
+
+- **R-18.2.1** An interface can be the type of a variable, parameter, result, member and element: `Line : ARRAY[1..50] OF Device;`. Such a variable holds no block. It points to one, or to nothing. Its start value is `NULL`, which is nothing.
+- **R-18.2.2** `d := Pump1;` lets `d` point to the instance `Pump1`. The right side is an instance that implements the interface, `THIS`, `NULL`, or a variable of the same interface or of one that extends it (E0401). An instance behind an index or a member is fine: `d := Pumps[i];`. The instance may be a `VAR_IN_OUT`. One in another PROGRAM is refused (E0317).
+- **R-18.2.3** A start value can be `NULL`, or an instance in `VAR_GLOBAL` or in a PROGRAM with constant indexes and its whole name: `Line : ARRAY[1..3] OF Device := [Pump1, Main.Belts[1], Main.Belts[2]];`. Anything else is refused (E0403). R-19.2.4 tells which PROGRAM.
+- **R-18.2.4** `d.Start()` and `d.Ready` run the version of the instance that `d` points to (R-17.5.1). When `d` is `NULL`, the program stops (F0006). The body can't be called through an interface (E0501), and its variables can't be reached (E0412). The result of a function is assigned first: `F().Start()` is refused (E0201), as in R-8.3.3.
+- **R-18.2.5** `d = NULL` and `d <> NULL` ask whether there is something in it. `d = e` is TRUE when both point to the same instance, or both to nothing. Both sides have the same interface, or one extends the other, or one side is an instance that implements it or `THIS` (E0401). A number is refused, also 0 (E0401).
+- **R-18.2.6** `h ?= d;` lets `h` point to the same instance when that implements the interface of `h`, and makes it `NULL` otherwise. The program asks afterwards: `IF h <> NULL THEN`. TwinCAT has `__QUERYINTERFACE` for this.
+- **R-18.2.7** Assigning an instance to an interface, or giving it as a start value, counts for the warning W0102.
+- **R-18.2.8** What 19.3 to 19.5 say about references holds for interfaces too: a program can't make a wrong one, an online change lets it point to the same instance, and tools show a path.
+
+`d` in `d.Start(x := F())` is read before the arguments. So the call goes to the instance of that moment.
+
+## 19. References
+
+| Rule of part 1 | Becomes |
+|---|---|
+| R-2.5.2 a type can't contain itself | a reference to it isn't a part of it |
+| R-14.2.1 the same variable keeps its value | for a reference R-19.4.1 |
+| R-15.1.1 the sign `^` is refused | it follows a reference |
+
+### 19.1 What a reference is
+
+```iecst
+VAR
+    Values : ARRAY[1..10] OF REAL;
+    r      : REF_TO REAL;
+END_VAR
+    r := REF(Values[3]);
+    IF r <> NULL THEN
+        r^ := r^ + 1.0;           // changes Values[3]
+    END_IF;
+```
+
+- **R-19.1.1** `REF_TO Type` is the type of a variable that points to a variable of that type, or to nothing. The start value is `NULL`. It can be the type of every variable, parameter, result, member and element.
+- **R-19.1.2** `Type` is an elementary type, STRING, enumeration, structure, array or block. `REF_TO REF_TO`, a reference to an interface, and to an `ALARM` are refused (E0305).
+- **R-19.1.3** A type may have a reference to itself: `Node : STRUCT Value : INT; Next : REF_TO Node; END_STRUCT;`.
+- **R-19.1.4** `REF(variable)` gives a reference to a variable, member, element or instance. `REF(THIS)` is one to the instance itself. `REF` is a name such as that of every standard function.
+- **R-19.1.5** The variable must stay where it is, and the program must be able to write it. These are refused (E0317): `VAR_TEMP`, every variable of a FUNCTION or method, a `VAR_IN_OUT` that isn't a block, constants, the inputs of the block itself, outputs of another instance, variables of another PROGRAM, variables with `AT`, addresses, bits, and properties. So a reference never outlives what it points to, and never switches an output.
+- **R-19.1.6** `r^` is the variable. It can be used wherever a variable can: `r^.Speed`, `r^[2]`, `r^.Start()`, `m := r^;`, and as `VAR_IN_OUT`. It can also be written when `r` itself is an input. When `r` is `NULL`, the program stops (F0006). `r.Speed` is refused, and the message says to write `r^.Speed` (E0412). `F()^` is refused (E0201): assign the result first.
+- **R-19.1.7** A constant can't have a reference or an interface in it (E0305).
+- **R-19.1.8** When `r^` is a `VAR_IN_OUT` or the instance of a call, `r` is read once, before the call.
+
+### 19.2 Using references
+
+- **R-19.2.1** `r := s;` copies the reference and not the variable. The right side is a reference to the same type (R-4.6.2), for a block also to one that extends it, `REF(...)` or `NULL` (E0401).
+- **R-19.2.2** `r = s`, `r <> NULL` and so on compare where they point to. Both have the same type, or one block extends the other (E0401). Other operators are refused (E0401).
+- **R-19.2.3** `r ?= s;` for blocks lets `r` point to the same instance when its block is that of `r` or extends it, and makes it `NULL` otherwise. `s` is a reference to a block, or an interface.
+- **R-19.2.4** A start value is `NULL`, or `REF(...)` of a variable in `VAR_GLOBAL` or a PROGRAM, with constant indexes and its whole name: `r : REF_TO REAL := REF(Main.Values[3]);` (E0403). In a PROGRAM only its own variables and global ones are allowed, in `VAR_GLOBAL` those of every PROGRAM, and in a FUNCTION_BLOCK, FUNCTION or method only global ones (E0317).
+- **R-19.2.5** A structure with references is copied like every other one. Then both point to the same variables.
+- **R-19.2.6** `POINTER TO` and `REFERENCE TO` of TwinCAT are refused (E0204), also `ADR`, `SIZEOF` and calculating with addresses. The message names `REF_TO` and `VAR_IN_OUT`.
+
+### 19.3 Nothing wrong can be in it
+
+- **R-19.3.1** Nothing outside the program can write a reference or an interface: the API answers 409, and `plcctl set` says so.
+- **R-19.3.2** The API, `plcctl`, tests of a project and OPC UA show the path of the variable as a text: `"Main.Values[3]"`. `NULL` is `null` in JSON, and `""` in tests of a project and OPC UA. The type is written `REF_TO REAL`, and an interface has its name.
+- **R-19.3.3** What `r^` is has no path of its own: `Main.r^` isn't one. It is found under its real path. A trace can't record a reference.
+
+### 19.4 Online change and restart
+
+- **R-19.4.1** After an online change, a reference that stays (R-14.1.1) points to the variable that is the same as before (R-14.1.1), wherever it stands now. When there is none, or it can't have a reference any more, it is `NULL`, and the report tells how many and the first of them.
+- **R-19.4.2** For this rule the type of the reference is the same when the type behind `REF_TO` is. An interface is the same when it has the same name. When the instance doesn't implement it any more, it is `NULL`.
+- **R-19.4.3** A `RETAIN` reference is saved with its path. After a restart it points to the same variable, or to nothing, by the same rules. The variable itself needs no `RETAIN`.
+- **R-19.4.4** A program has at most 4,096 references and interfaces in variables that keep their value (E0601).
+
+### 19.5 Tasks
+
+- **R-19.5.1** `r^` can be a variable of another task. The rules of 16.3 hold for it. W0106 and E0314 don't see it.
+
+| New code | Meaning |
+|---|---|
+| E0317 | a variable that can't have a reference |
+| F0006 | a reference or interface that is `NULL` was used |
+
+| Subject | Here | TIA Portal SCL | TwinCAT 3 |
+|---|---|---|---|
+| Reference | `REF_TO T`, `REF(x)`, `r^` | `REF_TO T`, `REF(x)`, `r^` | `POINTER TO T`, `ADR(x)`, `p^` |
+| Where it can stand | everywhere | not in static variables | everywhere |
+| Empty | `NULL`, stops the program when it is used | `NULL`, error | `0`, crash or exception |
+| Calculating with addresses | no | no | yes |
+| After an online change | the same variable, by name | nothing is kept from one cycle to the next | the same variable since version 4026; before that, the old address |
+
+## 20. The other gaps
+
+| Rule of part 1 | Becomes |
+|---|---|
+| R-2.2.1 names of the project | whole names (R-20.1.2) |
+| R-4.1.3 types that are refused | only those of R-20.6.2 |
+| R-4.3.2, R-4.3.6, R-4.3.7 enumerations are INT | 20.4 |
+| R-4.5.5 `ARRAY[*]` is refused | 20.3 |
+| R-6.8.4 `w.%B0` is refused | R-20.5.2 |
+
+| Gap | Decision |
+|---|---|
+| `NAMESPACE`, `USING` | built, 20.1 |
+| `DATE`, `TIME_OF_DAY`, `DATE_AND_TIME` | built, 20.2 |
+| `LTIME`, `LDATE`, `LTOD`, `LDT` | built as other names, 20.2 |
+| `ARRAY[*]` | built, 20.3 |
+| enumerations with another base type | built, 20.4 |
+| `UNION` | not built, but its use is, 20.5 |
+| subranges | not built, 20.6 |
+| `WSTRING`, `WCHAR`, `CHAR` | not built, 20.6 |
+| `CLASS` | not built, 20.6 |
+
+### 20.1 Namespaces
+
+```iecst
+NAMESPACE Acme.Drives
+FUNCTION_BLOCK Motor
+    ;
+END_FUNCTION_BLOCK
+END_NAMESPACE
+
+USING Acme.Drives;
+PROGRAM Main
+VAR
+    a : Motor;
+    b : Acme.Drives.Motor;        // the same
+END_VAR
+    ;
+END_PROGRAM
+```
+
+- **R-20.1.1** `NAMESPACE A.B ... END_NAMESPACE` holds what a file can hold, except a PROGRAM (E0201), and also other namespaces. Several of the same name, also in several files, are one.
+- **R-20.1.2** The whole name of something in it has the names of the namespaces in front: `A.B.Motor`. R-2.2.1 holds for whole names, and a namespace can't have the whole name of something else (E0302). At most 8 names stand in front (E0203).
+- **R-20.1.3** A name without a prefix is looked for in this order: the variables of the method or POU, those of its block, the namespace around it, then the one around that, up to the outermost, and then the namespaces of `USING`. The first that has it counts. When two namespaces of `USING` have it, that is refused (E0302), and the message gives both whole names.
+- **R-20.1.4** `USING A.B;` stands at the start of a file or of a namespace, before everything else (E0201), and counts for the rest of it. It doesn't count for `A.B.C`. An unknown namespace is E0301. `USING` becomes a reserved word (E0303).
+- **R-20.1.5** In `x.y`, a variable called `x` goes first, then a type or PROGRAM, then a namespace. A value of an enumeration is written `A.B.Mode#Auto`.
+- **R-20.1.6** `INTERNAL` in front of the name of a POU, a type or a method lets only the same namespace use it, with those inside it (E0412).
+- **R-20.1.7** A global variable in a namespace has its whole name as its path: `Acme.Drives.Count`. Messages show whole names. For R-14.1.1, the name of a type is its whole name.
+
+### 20.2 Dates and the clock
+
+- **R-20.2.1** `LTIME` is another name for `TIME`, and `LTIME#5s` and `LT#5s` are the same as `T#5s`. The functions with LTIME in their name are there too. TIME here has 64 bits and nanoseconds already.
+- **R-20.2.2** `DATE` is a day, `TIME_OF_DAY` (`TOD`) a time from midnight up to 24 hours, and `DATE_AND_TIME` (`DT`) both together. `LDATE`, `LTOD` (`LTIME_OF_DAY`) and `LDT` (`LDATE_AND_TIME`) are other names for them. All have 64 bits and nanoseconds. A DATE goes from 1677-09-22 to 2262-04-11, and a DT to 2262-04-11-23:47:16.854775807. They know no time zone.
+- **R-20.2.3** Literals: `D#2026-12-28`, `TOD#14:30:00.5`, `DT#2026-12-28-14:30:00`, and with `DATE#`, `TIME_OF_DAY#`, `DATE_AND_TIME#`, `LD#`, `LTOD#`, `LDT#` and the long names. As with `T#` (R-4.3.3), a value of an enumeration called `D`, `LD` or `LT` is written with a point: `D.Auto`. A day or time that doesn't exist is refused (E0106). The start values are `D#1970-01-01`, `TOD#00:00:00` and `DT#1970-01-01-00:00:00`.
+- **R-20.2.4** These operations are allowed, and comparing two of the same type. Everything else is refused (E0401). A result outside the range wraps around, and a TOD goes on at midnight.
+
+| Operation | Result |
+|---|---|
+| `DT - DT`, `DATE - DATE`, `TOD - TOD` | TIME |
+| `DT + TIME`, `DT - TIME` | DT |
+| `TOD + TIME`, `TOD - TIME` | TOD |
+
+- **R-20.2.5** The names of these functions are those of the standard, except those with STRING. Before 5.1 is built, their parameters are compared with it:
+
+| Function | Result |
+|---|---|
+| `DT_TO_DATE(dt)`, `DT_TO_TOD(dt)` | the day, and the time of the day |
+| `CONCAT_DATE_TOD(IN1 := d, IN2 := t)` | a DT |
+| `CONCAT_DATE(YEAR := y, MONTH := m, DAY := d)` with INT | a DATE; `D#1970-01-01` when there is no such day |
+| `SPLIT_DATE(IN := d, YEAR => y, MONTH => m, DAY => n)` | three INT, no result |
+| `SPLIT_TOD(IN := t, HOUR => h, MINUTE => m, SECOND => s, MILLISECOND => ms)` | four INT, no result |
+| `DAY_OF_WEEK(d)` | an INT, Sunday is 0 and Saturday 6 |
+| `DATE_TO_STRING`, `TOD_TO_STRING`, `DT_TO_STRING` | the text of the literal without its prefix: `'2026-12-28'`, `'14:30:00.5'` |
+
+- **R-20.2.6** `UTC_NOW()` and `LOCAL_NOW()` give the clock of the PC as a DT, in UTC and with its time zone. The value is that of the scan in which the run started, and the same during the run. This clock can jump, when somebody sets it or for summer time. For how long something takes, use `TIME()` or a timer.
+- **R-20.2.7** The API writes them as in ISO 8601: `"2026-12-28"`, `"14:30:00.5"` and `"2026-12-28T14:30:00"`.
+
+### 20.3 Arrays of any length
+
+- **R-20.3.1** `VAR_IN_OUT a : ARRAY[*] OF REAL;` takes every array with one dimension and this type of element. `ARRAY[*, *]` takes those with two, and so on up to 6. Elsewhere `[*]` is refused (E0305).
+- **R-20.3.2** `LOWER_BOUND(a, 1)` and `UPPER_BOUND(a, 1)` give the bounds of a dimension as a DINT. The second argument is a constant (E0403) from 1 to the number of dimensions (E0404).
+- **R-20.3.3** `a[i]` is checked with the bounds of the array that was passed (F0001). `a` can be passed on to another `[*]`. It can't be assigned as a whole, or have a reference (E0401, E0317).
+
+### 20.4 Enumerations with another base type
+
+- **R-20.4.1** `TYPE Mode : (Off, Auto := 16#8000_0000) UDINT; END_TYPE`: behind the list stands an integer type, and the numbers fit in it (E0404). Without it the type is INT. A bit string or something else is refused (E0305). In the standard the type stands in front, `TYPE Mode : UDINT (Off := 0); END_TYPE`, and such a type also takes other numbers. That form is refused (E0201), and the message shows this one, which is that of TwinCAT.
+- **R-20.4.2** The conversion has the name of the base type: `Mode_TO_UDINT(m)`. `Mode_TO_INT` is there when the base type is INT. For R-14.1.1 the base type counts.
+
+### 20.5 The bits of a value
+
+- **R-20.5.1** `REAL_BITS(r) : DWORD`, `BITS_REAL(w) : REAL`, `LREAL_BITS(l) : LWORD` and `BITS_LREAL(w) : LREAL` take the bits as they are, and not the number. `REAL_TO_DWORD` stays refused: it takes the bits in TIA, and the number in TwinCAT.
+- **R-20.5.2** `w.%B1` is byte 1 of a WORD, DWORD or LWORD, as in the standard and in TIA; 0 is the lowest. `w.%W1` is a word of a DWORD or LWORD, and `w.%D1` a double word of an LWORD. They can be read and written: `w.%B0 := Low; w.%B1 := High;` puts a WORD together. The number is a literal inside the type (E0404). As with a bit, a `VAR_IN_OUT` or a reference to it is refused (E0509, E0317). TwinCAT has only bits.
+- **R-20.5.3** `UNION` is refused (E0204). It is used to look at the bytes of a number, and these functions do that. A union would give two names to the same bytes. Then an online change doesn't know which one to keep, a write to one changes the other, and a wrong value can get into an enumeration or a reference.
+
+### 20.6 Not built
+
+- **R-20.6.1** Subranges, such as `INT(0..100)`, stay refused (E0204). Either nobody checks them, and then they are only a comment, or a value outside stops the machine. `LIMIT` says what should happen. TwinCAT checks constants, and the rest only when somebody adds functions for it.
+- **R-20.6.2** `WSTRING`, `WCHAR` and `CHAR` stay refused (E0204). STRING has the letters of Western Europe, and texts in other languages belong to the screen that shows them. Edition 4 of the standard (2025) adds `USTRING`, a string in UTF-8. When a program needs other letters, that is what to build, and not a second kind with 16 bits.
+- **R-20.6.3** `CLASS` stays refused (E0204). A FUNCTION_BLOCK without a body does the same, and the message says so.
+
+| Subject | Here | TIA Portal SCL | TwinCAT 3 |
+|---|---|---|---|
+| Namespaces | yes | software units | yes |
+| Date and time | 64 bits, nanoseconds | `DTL`, `LDT`, `DATE` with 16 bits | `DT` with 32 bits and seconds, `LDT` |
+| The clock | `UTC_NOW()`, `LOCAL_NOW()` | `RD_SYS_T`, `RD_LOC_T` | `NT_GetTime` and others, over several cycles |
+| Array of any length | `VAR_IN_OUT` | `ARRAY[*]` in `VAR_IN_OUT` and others | `VAR_IN_OUT` |
+| Bits of a REAL as DWORD | `REAL_BITS(r)` | `REAL_TO_DWORD(r)` | a pointer or `UNION` |

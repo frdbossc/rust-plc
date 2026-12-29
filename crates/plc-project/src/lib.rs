@@ -8,6 +8,7 @@ mod error;
 mod parse;
 pub mod rack;
 mod sources;
+mod tasks;
 
 use std::fs;
 use std::io;
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 pub use address::{Address, AddressError};
 pub use error::{Problem, ProjectError};
 pub use sources::{SourceError, SourceFile};
+pub use tasks::{Task, TaskProgram};
 
 /// Parses and validates `machine.toml` text in memory.
 pub fn parse_machine(text: &str) -> Result<MachineConfig, ProjectError> {
@@ -60,6 +62,9 @@ pub struct MachineConfig {
     pub plc: PlcConfig,
     #[serde(default)]
     pub limits: Limits,
+    /// Empty: the one PROGRAM runs in every scan.
+    #[serde(default)]
+    pub tasks: Vec<Task>,
     pub slots: Vec<RackSlot>,
     #[serde(default)]
     pub safe_outputs: Vec<SafeOutput>,
@@ -88,14 +93,28 @@ pub struct Limits {
     /// Variables, constants and temporary variables, in KiB.
     pub memory_kib: u32,
     pub steps_per_scan: u32,
+    /// Of all tasks that don't run in every scan, together in one scan.
+    pub steps_per_slice: u32,
+    /// For calls that can come back to themselves, in each task.
+    pub call_memory_kib: u32,
+}
+
+impl Limits {
+    /// Of a project that says nothing about them.
+    fn of_scan_time(us: u64) -> Self {
+        Self {
+            memory_kib: 1_024,
+            steps_per_scan: 1_000_000,
+            // About a fifth of the scan. The scan time is at most a second.
+            steps_per_slice: (100 * us).clamp(1_000, 100_000_000) as u32,
+            call_memory_kib: 64,
+        }
+    }
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self {
-            memory_kib: 1_024,
-            steps_per_scan: 1_000_000,
-        }
+        Self::of_scan_time(parse::DEFAULT_SCAN_PERIOD_US)
     }
 }
 
@@ -161,6 +180,17 @@ impl Project {
     pub fn load(dir: &Path) -> Result<Project, ProjectError> {
         let machine = read(dir, MACHINE_FILE).map_err(|e| io_error(MACHINE_FILE, &e))?;
         let config = parse::machine(&machine)?;
+        // Until the PLC has tasks. A slow one would run in every scan, and nobody would notice.
+        if let Some(task) = config.tasks.first() {
+            let text = "tasks don't work yet. Without [[tasks]] the PROGRAM runs in every scan";
+            return Err(ProjectError {
+                problems: vec![Problem {
+                    file: MACHINE_FILE.to_string(),
+                    line: Some(task.line),
+                    message: text.to_string(),
+                }],
+            });
+        }
         let tags = match read(dir, TAGS_FILE) {
             Ok(text) => parse::tags(&text)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),

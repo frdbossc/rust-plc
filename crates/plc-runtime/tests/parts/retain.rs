@@ -536,3 +536,106 @@ fn a_failing_disk_is_told_at_first_and_at_the_end_and_when_it_works_again() {
     assert!(missing.join("retain.bin").exists());
     assert_eq!(told(Occasion::Last), (false, String::new()));
 }
+
+/// A `retain.bin` written by the pre-frame version (`origin/main`, commit `6799723`) for the
+/// program in [`retain_file_matches_pre_frame_version`] after 5 scans of 10 ms with
+/// `Main.Count = 42`, `Main.Label = 'pre-1.1'`, and `Main.Watch` running.
+const PRE_FRAME_RETAIN: &[u8] = &[
+    80, 76, 67, 82, 3, 0, 8, 0, 84, 101, 115, 116, 95, 80, 76, 67, 250, 0, 0, 0, 0, 90, 98, 2, 0,
+    0, 0, 0, 244, 0, 0, 0, 7, 0, 0, 0, 0, 9, 1, 12, 0, 0, 0, 15, 3, 3, 0, 0, 0, 84, 79, 78, 1, 32,
+    0, 0, 0, 6, 0, 0, 0, 2, 0, 0, 0, 73, 78, 2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 80, 84, 3,
+    0, 0, 0, 0, 8, 0, 0, 0, 2, 1, 0, 0, 0, 81, 2, 0, 0, 0, 0, 1, 0, 0, 0, 4, 2, 0, 0, 0, 69, 84, 3,
+    0, 0, 0, 0, 16, 0, 0, 0, 4, 3, 0, 0, 0, 36, 73, 78, 2, 0, 0, 0, 0, 2, 0, 0, 0, 8, 5, 0, 0, 0,
+    36, 84, 73, 77, 69, 3, 0, 0, 0, 0, 24, 0, 0, 0, 24, 0, 7, 3, 4, 0, 0, 0, 77, 97, 105, 110, 2,
+    0, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, 67, 111, 117, 110, 116, 0, 0, 0, 0, 0, 192, 0, 0, 0, 1, 5,
+    0, 0, 0, 76, 97, 98, 101, 108, 1, 0, 0, 0, 0, 196, 0, 0, 0, 1, 5, 0, 0, 0, 87, 97, 116, 99,
+    104, 4, 0, 0, 0, 0, 216, 0, 0, 0, 1, 3, 0, 0, 0, 79, 117, 116, 5, 0, 0, 0, 0, 248, 0, 0, 0, 0,
+    1, 0, 0, 0, 4, 0, 0, 0, 77, 97, 105, 110, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0, 7, 112,
+    114, 101, 45, 49, 46, 49, 0, 0, 0, 0, 0, 1, 0, 160, 184, 48, 70, 3, 0, 0, 0, 0, 90, 98, 2, 0,
+    0, 0, 0, 1, 0, 90, 98, 2, 0, 0, 0, 0, 133, 233, 107, 22,
+];
+
+#[test]
+fn retain_file_matches_pre_frame_version() {
+    let source = r#"
+FUNCTION Helper : INT
+    VAR_INPUT x : INT; END_VAR
+    VAR local_buf : ARRAY[1..16] OF DINT; END_VAR
+    local_buf[1] := x * 2;
+    Helper := DINT_TO_INT(local_buf[1]);
+END_FUNCTION
+
+PROGRAM Main
+    VAR RETAIN
+        Count : DINT;
+        Label : STRING[12];
+        Watch : TON;
+    END_VAR
+    VAR
+        Out : INT;
+    END_VAR
+    Out := Helper(DINT_TO_INT(Count));
+    Watch(IN := TRUE, PT := T#1h);
+END_PROGRAM
+"#;
+    let files = [plc_lang::SourceFile {
+        path: "src/main.st".to_string(),
+        text: source.as_bytes().to_vec(),
+    }];
+    let out = plc_lang::compile(&files, &plc_lang::Limits::default());
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    let program = out.artifact.unwrap();
+
+    // 1. Read a retain file written by the pre-frame version with this one.
+    let folder = Folder::new();
+    fs::write(folder.path(), PRE_FRAME_RETAIN).unwrap();
+    let mut restored = machine(&program);
+    let (report, told) =
+        RetainFile::new(folder.path(), "Test_PLC".to_string()).restore(&program, &mut restored);
+    assert_eq!(
+        report,
+        Some(ChangeReport {
+            kept: 6,
+            ..ChangeReport::default()
+        })
+    );
+    assert_eq!(told.events.len(), 1, "{told:?}");
+    assert_eq!(told.events[0].0, Severity::Info, "{told:?}");
+
+    let read = |m: &Machine, path: &str| {
+        let leaf = program.symbols.find(path).unwrap();
+        program.symbols.read(&leaf, m.data()).unwrap()
+    };
+    assert_eq!(read(&restored, "Main.Count"), Value::Int(42));
+    assert_eq!(
+        read(&restored, "Main.Label"),
+        Value::Text(b"pre-1.1".to_vec())
+    );
+    assert_eq!(read(&restored, "Main.Watch.ET"), Value::Time(40_000_000));
+    assert_eq!(restored.now_ns(), 40_000_000);
+
+    // 2. Write a retain file with this version for the same state: it is byte-for-byte identical,
+    // so the pre-frame version reads it back cleanly too.
+    let values = Values {
+        generation: 1,
+        artifact: program.clone(),
+        cycle: 5,
+        runs: true,
+        now_ns: restored.now_ns(),
+        data: restored.data().to_vec(),
+    };
+    let written_path = folder.0.join("written.bin");
+    let mut out_file = RetainFile::new(written_path.clone(), "Test_PLC".to_string());
+    assert_eq!(
+        out_file.save(&values, Occasion::Last, Instant::now()),
+        Told::default()
+    );
+    assert_eq!(fs::read(&written_path).unwrap(), PRE_FRAME_RETAIN);
+
+    // Restored timer continues cleanly across further scans.
+    let mut io = plc_vm::IoBytes::default();
+    restored.scan(10_000_000, &mut io).unwrap();
+    restored.scan(10_000_000, &mut io).unwrap();
+    assert_eq!(read(&restored, "Main.Watch.ET"), Value::Time(50_000_000));
+    assert_eq!(read(&restored, "Main.Out"), Value::Int(84));
+}

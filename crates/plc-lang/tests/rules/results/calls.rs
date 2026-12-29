@@ -274,3 +274,159 @@ fn an_element_is_called_with_its_index() {
     ];
     assert_eq!(plc.show_all(&all), "5 0 0 5 TRUE");
 }
+
+/// The result of a call stays until the statement is done, also when the same FUNCTION is
+/// called again: in its own arguments, next to it, in an index, and for its outputs.
+// R-6.9.1, R-8.1.6
+#[test]
+fn another_call_does_not_change_a_result() {
+    let parts = "TYPE S : STRUCT a, b : INT; t : STRING[8]; END_STRUCT; END_TYPE
+        FUNCTION T : STRING[20] VAR_INPUT s : STRING[20]; n : INT := 9; END_VAR VAR w : STRING[20]; END_VAR
+            w := CONCAT(s, INT_TO_STRING(n)); T := w; END_FUNCTION
+        FUNCTION Make : S VAR_INPUT n : INT; old : S; END_VAR VAR_OUTPUT twice : INT; copy : S; END_VAR
+            copy := old; Make.a := n; Make.b := old.a; Make.t := T(old.t, n); twice := 2 * n; END_FUNCTION
+        FUNCTION Get : INT VAR_INPUT s : S; m : INT; END_VAR Get := s.a * 100 + s.b * 10 + m; END_FUNCTION";
+    let mut plc = Plc::with(
+        parts,
+        "a, b, c : STRING[30]; d, e : BOOL; x, y, z : S; m : ARRAY[0..9] OF INT; n : INT; o : ARRAY[0..9] OF S;",
+        "a := CONCAT(T('a', 1), T('b', 2), T(s := T(T('c', 3), 4)));
+        b := REPLACE(T('xyz', 1), T('-', 2), LEN(T('', 7)), LEN(T('q', 8)));
+        d := T('a', 1) = T(T('', n), 1); e := T('a', 1) = T('a', LEN(T('', 1)));
+        c := SEL(T('', 0) = '0', T('no', 1), T('yes', LEN(T('ab', 34))));
+        x := Make(3, Make(2, Make(1, y)));
+        n := Get(Make(1, Make(2, y)), Get(Make(0, y), 7));
+        z := Make(n := 4, old := x, twice => m[Get(y, LEN(T('ab', 3)))], copy => o[Get(m := 2, s := Make(0, y))]);",
+    );
+    plc.scan();
+    let all =
+        ["a", "b", "c", "d", "e", "x.a", "x.b", "x.t", "n"].map(|name| format!("Main.{name}"));
+    let all: Vec<_> = all.iter().map(String::as_str).collect();
+    let expected = "'a1b2c349' 'x-2z1' 'yes4' FALSE TRUE 3 2 '123' 127";
+    assert_eq!(plc.show_all(&all), expected);
+    let all = [
+        "Main.z.a",
+        "Main.z.b",
+        "Main.z.t",
+        "Main.m[3]",
+        "Main.o[2].a",
+        "Main.o[2].t",
+    ];
+    assert_eq!(plc.show_all(&all), "4 3 '1234' 8 3 '123'");
+}
+
+/// Outputs of an instance call stay those of that call when an index on the right of `=>` calls
+/// the same instance again.
+// R-8.1.6
+#[test]
+fn another_call_does_not_change_instance_outputs() {
+    let parts = "FUNCTION_BLOCK Box
+            VAR_INPUT x : INT; END_VAR
+            VAR_OUTPUT n, twice : INT; s : STRING[8]; END_VAR
+            n := x; twice := 2 * x; s := INT_TO_STRING(x);
+        END_FUNCTION_BLOCK
+        VAR_GLOBAL g : Box; END_VAR
+        FUNCTION Again : INT
+            g(x := 99);
+            Again := 1;
+        END_FUNCTION";
+    let mut plc = Plc::with(
+        parts,
+        "nums : ARRAY[1..2] OF INT; texts : ARRAY[1..2] OF STRING[8]; a, b : INT;",
+        "g(x := 2, s => texts[Again()], twice => a);
+        g(x := 3, n => nums[Again()], twice => b);",
+    );
+    plc.scan();
+    let all = [
+        "Main.texts[1]",
+        "Main.a",
+        "Main.nums[1]",
+        "Main.b",
+        "g.n",
+        "g.twice",
+        "g.s",
+    ];
+    assert_eq!(plc.show_all(&all), "'2' 4 3 6 99 198 '99'");
+}
+
+/// A FUNCTION whose VAR or VAR_TEMP stands before VAR_OUTPUT still initializes every local,
+/// temporary, result and output on every call, regardless of section order.
+// R-2.4.5, R-3.1.3, R-3.4.1
+#[test]
+fn function_start_values_do_not_depend_on_section_order() {
+    let parts = "FUNCTION Dirty : INT
+            VAR a, b, c, d : INT; END_VAR
+            a := 1111; b := 2222; c := 3333; d := 4444;
+            Dirty := a;
+        END_FUNCTION
+        FUNCTION VarBeforeOutput : INT
+            VAR x : INT; END_VAR
+            VAR_TEMP t : INT; END_VAR
+            VAR_OUTPUT q : INT; END_VAR
+            q := x + t;
+            VarBeforeOutput := x + t;
+            x := 77; t := 88;
+        END_FUNCTION
+        FUNCTION VoidAroundOutput
+            VAR a : INT; END_VAR
+            VAR_OUTPUT q : INT; END_VAR
+            VAR b : INT; END_VAR
+            a := 1; b := 1;
+            q := q + 10;
+        END_FUNCTION
+        FUNCTION VoidDintBeforeOutput
+            VAR a : DINT; END_VAR
+            VAR_OUTPUT q : INT; END_VAR
+            q := DINT_TO_INT(a) + 5;
+            a := 99;
+        END_FUNCTION
+        FUNCTION VoidIntBeforeOutput
+            VAR a : INT; END_VAR
+            VAR_OUTPUT q : INT; END_VAR
+            q := a + 3;
+            a := 55;
+        END_FUNCTION";
+    let mut plc = Plc::with(
+        parts,
+        "d, r1, r2, q1, q2, v1, v2, w1, w2 : INT;",
+        "d := Dirty();
+        r1 := VarBeforeOutput(q => q1);
+        r2 := VarBeforeOutput(q => q2);
+        VoidAroundOutput(q => v1);
+        VoidAroundOutput(q => v2);
+        VoidDintBeforeOutput(q => w1);
+        VoidIntBeforeOutput(q => w2);",
+    );
+    plc.scan().scan();
+    let all = [
+        "Main.d", "Main.r1", "Main.r2", "Main.q1", "Main.q2", "Main.v1", "Main.v2", "Main.w1",
+        "Main.w2",
+    ];
+    assert_eq!(plc.show_all(&all), "1111 0 0 0 0 10 10 5 3");
+}
+
+/// Calls in unreachable code to a POU with a larger frame still compile cleanly.
+#[test]
+fn unreachable_call_to_large_frame_pou_compiles() {
+    let parts = "FUNCTION Big : INT
+            VAR buf : ARRAY[1..100] OF DINT; END_VAR
+            Big := DINT_TO_INT(buf[1]);
+        END_FUNCTION
+        FUNCTION_BLOCK BigTemp
+            VAR_OUTPUT y : INT; END_VAR
+            VAR_TEMP buf : ARRAY[1..100] OF DINT; END_VAR
+            y := DINT_TO_INT(buf[1]);
+        END_FUNCTION_BLOCK";
+    let mut plc = Plc::with(
+        parts,
+        "r, i : INT; fb : BigTemp;",
+        "FOR i := 1 TO 2 DO
+            EXIT;
+            r := Big();
+        END_FOR;
+        RETURN;
+        r := Big();
+        fb(y => r);",
+    );
+    plc.scan();
+    assert_eq!(plc.show_all(&["Main.r", "Main.i"]), "0 1");
+}

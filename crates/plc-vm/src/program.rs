@@ -13,10 +13,14 @@ pub struct Program {
     pub id: u32,
     /// 1 to [`MAX_STEPS_PER_SCAN`](super::memory::MAX_STEPS_PER_SCAN).
     pub steps_per_scan: u32,
-    /// Bytes of the whole memory, from the inputs to the end of the work area.
+    /// Bytes of the whole memory, from the inputs to the end of the frames.
     pub memory_len: u32,
     /// The first byte after the variables that keep their value.
     pub data_end: u32,
+    /// Where the frame of the PROGRAM starts. The frames of the functions that it calls follow.
+    pub frames: u32,
+    /// The most references that all open calls have together.
+    pub ref_places: u32,
     pub code: Box<[Op]>,
     /// Each one only calls functions before it. The last one is the PROGRAM.
     pub functions: Box<[Function]>,
@@ -24,10 +28,8 @@ pub struct Program {
     pub numbers: Box<[u64]>,
     pub indexes: Box<[IndexTable]>,
     pub cases: Box<[CaseTable]>,
-    /// For each reference, how many bytes must be behind its address.
-    pub refs: Box<[u32]>,
     /// The start of the memory from `DATA_START` on: start values of the variables, then the
-    /// constants. What follows, the work area, starts as 0.
+    /// constants. What follows, with the frames, starts as 0.
     pub image: Box<[u8]>,
     /// Bits of the outputs that the program can write, by byte of `%Q`.
     pub written: [u8; OUTPUT_BYTES],
@@ -49,6 +51,14 @@ pub struct Function {
     pub end: u32,
     /// Bytes of an instance. 0 for a FUNCTION and the PROGRAM; a block has at least 1.
     pub this_size: u32,
+    /// Bytes that it uses from the start of its frame on: its parameters, its result, its
+    /// temporary variables, and the parameters of the functions that it calls.
+    pub window: u32,
+    /// How many of `refs` are `VAR_IN_OUT`. They come first, and the caller gives them.
+    pub in_outs: u32,
+    /// For each reference, how many bytes must be behind its address. Each open call has its
+    /// own references. The hidden ones start at address 0.
+    pub refs: Box<[u32]>,
 }
 
 /// One dimension of an array, for `INDEX`.

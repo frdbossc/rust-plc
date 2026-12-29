@@ -86,7 +86,18 @@ Built on `serde` and `toml`. Unknown keys are errors that name the file and line
 
 `tags.toml`: a tag with an `address` shows that point. Its `type` is BOOL for a bit, INT for `%IW` and `%QW`, DINT for `%ID`. A tag without an address shows the variable whose full path is the `name` of the tag, such as `Main.Pump.Speed`; its `type` is one of the language, STRING without a length, and STRING for an enumeration.
 
-`[limits]` in `machine.toml`, both optional: `memory_kib` (default 1024) and `steps_per_scan` (default 1000000). A value outside the range of the language is an error.
+`[limits]` in `machine.toml`, all optional. A value outside the range of the language is an error.
+
+| Limit | Default | Range |
+|---|---|---|
+| `memory_kib` | 1024 | 64 to 16384 |
+| `steps_per_scan` | 1000000 | 1000 to 100000000 |
+| `steps_per_slice` (R-16.2.4) | 100 for each microsecond of the scan time | 1000 to 100000000 |
+| `call_memory_kib` (R-17.6.2) | 64 | 16 to 1024 |
+
+The last two change nothing until the language has tasks and methods.
+
+`[[tasks]]` (chapter 16.1 of the language) has `name`, `every_ms` and `programs`. `MachineConfig::tasks` gives them in the order of the file, with the time as a number of scans and the line of each name. The file alone can't tell which PROGRAMs there are, so `MachineConfig::check_programs(&["Main", "Vision"])` compares the tasks with those that the compiler found. Until step 1.3 of [language.md](language.md), section 20, `Project::load` refuses a project with tasks: a slow one would run in every scan, and nobody would notice.
 
 `[safe_outputs]` in `machine.toml`, optional: maps output addresses (`%QXb.n` to a boolean, `%QW64`..`%QW78` to an `i16`) to the value that they get after a program error. The others go off, and all axes stop. It counts for nothing else, see [Outputs in FAULT](#outputs-in-fault).
 

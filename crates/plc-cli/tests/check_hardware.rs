@@ -111,6 +111,40 @@ fn address_without_hardware_in_st_is_rejected() {
     }
 }
 
+/// The whole word is reported once, with the line of the call.
+#[test]
+fn an_output_without_hardware_as_var_in_out_is_rejected() {
+    let project = Folder::empty();
+    project.write("machine.toml", &rack_machine(BASIC_SLOTS, ""));
+    project.write(
+        "src/main.st",
+        "FUNCTION Both
+VAR_IN_OUT a : BOOL; b : WORD; END_VAR
+    a := TRUE; b := 1;
+END_FUNCTION
+PROGRAM Main
+VAR x : BOOL; END_VAR
+    Both(x, %QW64);
+    %QX0.0 := %IX0.0;
+END_PROGRAM
+",
+    );
+    let run = plcctl(&["check", project.arg(), "--json"]);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    let json = run.json();
+    let problems = json["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    let message = problems[0]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("address %QW64 has no hardware"),
+        "{message}"
+    );
+    assert_eq!(
+        (&problems[0]["file"], &problems[0]["line"]),
+        (&"src/main.st".into(), &7.into())
+    );
+}
+
 #[test]
 fn address_without_hardware_in_tags_and_safe_outputs_is_rejected() {
     // Tag references an AI channel that does not exist in the rack.

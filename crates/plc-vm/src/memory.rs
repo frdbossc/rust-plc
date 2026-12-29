@@ -21,8 +21,8 @@ pub const MAX_STEPS_PER_SCAN: u32 = 100_000_000;
 
 /// Most instructions of a program (R-12.1.5).
 pub const MAX_OPS: usize = 1_000_000;
-/// Most entries in `Program::functions`, `refs`, `indexes` and `cases`: their numbers have
-/// 16 bits.
+/// Most entries in `Program::functions`, `indexes` and `cases`, and most references of all
+/// functions together: their numbers have 16 bits.
 pub const MAX_TABLE: usize = 1 << 16;
 /// Most types of variables in a program (R-12.1.9).
 pub const MAX_TYPES: usize = 1 << 16;

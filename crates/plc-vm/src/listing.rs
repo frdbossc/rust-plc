@@ -3,30 +3,35 @@
 
 use core::fmt;
 
-use super::{Op, Program};
+use super::{Function, Op, Program};
 
 /// Works for every program, also for one that the verifier refuses.
 impl fmt::Display for Program {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "memory {}, variables up to {}, {} steps",
-            self.memory_len, self.data_end, self.steps_per_scan
+            "memory {}, variables up to {}, frames from {}, {} steps",
+            self.memory_len, self.data_end, self.frames, self.steps_per_scan
         )?;
         for (number, function) in self.functions.iter().enumerate() {
-            write!(f, "\n{}", function.name)?;
+            write!(f, "\n{}: ", function.name)?;
             if number + 1 == self.functions.len() {
-                writeln!(f, ": program")?;
+                f.write_str("program")?;
             } else if function.this_size > 0 {
-                writeln!(f, ": block {number}, {} bytes", function.this_size)?;
+                write!(f, "block {number}, {} bytes", function.this_size)?;
             } else {
-                writeln!(f, ": function {number}")?;
+                write!(f, "function {number}")?;
             }
+            write!(f, ", frame of {} bytes", function.window)?;
+            if function.in_outs > 0 {
+                write!(f, ", {} VAR_IN_OUT", function.in_outs)?;
+            }
+            writeln!(f)?;
             let range = function.start as usize..function.end as usize;
             let code = self.code.get(range).unwrap_or_default();
             for (pc, op) in (function.start..).zip(code) {
                 write!(f, "{pc:5}  {op}")?;
-                self.note(op, f)?;
+                self.note(function, op, f)?;
                 writeln!(f)?;
             }
         }
@@ -36,7 +41,7 @@ impl fmt::Display for Program {
 
 impl Program {
     /// What the number of an entry in a table stands for.
-    fn note(&self, op: &Op, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn note(&self, function: &Function, op: &Op, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *op {
             Op::PushF { bits } => write!(f, " ; {:?}", f32::from_bits(bits)),
             Op::PushI64 { number } => match self.numbers.get(number as usize) {
@@ -54,11 +59,13 @@ impl Program {
                 }
                 None => Ok(()),
             },
-            Op::RefGet { slot } | Op::RefSet { slot } => match self.refs.get(usize::from(slot)) {
-                Some(len) => write!(f, " ; {len} bytes"),
-                None => Ok(()),
-            },
-            Op::Call { function } | Op::CallFb { function } => {
+            Op::RefGet { slot } | Op::RefSet { slot } => {
+                match function.refs.get(usize::from(slot)) {
+                    Some(len) => write!(f, " ; {len} bytes"),
+                    None => Ok(()),
+                }
+            }
+            Op::Call { function, .. } | Op::CallFb { function, .. } => {
                 match self.functions.get(usize::from(function)) {
                     Some(function) => write!(f, " ; {}", function.name),
                     None => Ok(()),

@@ -10,14 +10,18 @@ pub struct Builder {
     numbers: Vec<u64>,
     indexes: Vec<IndexTable>,
     cases: Vec<CaseTable>,
+    /// Those of the function that is built now.
     refs: Vec<u32>,
     image: Vec<u8>,
     /// The instruction of each label.
     labels: Vec<Option<u32>>,
 }
 
-/// Bytes of memory after the variables of every program that is built here.
-pub const WORK: u32 = 1024;
+/// Bytes of memory for the frames of every program that is built here.
+pub const FRAMES: u32 = 4096;
+/// Bytes of the frame of a function that says nothing else, and how far the next one is behind
+/// it.
+pub const WINDOW: u32 = 64;
 
 impl Builder {
     pub fn new() -> Self {
@@ -104,7 +108,7 @@ impl Builder {
         Op::Case { table }
     }
 
-    /// A reference to something of this length.
+    /// A reference of this function, to something of this length.
     pub fn reference(&mut self, len: u32) -> u16 {
         self.refs.push(len);
         self.refs.len() as u16 - 1
@@ -112,18 +116,30 @@ impl Builder {
 
     /// Everything since the last function is one. `this_size` is 0 when it isn't a block.
     pub fn function(&mut self, name: &str, this_size: u32) -> u16 {
+        self.function_with(name, this_size, WINDOW, 0)
+    }
+
+    /// The first `in_outs` references are `VAR_IN_OUT`.
+    pub fn function_with(&mut self, name: &str, this_size: u32, window: u32, in_outs: u32) -> u16 {
         self.functions.push(Function {
             name: name.to_string(),
             start: self.functions.last().map_or(0, |f| f.end),
             end: self.code.len() as u32,
             this_size,
+            window,
+            in_outs,
+            refs: std::mem::take(&mut self.refs).into(),
         });
         self.functions.len() as u16 - 1
     }
 
     /// Everything since the last function is the PROGRAM `Main`.
-    pub fn build(mut self) -> Program {
-        self.function("Main", 0);
+    pub fn build(self) -> Program {
+        self.build_with(WINDOW)
+    }
+
+    pub fn build_with(mut self, window: u32) -> Program {
+        self.function_with("Main", 0, window, 0);
         let place = |to: &mut u32| *to = self.labels[*to as usize].expect("a label has no place");
         for op in &mut self.code {
             if let Op::Jump { to }
@@ -146,18 +162,29 @@ impl Builder {
         Program {
             id: 0,
             steps_per_scan: 100_000,
-            memory_len: data_end + WORK,
+            memory_len: data_end + FRAMES,
             data_end,
+            frames: data_end,
+            ref_places: self.functions.iter().map(|f| f.refs.len() as u32).sum(),
             code: self.code.into(),
             functions: self.functions.into(),
             numbers: self.numbers.into(),
             indexes: self.indexes.into(),
             cases: self.cases.into(),
-            refs: self.refs.into(),
             image: self.image.into(),
             written: [0xFF; OUTPUT_BYTES],
         }
     }
+}
+
+pub fn call(function: u16) -> Op {
+    let by = WINDOW;
+    Op::Call { function, by }
+}
+
+pub fn call_fb(function: u16) -> Op {
+    let by = WINDOW;
+    Op::CallFb { function, by }
 }
 
 pub fn load(ty: MemType, at: u32) -> Op {

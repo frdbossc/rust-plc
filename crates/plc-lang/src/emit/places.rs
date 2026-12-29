@@ -12,8 +12,10 @@ use crate::types::{Type, TypeId, TypeTable};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Location {
-    /// An address in the memory or, from `WORK` on, in the work area.
+    /// An address in the memory.
     Memory(u32),
+    /// Bytes from the start of the frame.
+    Frame(u32),
     /// Bytes from the start of the current instance.
     This(u32),
     /// Bytes behind the address in a reference.
@@ -38,6 +40,13 @@ impl Spot {
         }
     }
 
+    pub fn in_frame(offset: u32) -> Self {
+        Self {
+            location: Location::Frame(offset),
+            bit: None,
+        }
+    }
+
     pub fn on_ref(slot: u16) -> Self {
         Self {
             location: Location::Ref(slot, 0),
@@ -49,6 +58,7 @@ impl Spot {
     pub fn plus(self, offset: u32) -> Self {
         let location = match self.location {
             Location::Memory(at) => Location::Memory(at.saturating_add(offset)),
+            Location::Frame(at) => Location::Frame(at.saturating_add(offset)),
             Location::This(at) => Location::This(at.saturating_add(offset)),
             Location::Ref(slot, at) => Location::Ref(slot, at.saturating_add(offset)),
             Location::Stack(at) => Location::Stack(at.saturating_add(offset)),
@@ -119,6 +129,7 @@ impl<'a> Emitter<'a> {
         };
         match home {
             Home::Memory(at) => Spot::at(at),
+            Home::Frame(offset) => Spot::in_frame(offset),
             Home::This(offset) => Spot {
                 location: Location::This(offset),
                 bit: None,
@@ -212,6 +223,7 @@ impl<'a> Emitter<'a> {
     pub fn push(&mut self, spot: Spot) {
         let offset = match spot.location {
             Location::Memory(at) => return self.code.op(Op::Addr { at }),
+            Location::Frame(offset) => return self.code.op(Op::AddrFrame { offset }),
             Location::This(offset) => return self.code.op(Op::AddrThis { offset }),
             Location::Ref(slot, offset) => {
                 self.code.op(Op::RefGet { slot });
@@ -256,6 +268,7 @@ impl<'a> Emitter<'a> {
     fn load_as(&mut self, spot: Spot, ty: MemType) {
         match spot.location {
             Location::Memory(at) => self.code.op(Op::Load { ty, at }),
+            Location::Frame(offset) => self.code.op(Op::LoadFrame { ty, offset }),
             Location::This(offset) => self.code.op(Op::LoadThis { ty, offset }),
             Location::Ref(..) | Location::Stack(_) => {
                 self.push(spot);
@@ -285,6 +298,7 @@ impl<'a> Emitter<'a> {
     fn store_as(&mut self, spot: Spot, ty: MemType) {
         match spot.location {
             Location::Memory(at) => self.code.op(Op::Store { ty, at }),
+            Location::Frame(offset) => self.code.op(Op::StoreFrame { ty, offset }),
             Location::This(offset) => self.code.op(Op::StoreThis { ty, offset }),
             Location::Ref(..) | Location::Stack(_) => {
                 self.push(spot);

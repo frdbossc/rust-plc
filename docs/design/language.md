@@ -17,8 +17,8 @@ Main choices:
 | Choice | Why |
 |---|---|
 | Stack machine with typed instructions of 8 bytes | The smallest compiler and the smallest verifier. Section 8 shows that it is fast enough. |
-| One flat memory, addresses fixed by the compiler | Inputs, outputs, variables, constants and temporary variables use the same instructions. |
-| No recursion, so every POU has one fixed work area | No stack frames, no frame pointer. A function call is a jump that comes back. |
+| One flat memory | Inputs, outputs, variables and constants have fixed addresses. |
+| Each open call has a frame in that memory | Parameters, results and temporary variables. Functions that are never open together share the memory, and one can be open twice (sections 14 to 16). The verifier proves how much all of them need. |
 | Values on the stack have no tag | The verifier has proven the types, so the VM doesn't check them. |
 | Addresses only exist as a stack type with a proven length | `VAR_IN_OUT`, array elements and instances can't leave the memory. |
 | The scan moves one `Box` in and one out at an online change | No allocation, freeing or waiting in the scan, and no size limit on the program. |
@@ -134,20 +134,22 @@ Types and constants need each other in any order. `Checker::deeper` counts how m
 ### Emitter
 
 - One pass over the checked tree. A jump forward is filled in when its target is known.
-- Only POUs that the PROGRAM calls, directly or through others, get instructions and a work area. A block without an instance could be larger than the whole memory, which the verifier refuses.
+- Only POUs that the PROGRAM calls, directly or through others, get instructions and a frame. A block without an instance could be larger than the whole memory, which the verifier refuses.
 - The emitter leaves out code that can't be reached, for example after `RETURN`, because the verifier refuses it. It keeps one flag for this, with the same meaning as in point 12 of section 6. The end of a loop is left out too when nothing leads to it.
 - An expression is **plain** when it has no call of a user function and nothing that can fail: no variable index, and no integer division by something that isn't a constant.
 - `AND` and `OR` on BOOL use `AND_B` and `OR_B` when the right side is plain, because nobody can see the difference. Otherwise they use `AND_JUMP` and `OR_JUMP`.
 - Arguments are evaluated onto the stack and then stored from last to first. An argument is stored at once when all arguments after it are plain and don't read this instance. So a call with 100 simple inputs doesn't need 100 places on the stack. A `VAR_IN_OUT` can be another name for the instance or for one of its inputs. So when the instance or the variable that is read is one, the answer is "may read it".
 - A string or structure that comes from the instance itself is copied to a hidden temporary variable first: in `b(p := b.q, q := b.p)` both get the old value of the other.
-- Outputs and the result of a function stand in its work area. When an index behind `=>` has a call of a user function, all of them are copied to hidden temporary variables straight after the call, because that function may call this one again (R-8.1.6).
+- The parameters and the result of a function are the start of its frame. They lie in the frame of the caller like a hidden temporary variable, from before the arguments are evaluated until the statement or value is done. A call that comes in between, also one in its own arguments, has its frame behind them. So no call changes the result of another one, or its outputs.
+- The outputs of an instance are in the instance. When an index behind `=>` has a call of a user function, they are copied to hidden temporary variables straight after the call, because that function may call the instance again (R-8.1.6).
+- A `VAR_IN_OUT` is found in the order of the source, and handed on with `REF_ARG` just before the call. With a variable index its address waits in a hidden reference.
 - Arguments of a standard function are evaluated in the order of the parameters when all are plain. Otherwise, with names in another order, they go to hidden temporary variables in the order of the source first.
 - For an instance or `VAR_IN_OUT` behind a variable index, the address goes into a reference of the caller first (R-8.2.5, R-8.4.8).
-- A string, structure or array that a function gives back is used where it stands, in the work area of the function. A string, structure or array that is used as a value (so not for `VAR_IN_OUT`) is an address on the stack, so its value would be read later than R-6.9.1 to R-6.9.3 say. When something that is evaluated after it, and before it is used, has a call of a user function, the emitter first copies it to a hidden temporary variable. Example: in `CONCAT(s, G())`, where `G` writes the global `s`, the old `s` counts. The same holds for `s = G()`, `F(st, G())`, `a[G()] := st`, and for the result of a function.
+- A string, structure or array that a function gives back is used where it stands. A string, structure or array that is used as a value (so not for `VAR_IN_OUT`) is an address on the stack, so its value would be read later than R-6.9.1 to R-6.9.3 say. When something that is evaluated after it, and before it is used, has a call of a user function, the emitter first copies it to a hidden temporary variable. Example: in `CONCAT(s, G())`, where `G` writes the global `s`, the old `s` counts. The same holds for `s = G()`, `F(st, G())` and `a[G()] := st`. The result of a function needs no copy.
 - `SEL` and `MUX` with strings copy all arguments to a hidden array, and the number is its index. So there is no jump.
 - Bits of an element with a variable index need the address twice. It goes into a hidden reference.
-- Each statement gives its hidden temporary variables and references back, and a value does so when it is on the stack. A FOR keeps its own during its body. No two POUs share hidden ones, because one can call the other.
-- Addresses in the work area count from 2^31 while the instructions are made. The area starts behind the constants, and how many there are is only known at the end.
+- Each statement gives its hidden temporary variables and references back, and a value does so when it is on the stack. A FOR keeps its own during its body.
+- The frame of the PROGRAM is always at the same place. At the end, when the length of the constants is known, its instructions get fixed addresses instead of those that count from the frame, because these are faster.
 - `CASE` uses one `CASE` instruction, whatever the labels.
 - FOR keeps `limit` and `step` in hidden temporary variables, or in the instructions when they are constant:
 
@@ -173,7 +175,7 @@ One `Box<[u8]>`. Its size is in the `.plcb` file, and it is allocated once, befo
 | outputs | 96 to 175 | `%QB0` to `%QB79` |
 | data | 192 to `data_end` | global variables, then the variables of the PROGRAM |
 | constants | after the data | string literals, structures and arrays that are constant, start values for temporary variables |
-| work | to the end | for each POU: parameters, result and temporary variables; for a block only `VAR_TEMP` and hidden ones |
+| frames | from `frames` to the end | for each open call: parameters, result, temporary variables and hidden ones; for a block only `VAR_TEMP` and hidden ones |
 
 - Bytes 176 to 191 are not used. The inputs and outputs that don't exist (R-10.4.1) are there but the compiler never uses them.
 - **Alignment.** A value of 1, 2, 4 or 8 bytes starts at a multiple of its size. A structure, block or array element has the alignment of its largest member, and its size is rounded up to that. Members stay in the order of declaration. BOOL is one byte, 0 or 1. Alignment is only for speed; no rule depends on it.
@@ -181,10 +183,8 @@ One `Box<[u8]>`. Its size is in the `.plcb` file, and it is allocated once, befo
 - **Enumerations** are an INT.
 - **Instances** are structures. A block inside a block lies inside its memory. The standard blocks have a fixed layout in `plc-vm::blocks`, with their hidden members (last `CLK`, last program time) at the end or in gaps. A hidden member has a name that starts with `$`, so it can't meet a name of a program.
 - **Retained variables** don't lie together, because a block can hold some (R-3.5.2). The symbols mark them. The code that saves them makes a list of byte ranges once.
-- **References** for `VAR_IN_OUT` aren't in this memory. They are in a second table, `refs: Box<[u32]>`, which only `REF_SET` can write. Each has a fixed length that the verifier knows. A POU has its own references. Because of R-2.4.7 a POU is active only once at a time, so that is enough, also for blocks.
+- **References** for `VAR_IN_OUT` aren't in this memory. They are in a second list, `refs: Box<[u32]>`, which only `REF_SET` and `REF_ARG` can write. Each open call has its own part of it: first its `VAR_IN_OUT`, then the hidden ones of the compiler. Each has a fixed length that the verifier knows.
 - The limit of R-12.2.1 counts all areas from byte 192.
-
-Each task gets its own memory for work when tasks come (PLAN 2.12). How tasks share global variables is decided there.
 
 ## 4. Instructions
 
@@ -224,8 +224,8 @@ Each task gets its own memory for work when tasks come (PLAN 2.12). How tasks sh
 | 04 | `AND_JUMP to` | B → B or → | FALSE: jumps and keeps it. TRUE: takes it off and goes on |
 | 05 | `OR_JUMP to` | B → B or → | the same for TRUE |
 | 06 | `CASE k` | I → | jumps by a table |
-| 07 | `CALL f` | → | runs function `f` |
-| 08 | `CALL_FB f` | A(n) → | runs block `f` with this instance |
+| 07 | `CALL f by` | given → | runs function `f`, with its frame `by` bytes behind this one |
+| 08 | `CALL_FB f by` | given, A(n) → | runs block `f` with this instance |
 | 10 | `PUSH_B v` | → B | |
 | 11 | `PUSH_I v` | → I | 32 bits, extended with the sign |
 | 12 | `PUSH_I64 k` | → I | from the table of 64-bit numbers |
@@ -233,16 +233,20 @@ Each task gets its own memory for work when tasks come (PLAN 2.12). How tasks sh
 | 14 | `PUSH_D k` | → D | from the same table |
 | 15 | `ADDR a` | → A(memory length - a) | |
 | 16 | `ADDR_THIS o` | → A(instance size - o) | |
+| 1C | `ADDR_FRAME o` | → A(window - o) | |
 | 17 | `OFFSET o` | A(n) → A(n - o) | |
 | 18 | `INDEX k` | A(n), I → A(m) | one dimension; F0001 |
 | 19 | `REF_GET r` | → A(length of r) | |
 | 1A | `REF_SET r` | A(n) → | |
+| 1D | `REF_ARG r` | A(n) → given(n) | `VAR_IN_OUT` number `r` of the next call |
 | 1B | `DROP` | x → | x is B, I, F or D |
 | 20 | `LOAD t a` | → x | |
 | 21 | `LOAD_THIS t o` | → x | in the current instance |
+| 28 | `LOAD_FRAME t o` | → x | in the current frame |
 | 22 | `LOAD_AT t` | A(n) → x | |
 | 23 | `STORE t a` | x → | |
 | 24 | `STORE_THIS t o` | x → | |
+| 29 | `STORE_FRAME t o` | x → | |
 | 25 | `STORE_AT t` | x, A(n) → | |
 | 26 | `COPY len` | A source, A target → | |
 | 27 | `ZERO len` | A → | |
@@ -313,18 +317,25 @@ pub struct CaseRange { pub low: i64, pub high: i64, pub to: u32 }
 
 `INDEX` checks `low <= index < low + count` in 64 bits with sign, and adds `(index - low) * stride`. An index is never ULINT (R-4.5.3), so this is enough.
 
-In the file an instruction is its code (1 byte) and its operands without gaps: `t`, `w`, `c`, `u`, `m`, `n`, `b`, `d`, `s`, `x`, `y` and a BOOL take 1 byte, `k`, `f` and `r` 2 bytes, except the table number of `PUSH_I64` and `PUSH_D`, which takes 4, as do `a`, `o`, `len`, `to` and the values of `PUSH_I` and `PUSH_F`. `to` is the number of an instruction, not a byte. A program that needs more than 65,536 functions, references or entries in the tables of `INDEX` or `CASE` is refused with E0601.
+In the file an instruction is its code (1 byte) and its operands without gaps: `t`, `w`, `c`, `u`, `m`, `n`, `b`, `d`, `s`, `x`, `y` and a BOOL take 1 byte, `k`, `f` and `r` 2 bytes, except the table number of `PUSH_I64` and `PUSH_D`, which takes 4, as do `a`, `o`, `by`, `len`, `to` and the values of `PUSH_I` and `PUSH_F`. `to` is the number of an instruction, not a byte. A program that needs more than 65,536 functions, references or entries in the tables of `INDEX` or `CASE` is refused with E0601.
 
 ### Calls
 
 ```rust
-pub struct Function { pub name: String, pub start: u32, pub end: u32, pub this_size: u32 }   // 0: not a block
+pub struct Function {
+    pub name: String, pub start: u32, pub end: u32,
+    pub this_size: u32,          // 0: not a block
+    pub window: u32,             // bytes that it uses from the start of its frame on
+    pub in_outs: u32,            // how many of `refs` are VAR_IN_OUT; they come first
+    pub refs: Box<[u32]>,        // length of each reference
+}
 ```
 
 - The functions stand in the file in such an order that each one only calls functions before it. The PROGRAM is the last.
-- `CALL` saves the next instruction and the current instance in a list of 32, and goes to `start`. `RET` takes them back.
-- Arguments don't stay on the stack during a call. The caller writes inputs of a function into its work area, inputs of a block into the instance, and `VAR_IN_OUT` into the references. It reads the result and outputs after the call from the same places.
-- A block reaches its variables with `LOAD_THIS` and `STORE_THIS`, a `VAR_IN_OUT` with `REF_GET`, everything else with fixed addresses.
+- An open call is `this`, the start of its frame, and its part of the references. `CALL` saves these and the next instruction in a list of 32, moves the frame by `by` bytes and the references behind those of the caller, and goes to `start`. `RET` takes them back. No call checks anything: all of it is proven (section 6).
+- Arguments don't stay on the stack during a call. The caller writes the inputs of a function to the start of its frame, which is `by` bytes behind its own, the inputs of a block into the instance, and the `VAR_IN_OUT` with `REF_ARG`. It reads the result and outputs after the call from the same places.
+- `CALL` sets the hidden references of `f` to 0. Another function may have left an address with less memory behind it there. Most functions have none.
+- A block reaches its variables with `LOAD_THIS` and `STORE_THIS`, a `VAR_IN_OUT` with `REF_GET`, its temporary variables with `LOAD_FRAME` and `STORE_FRAME`, and everything else with fixed addresses.
 - The code of a function starts with setting its result, outputs and temporary variables to their start values: one `ZERO` for all of them when any starts with 0, and then the others, with `COPY` from the constants or `PUSH` and `STORE`. Inputs that a call leaves out are written by the caller.
 
 Example, with `m : ARRAY[1..4] OF Motor;` in the PROGRAM at address 200, `Motor` 24 bytes, its input `On` at offset 0 and output `Busy` at 1, and `i : INT` at 192. `m[i](On := %IX0.2);` becomes:
@@ -334,7 +345,7 @@ ADDR 200;  LOAD I16 192;  INDEX 0        table 0: low 1, count 4, stride 24
 REF_SET 0
 LOAD U8 0;  BIT_GET 2                    the argument
 REF_GET 0;  STORE_AT BOOL
-REF_GET 0;  CALL_FB 0
+REF_GET 0;  CALL_FB 0 0
 ```
 
 ## 5. The program in plc-vm
@@ -367,11 +378,11 @@ REF_GET 0;  CALL_FB 0
 pub struct Program {
     pub id: u32,                        // CRC-32 of the .plcb file, not a part of it; 0 before encode
     pub steps_per_scan: u32,
-    pub memory_len: u32, pub data_end: u32,
+    pub memory_len: u32, pub data_end: u32, pub frames: u32,
+    pub ref_places: u32,                // the most references that all open calls have together
     pub code: Box<[Op]>, pub functions: Box<[Function]>,
     pub numbers: Box<[u64]>, pub indexes: Box<[IndexTable]>, pub cases: Box<[CaseTable]>,
-    pub refs: Box<[u32]>,               // length of each reference
-    pub image: Box<[u8]>,               // start values: the memory from byte 192 up to the work area
+    pub image: Box<[u8]>,               // start values: the memory from byte 192 up to the frames
     pub written: [u8; 80],              // bits of the outputs that the program writes
 }
 pub struct Artifact { pub program: Arc<Program>, pub symbols: Arc<Symbols>, pub lines: Arc<Lines>, pub alarms: Arc<Alarms>, pub source_hash: [u8; 32] }
@@ -425,7 +436,7 @@ The properties of an `ALARM` belong to the declaration and not to the instance (
 
 `Lines` has a sorted list of `(first instruction, file, line)`, one entry for each change of line, and the names of the files. A search gives the line of an instruction. The line is that of the operator or the `[` that failed. The function list gives the POU, and `this` with the symbols gives the path of the instance. All of this is done outside the scan; the scan only passes on `VmFault`.
 
-### The `.plcb` file, version 3
+### The `.plcb` file, version 4
 
 Little-endian. `PLCB`, version (2 bytes), source hash (32), then the parts of `Program`, `Symbols`, `Lines` and `Alarms` in the order above, each list with its number of items (4 bytes) first, and a CRC-32 of everything before it at the end.
 
@@ -437,24 +448,29 @@ Little-endian. `PLCB`, version (2 bytes), source hash (32), then the parts of `P
 
 **Tables**
 
-1. The functions lie one after the other and cover the code. The PROGRAM is the last and isn't a block.
-2. Every reference has a length from 1 to `memory_len`. So the start value 0 of a reference is a valid address.
+1. The functions lie one after the other and cover the code. The PROGRAM is the last, isn't a block and has no `VAR_IN_OUT`.
+2. Every reference has a length from 1 to `memory_len`. So the start value 0 of a reference is a valid address. A function has at least as many references as `VAR_IN_OUT`, and a window that isn't larger than the memory.
 3. `count` and `stride` are 1 or more, and `count * stride` is at most `memory_len`, calculated in 64 bits. `low + count - 1` fits DINT.
 4. The ranges of a `CASE` are sorted and don't overlap.
-5. `192 <= data_end <= 192 + length of image <= memory_len <= 192 + 16 MiB`. The step limit and the number of instructions and entries are inside their limits, an instance isn't larger than the memory, and the names of the functions are names (R-1.3.1).
+5. `192 <= data_end <= 192 + length of image <= frames <= memory_len <= 192 + 16 MiB`. The step limit and the number of instructions and entries are inside their limits, an instance isn't larger than the memory, and the names of the functions are names (R-1.3.1).
 
 **Code**, for each function, with the list of types on the stack, which starts empty:
 
 6. Each instruction finds the types it needs, and the stack never has more than 64 places.
-7. `LOAD t a`, `STORE t a`: `a + size(t)` is at most `memory_len`. `ADDR a`: `a` is less than `memory_len`. With `THIS` the same holds for `o` and `this_size`, so these are refused in a function that isn't a block.
+7. `LOAD t a`, `STORE t a`: `a + size(t)` is at most `memory_len`. `ADDR a`: `a` is less than `memory_len`. With `THIS` the same holds for `o` and `this_size`, so these are refused in a function that isn't a block, and with `FRAME` for `o` and `window`.
 8. `LOAD_AT`, `STORE_AT`, `COPY`, `ZERO`: the size is at most `n` of the address. String instructions: the maximum length plus 1 is at most `n`. `BLOCK`: the size of the block is at most `n`.
 9. `OFFSET o`: `o` is less than `n`. `INDEX`: `count * stride` is at most `n`, and the result has `m = n - (count - 1) * stride`. `REF_SET r`: the length of `r` is at most `n`.
-10. `CALL f` and `CALL_FB f`: `f` is lower than the number of this function. So there is no recursion. The depth of each function is one more than the highest of those it calls, and at most 32. `CALL` needs a function, `CALL_FB` a block with `this_size` at most `n`.
+10. `CALL f by` and `CALL_FB f by`: `f` is lower than the number of this function. So there is no recursion, and what `f` needs is known. The depth of each function is one more than the highest of those it calls, and at most 32. `CALL` needs a function, `CALL_FB` a block with `this_size` at most `n`.
 11. A jump stays inside the function. A jump forward stores the types on the stack for its target; all ways to a target must have the same types. A jump back goes to an instruction where the stack was empty, and is only allowed when it is empty now. `AND_JUMP`, `OR_JUMP` and `CASE` only jump forward. Each `CASE` has its own table: with one table of 1,000,000 ranges for 300,000 of them, there would be 300,000,000,000 jumps to check.
 12. After `RET`, `JUMP` and `CASE`, the next instruction must be the target of an earlier jump. So there is no code that can't be reached.
 13. At `RET` the stack is empty. The function doesn't run past its end.
+14. `REF_ARG r` puts "given, with `n` bytes" on the list of types. The real stack has nothing there. `r` is the number that are given already. A call takes exactly its `VAR_IN_OUT` from the list, each long enough, and no other may be left. So points 11 and 13 also hold for a call that is half prepared: no jump leads into it or around a part of it.
 
-**What this proves.** Every type on the stack is right. Every access is inside the memory. The stack needs at most 32 times 64 places, and the call list 32. So a scan can only end by `RET`, or by F0001 to F0004.
+**At the end**
+
+15. What a function needs of the frames is its window, or `by` plus what `f` needs for each of its calls, whichever is the most. For the PROGRAM that is at most `memory_len - frames`. In the same way its references with those of the calls are at most `ref_places`.
+
+**What this proves.** Every type on the stack is right. Every access is inside the memory. The stack needs at most 32 times 64 places, the call list 32, and the frames and references of all open calls fit. So a scan can only end by `RET`, or by F0001 to F0004.
 
 **What it doesn't prove.** That the compiler chose the right address inside the memory, that an `I` is in the range of its type, or that `written` is complete. A mistake there gives a wrong value in this program, never something outside it. The tests of the rules and the comparison with other compilers (PLAN 3.13) are for that.
 
@@ -471,6 +487,7 @@ Symbols are checked too, by `Symbols::check`. The same function checks the symbo
 ## 7. Steps and scan time
 
 - The VM counts down from `steps_per_scan`. Each instruction takes 1. Below 0 the program stops with F0004.
+- The steps and the number of values on the stack are in one variable, the steps from bit 12 on. Every instruction changes both. As two variables they don't both get a register, and then each instruction waits until the one before has stored the steps.
 - Instructions that do more work take more, so that one step never takes much longer than a few nanoseconds:
 
 | Instruction | Steps |
@@ -523,7 +540,8 @@ Measured in step J1 with `cargo bench -p plc-lang`, on the same laptop: a progra
 |---|---|
 | Instructions of 8 bytes, decoded at load | 80,000 instructions are 640 KB and are read in order |
 | Types proven before | no tags, no checks while running |
-| Fixed addresses | a variable is one instruction, without a base or a frame |
+| Fixed addresses, also in the frame of the PROGRAM | a variable is one instruction, without a base |
+| What only calls need is in memory (`run::Call`) | the loop has enough registers for what every instruction needs |
 | Stack index cut with `& 2047` | no bounds check and no `unsafe` |
 | `CASE` with a search in a sorted table | a sequence with 100 steps takes about 7 comparisons |
 | No copying of inputs of functions, except strings and structures | |
@@ -757,7 +775,7 @@ The switch (section 13) has made these changes, and [phase-1.md](phase-1.md) has
 | `VmProgram`, `VarImage`, `VmState` are `Copy`; 512 instructions | section 5 |
 | `/api/variables` is a list | an object with `total` and `variables` |
 | request body up to 1 MiB | up to `memory_kib` plus 24 MiB for a program, one at a time; 1 MiB for `/mcp`; 16 KiB for the rest |
-| `.plcb` and retain file version 1 | `.plcb` version 2 (3 since the alarms) and retain file version 3; others are refused with a clear message |
+| `.plcb` and retain file version 1 | `.plcb` version 2 (3 since the alarms, 4 since the frames) and retain file version 3; others are refused with a clear message |
 
 `Hysteresis`, `Pid`, `RTrig` and `FTrig` of `plc-core` had no user any more and are deleted. The edges are in `plc_vm::blocks`.
 
@@ -794,3 +812,724 @@ A1 to A4 and B1 to B5 run at the same time.
 - `phase-1.md`, `README.md` and `AGENTS.md` get the changes of section 12.
 
 After this the old dialect is gone, so what remains of PLAN 3.18 is done. The formatter (3.16) and the language server (3.17) can start after A4, because they only need `parse` and `check`.
+
+## 14. The full language: frames
+
+Sections 14 to 21 are the design for chapters 16 to 20 of language.md. Each step of section 20 moves its part to the sections above when it is done. Frames are built (step 1.1): sections 3 to 6 describe them. The rest isn't.
+
+Three of the new features needed the same thing first.
+
+- A slow task can be put aside inside a FUNCTION, and then the fast task calls the same one.
+- A method can come back to itself on another instance.
+- Both would have written over the parameters and temporary variables of the first call, because each POU had one fixed work area.
+
+| Choice | For | Against |
+|---|---|---|
+| Refuse calls that come back, and compile each POU once for each task | no change in the VM | forbids a chain of devices and a tree, which people build with interfaces; twice the code; the compiler has to guess what an interface can reach |
+| Save and restore the work area when that happens | fixed addresses stay | copying in the scan, and a rule for when it is needed |
+| **Frames: each open call has its own piece of memory** | one rule for all three; less memory, because calls that are never open together share it | every POU changes once |
+
+How a `VAR_IN_OUT` gets to the function was the hard part of the proof:
+
+| Choice | For | Against |
+|---|---|---|
+| On the stack of values, and `CALL` takes them | nothing new to prove | 64 places, and R-12.1.10 allows 65,536 |
+| In the frame, as an address | nothing special at all | everything can write a frame, so each use needs a check |
+| **`REF_ARG` before the call, and the verifier keeps a list of what is given** | no limit, no check while running | one more kind of entry in the list of types |
+
+What comes on top of this:
+
+- **Tasks.** Each task has its own frames, references and stack of values. The PROGRAMs of a task start at the start of its frames, so they keep fixed addresses.
+- **Calls that come back.** The compiler builds the graph of all calls, with every version that fits. Without a circle in it, the frames are as long as the longest way through it, and F0007 can't come. With a circle, `call_memory_kib` comes on top, and only `CALL_V` checks (section 16). A loop over fifty devices has no circle, so most programs with interfaces are proven too. The list of open calls and the stack of values get 128 calls in that case: 64 KB for each task.
+- **`SUPER()`** passes the `VAR_IN_OUT` of the block on: `REF_GET` and `REF_ARG` for each. Those of `A` come first in `B`, so a call of the body through a reference finds them at the same places.
+- An address in a frame can be passed as `VAR_IN_OUT`, because the frame of the caller is there during the whole call. It can't get into a reference, see section 17.
+
+## 15. Tasks
+
+### Which order, and who decides
+
+| Choice | For | Against |
+|---|---|---|
+| One thread for each task | uses more cores | locks around the memory, or `unsafe`; an order that nobody can repeat in a test |
+| A slow task runs for a time, by the clock | uses the scan better | another order in each run; tests of a project depend on the PC |
+| **A slow task runs for a number of steps** | the same inputs give the same order, on every PC and in every test; the VM counts steps already | the slice has to be chosen; its default follows the scan time |
+
+The counting costs nothing: the VM already takes one step off for each instruction and stops at 0. What is new is only what happens at 0.
+
+### Putting a task aside
+
+```rust
+struct Task {                               // in Machine, made outside the scan
+    stack: Box<[u64; 8192]>, callers: [Caller; 128], refs: Box<[u64]>,
+    at: Registers,                          // pc, this, frame, places on the stack, open calls
+    open: bool, started_in: u64, program: usize,
+    now_ns: i64, image: [u8; 176], left_out: u32,
+}
+pub struct TaskInfo { name: String, every: u32, programs: Box<[u16]>, written: [u8; 80], frames: u32, refs: u32 }
+```
+
+- `run` gets the registers from the task, and gives them back when it stops. `this`, the frame and the references are in one record already (`run::Call`). The next instruction and the count of steps and values are variables of the loop.
+- **Where it can stop.** The VM could stop after every instruction. Then `Count := Count + 1` could lose a count, and `IF Level > 10 AND Level < 20` could see two different levels. TwinCAT has exactly these problems, and Beckhoff warns about both. So a task stops only at a **mark**: the compiler marks the first instruction of each statement and of each pass of a loop, one bit for each instruction.
+- When the steps are used up, `run` goes on in a second copy of the loop, which looks at the marks and stops at the next one. The loop has a type parameter for something that sees each instruction (`run::Hook`); the coverage of tests uses it. With another one that can also stop, this is the second copy. It has `steps_per_scan` as its own limit. The normal loop never reads the marks, so it doesn't get slower. A statement between two marks has no loop, so the rest is short, except for a copy of a very large array, which is one instruction anyway.
+- Marks can't do harm in a made-up file: at a wrong one everything is saved all the same. Without marks the second loop ends with F0004.
+
+| What a slow task sees of the variables of others | For | Against |
+|---|---|---|
+| A copy of its own, made at its start and written back at its end | no surprises at all | copies of everything in the scan; two writers give a riddle; nobody in the PLC world expects it |
+| **The variables themselves, but never in the middle of a statement** | one sentence to explain; a structure goes over with one assignment | two statements can see two values |
+| The variables, and locks | known from TwinCAT | waiting, forgotten locks, and a fast task that waits for a slow one |
+
+**The trap that is left, and a warning for it.** A slow task that reads two parts of a shared structure in two statements can get them from two moments. A warning for every variable that is read twice would mostly be wrong: many projects have one large global structure with values that have nothing to do with each other, and reading two of them is fine. People would learn to ignore it.
+
+But the program itself says when parts belong together: when the other task writes the variable with **one** assignment of the whole. Somebody who writes `LastStroke := Now;` hands something over. W0107 (R-16.3.6) only looks at those. It is wrong when the reader needs two parts that don't depend on each other, and then one more assignment ends it. What it doesn't see: a writer that fills the parts one by one, and everything behind a reference. The compiler knows all of this from the lists that W0106 needs, with the kind of access and a count for each statement, so it costs little to build.
+
+### Inputs, outputs and time
+
+- Bytes 0 to 175 of the memory are the inputs and outputs of the task that runs now. At the start of a run they are filled from the process image. When a task is put aside they go to its `image`, and come back later: 176 bytes, twice. When phase 4 brings a larger process image, this copy grows with it, and only the bytes that the task uses should go.
+- At the end of a run, the bits in `written` of the task go to the process image, and no others. The compiler makes `written` for each task, and refuses a bit that is in two of them (E0314). A bit that no task writes is 0 (R-14.2.6).
+- `NOW` gives `now_ns` of the task. A timer that two tasks call can see a time that isn't later than the last one; then no time has passed, as now.
+- The clock for `UTC_NOW` and `LOCAL_NOW` comes in with the scan: UTC and the difference of the time zone. The runtime asks for the time zone outside the scan.
+
+### The scan
+
+```text
+program time and clock
+for each task, short every first:
+    is it time?          no open run: start one. An open run: count it as left out
+    every = 1 scan:      run to the end, with what is left of steps_per_scan
+    otherwise:           run or go on, with what is left of the slice
+    at the end of a run: send its outputs
+```
+
+A run that is open for more than 10 times `every`, and for at least 100 ms, gives F0008. Both are numbers of scans. `STOP`, a fault and the end of the engine set `open` to false, and nothing else has to be cleaned up.
+
+- The watchdog and the overrun limit stay as they are, around the whole scan. The slice is a number of steps and not a time, so on a slow PC it can be too long. Then the scan overruns, and `/api/status` shows both the overruns and the time of the scan. A hung scan can still only be seen by the separate thread of phase 1.
+- `/api/status` gets a list of the tasks: name, `every_ms`, starts, left out, and the longest run in scans and in steps. So the slice can be chosen with numbers.
+- Alarms and the copy for readers stay at the end of the scan. A copy can show a slow task half way, between two statements.
+- `plcctl test` runs the same code with the same slice, so a test sees the same order as the PLC.
+
+### Online change
+
+| Choice | For | Against |
+|---|---|---|
+| Find the same place in the new program | no waiting | nobody can prove it when the code around it has changed |
+| Drop the open run, and start it again | at once | half of its work is done twice, or never |
+| Finish the open runs, and start no new ones | each run has one program from its first to its last statement | a task of 10 ms stands still while one of 10 s finishes |
+| **The same, but the slowest stops first** (R-16.7.1) | also that; each task stands still only for runs of faster ones | the change waits |
+
+The `Box` stays in a field of the scan until no task is open. The question at each start is one comparison: is a slower task open? The wait is at most one run of each task, and F0008 ends an endless one. In STOP and FAULT no task is open, so there it is at once. The request answers 503 when it takes longer than its limit, with the known text: the change may still happen. `/api/status` says that one is waiting.
+
+### The runtime (step 1.3)
+
+Not built yet. This is what `plc-runtime`, `plc-testing` and `plcctl` need from steps 1.1 and 1.2, and what they do with it.
+
+**What the VM has to offer.** `Machine` keeps the tasks. The runtime calls one function in each scan, as today.
+
+```rust
+impl Machine {
+    pub fn scan(&mut self, dt_ns: u64, io: &mut IoBytes) -> Result<(), VmFault>;    // all tasks, as above
+    pub fn drop_runs(&mut self);                 // R-16.6.2. The next scan is the first one again
+    pub fn hold(&mut self, waits: bool);         // R-16.7.1: start no run behind a slower one
+    pub fn is_open(&self) -> bool;               // any run
+    pub fn slice_is_used_up(&self) -> bool;      // in the last scan
+    pub fn tasks(&self) -> &[TaskState];         // at most 16, in the order of machine.toml
+}
+#[derive(Copy, Clone)]
+pub struct TaskState { starts: u64, ends: u64, left_out: u64, open_scans: u32, longest_scans: u32, longest_steps: u64 }
+```
+
+- `Machine` counts the scans since the last START in a number of its own (`tick`). A task starts when `tick % every == 0`. `ScanContext::cycle` can't be used: it also counts scans in STOP. `take_over` takes `tick` along, `drop_runs` sets it to 0, and `restore` leaves it at 0.
+- `VmFault` gets the number of the task. A FUNCTION can run in each task, so the place alone doesn't tell which one stopped. The message of R-11.1.2 then names it, and F0008 can say how long the run took.
+- The stacks of all tasks are written once when the `Machine` is made. A piece of memory that is only reserved would be fetched by the first run of a slow task, in the scan.
+
+**The scan.** `ProgramHost::step` does these things in this order. Only the marked ones are new.
+
+1. Take the requests, and write variables.
+2. *When the PLC isn't in RUN: `drop_runs`.* A START after a STOP always comes in a later turn, so one place is enough for that. After an error `scan` drops them itself, and `on_engine_end` does it when the bus stops.
+3. *Exchange the program, or let the change wait.* `ScanProgram` gets a field for the change that waits, next to `held`. It is compared with the generation when it comes. While it waits, `hold(true)`.
+4. `Machine::scan`, then a look at the alarms, then the copy for readers.
+
+**Inputs and outputs.** After a scan, bytes 0 to 175 of `Machine::data()` belong to the task that ran last, and for a task that was put aside they are old. So nobody may read them. `ScanProgram::copy` puts the process image over them already. `plc-testing` reads a variable with an address from there, and has to read it from `IoBytes`.
+
+**Status.** The states go into `ProgramFrame`, with each scan, and not into the copy of the variables: `/api/status` answers also when the scan doesn't.
+
+```json
+"tasks": [
+  {"name": "press", "every_ms": 1, "starts": 48210, "ends": 48210, "left_out": 0, "open_ms": null,
+   "longest_ms": 1, "longest_steps": 5120},
+  {"name": "quality", "every_ms": 20, "starts": 2411, "ends": 2410, "left_out": 3, "open_ms": 7,
+   "longest_ms": 43, "longest_steps": 4100231}],
+"full_slice_us": 310,
+"change": {"waits_for": ["quality"], "since_ms": 12}
+```
+
+- A project without `[[tasks]]` has one task with the name of the PROGRAM. So a client has one form to show.
+- The numbers start again with each program and each START. Taking them along by name would mix the longest runs of two programs. Whoever makes a difference between two reads compares the generation first.
+- `change` is `null` when none waits.
+- `/metrics` gets `plc_task_left_out_total{task="quality"}` and `plc_task_longest_seconds`. A name of a task needs no escaping (R-16.1.4).
+
+**Events.**
+
+| Event | When |
+|---|---|
+| `WARN Tasks`: "quality: 3 starts left out since the last such message, because its run had not ended. Its longest run took 43 ms, and it starts every 20 ms" | at most one for all tasks in each `LATE_EVENT_INTERVAL`, as for overruns |
+| `INFO Program`: "Online change to program ... waits for a run of quality" | once, when it waits longer than one scan |
+| `FAULT 8` | F0008 |
+
+A long run needs no event of its own. From the moment it is longer than `every_ms` it leaves out starts, and at ten times it is F0008.
+
+**An online change that waits.**
+
+- `PUT /api/program` waits for the scan for 3 periods and 1 second, then it answers 503. Until now this meant that something is wrong. With a task that takes 5 seconds it is normal. So while the change waits in the scan, the request waits with it, up to 8 seconds, because `plcctl` gives up after 10. After that the 503 says for which task it waits, and that a STOP takes it at once.
+- The next change gives 409 until then, as now. A change can't be taken back; STOP is the way out. A request to cancel can come when somebody misses it.
+- `plcctl deploy` looks for the new program for 5 seconds. It has to look as long as `change` isn't `null`.
+- `plcctl deploy` calls a program good after 50 scans. A task of 10 seconds has not run then, and its first run can still stop the PLC. So it waits until each task has one end, 30 seconds at most, and otherwise says which tasks it has not seen.
+- Values that are written and alarms that are acknowledged while a change waits go to the old program, and the exchange copies them. Nothing is new there.
+- The retained values are saved before the request and after the exchange, as now.
+
+**Watchdog and hang.** Nothing changes. Both look at the whole scan, and a slice is a number of steps. But the default slice is a fifth of the scan on the laptop of section 8, where a step takes about 1.8 ns. On a PC that is four times slower it is most of the scan, and nobody sees that before there are overruns. So `plcctl deploy` measures it after the first runs, and warns when a scan with a full slice takes more than half of the scan time. For that `/api/status` has `full_slice_us`: the longest call of `Machine::scan` in which the slice was used up, or `null`. `ProgramHost` measures it, because the VM reads no clock.
+
+**Trace.** A sample gets one number of 16 bits, with a bit for each task that ran in that scan. Without it, nobody can tell why an output changed five scans after the input. `PlcProgram` gets `fn tasks_run(&self) -> u16` next to `fault_code`, and the CSV one column at the end. The recording gets 512 bytes larger.
+
+**Scenarios.** `plcctl test` calls the same `Machine::scan` with the same slice, so it sees the same order.
+
+- After `restart = "stop"` the runner calls `drop_runs`.
+- An input reaches a slow task at its next start, and its outputs come at the end of the run. `run_ms = 0`, one scan, is too short to see that. When an `expect` fails on an output or a variable of a PROGRAM that has not ended a run in that step, the message says so.
+- The result of a file tells the starts that were left out. The steps are the same as on the PLC, so a test finds a slice that is too small in the office.
+
+**What is checked before a program runs.**
+
+- `machine.toml` isn't part of the hash of the sources. `program_file::load` compares `steps_per_scan` with the project today. It also has to compare `steps_per_slice`, and the tasks with their programs and times.
+- `TaskInfo::every` is a number of scans. When `plcctl deploy --other-machine` sends a program to a PLC with another scan time, every task runs at another speed, and nothing says so. So `Program` gets `scan_us: u32` from the compiler, and the PLC refuses a program with another scan time (409), also when it has only one task: `plcctl deploy` compares them already, and `--other-machine` can't change this any more.
+
+**What it costs in the scan.** Measured alone, the best and the median of 2,000 times 1,000 on the laptop of section 8, while others were building:
+
+| | Best | Median |
+|---|---|---|
+| look whether it is time, for 16 tasks | 24 ns | 45 ns |
+| put 176 bytes of inputs and outputs away, and take them back | 11 ns | 11 to 13 ns |
+| the states of 16 tasks into the frame | 13 ns | 25 ns |
+
+The states of 16 tasks make a frame 640 bytes larger. For each task, a program has 64 KB for the stack of values and its piece of memory for calls: with 16 tasks 1 MiB and 16 times `call_memory_kib`. An online change needs that twice, so the table in [phase-1.md](phase-1.md) gets about 4 MiB more with the default, and 34 MiB with 1,024 KiB. That is counted, not measured.
+
+**Decided.** Six questions came up here, and the rules of chapter 16 have the answers: tasks count from the last START (R-16.2.1), a change that waits counts no late starts (R-16.2.5), F0008 never comes before 100 ms (R-16.2.6), outputs of a slow task are off until its first run ends (R-16.4.2), and what goes with the program is only `[[tasks]]` (R-16.7.3). The sixth is for tools: `Symbols::meant` and `plcctl` take the last root as the PROGRAM today. They have to look for a name in every root.
+
+## 16. Methods and inheritance
+
+### Layout
+
+The variables of `A` come first in the memory of `B`, at the same places, and then those of `B`. So every method of `A` works on an instance of `B` without knowing it. Its `this_size` is that of `A`.
+
+A block has at least 1 byte, also one without variables. That stays: with interfaces such blocks are normal, and two instances at the same address would be equal in `d = e`.
+
+`Symbols` has one structure for `B` with all variables in it, each with its own name. So paths, the online change and the retain file don't know about inheritance, and a variable that moves from `B` to `A` stays (R-17.7.2).
+
+### Who knows which block an instance is
+
+| Choice | For | Against |
+|---|---|---|
+| A hidden number at the start of each instance | the usual way in other languages | each instance gets larger; the number changes with an online change, so it cuts every array of instances in as many ranges as elements; everything that writes memory can write it |
+| **The one who points to it knows it** | the memory of the instances stays as it is; an instance in a variable needs no number, because the compiler knows its type | an address of an instance is two numbers of 32 bits |
+
+An address on the stack has 64 bits already, and uses 32. The upper half gets the number of the block. The same holds for `this`, for the list of `VAR_IN_OUT`, and for a reference or interface in memory. `AS_BLOCK b` puts the number in, when a variable is passed to a `VAR_IN_OUT` or assigned to an interface.
+
+### Calling the right version
+
+```rust
+pub struct BlockInfo { pub size: u32, pub is: Box<[u16]> }      // the blocks and interfaces that it is, sorted
+pub struct Family {                                             // one for each method, GET, SET and body that can have versions
+    pub in_outs: Box<[u32]>,                                    // length of each VAR_IN_OUT
+    pub first: u16, pub functions: Box<[u16]>,                  // by number of the block; 65535: none
+}
+```
+
+- A method that is declared for the first time, in a block or an interface, starts a family. `OVERRIDE` adds a version to it. When a block implements two interfaces with the same method, its function stands in both.
+- `CALL_V m by` takes an address with its block, looks the function up in one step, and goes on as `CALL_FB`.
+- The compiler uses `CALL_FB` when it knows the version: for a variable, for `SUPER`, and for `THIS` when no block in the program has another version. So a call costs more only when there is something to decide.
+- The parameters stand at the start of the frame, in the order of the declaration. All versions of a family have the same ones (R-17.3.5), so the caller writes them without knowing which version it will be.
+- A `GET` is a function with a result, and a `SET` one with an input. The checker turns `a.P := x` into a call.
+
+### How the verifier proves it
+
+It can't know which block comes. It proves that every one that can come is right:
+
+1. Each function in a family has the same `VAR_IN_OUT` as the family, and is a block function. Its `this_size` is at most the `size` of the block where it stands.
+2. `CALL_V` finds the `VAR_IN_OUT` of the family among those that are given.
+
+And the VM checks, when it runs:
+
+3. The address isn't 0 (F0006), and the instance with the `size` of its block lies in the variables.
+4. The block has a function in this family.
+5. The frames, the references and the number of open calls have room for what this function needs with everything that it calls by name (point 15 of section 6). Otherwise F0007.
+
+So only a `CALL_V` checks, and never a `CALL` or `CALL_FB`: what they need was counted at the `CALL_V` before them, or at the start. Apart from `NULL`, points 3 and 4 can only fail in a made-up file, or by a bug, and give F0005.
+
+## 17. References and interfaces
+
+### In memory
+
+A reference or interface is 8 bytes in a variable: the address, and the number of the block, or 0 when it isn't one. `NULL` is 0. It is loaded, stored and copied like a LINT, so a task never sees half of one. `d = e` compares all 8 bytes, because the first member of a block has the same address as the block.
+
+| Choice | For | Against |
+|---|---|---|
+| Prove for every place in memory that only `REF` writes it | nothing to check when it runs | the verifier must know the type of every byte, and everything that copies memory must respect it. It would be the largest part of the verifier |
+| A number in a table of all variables that somebody refers to | an online change only changes the table | the compiler can't know them: `REF(a[i])`; so the table needs an owner and gets full |
+| **An address that is checked each time** | the verifier stays as it is; everything can copy it | two comparisons for each use |
+
+So three things together make a wrong one impossible.
+
+1. **The compiler** only makes them from `REF`, from an instance and from `NULL`, with the right type (chapter 19).
+2. **`DEREF n`** turns the 8 bytes into an address of `n` bytes on the stack. 0 gives F0006. An address that isn't completely in the variables that keep their value gives F0005. Inputs, outputs, constants and frames lie outside, so not even a made-up file reaches a frame or an output with it. It could write any of its own variables anyway.
+3. **Everything else that writes variables** knows these 8 bytes. The API refuses them. The online change and the start with retained values translate them. `check` for symbols from a file knows them as a type of their own, `TypeDef::Reference` and `TypeDef::Interface`.
+
+`TO_REF` turns an address into the 8 bytes and checks that it is in the variables. `r ?= s` is `CAST k`: it looks for `k` in `is` of the block, and gives the 8 bytes or 0.
+
+`TypeDef::Reference { to }` is the only place where a type may name one that stands behind it, because `Node` can have a reference to `Node`. Nobody who walks through the memory follows it, so there are no circles.
+
+### Online change
+
+The address in a reference is wrong after an online change, because its variable stands somewhere else. The plan from outside can't have the answer, because the program changes references until the last scan. So the scan translates them, with a table that is made outside:
+
+- For each pair of types that are the same by R-14.1.1, the table has the members in order of their old place, each with its new place and its own pair. For arrays it has the old and new bounds and strides.
+- One reference is then a walk from the top: find the member that holds the old address, go to its pair, and stop at the variable that begins there and has the type of the reference, or the block that stands next to the address. It is at most 32 steps deep, with a search in each. Without such a variable the result is `NULL`.
+- The list of all places with a reference in the new program is made outside too, and has at most 4,096 entries (R-19.4.4). I expect about 0.2 microseconds for each, so less than 1 ms for the most and nothing to notice for a hundred. This has to be measured in step 3.1. When it is too slow, the desk translates the last copy of the data beforehand, and the scan only looks at those that changed since then.
+- At an online change no run is open (section 15), so there is no reference in a frame.
+- The scan counts those that became `NULL`, and notes the first 100 places in a list that is in the `Box` already. The report gets them when the `Box` is back.
+
+At the start with retained values the same code runs. The file has all symbols of the program that wrote it, so the old address of a reference leads to a path, also when that variable isn't in the file itself.
+
+### What tools see
+
+`Symbols::path_of(address, type)` makes the path. The way down is the one that finds the instance of a fault today.
+
+| | Shows |
+|---|---|
+| API | `{"name": "Main.r", "type": "REF_TO REAL", "value": "Main.Values[3]"}`, or `null` |
+| tests of a project | `expect = { "Main.r" = "Main.Values[3]" }`, `""` for `NULL` |
+| OPC UA | a String that can't be written |
+| trace | refused, with the advice to record the variable itself |
+
+## 18. The front end, and that nothing gets lost
+
+- **Syntax tree.** `Pou` gets `extends`, `implements`, `methods` and `properties`; `Part` gets `Interface` and `Namespace`. `Step` gets `Deref`, and `Variable` can start with `THIS` or `SUPER`. All `Bad` nodes hold a `Reported`, as now.
+- **Names.** The list of names has the whole name as its key, and a lookup goes through the levels of R-20.1.3. That is built in step 5.1; until then there is one level.
+- **Checked tree.** Methods, `GET`, `SET` and bodies are `Pou`s with an owner, so everything that walks through POUs sees them. `Target` gets `Method { family, version: Option<PouId>, place }`. A property that is written is a call, but keeps its span.
+- **Whole-project checks** at the end, next to the call graph: recursion for each block with its own versions (R-17.6.1), abstract methods, W0104, `written` for each task, W0106 and E0314.
+- **`complete`** also counts methods, both parts of each property, interfaces with what is in them, the entries in `IMPLEMENTS`, and `USING`. For each family it checks that every block that isn't abstract has a function in it. Without that, a missing version would be F0005 in the machine and not an error in the office.
+- **The printer** of the tests writes all new nodes back, and leaving out or doubling a word finds what the parser passes over.
+
+### Tests by another way
+
+| Feature | The second interpreter | The generators in Python |
+|---|---|---|
+| Frames | runs as now; it never had fixed places | `calls.py` gets functions that call each other in every order |
+| Tasks | each task on a thread of its own that waits before each mark. The VM tells how many marks it passed in each slice, and the interpreter lets the task go on for exactly that many | programs that share nothing must give the same with every slice, also with 1 step; programs that share get their order from the simulation |
+| Methods | looks for the version from the block of the instance, by name, without families | random blocks that extend each other, with overrides and `SUPER`, simulated with classes of Python |
+| References | a reference is a path, such as `Values, element 3` | random lists and trees, with objects of Python |
+| Online change | the same path before and after | random programs with members that are added, moved and removed, while references point into them |
+
+The interpreter reads the same checked tree, so it doesn't test the checker. The rule tests, the tables and the generators do. Every new instruction and every new kind of file error goes into the tests of made-up files.
+
+## 19. What it costs
+
+**Frames, as built in step 1.1.** The version before them (`main` of 29 December 2026) against the one with them, on the laptop of section 8 with nothing else of ours running. Microseconds for 10,000 statements.
+
+How fast the loop of the VM is depends on where the linker puts it: the same machine code takes up to 10% more or less time at another start in a cache line of 64 bytes. One build of each version says nothing about 3%. So each number is the mean over the four possible starts, at each start the best of two or three programs that ran in turns, each with 2,000 or 3,000 scans.
+
+To measure in this way again:
+
+1. Build `cargo bench --bench scan --no-run` of `plc-lang` and `plc-vm` for both versions, each in its own target folder. Copy the same `crates/plc-lang/benches/scan.rs` to the old version.
+2. In a copy of the source, add six small functions `#[no_mangle] #[inline(never)] pub extern "C" fn pad_a() -> u32 { 1 }` up to `pad_f` to the bench, and a `#[used]` static that holds them. Find the name of `Machine::scan` with `nm`. Link four times with `RUSTFLAGS="-Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--symbol-ordering-file=FILE"`, where FILE has 0, 1, 3 or 6 of these names and then that of the scan. Check with `nm` that the address of the scan ends on four different multiples of 16 within 64.
+3. Run the eight programs in turns, one at a time, on one core (`--cpuset-cpus 5`), two rounds or more. Nothing else may build meanwhile. Take the best of each program for each line, and then the mean over the four starts.
+
+`objdump -d` of `Machine::scan` tells more than a clock when two versions differ a little: count the accesses to `(%rsp)` on the way from one jump of the loop to the next.
+
+| Programs in ST (`cargo bench -p plc-lang --bench scan`) | Before | With frames | |
+|---|---|---|---|
+| `a := b + c;` with DINT | 60.0 | 58.4 | -2.7% |
+| the same with `VAR_TEMP` of the PROGRAM | 61.5 | 59.0 | -4.0% |
+| BOOL | 99.7 | 94.4 | -5.4% |
+| REAL | 127.8 | 125.3 | -2.0% |
+| IF | 45.6 | 44.4 | -2.6% |
+| CASE | 103.9 | 105.5 | +1.5% |
+| FOR over an array | 243.0 | 238.9 | -1.7% |
+| block with a timer | 87.7 | 84.7 | -3.4% |
+| block with a variable index | 107.0 | 102.5 | -4.1% |
+| block in a block | 84.0 | 83.2 | -0.9% |
+| `VAR_TEMP` in a block | 70.7 | 69.2 | -2.1% |
+| functions in a block | 113.8 | 111.8 | -1.7% |
+| function | 114.7 | 109.7 | -4.4% |
+| function with a variable | 113.4 | 110.6 | -2.5% |
+| function in a function | 157.6 | 148.7 | -5.6% |
+| function with a `VAR_IN_OUT` | 73.5 | 65.9 | -10.2% |
+| function with strings | 208.3 | 203.3 | -2.4% |
+
+The programs of `cargo bench -p plc-vm` give the same picture: every line of the scan between -10.4% and +0.5%. Reading the file of 80,000 instructions takes 3% longer, 2.2 ms, because the verifier proves more.
+
+The first version was up to 13% slower. Three things made up for it, and more:
+
+- The PROGRAM keeps fixed addresses.
+- What only calls need is in memory, so the loop has more registers.
+- The steps and the number of values on the stack are one variable (section 7). This helps every program, with or without frames.
+
+**What isn't built yet**, measured before in a copy of the VM:
+
+| One call or statement | ns |
+|---|---|
+| a method with one statement, version known | 11 |
+| the same through an interface or a reference, with all checks | 12 |
+| `r^ := r^ + 1;`, where `a := a + 1` takes about 7 | 12 |
+
+Not measured yet: the second loop with the marks, putting a task aside, which I expect to take less than a microsecond, and translating references.
+
+## 20. The steps
+
+Each step ends with `cargo xtask ci` green, takes its rules out of `rules-pending.txt`, and changes the rules of part 1 that its chapter names. "A" and "B" can work at the same time. What they share is fixed before they start: the types that this file shows.
+
+| Step | A | B | Done when |
+|---|---|---|---|
+| **1. Tasks** | | | |
+| 1.1 | Frames in the VM, the verifier and the emitter, `.plcb` version 4. The language doesn't change | | all tests of before pass, and no line of the benchmark is more than 3% slower. **Built**; what is left stands below the table |
+| 1.2 | VM: tasks, marks, slices, images, F0008 | `[[tasks]]` in plc-project (16.1); compiler: more PROGRAMs, marks, `written` for each task, W0106, W0107, E0314 | the second interpreter agrees for random slices |
+| 1.3 | runtime: scan, status, online change that waits, retain | plc-testing, `plcctl`, API and MCP with tasks | rules of 16.7 with the real scan |
+| 1.4 | an example with two tasks | generator for tasks; review | the review has no open findings |
+| **2. Methods** | | | |
+| 2.1 | parser and printer for all of chapters 17 and 18 | VM: families, `AS_BLOCK`, `CALL_V`, verifier, made-up files | both alone, with their own tests |
+| 2.2 | checker: methods, properties, who can use what | checker: `EXTENDS`, versions, `THIS`, `SUPER`, recursion for each block | after a common start with the names of a block |
+| 2.3 | layout, emitter, `complete`, F0007 | second interpreter, generator with classes, table by hand | both agree |
+| 2.4 | online change, retain, paths | an example; review | |
+| **3. Interfaces** | | | |
+| 3.1 | references and interfaces in `Symbols`, in the plan, the translation in the scan, the API and tests of a project | checker for chapter 18 | |
+| 3.2 | emitter, `?=`, F0006 | interpreter, generator, the line of fifty devices as an example; review | |
+| **4. References** | | | |
+| 4.1 | checker and emitter for chapter 19 | generator with lists and trees, online change while they point somewhere | |
+| 4.2 | the recipe manager as an example | review | |
+| **5. The gaps** | each alone, in this order | | |
+| 5.1 | namespaces and `USING` | dates and the clock | |
+| 5.2 | `ARRAY[*]` | enumerations with a base type, the bits of a value | |
+
+- **Left in 1.1:** the comparison of random programs (`--test compare`) and the whole `cargo xtask ci` with the last change of the loop in `run.rs`; the other thirteen of sixteen deliberate mistakes; a file with retained variables from the version before, read by this one; and merging `main` again.
+- **1.1 goes first and alone in the VM.** It changes the ground under everything, and changes nothing that a user sees. So every test of today is a test for it.
+- References and interfaces have the same form in memory, so the hard half of step 4 is in 3.1. That is why interfaces come first.
+- The syntax of methods and interfaces is built once, in 2.1. Until step 3, an interface gives E0204 after it was read.
+- Before 2.1, somebody with edition 4 of the standard (2025) compares the properties. Its table of contents says that it has them. We have only seen that table, so chapter 17 follows TwinCAT.
+
+## 21. Three programs
+
+How the language reads when people use it. These become examples, with tests, in the steps above.
+
+### A line of fifty devices
+
+```iecst
+TYPE
+    DeviceState : (Stopped, Starting, Running, Faulted);
+END_TYPE
+
+INTERFACE Device
+    METHOD Start
+    END_METHOD
+    METHOD Stop
+    END_METHOD
+    METHOD Run                                   // once in each scan
+    VAR_INPUT
+        Reset : BOOL;
+    END_VAR
+    END_METHOD
+    PROPERTY State : DeviceState
+        GET
+        END_GET
+    END_PROPERTY
+END_INTERFACE
+
+(* What every device does in the same way. A new kind only says how it knows that it runs. *)
+FUNCTION_BLOCK ABSTRACT BaseDevice IMPLEMENTS Device
+VAR_INPUT
+    StartTime : TIME := T#3s;
+END_VAR
+VAR_OUTPUT
+    Contactor : BOOL;
+END_VAR
+VAR
+    Now     : DeviceState;
+    Late    : TON;
+    NotRunning : ALARM := (Text := 'The device stopped, or did not start in time');
+END_VAR
+
+METHOD Start
+    IF Now = DeviceState#Stopped THEN
+        Now := DeviceState#Starting;
+    END_IF;
+END_METHOD
+
+METHOD Stop
+    IF Now <> DeviceState#Faulted THEN
+        Now := DeviceState#Stopped;
+    END_IF;
+END_METHOD
+
+METHOD Run
+VAR_INPUT
+    Reset : BOOL;
+END_VAR
+    Late(IN := Now = DeviceState#Starting, PT := StartTime);
+    CASE Now OF
+        DeviceState#Starting:
+            IF IsRunning() THEN
+                Now := DeviceState#Running;
+            ELSIF Late.Q THEN
+                Now := DeviceState#Faulted;
+            END_IF;
+        DeviceState#Running:
+            IF NOT IsRunning() THEN
+                Now := DeviceState#Faulted;
+            END_IF;
+        DeviceState#Faulted:
+            IF Reset THEN
+                Now := DeviceState#Stopped;
+            END_IF;
+    END_CASE;
+    Contactor := Now = DeviceState#Starting OR Now = DeviceState#Running;
+    NotRunning(Signal := Now = DeviceState#Faulted, Ack := Reset);
+END_METHOD
+
+METHOD PROTECTED ABSTRACT IsRunning : BOOL
+END_METHOD
+
+PROPERTY State : DeviceState
+GET
+    State := Now;
+END_GET
+END_PROPERTY
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK Belt EXTENDS BaseDevice
+VAR_INPUT
+    Contact : BOOL;                              // of the contactor
+END_VAR
+
+METHOD PROTECTED OVERRIDE IsRunning : BOOL
+    IsRunning := Contact;
+END_METHOD
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK Drive EXTENDS BaseDevice
+VAR_INPUT
+    Speed, Wanted : REAL;
+END_VAR
+
+METHOD PROTECTED OVERRIDE IsRunning : BOOL
+    IsRunning := Speed > 0.9 * Wanted;
+END_METHOD
+END_FUNCTION_BLOCK
+
+PROGRAM Main
+VAR
+    Belts   : ARRAY[1..40] OF Belt;
+    Drives  : ARRAY[1..10] OF Drive;
+    Line    : ARRAY[1..50] OF Device;            // in the order of the machine
+    RunLine, Reset : BOOL;
+    AllRun  : BOOL;
+    i       : INT;
+END_VAR
+    // Left out here: the inputs of each device, and its contactor on an output. RunLine and
+    // Reset come from the screen.
+    FOR i := 1 TO 40 DO
+        Line[i] := Belts[i];
+    END_FOR;
+    FOR i := 1 TO 10 DO
+        Line[40 + i] := Drives[i];
+    END_FOR;
+
+    // From the last to the first: each one starts when everything behind it runs, and stops
+    // when something behind it stops. So nothing runs onto a belt that stands still.
+    AllRun := TRUE;
+    FOR i := 50 TO 1 BY -1 DO
+        IF RunLine AND AllRun THEN
+            Line[i].Start();
+        ELSE
+            Line[i].Stop();
+        END_IF;
+        Line[i].Run(Reset := Reset);
+        AllRun := AllRun AND Line[i].State = DeviceState#Running;
+    END_FOR;
+END_PROGRAM
+```
+
+**Judgement.** This is what the user asked for: fifty devices, one loop, and a new kind of device in ten lines. In TIA the same machine is fifty calls, or an array for each kind with a loop for each. A few things showed while writing.
+
+- `Line` is filled in every scan. That should cost less than a microsecond, and it is right after an online change with one more belt. Filling it once, in the first scan, would leave the new place `NULL`, and the line would stop with F0006. The example should say so.
+- All alarms have the same text, and only the path tells which device it is. That is right for the PLC, and a screen should show the path as a name. A text with a value in it is not in the first version of the alarms.
+- `ABSTRACT`, `PROTECTED` and `OVERRIDE` in a row are a lot for somebody from TIA. Each one catches a real mistake, and an example is the best place to learn them.
+
+### Recipes
+
+```iecst
+TYPE
+    Recipe : STRUCT
+        Name        : STRING[20];
+        Temperature : REAL;
+        Duration    : TIME;
+    END_STRUCT;
+END_TYPE
+
+VAR_GLOBAL RETAIN
+    Recipes : ARRAY[1..100] OF Recipe;           // the operator changes them on a screen
+END_VAR
+
+FUNCTION FindRecipe : REF_TO Recipe              // NULL when there is none
+VAR_INPUT
+    Name : STRING[20];
+END_VAR
+VAR
+    i : INT;
+END_VAR
+    FOR i := 1 TO 100 DO
+        IF Recipes[i].Name = Name THEN
+            FindRecipe := REF(Recipes[i]);
+            RETURN;
+        END_IF;
+    END_FOR;
+END_FUNCTION
+
+FUNCTION_BLOCK RecipeManager
+VAR_OUTPUT
+    Active : Recipe;                             // a copy, so nobody changes a batch that runs
+END_VAR
+VAR
+    Source : REF_TO Recipe;                      // where it came from
+END_VAR
+
+METHOD Load : BOOL                               // FALSE when there is no such recipe
+VAR_INPUT
+    Name : STRING[20];
+END_VAR
+VAR
+    Found : REF_TO Recipe;
+END_VAR
+    Found := FindRecipe(Name);
+    IF Found = NULL THEN
+        RETURN;
+    END_IF;
+    Source := Found;
+    Active := Source^;
+    Load := TRUE;
+END_METHOD
+
+METHOD Save                                      // what the operator changed during the batch
+    IF Source <> NULL THEN
+        Source^ := Active;
+    END_IF;
+END_METHOD
+END_FUNCTION_BLOCK
+
+PROGRAM Main
+VAR RETAIN
+    Manager : RecipeManager;                     // goes on with the same recipe after a restart
+END_VAR
+VAR
+    Wanted  : STRING[20];                        // this and the next two come from the screen
+    LoadNow, SaveNow : BOOL;
+    Unknown : BOOL;
+    Setpoint : REAL;
+END_VAR
+    IF LoadNow THEN
+        Unknown := NOT Manager.Load(Wanted);
+        LoadNow := FALSE;
+    END_IF;
+    IF SaveNow THEN
+        Manager.Save();
+        SaveNow := FALSE;
+    END_IF;
+    Setpoint := Manager.Active.Temperature;
+END_PROGRAM
+```
+
+**Judgement.** It reads well, and `NULL` as "not found" is clearer than an index of 0. In TIA and in most TwinCAT projects, `FindRecipe` gives a number, and everybody checks it differently.
+
+- The first version of this example let `Setpoint` read `Source^.Temperature`. Then somebody who edits a recipe on the screen changes the batch that runs. So the example copies, and keeps the reference only for `Save`. A reference is for "which one", not for "give me the value".
+- After an online change that adds a member to `Recipe`, `Source` still points to the same recipe. In TwinCAT before version 4026 a pointer keeps the old address, and this program could write over other variables.
+- The reference helps less than methods do here. That agrees with the order of the steps.
+
+### A fast and a slow task
+
+```iecst
+TYPE
+    Stroke : STRUCT
+        Number : UDINT;                          // 0: none yet
+        Count  : INT;                            // how many values are in Force
+        Force  : ARRAY[1..200] OF REAL;          // one for each millisecond
+    END_STRUCT;
+    Verdict : STRUCT
+        Number  : UDINT;
+        IsGood  : BOOL;
+        Highest : REAL;
+        Work    : REAL;
+    END_STRUCT;
+END_TYPE
+
+VAR_GLOBAL
+    LastStroke  : Stroke;                        // written by Press
+    LastVerdict : Verdict;                       // written by Quality
+END_VAR
+
+PROGRAM Press                                    // every 1 ms
+VAR
+    Sensor AT %IW64  : INT;
+    Reject AT %QX0.0 : BOOL;
+    IsDown AT %IX0.0 : BOOL;
+    Now    : Stroke;
+    i      : INT;
+END_VAR
+    IF IsDown AND i < 200 THEN
+        i := i + 1;
+        Now.Force[i] := Sensor * 0.1;
+    ELSIF NOT IsDown AND i > 0 THEN
+        Now.Number := Now.Number + 1;
+        Now.Count := i;
+        LastStroke := Now;                       // 808 bytes, and nobody sees half of it
+        i := 0;
+    END_IF;
+    Reject := LastVerdict.Number > 0 AND LastVerdict.Number = LastStroke.Number
+        AND NOT LastVerdict.IsGood;
+END_PROGRAM
+
+PROGRAM Quality                                  // every 20 ms
+VAR
+    Mine   : Stroke;
+    Result : Verdict;
+    i      : INT;
+END_VAR
+    IF LastStroke.Number = Result.Number THEN
+        RETURN;                                  // nothing new
+    END_IF;
+    Mine := LastStroke;
+    Result.Number := Mine.Number;
+    Result.Highest := 0.0;
+    Result.Work := 0.0;
+    FOR i := 1 TO Mine.Count DO                  // Press runs in between, and that is fine
+        Result.Highest := MAX(Result.Highest, Mine.Force[i]);
+        Result.Work := Result.Work + Mine.Force[i];
+    END_FOR;
+    Result.IsGood := Result.Highest < 900.0 AND Result.Work > 20000.0;
+    LastVerdict := Result;
+END_PROGRAM
+```
+
+```toml
+[[tasks]]
+name = "press"
+every_ms = 1
+programs = ["Press"]
+
+[[tasks]]
+name = "quality"
+every_ms = 20
+programs = ["Quality"]
+```
+
+**Judgement.** The pattern is the whole lesson: each structure has one writer, and goes over with one assignment. There is no lock and no handshake. The same in TwinCAT needs `FB_IecCriticalSection` or two buffers with a flag, and in TIA a copy with alarms disabled.
+
+- What looks wrong is right here: `Reject` reads three members of `LastVerdict` in one statement, so they belong together. Over two statements they would too, because a slow task never interrupts a fast one. Only the slow side has to be careful, and it copies first.
+- `IF LastStroke.Number = Result.Number` and `Mine := LastStroke` are two statements. A new stroke can come between them. Then `Mine` has the newer one, and nothing is wrong. The example should say why.
+- Whoever forgets the copy and reads `LastStroke.Force[i]` in the loop gets values of two strokes. This is the one trap, and W0107 warns about it: `Press` writes `LastStroke` as a whole, and the loop reads its parts (section 15).
+- The first version of this program had two mistakes that have nothing to do with tasks: it added up old values after a short stroke, and it rejected a part before the first stroke. A test of the project finds both. The examples get those tests.

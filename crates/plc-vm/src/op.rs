@@ -186,7 +186,7 @@ pub enum Need {
     MoreThan(u32),
     /// `count * stride` of this entry of `Program::indexes`.
     Array(u16),
-    /// The length of this reference in `Program::refs`.
+    /// The length of this reference of the current function.
     Ref(u16),
     /// `this_size` of this function.
     Instance(u16),
@@ -208,12 +208,14 @@ pub enum Reach {
     Memory(u32),
     /// `this_size` of the current function minus this.
     This(u32),
+    /// `window` of the current function minus this.
+    Frame(u32),
     /// What was behind the address that was taken, minus this.
     Rest(u32),
     /// What was behind the address that was taken, minus `(count - 1) * stride` of this entry
     /// of `Program::indexes`.
     Element(u16),
-    /// The length of this reference in `Program::refs`.
+    /// The length of this reference of the current function.
     Ref(u16),
 }
 
@@ -270,13 +272,23 @@ pub enum Flow {
     Case(u16),
 }
 
+/// Where the place in an instruction counts from.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Within {
+    /// The start of the memory.
+    Memory,
+    /// The current instance.
+    This,
+    /// The frame of the current function.
+    Frame,
+}
+
 /// An access whose place is in the instruction itself.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct StaticAccess {
-    /// Counts from the start of the current instance instead of the memory.
-    pub this: bool,
+    pub within: Within,
     pub at: u32,
-    /// `at + len` must be inside. For `ADDR` and `ADDR_THIS` this is 1.
+    /// `at + len` must be inside. For `ADDR`, `ADDR_THIS` and `ADDR_FRAME` this is 1.
     pub len: u32,
 }
 
@@ -284,8 +296,9 @@ macro_rules! ops {
     ($($(#[$doc:meta])* $code:literal $text:literal $name:ident $({ $($field:ident: $ty:ty),* })?;)*) => {
         /// One instruction.
         ///
-        /// `at` is an address, `offset` counts from the start of an instance, `to` is the number
-        /// of an instruction. `unsigned` is true for ULINT and LWORD only; all smaller types fit
+        /// `at` is an address, `offset` counts from the start of an instance or frame, `by` is how
+        /// far the frame of the called function is from this one, `to` is the number of an
+        /// instruction. `unsigned` is true for ULINT and LWORD only; all smaller types fit
         /// in a signed 64-bit number. `dst`, `src`, `a` and `b` of the string instructions are
         /// maximum lengths, 1 to 254.
         #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -357,8 +370,8 @@ ops! {
     0x04 "AND_JUMP" AndJump { to: u32 };
     0x05 "OR_JUMP" OrJump { to: u32 };
     0x06 "CASE" Case { table: u16 };
-    0x07 "CALL" Call { function: u16 };
-    0x08 "CALL_FB" CallFb { function: u16 };
+    0x07 "CALL" Call { function: u16, by: u32 };
+    0x08 "CALL_FB" CallFb { function: u16, by: u32 };
 
     0x10 "PUSH_B" PushB { value: bool };
     0x11 "PUSH_I" PushI { value: i32 };
@@ -373,6 +386,8 @@ ops! {
     0x19 "REF_GET" RefGet { slot: u16 };
     0x1A "REF_SET" RefSet { slot: u16 };
     0x1B "DROP" Drop;
+    0x1C "ADDR_FRAME" AddrFrame { offset: u32 };
+    0x1D "REF_ARG" RefArg { slot: u16 };
 
     0x20 "LOAD" Load { ty: MemType, at: u32 };
     0x21 "LOAD_THIS" LoadThis { ty: MemType, offset: u32 };
@@ -382,6 +397,8 @@ ops! {
     0x25 "STORE_AT" StoreAt { ty: MemType };
     0x26 "COPY" Copy { len: u32 };
     0x27 "ZERO" Zero { len: u32 };
+    0x28 "LOAD_FRAME" LoadFrame { ty: MemType, offset: u32 };
+    0x29 "STORE_FRAME" StoreFrame { ty: MemType, offset: u32 };
 
     0x30 "ADD" Add { ty: IntType };
     0x31 "SUB" Sub { ty: IntType };
@@ -464,7 +481,8 @@ ops! {
 const _: () = assert!(size_of::<Op>() == 8);
 
 impl Op {
-    /// What it takes from the stack and puts back, when the next instruction follows.
+    /// What it takes from the stack and puts back, when the next instruction follows. The
+    /// `VAR_IN_OUT` of a call aren't on the stack: `REF_ARG` hands them on.
     pub fn effect(&self) -> Effect {
         const TB: Take = Take::Is(Slot::B);
         const TI: Take = Take::Is(Slot::I);
@@ -488,7 +506,7 @@ impl Op {
             | Self::AndJump { .. }
             | Self::OrJump { .. } => e(&[TB], NONE),
             Self::Case { .. } => e(&[TI], NONE),
-            Self::CallFb { function } => e(&[Take::Address(Need::Instance(function))], NONE),
+            Self::CallFb { function, .. } => e(&[Take::Address(Need::Instance(function))], NONE),
 
             Self::PushB { .. } => e(&[], B),
             Self::PushI { .. } | Self::PushI64 { .. } | Self::Now => e(&[], I),
@@ -496,6 +514,7 @@ impl Op {
             Self::PushD { .. } => e(&[], D),
             Self::Addr { at } => e(&[], &[Give::Address(Reach::Memory(at))]),
             Self::AddrThis { offset } => e(&[], &[Give::Address(Reach::This(offset))]),
+            Self::AddrFrame { offset } => e(&[], &[Give::Address(Reach::Frame(offset))]),
             Self::Offset { offset } => e(
                 &[Take::Address(Need::MoreThan(offset))],
                 &[Give::Address(Reach::Rest(offset))],
@@ -506,11 +525,16 @@ impl Op {
             ),
             Self::RefGet { slot } => e(&[], &[Give::Address(Reach::Ref(slot))]),
             Self::RefSet { slot } => e(&[Take::Address(Need::Ref(slot))], NONE),
+            Self::RefArg { .. } => e(&[bytes(1)], NONE),
             Self::Drop => e(&[Take::Any], NONE),
 
-            Self::Load { ty, .. } | Self::LoadThis { ty, .. } => e(&[], &[Give::Is(ty.slot())]),
+            Self::Load { ty, .. } | Self::LoadThis { ty, .. } | Self::LoadFrame { ty, .. } => {
+                e(&[], &[Give::Is(ty.slot())])
+            }
             Self::LoadAt { ty } => e(&[bytes(ty.size())], &[Give::Is(ty.slot())]),
-            Self::Store { ty, .. } | Self::StoreThis { ty, .. } => e(&[Take::Is(ty.slot())], NONE),
+            Self::Store { ty, .. } | Self::StoreThis { ty, .. } | Self::StoreFrame { ty, .. } => {
+                e(&[Take::Is(ty.slot())], NONE)
+            }
             Self::StoreAt { ty } => e(&[Take::Is(ty.slot()), bytes(ty.size())], NONE),
             Self::Copy { len } => e(&[bytes(len), bytes(len)], NONE),
             Self::Zero { len } => e(&[bytes(len)], NONE),
@@ -608,16 +632,20 @@ impl Op {
 
     /// The memory that the instruction names itself.
     pub const fn static_access(&self) -> Option<StaticAccess> {
-        let (this, at, len) = match *self {
-            Self::Load { ty, at } | Self::Store { ty, at } => (false, at, ty.size()),
+        let (within, at, len) = match *self {
+            Self::Load { ty, at } | Self::Store { ty, at } => (Within::Memory, at, ty.size()),
             Self::LoadThis { ty, offset } | Self::StoreThis { ty, offset } => {
-                (true, offset, ty.size())
+                (Within::This, offset, ty.size())
             }
-            Self::Addr { at } => (false, at, 1),
-            Self::AddrThis { offset } => (true, offset, 1),
+            Self::LoadFrame { ty, offset } | Self::StoreFrame { ty, offset } => {
+                (Within::Frame, offset, ty.size())
+            }
+            Self::Addr { at } => (Within::Memory, at, 1),
+            Self::AddrThis { offset } => (Within::This, offset, 1),
+            Self::AddrFrame { offset } => (Within::Frame, offset, 1),
             _ => return None,
         };
-        Some(StaticAccess { this, at, len })
+        Some(StaticAccess { within, at, len })
     }
 
     /// Whether the numbers that need nothing else to be checked are in their range: bits,
