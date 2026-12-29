@@ -34,6 +34,9 @@ const ERROR: u8 = 0x10;
 #[derive(Clone, Debug)]
 pub struct Kind {
     pub name: &'static str,
+    pub vendor_id: u32,
+    pub product_code: u32,
+    pub revision: u32,
     pub input_bits: u8,
     pub output_bits: u8,
     pub has_watchdog: bool,
@@ -52,6 +55,8 @@ pub struct Device {
     /// The register for the watchdog time keeps its value, as in a device without a watchdog.
     pub ignores_watchdog_time: bool,
     pub refuses_op: bool,
+    /// Simulates a slave failing to process its PDI datagram so its WKC contribution is omitted.
+    pub drop_wkc: bool,
     pub watchdog_trips: u32,
 }
 
@@ -71,6 +76,7 @@ impl Device {
             needs_data: kind.input_bits + kind.output_bits > 0,
             ignores_watchdog_time: false,
             refuses_op: false,
+            drop_wkc: false,
             watchdog_trips: 0,
         }
     }
@@ -148,12 +154,16 @@ impl Device {
             let part = &mut data[logical - start..logical - start + len];
             if kind & 1 != 0 && self.state() & 0x0F >= SAFE_OP {
                 part.copy_from_slice(&self.memory[physical..physical + len]);
-                counter += 1;
+                if !self.drop_wkc {
+                    counter += 1;
+                }
             }
             if kind & 2 != 0 && self.state() & 0x0F >= SAFE_OP {
                 self.memory[physical..physical + len].copy_from_slice(part);
                 self.last_frame = Instant::now();
-                counter += 2;
+                if !self.drop_wkc {
+                    counter += 2;
+                }
             }
         }
         if counter > 0 {
@@ -190,7 +200,9 @@ impl Device {
 /// The content of the EEPROM of ETG.2010, without a mailbox.
 fn eeprom(kind: &Kind) -> Vec<u8> {
     let mut bytes = vec![0; 0x80];
-    bytes[0x10..0x14].copy_from_slice(&2u32.to_le_bytes()); // vendor
+    bytes[0x10..0x14].copy_from_slice(&kind.vendor_id.to_le_bytes());
+    bytes[0x14..0x18].copy_from_slice(&kind.product_code.to_le_bytes());
+    bytes[0x18..0x1C].copy_from_slice(&kind.revision.to_le_bytes());
     let mut category = |number: u16, content: &[u8]| {
         let words = content.len().div_ceil(2);
         bytes.extend_from_slice(&number.to_le_bytes());

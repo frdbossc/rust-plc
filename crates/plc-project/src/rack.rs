@@ -448,6 +448,9 @@ mod tests {
             role: String::new(),
             address_range: address_range.to_string(),
             description: String::new(),
+            vendor_id: None,
+            product_code: None,
+            revision: None,
         }
     }
 

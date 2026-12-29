@@ -10,11 +10,13 @@ use plc_rt::{
     monotonic_now_ns, spsc_channel, triple_buffer_of, SpscConsumer, SpscProducer,
     TripleBufferReader, TripleBufferWriter,
 };
-use plc_vm::memory::{INPUTS_START, OUTPUTS_START};
-use plc_vm::{Alarm, CopyPlan, IoBytes, Machine, VmFault};
+use plc_vm::memory::{DATA_START, INPUTS_START, OUTPUTS_START};
+use plc_vm::{
+    Alarm, CopyPlan, Elementary, IoBytes, Kind, Machine, Place, Symbols, TypeDef, VmFault,
+};
 
 use crate::alarms::{self, Event, Follow, Report, Reporter, Reports, Watch};
-use crate::{io, Image};
+use crate::{io, Image, AI_CHANNELS, ENCODERS};
 
 /// Programs that can be on their way. The service sends one at a time.
 const CHANGES: usize = 4;
@@ -61,10 +63,99 @@ pub struct Snapshot {
     pub alarms: Box<[alarms::Moment]>,
 }
 
+/// Pre-resolved byte offsets for optional terminal-status BOOL arrays in the program.
+/// Resolved once outside the scan loop so each scan only performs direct byte writes.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct StatusBindings {
+    ai_error: [Option<u32>; AI_CHANNELS],
+    ai_overrange: [Option<u32>; AI_CHANNELS],
+    ai_underrange: [Option<u32>; AI_CHANNELS],
+    enc_error: [Option<u32>; ENCODERS],
+}
+
+impl StatusBindings {
+    fn resolve(symbols: &Symbols) -> Self {
+        let program = program_name(symbols);
+        Self {
+            ai_error: std::array::from_fn(|i| find_bool_offset(symbols, program, "IO_AI_ERROR", i)),
+            ai_overrange: std::array::from_fn(|i| {
+                find_bool_offset(symbols, program, "IO_AI_OVERRANGE", i)
+            }),
+            ai_underrange: std::array::from_fn(|i| {
+                find_bool_offset(symbols, program, "IO_AI_UNDERRANGE", i)
+            }),
+            enc_error: std::array::from_fn(|i| {
+                find_bool_offset(symbols, program, "IO_ENC_ERROR", i)
+            }),
+        }
+    }
+
+    /// Writes current terminal status flags directly into VM memory.
+    /// Zero allocations, zero locks, zero symbol lookups.
+    fn write(&self, machine: &mut Machine, image: &Image) {
+        for (slot, status) in self.ai_error.iter().zip(&image.ai_status) {
+            if let Some(offset) = *slot {
+                machine.write(offset, &[u8::from(status.error)]);
+            }
+        }
+        for (slot, status) in self.ai_overrange.iter().zip(&image.ai_status) {
+            if let Some(offset) = *slot {
+                machine.write(offset, &[u8::from(status.overrange)]);
+            }
+        }
+        for (slot, status) in self.ai_underrange.iter().zip(&image.ai_status) {
+            if let Some(offset) = *slot {
+                machine.write(offset, &[u8::from(status.underrange)]);
+            }
+        }
+        for (slot, encoder) in self.enc_error.iter().zip(&image.encoders_in) {
+            if let Some(offset) = *slot {
+                machine.write(offset, &[u8::from(encoder.error)]);
+            }
+        }
+    }
+}
+
+fn program_name(symbols: &Symbols) -> Option<&str> {
+    symbols.roots.iter().rev().find_map(|root| {
+        matches!(
+            symbols.get(root.ty),
+            Some(TypeDef::Structure {
+                kind: Kind::Program,
+                ..
+            })
+        )
+        .then_some(root.name.as_str())
+    })
+}
+
+fn find_bool_offset(
+    symbols: &Symbols,
+    program: Option<&str>,
+    array: &str,
+    index: usize,
+) -> Option<u32> {
+    let leaf = symbols
+        .find(&format!("{array}[{index}]"))
+        .or_else(|| symbols.find(&format!("{}.{array}[{index}]", program?)))?;
+    let Place::Byte(offset) = leaf.place else {
+        return None;
+    };
+    if offset < DATA_START {
+        return None;
+    }
+    matches!(
+        symbols.get(leaf.ty),
+        Some(TypeDef::Elementary(Elementary::Bool))
+    )
+    .then_some(offset)
+}
+
 /// A program with everything that belongs to it in the scan.
 pub struct Loaded {
     machine: Machine,
     alarms: Watch,
+    bindings: StatusBindings,
     copies: TripleBufferWriter<Snapshot>,
     generation: u32,
 }
@@ -75,6 +166,27 @@ impl Loaded {
     pub fn new(
         machine: Machine,
         alarms: &[Arc<Alarm>],
+        generation: u32,
+    ) -> (Self, TripleBufferReader<Snapshot>) {
+        Self::with_bindings(machine, alarms, StatusBindings::default(), generation)
+    }
+
+    /// Like [`Loaded::new`], resolving optional terminal-status BOOL arrays from `symbols` once
+    /// outside the scan loop.
+    pub fn with_symbols(
+        machine: Machine,
+        alarms: &[Arc<Alarm>],
+        symbols: &Symbols,
+        generation: u32,
+    ) -> (Self, TripleBufferReader<Snapshot>) {
+        let bindings = StatusBindings::resolve(symbols);
+        Self::with_bindings(machine, alarms, bindings, generation)
+    }
+
+    fn with_bindings(
+        machine: Machine,
+        alarms: &[Arc<Alarm>],
+        bindings: StatusBindings,
         generation: u32,
     ) -> (Self, TripleBufferReader<Snapshot>) {
         let alarms = Watch::new(alarms, machine.data());
@@ -89,6 +201,7 @@ impl Loaded {
         let loaded = Self {
             machine,
             alarms,
+            bindings,
             copies,
             generation,
         };
@@ -317,9 +430,10 @@ impl ScanProgram {
         }
     }
 
-    /// One scan of the program, `dt_ns` after the one before, and a look at its alarms. Also after an error: what was called
-    /// before it counts.
+    /// One scan of the program, `dt_ns` after the one before, and a look at its alarms. Also
+    /// after an error: what was called before it counts.
     pub fn run(&mut self, cycle: u64, dt_ns: u64, image: &mut Image) -> Result<(), VmFault> {
+        self.active.bindings.write(&mut self.active.machine, image);
         let mut bytes = io::from_image(image);
         let result = self.active.machine.scan(dt_ns, &mut bytes);
         io::outputs_to_image(&bytes, image);

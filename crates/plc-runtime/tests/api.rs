@@ -99,11 +99,11 @@ fn read_routes_have_the_fields_of_the_contract() {
         plc.get("/api/tags"),
         json!([
             { "name": "Lamp.On", "address": "%QX0.0", "type": "BOOL", "safety": false,
-              "comment": "A lamp", "value": true },
+              "comment": "A lamp", "value": true, "quality": "good" },
             { "name": "main.count", "address": "", "type": "INT", "safety": false,
-              "comment": "", "value": 0 },
+              "comment": "", "value": 0, "quality": "good" },
             { "name": "Unused", "address": "", "type": "REAL", "safety": true,
-              "comment": "", "value": null },
+              "comment": "", "value": null, "quality": "bad" },
         ])
     );
     let hardware = plc.get("/api/hardware");

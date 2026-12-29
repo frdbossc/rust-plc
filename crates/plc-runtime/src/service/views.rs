@@ -325,6 +325,8 @@ pub struct TagView {
     pub comment: String,
     /// `null` when the tag has no address and no variable has its name.
     pub value: Json,
+    /// `"good"`, `"uncertain"`, or `"bad"`.
+    pub quality: &'static str,
 }
 
 #[derive(Debug, Serialize)]

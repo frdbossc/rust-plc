@@ -136,7 +136,8 @@ impl Desk {
     /// second part goes to the scan.
     pub fn new(artifact: Artifact, machine: Machine) -> (Self, ScanProgram) {
         let alarms = list_alarms(&artifact);
-        let (loaded, copies) = Loaded::new(machine, &alarms, FIRST_GENERATION);
+        let (loaded, copies) =
+            Loaded::with_symbols(machine, &alarms, &artifact.symbols, FIRST_GENERATION);
         let (scan, lines, reports) = ScanProgram::new(loaded);
         let desk = Self {
             book: Book::new(reports, FIRST_GENERATION, Arc::clone(&alarms)),
@@ -403,7 +404,8 @@ impl Desk {
             .map_err(|e| ServiceError::Conflict(e.to_string()))?;
         let alarms = list_alarms(artifact);
         let machine = Machine::new(artifact.program.clone());
-        let (program, copies) = Loaded::new(machine, &alarms, generation);
+        let (program, copies) =
+            Loaded::with_symbols(machine, &alarms, &artifact.symbols, generation);
         let change = Box::new(Change {
             program,
             alarms: Follow::new(&old_alarms, &alarms, &plan),
