@@ -90,7 +90,10 @@ fn a_test_run_ends_by_itself() {
 #[test]
 fn a_test_run_that_fails_ends_at_once_with_1() {
     let project = Project::new(SOURCE);
-    project.write("machine.toml", b"[plc]\nname = \"P\"\n");
+    project.write(
+        "machine.toml",
+        b"[plc]\nname = \"P\"\nscan_period_us = 5000\n",
+    );
     let nobody = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -317,6 +320,7 @@ fn answers(address: SocketAddr) -> bool {
 fn a_stderr_that_nobody_reads_holds_up_nothing() {
     let device = Device::start();
     let project = Project::on_modbus(ON, device.address);
+    project.set_period_us(ON, 500);
     let address = free_port();
     let mut command = runtime(&[
         "--no-rt",
