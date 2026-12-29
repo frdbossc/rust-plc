@@ -159,8 +159,9 @@ impl Project {
     /// Loads `machine.toml` and `tags.toml`, and checks them and the rack. The program is read
     /// later, with [`Project::sources`]. Without `tags.toml` the tag list is empty.
     pub fn load(dir: &Path) -> Result<Project, ProjectError> {
-        let config = parse::machine(&read(dir, MACHINE_FILE)?)?;
-        let tags = match fs::read_to_string(dir.join(TAGS_FILE)) {
+        let machine = read(dir, MACHINE_FILE).map_err(|e| io_error(MACHINE_FILE, &e))?;
+        let config = parse::machine(&machine)?;
+        let tags = match read(dir, TAGS_FILE) {
             Ok(text) => parse::tags(&text)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(io_error(TAGS_FILE, &e)),
@@ -184,8 +185,13 @@ impl Project {
     }
 }
 
-fn read(dir: &Path, file: &str) -> Result<String, ProjectError> {
-    fs::read_to_string(dir.join(file)).map_err(|e| io_error(file, &e))
+fn read(dir: &Path, file: &str) -> io::Result<String> {
+    let path = dir.join(file);
+    // Reading a pipe or a device would never end.
+    if !fs::metadata(&path)?.is_file() {
+        return Err(io::Error::other("this is not a file that can be read"));
+    }
+    fs::read_to_string(path)
 }
 
 fn io_error(file: &str, e: &io::Error) -> ProjectError {

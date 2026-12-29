@@ -7,10 +7,12 @@ use plc_testing::report::{Coverage, ScenarioResult};
 use plc_testing::{junit, runner, scenario};
 use serde_json::Value;
 
+use crate::args::DeployOptions;
 use crate::client::{Plc, Status};
 use crate::diagnostic::{Diagnostic, SCENARIO_FILE};
+use crate::disk::write_atomically;
 use crate::output::Outcome;
-use crate::project::{check, report, write_atomically, Checked};
+use crate::project::{check, report, Checked};
 use crate::remote::show;
 use crate::watch;
 
@@ -155,12 +157,22 @@ fn describe(result: &ScenarioResult, lines: &mut Vec<String>) {
     }
 }
 
-pub fn deploy_command(dir: &Path, skip_tests: bool, other_machine: bool, url: &str) -> Outcome {
+pub fn deploy_command(dir: &Path, options: &DeployOptions, url: &str) -> Outcome {
     let checked = match check(dir) {
         Ok(checked) => checked,
         Err(outcome) => return outcome,
     };
-    let mut outcome = if skip_tests {
+    let crc = checked.artifact.program.id;
+    if let Some(planned) = options.crc.filter(|planned| *planned != crc) {
+        let text = format!(
+            "the files have changed since the plan: they make program {crc}, not {planned}. \
+             Nothing was sent"
+        );
+        return report(Outcome::ok(), &checked.warnings)
+            .field("crc", crc)
+            .fail(text);
+    }
+    let mut outcome = if options.skip_tests {
         let mut outcome = report(Outcome::ok(), &checked.warnings);
         outcome.note("warning: the tests were skipped, this program is not tested");
         outcome
@@ -174,14 +186,13 @@ pub fn deploy_command(dir: &Path, skip_tests: bool, other_machine: bool, url: &s
 
     // The bytes that were tested are the bytes that are sent and written.
     let bytes = &checked.bytes;
-    let crc = checked.artifact.program.id;
     let plc = Plc::new(url);
     outcome = outcome
-        .field("skipped_tests", skip_tests)
+        .field("skipped_tests", options.skip_tests)
         .field("crc", crc)
         .field("url", plc.url());
     // First what will happen, so that it is on the screen also when the change goes wrong.
-    let before = match ready(&plc, &checked, other_machine) {
+    let before = match ready(&plc, &checked, options.other_machine) {
         Ok(status) => status,
         Err(e) => return outcome.fail(e),
     };
@@ -229,7 +240,12 @@ pub fn deploy_command(dir: &Path, skip_tests: bool, other_machine: bool, url: &s
                 .text(state_after(&before, &after))
                 .field("state", &after.state)
                 .field("fault", &after.fault);
-            if after.is_in("FAULT") && !before.is_in("FAULT") {
+            if after.crc != u64::from(crc) {
+                problems.push(format!(
+                    "another program came in between: the PLC has {}, not {crc}",
+                    after.crc
+                ));
+            } else if after.is_in("FAULT") && !before.is_in("FAULT") {
                 problems.push(why_it_stopped(&after, &kept));
             }
         }
@@ -285,11 +301,14 @@ pub fn plan_command(dir: &Path, other_machine: bool, url: &str) -> Outcome {
         Err(outcome) => return outcome,
     };
     let outcome = report(Outcome::ok(), &checked.warnings);
+    let crc = checked.artifact.program.id;
     let plc = Plc::new(url);
     let plan = ready(&plc, &checked, other_machine).and_then(|_| plc.plan_program(&checked.bytes));
     match plan {
         Ok(plan) => outcome
             .text(show::change("this change would keep", &plan))
+            .text(format!("this is program {crc}"))
+            .field("crc", crc)
             .field("url", plc.url())
             .field("change", plan),
         Err(e) => outcome.fail(e),
@@ -299,25 +318,27 @@ pub fn plan_command(dir: &Path, other_machine: bool, url: &str) -> Outcome {
 /// The status before the change, of the right machine.
 fn ready(plc: &Plc, checked: &Checked, other_machine: bool) -> Result<Status, String> {
     let status = plc.status()?;
-    if !other_machine {
-        same_machine(plc, &status, &checked.project)?;
+    match is_other_machine(plc, &status, &checked.project) {
+        Some(why) if !other_machine => Err(format!(
+            "{why}. Nothing was sent; --other-machine deploys anyway"
+        )),
+        _ => Ok(status),
     }
-    Ok(status)
 }
 
 /// A program belongs to one machine: the PLC has to have the name and the scan period of the
-/// project.
-fn same_machine(plc: &Plc, status: &Status, project: &Project) -> Result<(), String> {
+/// project. The text says what differs.
+pub fn is_other_machine(plc: &Plc, status: &Status, project: &Project) -> Option<String> {
     let ours = &project.config.plc;
     if status.name == ours.name && status.period_us == Some(ours.scan_period_us) {
-        return Ok(());
+        return None;
     }
     let period = status
         .period_us
         .map_or_else(|| "unknown".to_string(), |us| format!("{us} us"));
-    Err(format!(
+    Some(format!(
         "the PLC at {} is \"{}\" with a scan period of {period}, the project is \"{}\" with \
-         {} us. Nothing was sent; --other-machine deploys anyway",
+         {} us",
         plc.url(),
         status.name,
         ours.name,

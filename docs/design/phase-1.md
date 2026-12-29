@@ -19,12 +19,15 @@ The compiler never runs inside `plc-runtime`. The runtime loads only a `.plcb` f
 | `plc-vm` | `plc-core` | no, but `alloc` |
 | `plc-lang` | `plc-vm` | yes |
 | `plc-project` | nothing of ours | yes |
+| `plc-http` | nothing of ours, but it holds the web page of `plc-runtime` | yes |
 | `plc-rt`, `plc-fieldbus`, `plc-sim` | `plc-core` (fieldbus and sim also `plc-rt`) | yes |
 | `plc-testing` | `plc-vm`, `plc-project`, `plc-core` (`plc-lang` for its tests) | yes |
 | `plc-runtime` | all except `plc-lang` and `plc-testing` | yes |
-| `plc-cli` | `plc-lang`, `plc-project`, `plc-testing`, `plc-vm`, `plc-fieldbus` | yes |
+| `plc-cli` | `plc-fieldbus`, `plc-http`, `plc-lang`, `plc-project`, `plc-testing`, `plc-vm` | yes |
 
-`plc-runtime` uses `plc-lang` only as a dev-dependency, for its tests.
+`plc-runtime` uses `plc-lang` only as a dev-dependency, for its tests, and `plc-cli` uses `plc-runtime` in the same way, on Linux only.
+
+`plcctl` and the crates it uses also run on Windows, where CI tests them. `plc-runtime` is for Linux.
 
 ## plc-vm
 
@@ -309,7 +312,7 @@ Limits:
 
 Together that is about 450 MiB with the default `memory_kib` of 1024, and 670 MiB with the highest of 16384. Measured with clients that do all of this at the same time: 89 and 381 MiB without alarms, and 256 MiB with a `memory_kib` of 2048 and 5,000 alarms with paths of almost 4,000 characters. `--opcua-port` adds up to 200 MiB for 16 clients on this computer. A PLC that nobody asks for anything takes 10 MiB, and 86 with 16 MiB of variables.
 
-A request with an `Origin` header that isn't this server is refused with 403, and so is a `Host` header that isn't an IP address, `localhost` or the host of `--http`. This counts for every path. No `Access-Control-Allow-*` headers.
+A request with an `Origin` header that isn't this server is refused with 403, and so is a `Host` header that isn't an IP address, `localhost` or the host of `--http`. This counts for every path. No `Access-Control-Allow-*` headers. Every answer has `Content-Security-Policy: frame-ancestors 'none'`: another web page could show this one in a frame, and lead a click to its buttons.
 
 ### MCP
 
@@ -401,14 +404,17 @@ A step restarts the PLC when it says so, sets inputs, runs, then checks. Keys ar
 | `plcctl fmt DIR [--check]` | formats `.st` files under `src/` into the canonical layout | 0 ok, 1 errors or needs formatting (`--check`) |
 | `plcctl hw scan --interface IF [-o FILE]` | scans an EtherCAT bus up to PRE-OP and writes `hardware.toml` (`[[rack.slots]]` with vendor/product/revision and IEC start addresses) | 0 ok, 1 scan error |
 | `plcctl deploy DIR` | test, send the program to the PLC, write `build/program.plcb`, and look whether it runs. See [Deploy](#deploy) | 1 when the PLC is another machine, refuses the program or goes to FAULT with it |
+| `plcctl serve DIR` | opens the project for the Workbench and for agents, on `127.0.0.1` only. See [Serve](#serve) | 1 when it can't start; otherwise it runs until it is stopped |
 | `plcctl status`, `vars [PREFIX]`, `set NAME VALUE`, `io`, `start`, `stop`, `reset`, `force`, `unforce`, `alarms`, `ack`, `events`, `trace` | the HTTP API | 1 on an error from the PLC |
 
-All take `--json`. Commands that talk to a PLC, and `deploy`, take `--url` (default `http://127.0.0.1:8080`; `http://` may be left out; there is no TLS and no proxy). Exit code 2 is wrong usage.
+All take `--json`. Commands that talk to a PLC, `deploy` and `serve` take `--url` (default `http://127.0.0.1:8080`; `http://` may be left out; there is no TLS and no proxy). Exit code 2 is wrong usage.
 
 ```text
-plcctl deploy DIR [--skip-tests] [--other-machine]
-                                     --skip-tests prints a warning
+plcctl deploy DIR [--skip-tests] [--other-machine] [--crc N]
+                                     --skip-tests prints a warning; --crc sends nothing when
+                                     the files make another program than N, which --plan showed
 plcctl deploy DIR --plan             only shows the report. Runs no tests, writes and sends nothing
+plcctl serve DIR [--port 8090]       port 0 takes a free one
 plcctl vars [PREFIX]                 such as `vars Main.Pump`; at most 10000
 plcctl set NAME VALUE                asks the PLC for the type, refuses a wrong value without sending it
 plcctl force ADDRESS VALUE           such as `force IX0.0 1`; the `%` is optional
@@ -433,17 +439,23 @@ plcctl trace [--csv | --rearm]
 
 `deploy` compiles once: the bytes that it tests are the bytes that it sends and writes. In this order:
 
-1. Compile and test.
+1. Compile, compare with `--crc`, and test.
 2. Read the status. Nothing is sent when the PLC's `name` or `period_us` differs from the project's `name` or `scan_period_us`; the error shows both. `--other-machine` goes on anyway.
 3. Ask the PLC what becomes of its variables, and show it.
 4. `PUT /api/program`. After a refusal `deploy` stops. After a 503 or a lost connection nobody knows whether the change still happens, so that is a warning and `deploy` goes on; the report of step 3 is then the only one.
 5. Read the status until `program.crc` is the one of the new program. After 5 s without it, `deploy` fails.
 6. Write `build/program.plcb`. Not earlier: `plc-runtime` loads this file at its next start, and a program that the PLC refused must not run then. When the file can't be written, `deploy` fails and says that the PLC runs a program that a restart doesn't load.
-7. When the PLC is in RUN, let it run 50 scans, or as many as fit in 2 s. Then show the state. A FAULT that wasn't there before step 4 is exit code 1 with the text of the fault. In another state the program doesn't run yet, and `deploy` says so with exit code 0.
+7. When the PLC is in RUN, let it run 50 scans, or as many as fit in 2 s. Then show the state. When the PLC has another program by now, somebody else sent one, and `deploy` fails. A FAULT that wasn't there before step 4 is exit code 1 with the text of the fault. In another state the program doesn't run yet, and `deploy` says so with exit code 0.
 
 A program can pass its tests and still stop in the PLC, because the PLC keeps the values of the old one and a scenario starts without them. The error then says how to find and correct such a value. The file is written also in this case: it is what the PLC has.
 
 After a refusal `build/program.plcb` is still the old program, but the files in `src/` are the new ones. When that folder is also the one of `plc-runtime`, its next start stops with exit code 2 until somebody runs `plcctl build` or puts the old files back.
+
+### Serve
+
+`plcctl serve DIR` gives the web page of the PLC together with the files of the project, over HTTP: reading and writing them, and `check`, `build`, `test`, `plan`, `deploy` and `online`. These run the same functions as the commands here and give the same JSON. Every other request under `/api` goes on to the PLC. The rules, the requests and the limits are in [serve.md](serve.md).
+
+It keeps nothing, so git and an editor can work in the folder at the same time. Each change and each result of a command is a line on stderr. `plc-http` holds what it shares with `plc-runtime`: the check of `Origin` and `Host`, the limits of bodies and connections, the form of an error, and the page.
 
 ### Problems
 
@@ -474,7 +486,8 @@ A problem is `{"severity": "error"/"warning", "file", "line": number or null, "c
 | `test` | `problems` (project warnings and scenario files that didn't load), `scenarios` |
 | `explain` | `code`, `kind` (`"error"`, `"warning"`, `"fault"` or `"retired"`), `summary`, `explanation` |
 | `deploy` | those of `test` (only `problems` with `--skip-tests`), `skipped_tests`, `crc`, `url`, `change`: the report of the PLC (left out when it gave none), `state` and `fault`: as in the status, after the change |
-| `deploy --plan` | `problems`, `url`, `change` |
+| `deploy --plan` | `problems`, `crc` of the program, `url`, `change` |
+| `serve` | `url` of the page, and `plc`: the URL of the PLC. One line when it is ready |
 | `status`, `vars`, `io`, `events`, `trace` | `data`: the body of the API answer |
 | `trace --csv` | `data`: `{"csv": text}` |
 | `set` | `data`: `{"name", "type", "value", "sent"}`. `value` is what the PLC has afterwards |

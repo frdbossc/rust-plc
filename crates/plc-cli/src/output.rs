@@ -71,13 +71,23 @@ impl Outcome {
         push_line(&mut self.stderr, line);
     }
 
+    /// Why the command failed.
+    pub fn error(&self) -> Option<&str> {
+        self.fields.get("error")?.as_str()
+    }
+
+    /// What `--json` prints.
+    pub fn document(&self) -> Value {
+        let mut document = Map::new();
+        document.insert("ok".to_string(), Value::Bool(self.code == 0));
+        document.extend(self.fields.clone());
+        Value::Object(document)
+    }
+
     /// Writes the output. A closed pipe is not an error.
     pub fn emit(self, json: bool) -> ExitCode {
         let stdout = if json {
-            let mut document = Map::new();
-            document.insert("ok".to_string(), Value::Bool(self.code == 0));
-            document.extend(self.fields);
-            format!("{}\n", Value::Object(document))
+            format!("{}\n", self.document())
         } else {
             self.stdout
         };

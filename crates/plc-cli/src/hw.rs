@@ -6,8 +6,8 @@ use plc_fieldbus::scan::{render_hardware_toml, scan_interface, ScannedDevice};
 use serde::Serialize;
 
 use crate::args::HwCommand;
+use crate::disk::write_atomically;
 use crate::output::Outcome;
-use crate::project::write_atomically;
 
 #[derive(Serialize)]
 struct DeviceSummary {

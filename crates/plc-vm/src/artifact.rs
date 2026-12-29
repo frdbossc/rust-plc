@@ -35,13 +35,16 @@ pub struct Artifact {
 
 /// SHA-256 of all source files, given as path and text: for each file, by order of path, the
 /// length of the path as 8 bytes, the path, the length of the text as 8 bytes and the text.
-/// The order in `files` doesn't matter.
+/// The order in `files` doesn't matter, and CR LF counts as LF: git may give the same file other
+/// line ends on another PC.
 pub fn source_hash(files: &[(String, Vec<u8>)]) -> [u8; 32] {
     let mut files: Vec<_> = files.iter().collect();
     files.sort();
     let mut hash = Sha256::new();
     for (path, text) in files {
-        for part in [path.as_bytes(), text] {
+        let is_kept = |i: &usize| text[*i..].first_chunk() != Some(b"\r\n");
+        let text: Vec<u8> = (0..text.len()).filter(is_kept).map(|i| text[i]).collect();
+        for part in [path.as_bytes(), &text] {
             hash.update((part.len() as u64).to_le_bytes());
             hash.update(part);
         }

@@ -1,9 +1,7 @@
 //! The HTTP API and the web page. Runs on its own thread, and only translates between HTTP and
 //! [`Service`].
 
-mod body;
 mod connections;
-mod guard;
 
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,19 +9,20 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use axum::body::{to_bytes, Body, Bytes};
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{header, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
+use plc_http::body::{self, Limit};
+use plc_http::error;
 use serde::Deserialize;
 use serde_json::{json, Map, Value as Json};
 use tokio::sync::oneshot;
 
-use self::body::Limit;
-use self::connections::Lane;
+use self::connections::{Lane, Lanes};
 use crate::mcp;
 use crate::service::{Result, Service, ServiceError, Upload, DEFAULT_HISTORY, DEFAULT_PAGE};
 
@@ -79,7 +78,7 @@ impl HttpServer {
                         return;
                     };
                     tokio::select! {
-                        () = connections::serve(listener, router) => {}
+                        () = plc_http::connections::serve(listener, router) => {}
                         _ = stopped => {}
                     }
                 });
@@ -114,18 +113,7 @@ type Shared = State<Arc<Service>>;
 /// `host` is the name or address the server listens on.
 fn router(service: Arc<Service>, host: &str) -> Router {
     let router = Router::new()
-        .route(
-            "/",
-            get(|| page("text/html", include_str!("workbench/index.html"))),
-        )
-        .route(
-            "/workbench.css",
-            get(|| page("text/css", include_str!("workbench/workbench.css"))),
-        )
-        .route(
-            "/workbench.js",
-            get(|| page("text/javascript", include_str!("workbench/workbench.js"))),
-        )
+        .merge(plc_http::workbench())
         .route(
             "/api/status",
             get(|State(s): Shared| read(s, Service::status)),
@@ -191,17 +179,18 @@ fn router(service: Arc<Service>, host: &str) -> Router {
 
 /// What counts for every request, also one for an address that doesn't exist.
 fn protect(router: Router, host: &str) -> Router {
-    let guard = Arc::new(guard::Guard::new(host));
-    router
+    let router = router
         .layer(middleware::from_fn(receive))
-        .layer(middleware::from_fn_with_state(guard, guard::check))
-        .layer(middleware::from_fn(finish))
+        .layer(middleware::from_fn_with_state(
+            Lanes::new(),
+            connections::with_lanes,
+        ));
+    plc_http::protect(router, host)
 }
 
 /// Takes the whole body before anything else happens, and not for ever. Bodies that may be long
 /// are for their handler, which first makes sure that there are not too many of them.
 async fn receive(request: Request, next: Next) -> Response {
-    connections::request_begins();
     let is_long = matches!(
         (request.method(), request.uri().path()),
         (&Method::PUT, PROGRAM_PATH) | (&Method::POST, PLAN_PATH | MCP_PATH)
@@ -214,42 +203,6 @@ async fn receive(request: Request, next: Next) -> Response {
         Ok((body, _)) => next.run(Request::from_parts(parts, body.into())).await,
         Err(refused) => refused,
     }
-}
-
-/// Turns every error into `{"error": text}`, also those of axum itself.
-async fn finish(method: Method, uri: Uri, request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    let status = response.status();
-    let is_json = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .is_some_and(|t| t == "application/json");
-    if (status.is_client_error() || status.is_server_error()) && !is_json {
-        let allow = response.headers_mut().remove(header::ALLOW); // of a 405
-        let detail = to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap_or_default();
-        let detail = match String::from_utf8_lossy(&detail).trim() {
-            "" => format!(
-                "{method} {}: {}",
-                uri.path(),
-                status.canonical_reason().unwrap_or("error")
-            ),
-            text => text.to_string(),
-        };
-        response = error(status, &detail);
-        if let Some(allow) = allow {
-            response.headers_mut().insert(header::ALLOW, allow);
-        }
-    }
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-}
-
-fn error(status: StatusCode, text: &str) -> Response {
-    json_response(status, &json!({ "error": text }))
 }
 
 fn json_response(status: StatusCode, body: &Json) -> Response {
@@ -269,11 +222,6 @@ fn answer(status: StatusCode, content_type: &'static str, body: String) -> Respo
             error(StatusCode::SERVICE_UNAVAILABLE, text)
         }
     }
-}
-
-async fn page(content_type: &'static str, content: &'static str) -> Response {
-    let content_type = format!("{content_type}; charset=utf-8");
-    ([(header::CONTENT_TYPE, content_type)], content).into_response()
 }
 
 /// Runs `work` where it may block. A panic in it becomes an error 500.
@@ -364,8 +312,7 @@ fn status_of(error: &ServiceError) -> StatusCode {
 
 /// The body as JSON. The content type doesn't matter, so `curl -d` works as it is.
 fn parse<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T> {
-    serde_json::from_slice(body)
-        .map_err(|e| ServiceError::Invalid(format!("the body is not what is expected here: {e}")))
+    plc_http::parse_object(body).map_err(ServiceError::Invalid)
 }
 
 /// A body like `{"value": true}`.
@@ -467,9 +414,10 @@ async fn post_command(State(s): Shared, body: Bytes) -> Response {
     struct Command {
         command: String,
     }
-    let is_stop = body.len() <= SHORT_BODY
-        && parse::<Command>(&body).is_ok_and(|body| body.command == "stop");
-    let lane = if is_stop { Lane::Stop } else { Lane::Request };
+    let lane = match plc_http::is_stop(&body) {
+        true => Lane::Stop,
+        false => Lane::Request,
+    };
     change_in(lane, s, move |s| {
         s.command(&parse::<Command>(&body)?.command)
     })

@@ -32,6 +32,16 @@ jobs:
           key: ${{ matrix.step }}
       - run: cargo xtask ${{ matrix.step }}
 
+  # What people use on their own PC. `plc-runtime` is for Linux.
+  windows:
+    name: windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test -p plc-lang -p plc-vm -p plc-project -p plc-testing -p plc-http -p plc-cli
+
   deny:
     name: deny
     runs-on: ubuntu-latest

@@ -9,10 +9,10 @@ use http_body_util::BodyExt;
 use hyper::body::Body as _;
 use tokio::time::{timeout, timeout_at, Instant};
 
-use super::error;
+use crate::error;
 
-/// Of every request, except a program or an MCP message. Far more than the longest one needs: all
-/// simulated inputs at once.
+/// Of every request that isn't for a file, a program or an MCP message. Far more than the longest
+/// one needs: all simulated inputs at once.
 pub const SHORT: usize = 16 * 1024;
 /// How long a client that is refused may go on sending, so that it gets to read the answer.
 const REFUSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -53,7 +53,7 @@ pub async fn take<P>(
         if len > SHORT && permitted.is_none() {
             permitted = permit();
             if permitted.is_none() {
-                let text = "the PLC has too many long requests at the moment";
+                let text = "there are too many long requests at the moment";
                 let answer = error(StatusCode::SERVICE_UNAVAILABLE, text);
                 return Err(refuse(body, answer).await);
             }

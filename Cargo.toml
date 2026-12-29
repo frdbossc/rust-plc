@@ -9,6 +9,7 @@ members = [
     "crates/plc-sim",
     "crates/plc-fieldbus",
     "crates/plc-project",
+    "crates/plc-http",
     "crates/plc-testing",
     "crates/plc-runtime",
     "crates/plc-cli",

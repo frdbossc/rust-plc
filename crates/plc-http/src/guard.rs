@@ -36,7 +36,7 @@ impl Guard {
     fn check(&self, headers: &HeaderMap) -> Result<(), &'static str> {
         let host = single(headers, header::HOST).ok_or("the Host header is missing or wrong")?;
         if !self.allows_host(host) {
-            return Err("this Host is not allowed. Use the IP address of the PLC or localhost");
+            return Err("this Host is not allowed. Use the IP address or localhost");
         }
         if headers.contains_key(header::ORIGIN) {
             let same = single(headers, header::ORIGIN)
@@ -77,7 +77,7 @@ fn is_port(text: &str) -> bool {
 pub async fn check(State(guard): State<Arc<Guard>>, request: Request, next: Next) -> Response {
     match guard.check(request.headers()) {
         Ok(()) => next.run(request).await,
-        Err(text) => super::error(StatusCode::FORBIDDEN, text),
+        Err(text) => crate::error(StatusCode::FORBIDDEN, text),
     }
 }
 

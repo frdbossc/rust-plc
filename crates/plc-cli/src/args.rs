@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use plc_project::Address;
+use serde::Deserialize;
 
 const DEFAULT_URL: &str = "http://127.0.0.1:8080";
 
@@ -51,20 +52,40 @@ pub enum Command {
     /// Build, test, then send the program to the PLC
     Deploy {
         dir: PathBuf,
-        /// Send the program without running the tests
-        #[arg(long)]
-        skip_tests: bool,
-        /// Send it although the PLC has another name or scan period than the project
-        #[arg(long)]
-        other_machine: bool,
+        #[command(flatten)]
+        options: DeployOptions,
         /// Only show what would happen to the variables. Runs no tests, writes and sends nothing
-        #[arg(long, conflicts_with = "skip_tests")]
+        #[arg(long, conflicts_with_all = ["skip_tests", "crc"])]
         plan: bool,
+        #[command(flatten)]
+        plc: PlcArgs,
+    },
+    /// Open the project for the Workbench, in the browser on this PC, and for agents
+    Serve {
+        dir: PathBuf,
+        /// Port on 127.0.0.1; 0 takes a free one
+        #[arg(long, default_value_t = 8090)]
+        port: u16,
         #[command(flatten)]
         plc: PlcArgs,
     },
     #[command(flatten)]
     Remote(Remote),
+}
+
+/// Also the body of a deploy with `plcctl serve`.
+#[derive(Args, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeployOptions {
+    /// Send the program without running the tests
+    #[arg(long)]
+    pub skip_tests: bool,
+    /// Send it although the PLC has another name or scan period than the project
+    #[arg(long)]
+    pub other_machine: bool,
+    /// Send nothing when the files make another program than this one, which --plan has shown
+    #[arg(long)]
+    pub crc: Option<u32>,
 }
 
 #[derive(Subcommand)]

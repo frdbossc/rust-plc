@@ -1486,15 +1486,20 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 name = "plc-cli"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "clap",
  "jiff",
  "plc-fieldbus",
+ "plc-http",
  "plc-lang",
  "plc-project",
+ "plc-runtime",
  "plc-testing",
  "plc-vm",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "tokio",
  "toml",
  "ureq",
 ]
@@ -1513,6 +1518,19 @@ dependencies = [
  "plc-core",
  "plc-rt",
  "rustix 1.1.7",
+]
+
+[[package]]
+name = "plc-http"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1548,12 +1566,10 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "clap",
- "http-body-util",
- "hyper",
- "hyper-util",
  "opcua-kit",
  "plc-core",
  "plc-fieldbus",
+ "plc-http",
  "plc-lang",
  "plc-project",
  "plc-rt",

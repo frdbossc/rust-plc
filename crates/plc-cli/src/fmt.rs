@@ -6,8 +6,9 @@ use plc_lang::{codes, format as format_st};
 use plc_project::{Problem, Project, SourceError};
 
 use crate::diagnostic::{Diagnostic, PROJECT_FILE};
+use crate::disk::write_atomically;
 use crate::output::Outcome;
-use crate::project::{report, write_atomically};
+use crate::project::report;
 
 pub fn fmt_command(dir: &Path, check: bool) -> Outcome {
     let project_problems = |problems: Vec<Problem>| -> Vec<Diagnostic> {

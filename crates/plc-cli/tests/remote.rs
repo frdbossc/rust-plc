@@ -639,6 +639,30 @@ fn deploy_fails_when_the_new_program_stops() {
     assert_eq!(json["change"]["kept"], 7);
 }
 
+/// Otherwise each of two deploys at the same time says that it worked.
+#[test]
+fn deploy_fails_when_another_program_came_in_between() {
+    let project = Folder::tested();
+    let (sent, looks) = (AtomicU32::new(1), AtomicU32::new(0));
+    let stub = Stub::start(move |request: &Request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("PUT", "/api/program") => sent.store(crc_of(&request.body), Ordering::Relaxed),
+            ("GET", "/api/status") => {
+                let crc = sent.load(Ordering::Relaxed);
+                // The first two looks after the change find the new program.
+                let is_later = crc != 1 && looks.fetch_add(1, Ordering::Relaxed) > 1;
+                return status("Demo", 1000, if is_later { 7 } else { crc });
+            }
+            _ => {}
+        }
+        answer(request)
+    });
+    let run = call(&stub, &["deploy", project.arg()]);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    let text = "another program came in between: the PLC has 7, not ";
+    assert!(run.stderr.contains(text), "{}", run.stderr);
+}
+
 #[test]
 fn deploy_says_when_the_program_does_not_run_yet() {
     let project = Folder::tested();

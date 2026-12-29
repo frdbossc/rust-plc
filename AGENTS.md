@@ -14,6 +14,7 @@ plc-runtime --project DIR --fieldbus sim --no-rt
 plcctl deploy DIR --plan    # which variables a change would keep, add and lose
 plcctl deploy DIR    # test, then an online change of the running PLC
 plcctl vars Main.Pump       # values, by full path
+plcctl serve DIR     # all of this over HTTP, on http://127.0.0.1:8090/api/project
 plcctl alarms               # active or waiting; `plcctl ack PATH` when a person has seen it
 ```
 

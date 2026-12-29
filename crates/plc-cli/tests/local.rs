@@ -222,6 +222,22 @@ fn building_twice_gives_the_same_bytes() {
     assert_eq!(files_in(&project.path().join("build")), ["program.plcb"]);
 }
 
+/// git can give the same commit other line ends on another PC.
+#[test]
+fn line_ends_make_no_other_program() {
+    let build = |source: &str| {
+        let project = Folder::project();
+        project.write("src/main.st", source);
+        let run = plcctl(&["build", project.arg()]);
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        fs::read(project.path().join("build/program.plcb")).unwrap()
+    };
+    let source = SOURCE.replace("    Edge(", "    (* two\n lines *) Edge(");
+    let bytes = build(&source);
+    assert!(bytes == build(&source.replace('\n', "\r\n")));
+    assert!(bytes != build(&source.replace("two", "2")));
+}
+
 #[test]
 fn a_failed_build_writes_nothing() {
     let project = Folder::project();
