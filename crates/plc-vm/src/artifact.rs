@@ -127,10 +127,15 @@ impl Artifact {
         verify(&program).map_err(ArtifactError::Program)?;
         let checked = symbols.check(program.data_end);
         checked.map_err(ArtifactError::Symbols)?;
+        let names = symbols.check_standard_names();
+        names.map_err(ArtifactError::Symbols)?;
         if !lines.check(program.code.len()) {
             return Err(ArtifactError::Lines);
         }
-        if !alarms.check(&symbols) {
+        // An alarm that runs and isn't in the list would come without anybody seeing it.
+        let runs_alarm = |op: &Op| matches!(op, Op::RunAlarm { .. });
+        let is_missing = alarms.0.is_empty() && program.code.iter().any(runs_alarm);
+        if is_missing || !alarms.check(&symbols) {
             return Err(ArtifactError::Alarms);
         }
         Ok(Self {

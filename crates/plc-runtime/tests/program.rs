@@ -152,9 +152,9 @@ fn many_changes_of_a_running_plc() {
     let source = |extra: usize| {
         let more: String = (0..extra).map(|n| format!("x{n} : LINT; ")).collect();
         format!(
-            "VAR {more} Scans : LINT; t : TON; Late : BOOL; END_VAR
+            "VAR {more} Scans : LINT; t : TON; Wrong : BOOL; END_VAR
              Scans := Scans + 1; t(IN := TRUE, PT := T#1h); %QX0.0 := TRUE;
-             IF t.ET <> (Scans - 1) * T#5ms THEN Late := TRUE; END_IF;"
+             IF t.ET <> TIME() THEN Wrong := TRUE; END_IF;"
         )
     };
     let programs: Vec<_> = (0..8).map(|n| compile(&source(n * 5 % 8))).collect();
@@ -170,7 +170,7 @@ fn many_changes_of_a_running_plc() {
         let now = scans();
         assert!(now > last, "{now} after {last}");
         last = now;
-        assert_eq!(plc.variable("Main.Late"), false, "round {round}");
+        assert_eq!(plc.variable("Main.Wrong"), false, "round {round}");
         assert_eq!(plc.get("/api/io")["dq"][0], 1);
     }
     assert_eq!(plc.state(), "RUN");
@@ -305,4 +305,59 @@ fn a_tag_without_its_variable_is_a_warning_also_after_a_change() {
         "{}",
         plc.get("/api/events")
     );
+}
+
+#[test]
+fn program_fault_latches_and_applies_configured_safe_outputs() {
+    // Test division by zero, array out-of-bounds, and endless loop with [safe_outputs].
+    let cases = [
+        (
+            "VAR Scans : INT; d : INT := 0; x : INT; END_VAR
+             Scans := Scans + 1; %QX0.0 := TRUE; %QW66 := 777; x := 10 / d;",
+            "F0002",
+        ),
+        (
+            "VAR Scans : INT; a : ARRAY[1..3] OF INT; i : INT := 4; END_VAR
+             Scans := Scans + 1; %QX0.0 := TRUE; %QW66 := 777; a[i] := 1;",
+            "F0001",
+        ),
+        (
+            "VAR Scans : INT; END_VAR
+             Scans := Scans + 1; %QX0.0 := TRUE; %QW66 := 777; WHILE TRUE DO ; END_WHILE;",
+            "F0004",
+        ),
+    ];
+    for (source, expected_code) in cases {
+        let project = Project::new(source);
+        let machine = format!(
+            "{}\n[safe_outputs]\n\"%QX0.1\" = true\n\"%QW64\" = 1234\n",
+            common::MACHINE
+        );
+        project.write("machine.toml", machine.as_bytes());
+        let plc = project.start();
+        let status = plc.wait_for("/api/status", |s| s["state"] == "FAULT");
+        assert_eq!(status["fault"]["code"], 1);
+        assert!(
+            status["fault"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected_code),
+            "{status}"
+        );
+
+        // Wait several cycles and prove the program does NOT run again after latching FAULT.
+        let fault_cycle = status["cycle"].as_u64().unwrap();
+        plc.wait_for("/api/status", |s| {
+            s["cycle"].as_u64() > Some(fault_cycle + 5)
+        });
+        assert_eq!(plc.state(), "FAULT");
+        assert_eq!(plc.variable("Main.Scans"), 1, "{expected_code}");
+
+        // Safe outputs are applied (%QX0.1 = bit 1 = 2, %QW64 = 1234), unconfigured go off (0).
+        let io = plc.get("/api/io");
+        assert_eq!(io["dq"][0], 2, "{expected_code}: {io}");
+        assert_eq!(io["aq"][0], 1234, "{expected_code}: {io}");
+        assert_eq!(io["aq"][1], 0, "{expected_code}: {io}");
+        assert!(plc.runtime.shutdown());
+    }
 }

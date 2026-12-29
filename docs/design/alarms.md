@@ -11,10 +11,9 @@ Each rule here has a number, and a test names it. The rules of the block itself 
 ```iecst
 FUNCTION_BLOCK Valve
 VAR_INPUT
-    Open : BOOL;
+    Open, IsOpen : BOOL;
 END_VAR
 VAR
-    IsOpen  : BOOL;
     Timeout : ALARM := (Class := AlarmClass#Error, Text := 'The valve did not open in time');
 END_VAR
     Timeout(Signal := Open AND NOT IsOpen, Delay := T#2s);

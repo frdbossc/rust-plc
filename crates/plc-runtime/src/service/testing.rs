@@ -37,6 +37,7 @@ pub fn compile(source: &str) -> Artifact {
 pub fn setup(artifact: Artifact) -> Setup {
     Setup {
         config: MachineConfig {
+            format_version: plc_project::FORMAT_VERSION,
             plc: PlcConfig {
                 name: "Test".to_string(),
                 model: String::new(),
@@ -48,6 +49,7 @@ pub fn setup(artifact: Artifact) -> Setup {
             },
             limits: Limits::default(),
             slots: Vec::new(),
+            safe_outputs: Vec::new(),
         },
         tags: Vec::new(),
         artifact,

@@ -23,7 +23,7 @@ expect = { "%QX0.1" = false, "Main.Heater.Output" = 25.005 }
 [[step]]
 set = { "%IW64" = -200 }
 run_ms = 1001
-expect = { "%QW64" = 0, "%QX0.0" = true, "%QX0.1" = true, "Main.Alarm" = "NoSignal", "Main.SignalAlarm.Active" = true, "Main.SignalAlarm.Waiting" = true }
+expect = { "%QW64" = 0, "%QX0.0" = true, "%QX0.1" = true, "Main.SignalAlarm.Active" = true, "Main.SignalAlarm.Waiting" = true }
 
 # No reset before the wire is back, not even for one scan. Somebody has seen the alarm, but it is
 # still there.

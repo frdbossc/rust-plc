@@ -338,6 +338,29 @@ a[2](); F(c); d(); IF h.Q THEN END_IF; g(); END_PROGRAM";
     assert_eq!(errors(text), [("W0102", 4), ("W0102", 8), ("W0102", 13)]);
 }
 
+// R-8.4.9
+#[test]
+fn a_call_counts_when_the_program_has_it() {
+    let with = |pous: &str, body: &str| {
+        let globals = "VAR_GLOBAL g : TON; END_VAR";
+        errors(&format!("{globals}\n{pous} PROGRAM P {body} END_PROGRAM"))
+    };
+    let block = "FUNCTION_BLOCK B VAR t : TON; END_VAR g(); t(); END_FUNCTION_BLOCK";
+    let outer = "FUNCTION_BLOCK C VAR b : B; END_VAR b(); END_FUNCTION_BLOCK";
+    let both = format!("{block} {outer}");
+    let unused = [("W0102", 1)];
+    // Nothing uses the block, so `g` never runs. `t` is as good as its block.
+    assert_eq!(with(block, ""), unused);
+    assert_eq!(with(&both, ""), unused);
+    assert_eq!(with(&both, "VAR c : C; END_VAR c();"), []);
+    assert_eq!(with(&both, "VAR b : B; END_VAR b();"), []);
+    // A POU that nobody uses calls it as well.
+    assert_eq!(with(&both, "g();"), []);
+    // It is in the program, although it never runs.
+    assert_eq!(with("", "RETURN; g();"), []);
+    assert_eq!(with("", "IF FALSE THEN g(); END_IF;"), []);
+}
+
 #[test]
 fn a_call_of_a_timer_as_in_tia() {
     for statement in [

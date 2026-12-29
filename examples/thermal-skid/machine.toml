@@ -1,5 +1,7 @@
 # Thermal skid: Beckhoff digital and analog terminals, for a pump and a heater with a PID
 
+format_version = 1
+
 [plc]
 name = "Thermal_Skid_1"
 model = "Linux PREEMPT_RT Soft-PLC (x86_64)"

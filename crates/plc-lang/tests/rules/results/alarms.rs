@@ -1,7 +1,9 @@
 //! Chapter 9.10: the alarms.
 
+use std::sync::Arc;
+
 use plc_lang::{compile, Limits};
-use plc_vm::{AlarmClass, Alarms, Artifact, Filter, Value};
+use plc_vm::{AlarmClass, Alarms, Artifact, Filter, Kind, TypeDef, Value};
 
 use crate::run::*;
 use crate::support::*;
@@ -161,6 +163,8 @@ fn the_properties() {
         "a : ALARM := (Class := AlarmClass#Info);",
         "a : ALARM := (Delay := T#1s);",
         "a : ALARM := (Text := '');",
+        "a : ALARM := (Text := '   ');",
+        "a : ALARM := (Text := '$A0 $AD');",
         "a : ALARM := (Text := 'one$Ntwo');",
         "a : ALARM := (Text := 'a$00');",
         "a : ALARM := (Text := '$1B[2J');",
@@ -184,7 +188,14 @@ fn the_properties() {
         let found = declared(&format!("a : ALARM := ({properties}); t : STRING;"));
         assert_eq!(found, [(code, 3)], "{properties}");
     }
-    assert_eq!(declared("a : ALARM := 'x';"), [("E0406", 3)]);
+    // The help is that of an alarm, not of a timer.
+    let found = check(&main_with("a : ALARM := 'x';", "a();"));
+    assert_eq!(short(&found), [("E0406", 3)]);
+    assert!(
+        found[0].message.contains("(Text := 'No water')"),
+        "{}",
+        found[0].message
+    );
     let found = check(&main_with("a : ALARM := (Text := 'one$Ntwo');", "a();"));
     assert!(
         found[0].message.ends_with("this has $0A"),
@@ -225,8 +236,17 @@ fn properties_are_no_variables() {
             1,
             "TYPE T : ALARM := (NeedsAck := TRUE); END_TYPE PROGRAM P END_PROGRAM",
         ),
+        // Also when no property is in it: the text of the variable would take its place.
+        (
+            2,
+            "TYPE A : ALARM;\nT : A := (Delay := T#5s); END_TYPE
+            PROGRAM P VAR a : T := (Text := 'x'); END_VAR a(); END_PROGRAM",
+        ),
     ] {
-        assert_eq!(errors(text), [("E0313", line)], "{text}");
+        let found = check(text);
+        assert_eq!(short(&found), [("E0313", line)], "{text}");
+        let help = found[0].help.as_deref().unwrap_or_default();
+        assert!(help.contains("Fault : ALARM := (Text := "), "{help}");
     }
     let plc = Plc::main("a : ALARM := (Text := 'x');", "a();");
     let symbols = &plc.artifact.symbols;
@@ -304,6 +324,7 @@ fn where_an_alarm_can_be_declared() {
         format!("TYPE A : ALARM; B : ARRAY[1..2] OF A; END_TYPE {program}"),
         format!("TYPE S : STRUCT a : ALARM; END_STRUCT; END_TYPE {program}"),
         format!("FUNCTION_BLOCK B VAR_IN_OUT a : ALARM; END_VAR a(); END_FUNCTION_BLOCK {program}"),
+        format!("FUNCTION_BLOCK B VAR_IN_OUT a : ALARM {start}; END_VAR a(); END_FUNCTION_BLOCK {program}"),
         format!("FUNCTION_BLOCK B VAR_INPUT a : ALARM {start}; END_VAR a(); END_FUNCTION_BLOCK {program}"),
         format!("FUNCTION_BLOCK B VAR_OUTPUT a : ALARM {start}; END_VAR a(); END_FUNCTION_BLOCK {program}"),
         format!("FUNCTION F VAR a : ALARM {start}; END_VAR a(); END_FUNCTION {program}"),
@@ -487,4 +508,87 @@ fn too_many_alarms() {
 fn no_alarms() {
     let plc = Plc::main("t : TON;", "t();");
     assert_eq!(*plc.artifact.alarms, Alarms::default());
+}
+
+#[test]
+fn the_help_for_a_value_names_the_right_enumeration() {
+    let own = "TYPE State : (Off, Error); Other : (Info, Error); END_TYPE ";
+    let help = |types: &str, variables: &str, statement: &str| {
+        let text = format!("{types}PROGRAM P VAR {variables} END_VAR {statement} END_PROGRAM");
+        let found = check(&text);
+        assert_eq!(found[0].code, "E0301", "{text}: {found:?}");
+        found[0].help.clone().unwrap_or_default()
+    };
+    // What the place needs, whatever stands first in the project.
+    for (variables, statement, expected) in [
+        ("s : State;", "s := Error;", "State"),
+        ("s : Other;", "s := Error;", "Other"),
+        ("s : AlarmClass;", "s := Error;", "AlarmClass"),
+        ("s : Other := Error;", "", "Other"),
+        ("s : Other;", "IF s = Error THEN END_IF;", "Other"),
+        ("s : Other;", "CASE s OF Error: ; END_CASE;", "Other"),
+        (
+            "a : ALARM := (Text := 'x', Class := Error);",
+            "a();",
+            "AlarmClass",
+        ),
+        // Nobody knows: first those of the project.
+        ("s : BOOL;", "s := Error;", "State"),
+        ("s : BOOL;", "s := Warning;", "AlarmClass"),
+    ] {
+        let value = if statement.contains("Warning") {
+            "Warning"
+        } else {
+            "Error"
+        };
+        let expected = format!("write {expected}#{value}");
+        assert_eq!(help(own, variables, statement), expected, "{statement}");
+    }
+}
+
+// R-9.10.6
+#[test]
+fn a_longer_delay_takes_the_alarm_away_until_it_is_over() {
+    let mut plc = Plc::main(
+        "a : ALARM := (Text := 'x'); long : BOOL;",
+        "a(Signal := TRUE, Delay := SEL(long, T#10ms, T#30ms));",
+    );
+    let all = ["Main.a.Active", "Main.a.Waiting"];
+    plc.scan();
+    assert_eq!(plc.scan().show_all(&all), "TRUE TRUE");
+    assert_eq!(plc.step("Main.long", yes(true), &all), "FALSE TRUE");
+    assert_eq!(plc.scan().show_all(&all), "TRUE TRUE");
+}
+
+#[test]
+fn a_file_that_hides_an_alarm_is_refused() {
+    let plc = Plc::main("a : ALARM := (Text := 'x'); t : TON;", "a(); t();");
+    let good = &plc.artifact;
+    assert!(Artifact::decode(&good.encode()).is_ok());
+    // Another name or kind for the type of a standard block, with or without the texts.
+    let changed = |block: &str, new: &str, new_kind: Kind, keeps_texts: bool| {
+        let mut changed = good.clone();
+        let types = &mut Arc::make_mut(&mut changed.symbols).types;
+        let is_it = |ty: &&mut TypeDef| ty.declared_name() == Some(block);
+        let Some(TypeDef::Structure { name, kind, .. }) = types.iter_mut().find(is_it) else {
+            panic!("no {block}");
+        };
+        (*name, *kind) = (new.to_string(), new_kind);
+        if !keeps_texts {
+            changed.alarms = Arc::default();
+        }
+        // The file with the retained variables may have such names, from before the block.
+        let end = changed.program.data_end;
+        assert_eq!(changed.symbols.check(end), Ok(()));
+        Artifact::decode(&changed.encode()).is_ok()
+    };
+    for keeps_texts in [true, false] {
+        assert!(!changed("ALARM", "alarm", Kind::Block, keeps_texts));
+        assert!(!changed("ALARM", "ALARM", Kind::Structure, keeps_texts));
+        assert!(!changed("ALARM", "Valve", Kind::Block, keeps_texts));
+    }
+    assert!(!changed("ALARM", "ALARM", Kind::Block, false));
+    assert!(!changed("TON", "ton", Kind::Block, true));
+    assert!(!changed("TON", "TON", Kind::Structure, true));
+    assert!(changed("TON", "Mine", Kind::Block, true));
 }

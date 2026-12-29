@@ -97,7 +97,8 @@ fn the_api_has_the_shapes_of_the_contract() {
     assert_eq!(done, expected);
     let nothing = json!({ "count": 0, "acknowledged": [] });
     assert_eq!(acknowledge(&plc, first[0]), nothing);
-    let answer = plc.call("POST", "/api/alarms/ack", b"");
+    // The web page sends an empty object.
+    let answer = plc.call("POST", "/api/alarms/ack", b"{}");
     answer.ok();
     let expected = json!({ "count": 1, "acknowledged": [one(first[2], false)] });
     assert_eq!(answer.json(), expected);

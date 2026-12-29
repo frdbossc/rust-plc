@@ -43,7 +43,7 @@ codes! {
     EXTERNAL_MISMATCH = "E0310", "`VAR_EXTERNAL` doesn't match a global variable";
     BAD_AT = "E0311", "`AT` isn't allowed here, or the type doesn't fit the address";
     RECURSION = "E0312", "a POU that calls itself";
-    BAD_PROPERTY = "E0313", "a property of an `ALARM` that is missing, or in the wrong place";
+    BAD_PROPERTY = "E0313", "a property or start value of an `ALARM` that is missing, or in the wrong place";
     TYPE_MISMATCH = "E0401", "a value of the wrong type";
     NOT_WRITABLE = "E0402", "something that can't be written";
     NOT_CONSTANT = "E0403", "a constant is needed here";
@@ -71,6 +71,7 @@ codes! {
     INTERNAL = "E0901", "a bug in the compiler";
     HIDES_GLOBAL = "W0101", "a local name hides a global variable";
     NEVER_CALLED = "W0102", "an instance that is never called";
+    TEXT_IS_CUT = "W0103", "a start value that is too long for its STRING";
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

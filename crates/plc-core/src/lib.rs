@@ -25,5 +25,5 @@ pub use motion::{
 pub use program::{PlcProgram, ScanContext};
 pub use types::{
     scale_eng_to_raw, scale_raw_to_eng, AxisCommand, AxisFeedback, DigitalIo, DriveMode,
-    EncoderCommand, EncoderInput, PlcError, ProcessImage,
+    EncoderCommand, EncoderInput, PlcError, ProcessImage, SafeOutputs,
 };

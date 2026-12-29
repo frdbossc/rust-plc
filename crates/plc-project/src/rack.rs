@@ -216,6 +216,103 @@ impl Used {
     }
 }
 
+/// A bit span in `%I` or `%Q`, inclusive at both ends.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct BitSpan {
+    is_input: bool,
+    start: u16,
+    end: u16,
+}
+
+impl BitSpan {
+    fn overlaps(self, other: Self) -> bool {
+        self.is_input == other.is_input && self.start <= other.end && other.start <= self.end
+    }
+}
+
+fn parse_endpoint(text: &str) -> Option<BitSpan> {
+    let trimmed = text.trim();
+    if let Ok(addr) = trimmed.parse::<crate::Address>() {
+        let start = u16::from(addr.byte()) * 8 + u16::from(addr.bit().unwrap_or(0));
+        let end = match addr.bit() {
+            Some(_) => start,
+            None => u16::from(addr.byte()) * 8 + u16::from(addr.size()) * 8 - 1,
+        };
+        return Some(BitSpan {
+            is_input: addr.is_input(),
+            start,
+            end,
+        });
+    }
+    // Also accept byte-wide digital endpoints such as `%IB0` or `%QB0`.
+    let upper = trimmed.strip_prefix('%')?.to_ascii_uppercase();
+    let (is_input, rest) = match (upper.strip_prefix("IB"), upper.strip_prefix("QB")) {
+        (Some(rest), _) => (true, rest),
+        (_, Some(rest)) => (false, rest),
+        _ => return None,
+    };
+    let is_plain = !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && (rest.len() == 1 || !rest.starts_with('0'));
+    if !is_plain {
+        return None;
+    }
+    let byte: u8 = rest.parse().ok()?;
+    if byte > 7 {
+        return None;
+    }
+    let start = u16::from(byte) * 8;
+    Some(BitSpan {
+        is_input,
+        start,
+        end: start + 7,
+    })
+}
+
+/// Parses IEC address range syntax (`%IX0.0`, `%IX0.0 .. %IX0.7`, `%IW64 .. %IW70`, `%ID80`,
+/// or comma-separated lists of those). Returns `None` for empty or descriptive non-address text.
+fn parse_address_ranges(text: &str) -> Option<Vec<BitSpan>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut spans = Vec::new();
+    for segment in trimmed.split(',') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            return None;
+        }
+        let span = if let Some((left, right)) = segment.split_once("..") {
+            let right = right.trim().trim_start_matches('=');
+            let a = parse_endpoint(left)?;
+            let b = parse_endpoint(right)?;
+            if a.is_input != b.is_input {
+                return None;
+            }
+            BitSpan {
+                is_input: a.is_input,
+                start: a.start.min(b.start),
+                end: a.end.max(b.end),
+            }
+        } else if let Some((left, right)) = segment.split_once('-') {
+            let a = parse_endpoint(left)?;
+            let b = parse_endpoint(right)?;
+            if a.is_input != b.is_input {
+                return None;
+            }
+            BitSpan {
+                is_input: a.is_input,
+                start: a.start.min(b.start),
+                end: a.end.max(b.end),
+            }
+        } else {
+            parse_endpoint(segment)?
+        };
+        spans.push(span);
+    }
+    (!spans.is_empty()).then_some(spans)
+}
+
 /// Checks a rack and gives its modules in slot order. With a `fieldbus`, `ethercat` or `modbus`,
 /// the modules of the other bus are problems too. All problems are reported.
 pub fn check(slots: &[RackSlot], fieldbus: Option<&str>) -> Result<Vec<Device>, Vec<RackProblem>> {
@@ -227,6 +324,7 @@ pub fn check(slots: &[RackSlot], fieldbus: Option<&str>) -> Result<Vec<Device>, 
     let mut used = Used::default();
     let mut numbers = HashSet::new();
     let mut next = Some(0);
+    let mut declared_ranges: Vec<(u32, Vec<BitSpan>)> = Vec::new();
     for index in order {
         let slot = &slots[index];
         let number = slot.slot;
@@ -308,6 +406,23 @@ pub fn check(slots: &[RackSlot], fieldbus: Option<&str>) -> Result<Vec<Device>, 
         if let Err(message) = used.add(number, name, module) {
             problem(false, format!("slot {number}: {message}"));
         }
+        if !matches!(module, Module::Modbus(_)) {
+            if let Some(spans) = parse_address_ranges(&slot.address_range) {
+                if let Some((other_slot, _)) = declared_ranges
+                    .iter()
+                    .find(|(_, prev)| spans.iter().any(|a| prev.iter().any(|b| a.overlaps(*b))))
+                {
+                    problem(
+                        false,
+                        format!(
+                            "slot {number}: address_range {:?} overlaps with slot {other_slot}",
+                            slot.address_range.trim()
+                        ),
+                    );
+                }
+                declared_ranges.push((number, spans));
+            }
+        }
         devices.push(Device {
             slot: number,
             name: name.to_string(),
@@ -318,5 +433,92 @@ pub fn check(slots: &[RackSlot], fieldbus: Option<&str>) -> Result<Vec<Device>, 
         Ok(devices)
     } else {
         Err(problems)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot(slot: u32, module: &str, address_range: &str) -> RackSlot {
+        RackSlot {
+            slot,
+            module: module.to_string(),
+            part_number: String::new(),
+            role: String::new(),
+            address_range: address_range.to_string(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn non_overlapping_address_ranges_pass() {
+        let slots = vec![
+            slot(0, "IPC-CPU", ""),
+            slot(1, "EK1100", ""),
+            slot(2, "EL1008", "%IX0.0 .. %IX0.7"),
+            slot(3, "EL1008", "%IX1.0 .. %IX1.7"),
+            slot(4, "EL2008", "%QX0.0 .. %QX0.7"),
+            slot(5, "EL3004", "%IW64 .. %IW70"),
+            slot(6, "EL3004", "%IW72 .. %IW78"),
+            slot(7, "EL4004", "%QW64 .. %QW70"),
+            slot(8, "EL5101", "%ID80"),
+            slot(9, "EL5101", "%ID84"),
+        ];
+        assert!(check(&slots, Some("ethercat")).is_ok());
+    }
+
+    #[test]
+    fn overlapping_digital_ranges_are_rejected() {
+        let slots = vec![
+            slot(0, "IPC-CPU", ""),
+            slot(1, "EL1008", "%IX0.0 .. %IX0.7"),
+            slot(2, "EL1008", "%IX0.4 .. %IX1.3"),
+        ];
+        let problems = check(&slots, Some("ethercat")).unwrap_err();
+        assert_eq!(problems.len(), 1);
+        assert_eq!(
+            problems[0].message,
+            "slot 2: address_range \"%IX0.4 .. %IX1.3\" overlaps with slot 1"
+        );
+    }
+
+    #[test]
+    fn overlapping_analog_and_encoder_ranges_are_rejected() {
+        let analog = vec![
+            slot(0, "IPC-CPU", ""),
+            slot(1, "EL3004", "%IW64 .. %IW70"),
+            slot(2, "EL3002", "%IW70 .. %IW72"),
+        ];
+        let problems = check(&analog, Some("ethercat")).unwrap_err();
+        assert_eq!(problems.len(), 1);
+        assert!(
+            problems[0].message.contains("overlaps with slot 1"),
+            "{}",
+            problems[0].message
+        );
+
+        let encoders = vec![
+            slot(0, "IPC-CPU", ""),
+            slot(1, "EL5101", "%ID80"),
+            slot(2, "EL5101", "%ID80"),
+        ];
+        let problems = check(&encoders, Some("ethercat")).unwrap_err();
+        assert_eq!(problems.len(), 1);
+        assert!(
+            problems[0].message.contains("overlaps with slot 1"),
+            "{}",
+            problems[0].message
+        );
+    }
+
+    #[test]
+    fn descriptive_non_address_text_is_ignored() {
+        let slots = vec![
+            slot(0, "IPC-CPU", ""),
+            slot(1, "EL1008", "field inputs"),
+            slot(2, "EL1008", "field inputs"),
+        ];
+        assert!(check(&slots, Some("sim")).is_ok());
     }
 }

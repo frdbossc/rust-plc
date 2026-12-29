@@ -22,7 +22,7 @@ pub fn compiled(files: &[SourceFile]) -> Artifact {
     let errors: Vec<_> = output
         .diagnostics
         .iter()
-        .filter(|d| d.code != "W0102")
+        .filter(|d| !matches!(d.code, "W0102" | "W0103"))
         .collect();
     let Some(artifact) = output.artifact.filter(|_| errors.is_empty()) else {
         let text = listing(files, &Limits::default()).unwrap_or_default();

@@ -12,15 +12,6 @@
    flow switch sticks on. The emergency stop also cuts pump and heater in hardware; the program
    only follows. *)
 
-TYPE
-    SkidAlarm : (
-        None,
-        FlowWrong,    // no flow although the pump runs, or flow although it doesn't
-        NoSignal,     // the transmitter has no power, or its wire is broken
-        TooHot
-    );
-END_TYPE
-
 PROGRAM Main
 VAR
     SafetyOk       AT %IX0.0 : BOOL;    // contact of the safety relay
@@ -28,7 +19,7 @@ VAR
     StartButton    AT %IX0.2 : BOOL;
     StopOk         AT %IX0.3 : BOOL;    // stop button, normally closed: off when somebody
                                         // presses it, and also when its wire is broken
-    ResetButton    AT %IX0.4 : BOOL;    // for an alarm
+    ResetButton    AT %IX0.4 : BOOL;    // after a fault
     RawTemperature AT %IW64  : INT;
     PumpRun        AT %QX0.0 : BOOL;
     AlarmLamp      AT %QX0.1 : BOOL;
@@ -47,12 +38,17 @@ VAR CONSTANT
 END_VAR
 VAR
     Temperature : REAL;                 // degrees Celsius
-    Alarm       : SkidAlarm;            // why the heater may not run; stays until the reset button
-    HeatOn      : BOOL;                 // somebody started it, and no alarm came since
+    HeatOn      : BOOL;                 // somebody started it, and no fault came since
     FirstScan   : BOOL;                 // after a START of the PLC
     Start, Reset               : R_TRIG;
     StartPressed, ResetPressed : BOOL;  // on for one scan
-    FlowWrong, NoSignal, TooHot : TON;
+    // What is wrong now, for some time.
+    FlowWrong : TON;                    // the pump runs without flow, or the other way round
+    NoSignal  : TON;                    // the transmitter has no power, or its wire is broken
+    TooHot    : TON;
+    // What went wrong. Each one has its own memory, so one fault never hides another.
+    FlowFault, SignalFault, HeatFault : SR;
+    AnyFault  : BOOL;
     Heater : PID := (Setpoint := 85.0, Kp := 2.5, Ki := 0.4);
     // These only tell people. Each one is in the list of alarms with its text.
     FlowAlarm   : ALARM := (Text := 'The flow does not follow the pump: check pump, valves and switch');
@@ -76,27 +72,24 @@ END_VAR
     StartPressed := Start.Q AND NOT FirstScan;
     ResetPressed := Reset.Q AND NOT FirstScan;
 
-    // Alarms. Each one waits, so that a short disturbance gives no alarm. The heater doesn't
-    // wait, see below. The flow has 5 s to come after a start, and to end after a stop.
+    // Faults. Each one waits, so that a short disturbance gives none. The heater doesn't wait,
+    // see below. The flow has 5 s to come after a start, and to end after a stop.
     FlowWrong(IN := PumpRun XOR Flow, PT := T#5s);
     NoSignal(IN := RawTemperature < RawNoSignal, PT := T#1s);
     TooHot(IN := Temperature > MaxTemperature, PT := T#1s);
-    IF FlowWrong.Q THEN
-        Alarm := SkidAlarm#FlowWrong;
-    ELSIF NoSignal.Q THEN
-        Alarm := SkidAlarm#NoSignal;
-    ELSIF TooHot.Q THEN
-        Alarm := SkidAlarm#TooHot;
-    ELSIF ResetPressed THEN             // last: no reset while something is still wrong
-        Alarm := SkidAlarm#None;
-    END_IF;
-    AlarmLamp := Alarm <> SkidAlarm#None;
+    // They stay until the reset button. Setting goes first in an SR, so there is no reset while
+    // the cause is still there.
+    FlowFault(S1 := FlowWrong.Q, R := ResetPressed);
+    SignalFault(S1 := NoSignal.Q, R := ResetPressed);
+    HeatFault(S1 := TooHot.Q, R := ResetPressed);
+    AnyFault := FlowFault.Q1 OR SignalFault.Q1 OR HeatFault.Q1;
+    AlarmLamp := AnyFault;
 
-    // The reset button also acknowledges. Somebody can acknowledge on a screen too, but that
-    // changes nothing here: only the button takes away Alarm, which keeps the heater off.
-    FlowAlarm(Signal := Alarm = SkidAlarm#FlowWrong, Ack := ResetPressed);
-    SignalAlarm(Signal := Alarm = SkidAlarm#NoSignal, Ack := ResetPressed);
-    HeatAlarm(Signal := Alarm = SkidAlarm#TooHot, Ack := ResetPressed);
+    // Alarms, one for each fault. The reset button also acknowledges. Somebody can acknowledge on
+    // a screen too, but that changes nothing here: what stops looks at the faults.
+    FlowAlarm(Signal := FlowFault.Q1, Ack := ResetPressed);
+    SignalAlarm(Signal := SignalFault.Q1, Ack := ResetPressed);
+    HeatAlarm(Signal := HeatFault.Q1, Ack := ResetPressed);
     SafetyAlarm(Signal := NOT SafetyOk);
     // Nothing stops for this one. It goes below 93, so that it doesn't waver around 95.
     WarmAlarm(Signal := Temperature > 95.0 OR WarmAlarm.Active AND Temperature > 93.0,
@@ -106,14 +99,14 @@ END_VAR
     // the safety relay comes back. PumpRun is an output, so a STOP of the PLC turns it off, and
     // it is still off at the next START. A variable would keep its value.
     // Without flow the pump would run dry. When it is too hot, it goes on to cool.
-    IF NOT SafetyOk OR NOT StopOk OR Alarm = SkidAlarm#FlowWrong THEN
+    IF NOT SafetyOk OR NOT StopOk OR FlowFault.Q1 THEN
         PumpRun := FALSE;
     ELSIF StartPressed THEN
         PumpRun := TRUE;
     END_IF;
 
-    // Heater. After an alarm it needs a reset and then a start: a reset alone starts nothing.
-    IF NOT PumpRun OR Alarm <> SkidAlarm#None THEN
+    // Heater. After a fault it needs a reset and then a start: a reset alone starts nothing.
+    IF NOT PumpRun OR AnyFault THEN
         HeatOn := FALSE;
     ELSIF StartPressed THEN
         HeatOn := TRUE;

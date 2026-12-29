@@ -101,6 +101,9 @@ fn alarms_that_are_refused() {
             a.0[1].owner = Some(TypeId(0))
         }),
         ("no text", |_, a| a.0[0].text = Arc::from("")),
+        ("only blanks", |_, a| {
+            a.0[0].text = Arc::from(" \u{a0}\u{ad}")
+        }),
         ("a long text", |_, a| a.0[0].text = "a".repeat(255).into()),
         ("a character that no string can have", |_, a| {
             a.0[0].text = Arc::from("5 €")

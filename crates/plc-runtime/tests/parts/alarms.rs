@@ -165,6 +165,26 @@ fn an_acknowledgement_in_the_scan_in_which_it_comes_again_is_not_told() {
     assert_eq!(list(&desk, &bench), ["Main.a_ AW"]);
 }
 
+/// A scan that comes late counts with its real time, also for `Delay`.
+#[test]
+fn the_delay_of_an_alarm_is_real_time() {
+    let source = "PROGRAM Main VAR On : BOOL; a : ALARM := (Text := 'x'); END_VAR
+        a(Signal := On, Delay := T#100ms); END_PROGRAM";
+    let (desk, bench) = Bench::new(&compile(source), State::Run);
+    let last = &mut 0;
+    set(&desk, &bench, "Main.On", true);
+    bench.lock().elapsed_ns = 60_000_000;
+    bench.turn();
+    assert_eq!(news(&desk, last), [""; 0], "60 ms");
+    // The time stands still in STOP.
+    bench.command(Command::Stop);
+    bench.turn();
+    bench.command(Command::Start);
+    assert_eq!(news(&desk, last), [""; 0]);
+    bench.turn();
+    assert_eq!(news(&desk, last), ["came Main.a"]);
+}
+
 /// `Active` is the same before and after the scan, but only an alarm that comes begins to wait.
 // A-2.1
 #[test]
@@ -842,13 +862,8 @@ fn a_change_that_is_refused_does_nothing_to_the_alarms() {
     let book = Book::new(reports, 1, Arc::clone(&old_alarms));
     let mut image = plc_runtime::Image::default();
     let mut turn = |scan: &mut ScanProgram, cycle| {
-        let ctx = plc_core::ScanContext {
-            cycle,
-            period_ns: 1_000_000,
-            ..Default::default()
-        };
         scan.begin(cycle);
-        scan.run(&ctx, &mut image).unwrap();
+        scan.run(cycle, 1_000_000, &mut image).unwrap();
         let frame = scan.frame();
         (frame.generation, frame.alarms_active, frame.alarms_waiting)
     };

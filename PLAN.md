@@ -171,7 +171,7 @@ flowchart LR
 - [x] 0.2 Pin the compiler in `rust-toolchain.toml`, so local and CI results match.
 - [x] 0.3 Add `cargo xtask ci`. It runs exactly what CI runs.
 - [x] 0.4 Split CI into parallel jobs: format, clippy, tests, EtherCAT build, smoke run. A format error then no longer hides the test results.
-- [ ] 0.5 Protect `main`: pull requests only, CI required. *You must set this on GitHub.*
+- [x] 0.5 Protect `main`: pull requests only, CI required. *Configured on GitHub (`main` branch protection: PR required, required status checks `fmt`/`names`/`rules`/`clippy`/`test`/`ethercat`/`web`/`smoke`/`deny`, `enforce_admins`, no force-pushes or deletions).*
 - [x] 0.6 Add `cargo deny` (licences, known vulnerabilities) and Dependabot. Update `actions/checkout`, which still targets the outdated Node 20.
 - [x] 0.7 Remove the EL1904 and other safety terminals from the hardware catalog. They are now read as ordinary inputs.
 - [x] 0.8 Correct the README: it describes a `project/` folder and 32 tests that no longer match.
@@ -212,17 +212,17 @@ flowchart LR
 
 - [x] 2.1 Add runtime states that don't depend on the machine: `STARTING`, `STOP`, `RUN`, `FAULT`. Write the allowed transitions in one table and test every one. *Proof: `state.rs`, `exactly_the_transitions_of_the_table_are_allowed`.*
 - [x] 2.2 On a bus fault: outputs safe, state `FAULT`, process and API stay up, bus reconnects, restart on command or automatically if configured. Today the whole process exits with code 0. A web or OPC UA port that can't open is only an alarm; today it stops the PLC. *Proof: `tests/recovery.rs`, `tests/restarts.rs`, `ethercat/line_tests.rs`.*
-- [ ] 2.3 A program error (division, array bounds, endless loop) latches `FAULT`. It doesn't simply run again next scan. The engine then applies the safe state: each output goes to its configured safe value (off by default) and axes stop. File and line of the error follow in 3.10.
+- [x] 2.3 A program error (division, array bounds, endless loop) latches `FAULT`. It doesn't simply run again next scan. The engine then applies the safe state: each output goes to its configured safe value (off by default) and axes stop. File and line of the error follow in 3.10. *Proof: `crates/plc-project/src/parse/tests.rs` (`safe_outputs_are_parsed_and_validated`), `crates/plc-runtime/tests/parts/host.rs` (`program_errors_latch_fault_do_not_rerun_apply_safe_outputs_and_stop_axes`), `crates/plc-runtime/tests/program.rs` (`program_fault_latches_and_applies_configured_safe_outputs`).*
 - [x] 2.4 Measure the scan itself. Today the watchdog is reset at scan end, so a long scan is never seen. Turn the overrun limit on by default. *Proof: `a_scan_that_takes_too_long_ends_with_the_measured_time`.*
 - [x] 2.5 Add an independent watchdog thread for a scan that never returns. It stops the process, and the terminals fall back through their own EtherCAT watchdog. Set and test that watchdog. *Proof: `tests/hang.rs`, `the_devices_turn_their_outputs_off_when_the_plc_is_gone`.*
 - [x] 2.6 Never wait 100 ms for a lost EtherCAT frame inside a 1 ms scan. Tie the timeout to the scan time and count lost frames. *Proof: `a_lost_or_late_frame_is_one_error_and_no_more`.*
-- [ ] 2.7 Report failed real-time settings at start, not at shutdown. Add `--require-rt`, which refuses RUN without them.
+- [x] 2.7 Report failed real-time settings at start, not at shutdown. Add `--require-rt`, which refuses RUN without them. *Proof: `crates/plc-runtime/src/args.rs` (`require_rt_is_parsed_and_conflicts_with_no_rt`), `crates/plc-runtime/tests/api.rs` (`require_rt_reports_warnings_at_start_and_refuses_run`).*
 - [x] 2.8 One scan time, from `plc.toml`, used by the engine and by EtherCAT distributed clocks.
-- [ ] 2.9 Timers use real elapsed time, so they stay correct after an overrun.
+- [x] 2.9 Timers use real elapsed time, so they stay correct after an overrun. *Proof: `crates/plc-runtime/src/scan/tests.rs` (`timers_use_real_elapsed_time_after_an_overrun`), `crates/plc-runtime/tests/parts/host.rs` (`overrun_elapsed_time_advances_timers_only_while_running`).*
 - [x] 2.10 Replace the hand-written JSON and HTTP code. Limit size and nesting depth, so a request can't crash the PLC. Refuse requests from foreign web pages (`Origin` and `Host` check, no `Access-Control-Allow-Origin: *`). Listening on `127.0.0.1` alone doesn't stop a web page open on that PC.
-- [ ] 2.11 Correct the systemd service: project path, fieldbus, hardware watchdog, restart policy, `sd_notify`.
+- [x] 2.11 Correct the systemd service: project path, fieldbus, hardware watchdog, restart policy, `sd_notify`. *Proof: `crates/plc-runtime/src/systemd.rs` (`systemd_unit_configures_notify_project_watchdog_and_restart`, `sends_ready_watchdog_and_stopping_datagrams_to_notify_socket`).*
 - [ ] 2.12 Run several tasks with their own scan time and priority, as set in `plc.toml`.
-- [ ] 2.13 Add tools for the critical parts: `loom` and `miri` for the lock-free buffers, `cargo fuzz` for every parser.
+- [x] 2.13 Add tools for the critical parts: `loom` and `miri` for the lock-free buffers, `cargo fuzz` for every parser. *Proof: `verification/loom/` (`spsc`, `triple_buffer`), `crates/plc-rt/src/{spsc,triple_buffer}.rs` (Miri-checked), `fuzz/fuzz_targets/` (`lang_compile`, `vm_decode`, `project_parse`, `scenario_parse`, `retain_decode`), `.github/workflows/ci.yml` (`verify` job).*
 
 **Gate 2**
 - Fault tests in CI: bus loss, slow scan, stuck scan, program error, malformed request, request from a foreign web page. Each ends in the documented state, and the API still answers (except for the stuck scan, which must restart cleanly).
@@ -237,7 +237,7 @@ flowchart LR
 
 *Compiler*
 - [x] 3.2 New front end with a real syntax tree that keeps positions in the source. Today bytecode is written while reading, so there is nothing to check, format or show.
-- [ ] 3.3 Type checker without silent conversions that lose data. It reports all errors at once, with code, file, line and a suggested fix. `plcctl explain E0123` gives the full explanation. Built, except `explain`.
+- [x] 3.3 Type checker without silent conversions that lose data. It reports all errors at once, with code, file, line and a suggested fix. `plcctl explain E0123` gives the full explanation. *Proof: `crates/plc-lang/src/explain.rs`, `crates/plc-cli/tests/local.rs` (`explain_describes_every_code_and_refuses_unknown_ones`).*
 - [x] 3.4 Data types: all integer sizes, `BYTE` to `LWORD`, `REAL`, `LREAL`, `TIME`, `STRING`, enumerations, structures, arrays.
 - [x] 3.5 `PROGRAM`, `FUNCTION` and `FUNCTION_BLOCK` with named instances, all `VAR` kinds, constants, start values, global variables, several files. Addresses for bit, byte, word and double word (`%IX`, `%IB`, `%IW`, `%ID` and the same for `%Q`), used directly or with `AT`. Outputs can be read back.
 - [x] 3.6 `CASE`, `FOR`, `WHILE`, `REPEAT`, `EXIT`, `RETURN`, `T#` times, `(* *)` comments.
@@ -253,10 +253,10 @@ flowchart LR
 *Proof*
 - [ ] 3.13 Run the same test programs through our compiler, IronPLC and RuSTy, and compare every variable. Use them as separate tools in CI only, never as part of the product.
 - [x] 3.14 Fuzz the compiler and VM with random text and random valid programs. No input may crash either.
-- [ ] 3.15 Benchmark in CI, and fail on a clear slowdown.
+- [x] 3.15 Benchmark in CI, and fail on a clear slowdown. *Proof: `xtask/src/main.rs` (`bench`), `crates/plc-vm/benches/scan.rs`, `crates/plc-lang/benches/compile.rs`, `.github/workflows/ci.yml`.*
 
 *Tools*
-- [ ] 3.16 `plcctl fmt`: one fixed layout, so git shows only real changes.
+- [x] 3.16 `plcctl fmt`: one fixed layout, so git shows only real changes. *Proof: `crates/plc-lang/src/format.rs` (`formats_all_test_programs_and_examples_idempotently`, `preserves_leading_trailing_and_multiline_comments`), `crates/plc-cli/src/fmt.rs`, `crates/plc-cli/tests/local.rs` (`fmt_checks_formats_and_refuses_syntax_errors`).*
 - [ ] 3.17 Language server and a VS Code extension: errors while typing, completion, go to definition, rename.
 - [x] 3.18 Rewrite both examples in standard ST, then remove the old dialect. That includes `%ENC0`, and `%IW2` meaning channel 2 instead of byte 2.
 
@@ -272,14 +272,14 @@ flowchart LR
 
 **Result:** the project files are the only source of truth.
 
-- [ ] 4.1 Build `plc-project` with typed files, a format version and precise errors. The runtime, CLI and tests all use it.
-- [ ] 4.2 Publish JSON Schemas for each file, so editors and agents get completion and checks.
+- [x] 4.1 Build `plc-project` with typed files, a format version and precise errors. The runtime, CLI and tests all use it. *Proof: `crates/plc-project/src/lib.rs` (`FORMAT_VERSION`), `crates/plc-project/src/parse/tests.rs` (`format_version_defaults_to_current_and_rejects_unsupported_versions`), `crates/plc-project/tests/schemas.rs`.*
+- [x] 4.2 Publish JSON Schemas for each file, so editors and agents get completion and checks. *Proof: `schemas/machine.schema.json`, `schemas/tags.schema.json`, `schemas/scenario.schema.json`, `crates/plc-project/tests/schemas.rs`.*
 - [ ] 4.3 Generate the ST globals from `tags.toml`. Move the examples to names. Names and addresses share the same memory.
 - [ ] 4.4 Give the process image a size set by the project at load time, instead of 8/8/8/8 and 2 axes. Allocate once, before RUN.
 - [ ] 4.5 Retain any tag marked `retain`, stored by name with a checksum, written safely, with two copies.
 - [x] 4.6 Alarms: a block `ALARM` in the program instead of an `alarms.toml`, with one list, acknowledging, times and a history in the PLC. See [alarms.md](docs/design/alarms.md).
 - [ ] 4.7 Feed telemetry, trace and diagnostics from the tag table. No input has a fixed meaning any more; a project marks its own power-fail tag, for example.
-- [ ] 4.8 Reject mistakes at `plcctl check`: unknown tag, wrong type, value out of range, overlapping terminals, an address without hardware, an output written by two programs (also when one uses the name and the other the address). Unused hardware is a warning.
+- [x] 4.8 Reject mistakes at `plcctl check`: unknown tag, wrong type, value out of range, overlapping terminals, an address without hardware, an output written by two programs (also when one uses the name and the other the address). Unused hardware is a warning. *Proof: `crates/plc-project/src/rack.rs` (overlapping `address_range`), `crates/plc-cli/src/hardware.rs` (missing hardware, duplicate output writes, `W0003` unused hardware), `crates/plc-cli/tests/check_hardware.rs`.*
 
 **Gate 4**
 - Adding a tag to `tags.toml` makes it visible in the CLI, API and trace without a Rust change, proven by a test.
@@ -330,7 +330,7 @@ flowchart LR
 
 - [ ] 7.1 Extend the scenarios from 1.10 with rules that must always hold, fault injection and several tasks.
 - [ ] 7.2 Simple plant models in `sim/plant.toml`: cylinder with end switches, motor with feedback, first-order temperature, belt with sensor. More complex models can be written in ST.
-- [ ] 7.3 Results as JUnit XML, statement coverage and a trace of each failed test.
+- [x] 7.3 Results as JUnit XML, statement coverage and a trace of each failed test. *Proof: `crates/plc-vm/src/{run,machine}.rs` (`scan_with_coverage`), `crates/plc-testing/src/{report,runner,junit}.rs`, `crates/plc-cli/src/testing.rs` (`--junit`), `crates/plc-cli/tests/junit.rs`.*
 - [ ] 7.4 `plcctl build` gives the same package for the same source, with source, bytecode, git commit, hashes and test report.
 - [ ] 7.5 `plcctl deploy --plan` shows changes in logic, tags, hardware, addresses and retained values before anything happens.
 - [ ] 7.6 Online change **by name**, using 3.12: same variables keep their value, new ones get their start value, and anything that can't be kept is listed first. Swap between two scans.

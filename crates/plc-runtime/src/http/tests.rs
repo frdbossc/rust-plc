@@ -56,6 +56,7 @@ fn a_panic_in_a_request_leaves_scan_and_server_running() {
             lock_memory: false,
             prefault_stack_bytes: 0,
         },
+        require_rt: false,
         hw_watchdog: None,
         min_watchdog_timeout: Duration::from_secs(30),
         max_overruns: None,

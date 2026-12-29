@@ -6,7 +6,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use plc_core::ScanContext;
 use plc_rt::{
     monotonic_now_ns, spsc_channel, triple_buffer_of, SpscConsumer, SpscProducer,
     TripleBufferReader, TripleBufferWriter,
@@ -318,13 +317,13 @@ impl ScanProgram {
         }
     }
 
-    /// One scan of the program, and a look at its alarms. Also after an error: what was called
+    /// One scan of the program, `dt_ns` after the one before, and a look at its alarms. Also after an error: what was called
     /// before it counts.
-    pub fn run(&mut self, ctx: &ScanContext, image: &mut Image) -> Result<(), VmFault> {
+    pub fn run(&mut self, cycle: u64, dt_ns: u64, image: &mut Image) -> Result<(), VmFault> {
         let mut bytes = io::from_image(image);
-        let result = self.active.machine.scan(ctx.period_ns, &mut bytes);
+        let result = self.active.machine.scan(dt_ns, &mut bytes);
         io::outputs_to_image(&bytes, image);
-        self.look_at_alarms(ctx.cycle);
+        self.look_at_alarms(cycle);
         result
     }
 
@@ -339,8 +338,9 @@ impl ScanProgram {
     /// the scans too much, when `must` is set because nobody may be able to ask later, and for a
     /// new program.
     ///
-    /// `image` has the inputs as the program sees them and its outputs, which are off when it
-    /// doesn't run. The machine only gets them in a scan, so its own may be older.
+    /// `image` has the inputs as the program sees them and the outputs. When it doesn't run they
+    /// are off, or in FAULT the safe ones. The machine only gets them in a scan, so its own may be
+    /// older.
     pub fn end(&mut self, moment: &Moment, image: &Image, must: bool) {
         let is_new = std::mem::take(&mut self.is_new);
         let is_wanted = || self.may_copy(moment) && self.wanted.load(Ordering::Acquire);

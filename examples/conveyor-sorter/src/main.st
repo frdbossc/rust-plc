@@ -12,15 +12,6 @@
 
    The emergency stop cuts the power of belt and valve in hardware. The program only follows. *)
 
-TYPE
-    SorterAlarm : (
-        None,
-        PartLate,     // a part never came to the diverter: the belt slips, or the encoder is
-                      // broken or turns the wrong way
-        EyeBlocked    // a jam at the photoeye, or it is dirty or broken
-    );
-END_TYPE
-
 PROGRAM Main
 VAR
     SafetyOk      AT %IX0.0 : BOOL;    // contact of the safety relay
@@ -29,7 +20,7 @@ VAR
     StartButton   AT %IX0.2 : BOOL;
     StopOk        AT %IX0.3 : BOOL;    // stop button, normally closed: off when somebody
                                        // presses it, and also when its wire is broken
-    ResetButton   AT %IX0.4 : BOOL;    // for an alarm
+    ResetButton   AT %IX0.4 : BOOL;    // after a fault
     BeltPosition  AT %ID80  : DINT;    // encoder, in counts
     BeltRun       AT %QX0.0 : BOOL;
     DiverterValve AT %QX0.1 : BOOL;
@@ -37,12 +28,16 @@ VAR
     RunLamp       AT %QX0.3 : BOOL;    // the program runs
 END_VAR
 VAR
-    Alarm        : SorterAlarm;        // why the belt may not run; stays until the reset button
     FirstScan    : BOOL;               // after a START of the PLC
     Start, Reset : R_TRIG;
     StartPressed, ResetPressed : BOOL; // on for one scan
     Pusher       : Diverter;
-    Blocked      : TON;
+    Blocked      : TON;                // a jam at the photoeye, or it is dirty or broken
+    // What went wrong. Each one has its own memory, so one fault never hides the other.
+    LateFault    : SR;                 // a part never came to the diverter: the belt slips, or the
+                                       // encoder is broken or turns the wrong way
+    EyeFault     : SR;
+    AnyFault     : BOOL;
     // These only tell people. Each one is in the list of alarms with its text.
     LateAlarm    : ALARM := (Text := 'A part never came to the diverter: check belt and encoder');
     EyeAlarm     : ALARM := (Text := 'The photoeye is blocked for 5 s: look for a jam');
@@ -67,7 +62,7 @@ END_VAR
     // Stop goes before start, and nothing starts by itself: not at power-up, and not when the
     // safety relay comes back. BeltRun is an output, so a STOP of the PLC turns it off, and it
     // is still off at the next START. A variable would keep its value.
-    IF NOT SafetyOk OR NOT StopOk OR Alarm <> SorterAlarm#None THEN
+    IF NOT SafetyOk OR NOT StopOk OR AnyFault THEN
         BeltRun := FALSE;
     ELSIF StartPressed THEN
         BeltRun := TRUE;
@@ -90,20 +85,18 @@ END_VAR
         PartsPushed := PartsPushed + 1;
     END_IF;
 
-    // Alarms. They stop the belt, because parts would pass without being sorted.
+    // Faults. They stop the belt, because parts would pass without being sorted. They stay until
+    // the reset button, and that starts nothing: the belt needs the start button. Setting goes
+    // first in an SR, so there is no reset while the cause is still there.
     Blocked(IN := BeltRun AND Infeed.Present, PT := T#5s);
-    IF Pusher.Late THEN
-        Alarm := SorterAlarm#PartLate;
-    ELSIF Blocked.Q THEN
-        Alarm := SorterAlarm#EyeBlocked;
-    ELSIF ResetPressed THEN            // starts nothing: the belt needs the start button
-        Alarm := SorterAlarm#None;
-    END_IF;
-    AlarmLamp := Alarm <> SorterAlarm#None;
+    LateFault(S1 := Pusher.Late, R := ResetPressed);
+    EyeFault(S1 := Blocked.Q, R := ResetPressed);
+    AnyFault := LateFault.Q1 OR EyeFault.Q1;
+    AlarmLamp := AnyFault;
 
-    // The reset button also acknowledges. Somebody can acknowledge on a screen too, but that
-    // changes nothing here: only the button takes away Alarm, which keeps the belt off.
-    LateAlarm(Signal := Alarm = SorterAlarm#PartLate, Ack := ResetPressed);
-    EyeAlarm(Signal := Alarm = SorterAlarm#EyeBlocked, Ack := ResetPressed);
+    // Alarms, one for each fault. The reset button also acknowledges. Somebody can acknowledge on
+    // a screen too, but that changes nothing here: what stops looks at the faults.
+    LateAlarm(Signal := LateFault.Q1, Ack := ResetPressed);
+    EyeAlarm(Signal := EyeFault.Q1, Ack := ResetPressed);
     SafetyAlarm(Signal := NOT SafetyOk);
 END_PROGRAM

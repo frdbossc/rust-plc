@@ -169,6 +169,7 @@ pub fn options(project: PathBuf) -> Options {
             lock_memory: false,
             prefault_stack_bytes: 0,
         },
+        require_rt: false,
         hw_watchdog: None,
         min_watchdog_timeout: DEADLINE,
         max_overruns: None,

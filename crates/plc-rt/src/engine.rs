@@ -241,7 +241,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
         self.image.clear_outputs();
         let mut forced = self.image;
         channels.forces.read().apply_inputs(&mut forced);
-        let ctx = self.context(monotonic_now_ns(), false);
+        let ctx = self.context(monotonic_now_ns(), self.period_ns(), false);
         program.step(&ctx, &mut forced);
         forced.clear_outputs();
         if channels.trace_rearm.swap(false, Ordering::AcqRel) {
@@ -258,13 +258,14 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
         u64::try_from(self.cfg.period.as_nanos().max(1)).unwrap_or(u64::MAX)
     }
 
-    fn context(&self, now_ns: u64, overrun: bool) -> ScanContext {
+    fn context(&self, now_ns: u64, elapsed_ns: u64, overrun: bool) -> ScanContext {
         let period_ns = self.period_ns();
         ScanContext {
             cycle: self.cycle,
             period_ns,
+            elapsed_ns,
             monotonic_ns: now_ns,
-            dt_secs: period_ns as f64 / 1_000_000_000.0,
+            dt_secs: elapsed_ns as f64 / 1_000_000_000.0,
             overrun,
         }
     }
@@ -301,6 +302,7 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
         let mut prev_overrun = false;
         let mut consecutive_overruns: u32 = 0;
         let mut last_end_ns = None;
+        let mut last_scan_start_ns: Option<u64> = None;
         let mut next_deadline_ns = monotonic_now_ns().saturating_add(period_ns);
 
         while !stop.load(Ordering::Relaxed) {
@@ -312,6 +314,9 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
             sleep_until_ns(next_deadline_ns);
             self.pulse.beat();
             let scan_start_ns = monotonic_now_ns();
+            let elapsed_ns = last_scan_start_ns
+                .map_or(period_ns, |prev| scan_start_ns.saturating_sub(prev).max(1));
+            last_scan_start_ns = Some(scan_start_ns);
             let wakeup_jitter_ns =
                 i64::try_from(i128::from(scan_start_ns) - i128::from(next_deadline_ns))
                     .unwrap_or(i64::MAX);
@@ -328,15 +333,18 @@ impl<const DI: usize, const DO: usize, const AI: usize, const AO: usize, const A
             forces.apply_inputs(&mut forced);
 
             if inputs_are_known {
-                program.step(&self.context(scan_start_ns, prev_overrun), &mut forced);
+                program.step(
+                    &self.context(scan_start_ns, elapsed_ns, prev_overrun),
+                    &mut forced,
+                );
             }
 
             if inputs_are_known && program.outputs_enabled() {
                 self.image.copy_outputs_from(&forced);
                 forces.apply_outputs(&mut forced);
             } else {
-                self.image.clear_outputs();
-                forced.clear_outputs();
+                program.apply_safe_outputs(&mut self.image);
+                program.apply_safe_outputs(&mut forced);
             }
 
             bus_errors.check(fieldbus.write_outputs(&forced))?;

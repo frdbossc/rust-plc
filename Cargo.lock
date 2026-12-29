@@ -816,7 +816,7 @@ dependencies = [
  "libc",
  "lock_api",
  "log",
- "nix",
+ "nix 0.31.4",
  "pcap",
  "pnet_datalink",
  "sealed",
@@ -1320,6 +1320,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
+
+[[package]]
 name = "no-std-net"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1511,7 +1524,7 @@ version = "0.1.0"
 dependencies = [
  "ethercrab",
  "futures-lite",
- "nix",
+ "nix 0.32.0",
  "plc-core",
  "plc-rt",
  "rustix 1.1.7",
@@ -1531,6 +1544,7 @@ name = "plc-project"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "toml",
 ]
 
@@ -1547,7 +1561,7 @@ version = "0.1.0"
 dependencies = [
  "allocation-counter",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "http-body-util",
  "hyper",
@@ -1592,7 +1606,7 @@ dependencies = [
  "allocation-counter",
  "libm",
  "plc-core",
- "sha2 0.10.9",
+ "sha2 0.11.3",
 ]
 
 [[package]]

@@ -59,6 +59,7 @@ pub struct SourceFile { pub path: String, pub text: Vec<u8> }         // the pat
 pub struct Limits { pub memory: u32, pub steps_per_scan: u32 }        // memory in bytes
 pub struct Output { pub artifact: Option<Artifact>, pub diagnostics: Vec<Diagnostic> }
 pub fn compile(files: &[SourceFile], limits: &Limits) -> Output;
+pub fn format(path: &str, text: &str) -> Result<String, Vec<Diagnostic>>;
 ```
 
 There is an artifact exactly when no diagnostic is an error. All errors come together. Codes are stable; chapter 13 of the language lists them.
@@ -76,13 +77,17 @@ impl Project {
 }
 ```
 
-Built on `serde` and `toml`. Unknown keys are errors that name the file and line. Which files under `src/` count, and how large they may be, is in chapter 12 of the language. A `main.st` in the project folder itself is an error that says where it belongs now.
+Built on `serde` and `toml`. Unknown keys are errors that name the file and line. `machine.toml` and `tags.toml` accept a top-level `format_version` (`plc_project::FORMAT_VERSION = 1`, defaulting to `1` when omitted) and reject unsupported versions with file and line. Which files under `src/` count, and how large they may be, is in chapter 12 of the language. A `main.st` in the project folder itself is an error that says where it belongs now.
 
 `Address` is one of the points outside the program that a force, a simulated input, a tag or a scenario can name, see [language.md](language.md), section 10.
 
 `tags.toml`: a tag with an `address` shows that point. Its `type` is BOOL for a bit, INT for `%IW` and `%QW`, DINT for `%ID`. A tag without an address shows the variable whose full path is the `name` of the tag, such as `Main.Pump.Speed`; its `type` is one of the language, STRING without a length, and STRING for an enumeration.
 
 `[limits]` in `machine.toml`, both optional: `memory_kib` (default 1024) and `steps_per_scan` (default 1000000). A value outside the range of the language is an error.
+
+`[safe_outputs]` in `machine.toml`, optional: maps output addresses (`%QXb.n` to a boolean, `%QW64`..`%QW78` to an `i16`) to the safe value applied when the PLC latches `FAULT`. Unlisted outputs default to off (`false` / `0`), and all axes always stop.
+
+JSON Schemas (Draft 2020-12) for editor and agent completion live in `schemas/` (`machine.schema.json`, `tags.schema.json`, `scenario.schema.json`), tested against every example project by `crates/plc-project/tests/schemas.rs`.
 
 ### Rack
 
@@ -127,8 +132,8 @@ Built on `serde` and `toml`. Unknown keys are errors that name the file and line
 
   A `WARN` event has the reason, the variables and the name. To go back, stop the PLC and give the file its old name. There are 5 of these at most, and then the oldest one is deleted, which the event tells too. When the file can't be kept, nothing is saved.
 - When saving fails, a `WARN` event tells it the first time, and again on `stop` and on exit. An `INFO` event tells when it works again. The answer to `stop` is still a good one, because the PLC has stopped.
-- A web or OPC UA port that can't open, and real-time settings that don't work, are `WARN` events. The PLC runs. The OPC UA port is tried again every 10 s.
-- Scans that ended too late, and exchanges with the bus without an answer in time, are a `WARN` event with their number, at most once a minute. The program time doesn't count the time that late scans took too long.
+- A web or OPC UA port that can't open, and real-time settings that don't work, are `WARN` events logged at startup (before `Runtime::start` returns). Normally the PLC still runs; with `--require-rt` (which conflicts with `--no-rt`), any failed real-time setting keeps the PLC in `STOP` with outputs off and refuses `start` with 409. The OPC UA port is tried again every 10 s.
+- Scans that ended too late, and exchanges with the bus without an answer in time, are a `WARN` event with their number, at most once a minute. The program time counts the real elapsed time between scans while in RUN, so timers stay accurate after an overrun.
 - A tag without an address, for which the program has no variable with its name and type, is a `WARN` event, at the start and after each online change.
 - Each event is also a line on stderr. When nobody reads stderr, lines are dropped and counted, and nothing waits. Only `--mcp-stdio` uses stdout, for JSON-RPC and nothing else.
 - Nothing in the runtime, simulator, trace, API or web page knows what a project does.
@@ -197,7 +202,7 @@ SIGTERM, SIGINT, SIGHUP and SIGQUIT stop the PLC, and so do `--duration-s` and t
 3. The PLC waits up to 5 s for the device to confirm that its outputs are off.
 4. The web, MCP and OPC UA servers close.
 
-The exit code is 0 after a normal end. It is 1 when no scan ran because of a fault, when the device did not confirm, when the retained variables could not be saved, and when the state is `FAULT` at the end of `--duration-s`. It is 2 when the PLC did not start: wrong usage, a wrong project, or a project or bus that is in use. It is 3 when the scan hung. `deploy/rust-plc.service` starts the PLC again after 1 and 3, but not after 2, and gives up after 5 times in 5 minutes.
+The exit code is 0 after a normal end. It is 1 when no scan ran because of a fault, when the device did not confirm, when the retained variables could not be saved, and when the state is `FAULT` at the end of `--duration-s`. It is 2 when the PLC did not start: wrong usage, a wrong project, or a project or bus that is in use. It is 3 when the scan hung. `deploy/rust-plc.service` uses `Type=notify` (`plc-runtime` sends `READY=1`, `WATCHDOG=1` and `STOPPING=1` over `NOTIFY_SOCKET` when set), enables `--watchdog /dev/watchdog` and `WatchdogSec=15s`, starts the PLC again after 1 and 3, but not after 2, and gives up after 5 times in 5 minutes.
 
 ### One PLC per project and bus
 
@@ -373,6 +378,7 @@ A step restarts the PLC when it says so, sets inputs, runs, then checks. Keys ar
 | `plcctl check DIR` | loads the project and compiles. Shows all errors and warnings | 0 ok, 1 errors in the project |
 | `plcctl build DIR` | check, then writes `build/program.plcb` | same |
 | `plcctl test DIR` | runs the scenario files | 0 all passed, 1 failure or no tests |
+| `plcctl explain CODE` | prints the full explanation of a compiler, project or fault code (e.g. `E0401`, `W0102`, `F0002`) | 0 ok, 1 unknown code |
 | `plcctl deploy DIR` | test, send the program to the PLC, write `build/program.plcb`, and look whether it runs. See [Deploy](#deploy) | 1 when the PLC is another machine, refuses the program or goes to FAULT with it |
 | `plcctl status`, `vars [PREFIX]`, `set NAME VALUE`, `io`, `start`, `stop`, `reset`, `force`, `unforce`, `alarms`, `ack`, `events`, `trace` | the HTTP API | 1 on an error from the PLC |
 
@@ -443,6 +449,7 @@ A problem is `{"severity": "error"/"warning", "file", "line": number or null, "c
 | `check` | `problems` |
 | `build` | `problems`, `artifact` (path), `bytes`, `crc` |
 | `test` | `problems` (project warnings and scenario files that didn't load), `scenarios` |
+| `explain` | `code`, `kind` (`"error"`, `"warning"`, `"fault"` or `"retired"`), `summary`, `explanation` |
 | `deploy` | those of `test` (only `problems` with `--skip-tests`), `skipped_tests`, `crc`, `url`, `change`: the report of the PLC (left out when it gave none), `state` and `fault`: as in the status, after the change |
 | `deploy --plan` | `problems`, `url`, `change` |
 | `status`, `vars`, `io`, `events`, `trace` | `data`: the body of the API answer |

@@ -1,7 +1,9 @@
 //! How long a scan takes for programs of 10,000 statements: `cargo bench -p plc-vm`. The target
 //! is 500 microseconds, so 50 ns for a statement (section 8 of `docs/design/language.md`).
 
+use std::env;
 use std::hint::black_box;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -26,7 +28,65 @@ const I32: IntType = IntType::I32;
 /// Writes a program without its last `RET`.
 type Write = fn(&mut Builder);
 
-fn main() {
+/// Clear-slowdown ceilings (in microseconds, best of `SCANS`) for `--check` in CI.
+/// Generous enough for shared CI runners while still catching multi-fold regressions.
+struct Checker {
+    enabled: bool,
+    scale: f64,
+    failures: Vec<String>,
+}
+
+impl Checker {
+    fn from_args() -> Self {
+        let mut enabled = false;
+        let mut scale = 1.0;
+        let mut args = env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--check" => enabled = true,
+                "--scale" => {
+                    let value = args.next().expect("--scale needs a positive number");
+                    scale = value.parse::<f64>().expect("invalid --scale");
+                    assert!(scale > 0.0 && scale.is_finite(), "invalid --scale");
+                }
+                "--bench" => {}
+                other => panic!("unknown argument: {other}"),
+            }
+        }
+        Self {
+            enabled,
+            scale,
+            failures: Vec::new(),
+        }
+    }
+
+    fn verify(&mut self, name: &str, best_us: f64, limit_us: f64) {
+        if !self.enabled {
+            return;
+        }
+        let budget = limit_us * self.scale;
+        if best_us > budget {
+            self.failures.push(format!(
+                "{name}: best {best_us:.1} us exceeded budget {budget:.1} us"
+            ));
+        }
+    }
+
+    fn finish(self) -> ExitCode {
+        if self.failures.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            eprintln!("\nBenchmark slowdown detected:");
+            for failure in &self.failures {
+                eprintln!("  - {failure}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let mut checker = Checker::from_args();
     println!(
         "{:<12} {:>10} {:>10}  for 10,000 statements",
         "", "best", "median"
@@ -35,32 +95,38 @@ fn main() {
         "{:<12} {:>10} {:>10} {:>12} {:>12}",
         "", "us", "us", "steps each", "ns per step"
     );
-    let programs: [(&str, Write); 9] = [
-        ("integers", integers),
-        ("booleans", booleans),
-        ("reals", reals),
-        ("if", ifs),
-        ("for", loops),
-        ("case", cases),
-        ("blocks", blocks),
-        ("strings", strings),
-        ("mix", mix),
+    let programs: [(&str, Write, f64); 9] = [
+        ("integers", integers, 400.0),
+        ("booleans", booleans, 600.0),
+        ("reals", reals, 800.0),
+        ("if", ifs, 350.0),
+        ("for", loops, 1_500.0),
+        ("case", cases, 1_500.0),
+        ("blocks", blocks, 600.0),
+        ("strings", strings, 800.0),
+        ("mix", mix, 500.0),
     ];
-    for (name, write) in programs {
+    for (name, write, limit_us) in programs {
         let mut b = Builder::new();
         write(&mut b);
         b.op(Op::Ret);
-        report(name, b.build());
+        let best = report(name, b.build());
+        checker.verify(name, best, limit_us);
     }
     println!();
-    million_steps();
-    take_over("1 MiB in 1 range", 1, 1 << 20);
-    take_over("16,384 ranges of 64 bytes", MAX_COPY_RANGES as u32, 64);
-    load_file();
+    let best = million_steps();
+    checker.verify("1,000,000 steps", best, 10_000.0);
+    let best = take_over("1 MiB in 1 range", 1, 1 << 20);
+    checker.verify("1 MiB in 1 range", best, 500.0);
+    let best = take_over("16,384 ranges of 64 bytes", MAX_COPY_RANGES as u32, 64);
+    checker.verify("16,384 ranges of 64 bytes", best, 500.0);
+    let best = load_file();
+    checker.verify("decode of mix", best, 25_000.0);
+    checker.finish()
 }
 
-/// Prints the best and the median time of `work`.
-fn time(name: &str, times: usize, mut work: impl FnMut()) {
+/// Prints the best and the median time of `work`, returning the best in microseconds.
+fn time(name: &str, times: usize, mut work: impl FnMut()) -> f64 {
     let mut found: Vec<f64> = (0..times)
         .map(|_| {
             let start = Instant::now();
@@ -71,10 +137,11 @@ fn time(name: &str, times: usize, mut work: impl FnMut()) {
     found.sort_by(f64::total_cmp);
     let (best, median) = (found[0], found[times / 2]);
     println!("{name:<40} best {best:>8.1} us, median {median:>8.1} us");
+    best
 }
 
 /// An endless loop, up to the step limit of a project that sets none.
-fn million_steps() {
+fn million_steps() -> f64 {
     let mut b = Builder::new();
     let vars = dints(&mut b);
     let again = b.here();
@@ -88,11 +155,11 @@ fn million_steps() {
     time("1,000,000 steps", 200, || {
         let result = machine.scan(0, black_box(&mut io));
         assert!(result.is_err());
-    });
+    })
 }
 
 /// The part of an online change that is in the scan.
-fn take_over(name: &str, count: u32, len: u32) {
+fn take_over(name: &str, count: u32, len: u32) -> f64 {
     let mut b = Builder::new();
     let at = b.var(&vec![1; (count * (len + 8)) as usize]);
     b.op(Op::Ret);
@@ -110,11 +177,11 @@ fn take_over(name: &str, count: u32, len: u32) {
     };
     time(name, 500, || {
         new.take_over(black_box(&old), black_box(&plan))
-    });
+    })
 }
 
 /// Outside the scan: reading and checking the file of the program `mix`.
-fn load_file() {
+fn load_file() -> f64 {
     let mut b = Builder::new();
     mix(&mut b);
     b.op(Op::Ret);
@@ -151,10 +218,10 @@ fn load_file() {
     let name = format!("decode of {} instructions", artifact.program.code.len());
     time(&name, 100, || {
         drop(black_box(Artifact::decode(&file)).expect("a valid file"))
-    });
+    })
 }
 
-fn report(name: &str, mut program: Program) {
+fn report(name: &str, mut program: Program) -> f64 {
     program.steps_per_scan = 10_000_000;
     verify(&program).expect(name);
     let steps = steps(&program);
@@ -174,6 +241,7 @@ fn report(name: &str, mut program: Program) {
         f64::from(steps) / f64::from(STATEMENTS),
         best * 1e3 / f64::from(steps)
     );
+    best
 }
 
 /// The lowest step limit with which one scan ends.

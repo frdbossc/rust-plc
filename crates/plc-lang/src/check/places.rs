@@ -345,13 +345,16 @@ impl<'a> Checker<'a, '_> {
         reported
     }
 
-    /// An enumeration that has a value with this name.
+    /// An enumeration that has a value with this name: the one that is wanted here, or else one
+    /// of the project, or else the one that each project has.
     fn enumeration_with(&mut self, value: &str) -> Option<String> {
         self.suggestions = self.suggestions.checked_sub(1)?;
-        self.type_infos.iter().find_map(|info| {
-            let Lazy::Done(ty) = info.ty else {
-                return None;
-            };
+        let (standard, own) = self.type_infos.split_at(ALARM_CLASS_INDEX + 1);
+        let types = own.iter().chain(standard).filter_map(|info| match info.ty {
+            Lazy::Done(ty) => Some(ty),
+            _ => None,
+        });
+        self.wanted.into_iter().chain(types).find_map(|ty| {
             let Type::Enumeration(enumeration) = self.types.get(ty) else {
                 return None;
             };

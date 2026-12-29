@@ -328,7 +328,11 @@ impl<'a> Checker<'a, '_> {
             tree::Base::Local(i) => VarRef::Local(self.pou.unwrap_or(0), i as usize),
             tree::Base::Io(_) => return,
         };
-        self.variable_mut(var).used = true;
+        let caller = self.pou.unwrap_or(0);
+        let used_in = &mut self.variable_mut(var).used_in;
+        if used_in.last() != Some(&caller) {
+            used_in.push(caller);
+        }
     }
 
     /// Remembers that this POU calls another one.
@@ -722,7 +726,7 @@ impl<'a> Checker<'a, '_> {
             let place = self.in_out(node, parameter.ty, name)?;
             return Ok(Argument::InOut { variable, place });
         }
-        let operand = self.expression(node);
+        let operand = self.wanting(parameter.ty, |c| c.expression(node));
         let value = self.assigned(operand, parameter.ty, node.span)?;
         Ok(Argument::Input { variable, value })
     }
