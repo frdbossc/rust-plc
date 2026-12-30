@@ -226,6 +226,7 @@ One `Box<[u8]>`. Its size is in the `.plcb` file, and it is allocated once, befo
 | 06 | `CASE k` | I → | jumps by a table |
 | 07 | `CALL f by` | given → | runs function `f`, with its frame `by` bytes behind this one |
 | 08 | `CALL_FB f by` | given, A(n) → | runs block `f` with this instance |
+| 09 | `CALL_V m by` | given, A(1) → | looks up the block's function in family `m` and runs it; F0006, F0007 |
 | 10 | `PUSH_B v` | → B | |
 | 11 | `PUSH_I v` | → I | 32 bits, extended with the sign |
 | 12 | `PUSH_I64 k` | → I | from the table of 64-bit numbers |
@@ -239,6 +240,7 @@ One `Box<[u8]>`. Its size is in the `.plcb` file, and it is allocated once, befo
 | 19 | `REF_GET r` | → A(length of r) | |
 | 1A | `REF_SET r` | A(n) → | |
 | 1D | `REF_ARG r` | A(n) → given(n) | `VAR_IN_OUT` number `r` of the next call |
+| 1E | `AS_BLOCK b` | A(n) → A(n) | sets the upper 32-bit block tag to `b`; requires `n >= blocks[b].size` |
 | 1B | `DROP` | x → | x is B, I, F or D |
 | 20 | `LOAD t a` | → x | |
 | 21 | `LOAD_THIS t o` | → x | in the current instance |
@@ -436,9 +438,9 @@ The properties of an `ALARM` belong to the declaration and not to the instance (
 
 `Lines` has a sorted list of `(first instruction, file, line)`, one entry for each change of line, and the names of the files. A search gives the line of an instruction. The line is that of the operator or the `[` that failed. The function list gives the POU, and `this` with the symbols gives the path of the instance. All of this is done outside the scan; the scan only passes on `VmFault`.
 
-### The `.plcb` file, version 4
+### The `.plcb` file, version 6
 
-Little-endian. `PLCB`, version (2 bytes), source hash (32), then the parts of `Program`, `Symbols`, `Lines` and `Alarms` in the order above, each list with its number of items (4 bytes) first, and a CRC-32 of everything before it at the end.
+Little-endian. `PLCB`, version (2 bytes, currently 6: v5 added multi-task `scan_us`, `steps_per_slice`, `marks`, and `tasks`; v6 added `blocks` and `families` for virtual dispatch), source hash (32), then the parts of `Program`, `Symbols`, `Lines` and `Alarms` in the order above, each list with its number of items (4 bytes) first, and a CRC-32 of everything before it at the end.
 
 `decode` first checks the magic, version and CRC. It checks each number of items against the bytes that are left, and a list grows with what is really there. What has few bytes in the file and many in memory has its own limit: 1,000,000 instructions, 65,536 types, 250,000 names in the symbols (R-12.1.9), 5,000 declarations of alarms, and 65,536 entries in each table. So the largest file that the HTTP API takes, 64 MiB, needs a few times its length and not more, whatever is in it. Only the memory of the `Machine` is larger, with its own limit of 16 MiB. It checks everything in section 6 before it returns, and it never panics. Bytes that are left at the end are refused too, so a file has one form. The source hash is the SHA-256 of, for each file in order of path: the length of the path and the path, the length of the text and the text. Lengths have 8 bytes. In the text CR LF counts as LF, so the same commit makes the same file on Windows and Linux. Nothing else in the file depends on line ends: it has line numbers, no positions, and no text can hold a line end (R-1.1.4).
 

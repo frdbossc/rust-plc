@@ -190,6 +190,8 @@ pub enum Need {
     Ref(u16),
     /// `this_size` of this function.
     Instance(u16),
+    /// `size` of this entry of `Program::blocks`.
+    Block(u16),
 }
 
 /// What an instruction puts on the stack.
@@ -217,6 +219,8 @@ pub enum Reach {
     Element(u16),
     /// The length of this reference of the current function.
     Ref(u16),
+    /// Preserves the exact number of bytes behind the address that was taken.
+    Same,
 }
 
 /// The most values that one instruction takes: `MUX` with all its inputs.
@@ -372,6 +376,7 @@ ops! {
     0x06 "CASE" Case { table: u16 };
     0x07 "CALL" Call { function: u16, by: u32 };
     0x08 "CALL_FB" CallFb { function: u16, by: u32 };
+    0x09 "CALL_V" CallV { family: u16, by: u32 };
 
     0x10 "PUSH_B" PushB { value: bool };
     0x11 "PUSH_I" PushI { value: i32 };
@@ -388,6 +393,7 @@ ops! {
     0x1B "DROP" Drop;
     0x1C "ADDR_FRAME" AddrFrame { offset: u32 };
     0x1D "REF_ARG" RefArg { slot: u16 };
+    0x1E "AS_BLOCK" AsBlock { block: u16 };
 
     0x20 "LOAD" Load { ty: MemType, at: u32 };
     0x21 "LOAD_THIS" LoadThis { ty: MemType, offset: u32 };
@@ -507,6 +513,7 @@ impl Op {
             | Self::OrJump { .. } => e(&[TB], NONE),
             Self::Case { .. } => e(&[TI], NONE),
             Self::CallFb { function, .. } => e(&[Take::Address(Need::Instance(function))], NONE),
+            Self::CallV { .. } => e(&[bytes(1)], NONE),
 
             Self::PushB { .. } => e(&[], B),
             Self::PushI { .. } | Self::PushI64 { .. } | Self::Now => e(&[], I),
@@ -526,6 +533,10 @@ impl Op {
             Self::RefGet { slot } => e(&[], &[Give::Address(Reach::Ref(slot))]),
             Self::RefSet { slot } => e(&[Take::Address(Need::Ref(slot))], NONE),
             Self::RefArg { .. } => e(&[bytes(1)], NONE),
+            Self::AsBlock { block } => e(
+                &[Take::Address(Need::Block(block))],
+                &[Give::Address(Reach::Same)],
+            ),
             Self::Drop => e(&[Take::Any], NONE),
 
             Self::Load { ty, .. } | Self::LoadThis { ty, .. } | Self::LoadFrame { ty, .. } => {

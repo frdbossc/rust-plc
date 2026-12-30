@@ -47,7 +47,10 @@ pub use machine::{Machine, TaskState};
 pub use op::{Cmp, IntType, Math1, Math2, Math3, MemType, Op};
 pub use paths::Leaf;
 pub use plan::{plan, ChangeReport, CopyPlan, CopyRange, Filter, PlanTooLarge, Retyped};
-pub use program::{CaseRange, CaseTable, Function, IndexTable, IoBytes, Program, TaskInfo};
+pub use program::{
+    BlockInfo, CaseRange, CaseTable, Family, Function, IndexTable, IoBytes, Program, TaskInfo,
+    NO_FUNCTION,
+};
 pub use retained::Retained;
 pub use symbols::{Elementary, Flags, Kind, Place, Symbol, Symbols, TypeDef, TypeId};
 pub use value::{Plain, Value};

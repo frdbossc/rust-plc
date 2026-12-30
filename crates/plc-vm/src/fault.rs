@@ -18,17 +18,23 @@ pub enum VmError {
     TooManySteps,
     /// Something that the verifier has made impossible.
     Internal,
+    /// `CALL_V` on a `NULL` reference or interface (R-18.2.4, R-19.1.6).
+    NullRef,
+    /// `CALL_V` ran out of open calls, frame memory, or reference places (R-17.6.2).
+    TooDeep,
     /// A run of a task stayed open too long (R-16.2.6).
     TaskTooLong,
 }
 
 impl VmError {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::IndexOutOfBounds,
         Self::DivisionByZero,
         Self::LoopStepIsZero,
         Self::TooManySteps,
         Self::Internal,
+        Self::NullRef,
+        Self::TooDeep,
         Self::TaskTooLong,
     ];
 
@@ -40,6 +46,8 @@ impl VmError {
             Self::LoopStepIsZero => "F0003",
             Self::TooManySteps => "F0004",
             Self::Internal => "F0005",
+            Self::NullRef => "F0006",
+            Self::TooDeep => "F0007",
             Self::TaskTooLong => "F0008",
         }
     }
@@ -53,6 +61,8 @@ impl fmt::Display for VmError {
             Self::LoopStepIsZero => "the step of a FOR is 0",
             Self::TooManySteps => "the program took too many steps in one scan",
             Self::Internal => "internal error in the PLC",
+            Self::NullRef => "a reference or interface is NULL",
+            Self::TooDeep => "too many calls are open",
             Self::TaskTooLong => "a run of a task took too long",
         })
     }

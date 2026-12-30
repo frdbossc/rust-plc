@@ -51,7 +51,34 @@ impl Found {
 impl<'a> Checker<'a, '_> {
     /// The place of a variable. Reports what is wrong.
     pub(super) fn place(&mut self, variable: &'a ast::Variable) -> Outcome<Found> {
-        let name = &variable.name;
+        let name = match &variable.base {
+            ast::VarBase::Name(name) => name,
+            ast::VarBase::This(span) => {
+                return Err(self.report(
+                    codes::NOT_SUPPORTED,
+                    *span,
+                    "'THIS' is not supported yet",
+                ));
+            }
+            ast::VarBase::Super(span) => {
+                return Err(self.report(
+                    codes::NOT_SUPPORTED,
+                    *span,
+                    "'SUPER' is not supported yet",
+                ));
+            }
+        };
+        if let Some(deref) = variable
+            .steps
+            .iter()
+            .find(|s| matches!(s.value, Step::Deref))
+        {
+            return Err(self.report(
+                codes::NOT_SUPPORTED,
+                deref.span,
+                "^ is not supported: there are no pointers; use VAR_IN_OUT",
+            ));
+        }
         let (mut found, rest) = match self.find_variable(&name.text)? {
             Some(var) => {
                 let found = self.base(var, name).inspect_err(|_| {
@@ -70,7 +97,7 @@ impl<'a> Checker<'a, '_> {
                     })?;
                     (found, rest)
                 }
-                _ => return Err(self.undeclared(variable)),
+                _ => return Err(self.undeclared(name)),
             },
         };
         for step in rest {
@@ -85,7 +112,7 @@ impl<'a> Checker<'a, '_> {
     fn check_step_indexes(&mut self, steps: &'a [Node<Step>]) {
         let indexes = steps.iter().filter_map(|step| match &step.value {
             Step::Index(indexes) => Some(indexes),
-            Step::Member(_) | Step::Bit(_) => None,
+            Step::Member(_) | Step::Bit(_) | Step::Deref => None,
         });
         indexes.flatten().for_each(|index| self.check_only(index));
     }
@@ -230,6 +257,13 @@ impl<'a> Checker<'a, '_> {
                 found.place.steps.push(tree::Step::Index(values?));
                 found.place.ty = element;
             }
+            Step::Deref => {
+                return Err(self.report(
+                    codes::NOT_SUPPORTED,
+                    step.span,
+                    "^ is not supported: there are no pointers; use VAR_IN_OUT",
+                ));
+            }
         }
         Ok(())
     }
@@ -332,8 +366,7 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// A name that is no variable. Once for each name in a POU.
-    fn undeclared(&mut self, variable: &'a ast::Variable) -> Reported {
-        let name = &variable.name;
+    fn undeclared(&mut self, name: &'a ast::Name) -> Reported {
         let quoted = self.source_text(name.span).starts_with('"');
         let is_no_name = !name.text.is_ascii() || name.text.bytes().all(|b| b == b'_');
         if let (Some(reported), true) = (name.wrong, quoted || is_no_name) {
@@ -419,16 +452,20 @@ impl<'a> Checker<'a, '_> {
                 Target::Found(Found::io(*address, TypeId::of(address.size.types()[0])))
             }
             Expr::Variable(variable) => {
-                let is_enum = matches!(self.find_variable(&variable.name.text), Ok(None))
-                    && matches!(
-                        self.names.get(&NoCase(&variable.name.text)),
-                        Some(Item::Type(_))
-                    );
-                if is_enum && !variable.steps.is_empty() {
-                    return Target::NoPlace;
+                if let ast::VarBase::Name(name) = &variable.base {
+                    let is_enum = matches!(self.find_variable(&name.text), Ok(None))
+                        && matches!(self.names.get(&NoCase(&name.text)), Some(Item::Type(_)));
+                    if is_enum && !variable.steps.is_empty() {
+                        return Target::NoPlace;
+                    }
                 }
                 self.place(variable).map_or_else(Target::Bad, Target::Found)
             }
+            Expr::Null => Target::Bad(self.report(
+                codes::NOT_SUPPORTED,
+                node.span,
+                "'NULL' is not supported yet",
+            )),
             Expr::Brackets(_) | Expr::Literal(_) | Expr::EnumValue(..) => Target::NoPlace,
             Expr::Unary(..) | Expr::Chain { .. } | Expr::Call(_) => {
                 // It can have errors of its own.

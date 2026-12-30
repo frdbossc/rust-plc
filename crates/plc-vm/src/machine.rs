@@ -8,12 +8,13 @@ use core::hint::black_box;
 
 use super::fault::VmError;
 use super::memory::{
-    DATA_START, INPUT_BYTES, IO_BYTES, MAX_CALLS, OUTPUTS_START, OUTPUT_BYTES, STACK_PLACES,
+    DATA_START, INPUT_BYTES, IO_BYTES, MAX_DYNAMIC_CALLS, OUTPUTS_START, OUTPUT_BYTES, STACK_PLACES,
 };
 use super::run::{
     run, Call, Caller, Entry, Hook, MarkCounter, NoHook, Parts, PauseAtMark, PcRecorder, Registers,
     StepOutcome,
 };
+use super::verify::function_needs;
 use super::{CopyPlan, IoBytes, Program, VmFault};
 
 /// Counters and current status of one task, for the runtime, status API and metrics.
@@ -29,8 +30,10 @@ pub struct TaskState {
 
 struct Task {
     stack: Box<[u64; STACK_PLACES]>,
-    callers: [Caller; MAX_CALLS],
-    refs: Box<[u32]>,
+    callers: [Caller; MAX_DYNAMIC_CALLS],
+    refs: Box<[u64]>,
+    /// Exclusive end of this task's frame slice in `memory`.
+    frame_end: u32,
     call: Call,
     at: Registers,
     open: bool,
@@ -130,23 +133,35 @@ impl Machine {
         for (byte, value) in start.zip(&program.image) {
             *byte = *value;
         }
-        let entries = program.functions.iter().map(Entry::new).collect();
+        let needs = function_needs(&program);
+        let entries = program
+            .functions
+            .iter()
+            .zip(needs)
+            .map(|(f, n)| Entry::new(f, n))
+            .collect();
         let tasks: Box<[Task]> = program
             .tasks
             .iter()
-            .map(|info| {
+            .enumerate()
+            .map(|(task_idx, info)| {
                 let mut stack = Box::new([1u64; STACK_PLACES]);
                 black_box(&mut *stack).fill(0);
-                let mut refs = vec![1u32; info.refs as usize].into_boxed_slice();
+                let mut refs = vec![1u64; info.refs as usize].into_boxed_slice();
                 black_box(&mut refs).fill(0);
-                let mut callers = [Caller::default(); MAX_CALLS];
+                let mut callers = [Caller::default(); MAX_DYNAMIC_CALLS];
                 black_box(&mut callers);
                 let mut image = [1u8; IO_BYTES];
                 black_box(&mut image).fill(0);
+                let frame_end = program
+                    .task_frame_start(task_idx)
+                    .saturating_add(info.frames)
+                    .min(program.memory_len);
                 Task {
                     stack,
                     callers,
                     refs,
+                    frame_end,
                     call: Call::default(),
                     at: Registers::default(),
                     open: false,
@@ -444,7 +459,7 @@ impl Machine {
                 return Err(VmFault {
                     error: VmError::TaskTooLong,
                     pc: at.pc as u32,
-                    this: at.call.this,
+                    this: at.call.this as u32,
                     value: i64::from(open_scans),
                     task: idx as u8,
                 });
@@ -487,6 +502,7 @@ impl Machine {
                 refs: &mut task.refs,
                 stack: &mut task.stack,
                 callers: &mut task.callers,
+                frame_end: task.frame_end,
                 call: &mut task.call,
             };
             let mut hook = hooks.for_task(0, &self.program.marks);
@@ -516,7 +532,7 @@ impl Machine {
                 Err(VmFault {
                     error: VmError::TooManySteps,
                     pc: regs.pc as u32,
-                    this: regs.call.this,
+                    this: regs.call.this as u32,
                     value: 0,
                     task: 0,
                 })
@@ -527,7 +543,7 @@ impl Machine {
                 Err(VmFault {
                     error: VmError::Internal,
                     pc: regs.pc as u32,
-                    this: regs.call.this,
+                    this: regs.call.this as u32,
                     value: 0,
                     task: 0,
                 })
@@ -576,6 +592,7 @@ impl Machine {
                     refs: &mut task.refs,
                     stack: &mut task.stack,
                     callers: &mut task.callers,
+                    frame_end: task.frame_end,
                     call: &mut task.call,
                 };
                 let mut hook = hooks.for_task(idx, &self.program.marks);
@@ -598,7 +615,7 @@ impl Machine {
                     return Err(VmFault {
                         error: VmError::TooManySteps,
                         pc: regs.pc as u32,
-                        this: regs.call.this,
+                        this: regs.call.this as u32,
                         value: 0,
                         task: idx as u8,
                     });
@@ -608,7 +625,7 @@ impl Machine {
                     return Err(VmFault {
                         error: VmError::Internal,
                         pc: regs.pc as u32,
-                        this: regs.call.this,
+                        this: regs.call.this as u32,
                         value: 0,
                         task: idx as u8,
                     });
@@ -655,6 +672,7 @@ impl Machine {
                     refs: &mut task.refs,
                     stack: &mut task.stack,
                     callers: &mut task.callers,
+                    frame_end: task.frame_end,
                     call: &mut task.call,
                 };
                 let mut hook = hooks.for_task(idx, &self.program.marks);
@@ -711,6 +729,7 @@ impl Machine {
                             refs: &mut task.refs,
                             stack: &mut task.stack,
                             callers: &mut task.callers,
+                            frame_end: task.frame_end,
                             call: &mut task.call,
                         };
                         let mut inner = hooks.for_task(idx, &self.program.marks);
@@ -777,7 +796,7 @@ impl Machine {
                             return Err(VmFault {
                                 error: VmError::TooManySteps,
                                 pc: regs.pc as u32,
-                                this: regs.call.this,
+                                this: regs.call.this as u32,
                                 value: 0,
                                 task: idx as u8,
                             });
@@ -794,7 +813,7 @@ impl Machine {
                     return Err(VmFault {
                         error: VmError::Internal,
                         pc: regs.pc as u32,
-                        this: regs.call.this,
+                        this: regs.call.this as u32,
                         value: 0,
                         task: idx as u8,
                     });
@@ -847,7 +866,7 @@ fn init_program(
     program: &Program,
     task_idx: usize,
     prog_slot: usize,
-    refs: &mut [u32],
+    refs: &mut [u64],
 ) -> Option<Registers> {
     let func_idx = usize::from(*program.tasks.get(task_idx)?.programs.get(prog_slot)?);
     let func = program.functions.get(func_idx)?;

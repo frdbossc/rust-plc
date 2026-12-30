@@ -48,6 +48,7 @@ fn pieces(files: &[SourceFile], rng: &mut Rng) -> Option<Vec<String>> {
                             .map(|ty| format!("TYPE {} END_TYPE", cut(ty.span))),
                     );
                 }
+                Part::Interface(iface) => pieces.push(cut(iface.span)),
                 Part::Section(section) => pieces.extend(declarations(section, &cut)),
                 Part::Pou(pou) => {
                     let (Some(first), Some(last)) = (pou.sections.first(), pou.sections.last())

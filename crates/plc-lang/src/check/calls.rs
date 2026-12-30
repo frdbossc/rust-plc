@@ -141,7 +141,23 @@ impl<'a> Checker<'a, '_> {
 
     fn callee(&mut self, call: &'a ast::Call) -> Outcome<Callee> {
         let target = &call.target;
-        let name = &target.name;
+        let name = match &target.base {
+            ast::VarBase::Name(name) => name,
+            ast::VarBase::This(span) => {
+                return Err(self.report(
+                    codes::NOT_SUPPORTED,
+                    *span,
+                    "'THIS' is not supported yet",
+                ));
+            }
+            ast::VarBase::Super(span) => {
+                return Err(self.report(
+                    codes::NOT_SUPPORTED,
+                    *span,
+                    "'SUPER' is not supported yet",
+                ));
+            }
+        };
         let var = self.find_variable(&name.text)?;
         let ty = match var {
             Some(var) => Some(self.variable_type(var, name.span)?),
@@ -161,9 +177,9 @@ impl<'a> Checker<'a, '_> {
                 if found.read_only == Some(super::places::Reason::OtherProgram) {
                     let message = format!(
                         "only its own PROGRAM can call '{}'",
-                        self.source_text(call.target.name.span)
+                        self.source_text(name.span)
                     );
-                    return Err(self.report(codes::NO_SUCH_MEMBER, call.target.name.span, message));
+                    return Err(self.report(codes::NO_SUCH_MEMBER, name.span, message));
                 }
                 return Ok(Callee::Instance(found.place));
             }
@@ -236,7 +252,7 @@ impl<'a> Checker<'a, '_> {
             return Ok(());
         };
         let block = *block;
-        let name = &call.target.name.text;
+        let name = call.target.base.name().map_or("", |n| &*n.text);
         let inputs: Vec<_> = self
             .parameter_names(None, Some(block), false)
             .iter()
@@ -355,7 +371,7 @@ impl<'a> Checker<'a, '_> {
     // POUs
 
     fn function_call(&mut self, call: &'a ast::Call, pou: usize, span: Span) -> Outcome<Call> {
-        self.calls(pou, call.target.name.span);
+        self.calls(pou, call.target.base.span());
         let (arguments, outputs) = self.arguments(call, Some(pou), None, true)?;
         Ok(Call {
             target: tree::Target::Function(PouId(pou as u32)),
@@ -375,7 +391,7 @@ impl<'a> Checker<'a, '_> {
             Type::Block(pou, _) => {
                 let id = *pou;
                 let pou = id.0 as usize;
-                self.calls(pou, call.target.name.span);
+                self.calls(pou, call.target.base.span());
                 let (arguments, outputs) = self.arguments(call, Some(pou), None, false)?;
                 Ok((tree::Target::Block(id, place), arguments, outputs))
             }
@@ -384,7 +400,7 @@ impl<'a> Checker<'a, '_> {
                 let (arguments, outputs) = self.arguments(call, None, Some(block), false)?;
                 Ok((tree::Target::Standard(block, place), arguments, outputs))
             }
-            _ => Err(self.bug(call.target.name.span, "a call of something else")),
+            _ => Err(self.bug(call.target.base.span(), "a call of something else")),
         }
     }
 
@@ -488,7 +504,7 @@ impl<'a> Checker<'a, '_> {
         let (Expr::Variable(variable), Some((op, _))) = (&first.value, rest.first()) else {
             return None;
         };
-        let name = &variable.name.text;
+        let name = &variable.base.name()?.text;
         let is_parameter = names.iter().any(|other| other.eq_ignore_ascii_case(name));
         (op.value == ast::BinaryOp::Equal && is_parameter).then_some(name)
     }
@@ -513,7 +529,7 @@ impl<'a> Checker<'a, '_> {
         block: Option<Block>,
         is_function: bool,
     ) -> Outcome<(Vec<Argument>, Vec<Output>)> {
-        let callee = &call.target.name.text;
+        let callee = call.target.base.name().map_or("", |n| &*n.text);
         let named = self.has_names(call)?;
         if !named && !call.arguments.is_empty() && !is_function {
             // A block can have many, and there can be many calls.
@@ -632,7 +648,7 @@ impl<'a> Checker<'a, '_> {
         if given == needed {
             return complete;
         }
-        let callee = &call.target.name.text;
+        let callee = call.target.base.name().map_or("", |n| &*n.text);
         let name = |c: &Self, i: usize| {
             let position = c.pous[pou].inputs.get(i);
             position.map_or("", |i| &c.pous[pou].variables[*i].name.text)
@@ -689,7 +705,7 @@ impl<'a> Checker<'a, '_> {
         };
         let message = format!(
             "{} needs a variable for its VAR_IN_OUT {}{more}",
-            call.target.name.text,
+            call.target.base.name().map_or("", |n| &*n.text),
             names.join(", ")
         );
         Err(self.report(codes::MISSING_PARAMETER, call.close, message))
@@ -883,7 +899,7 @@ impl<'a> Checker<'a, '_> {
         most: usize,
         name_of: &dyn Fn(usize) -> String,
     ) -> Outcome<Vec<(usize, &'a Node<Expr>)>> {
-        let callee = &call.target.name.text;
+        let callee = call.target.base.name().map_or("", |n| &*n.text);
         let named = self.has_names(call)?;
         let given = call.arguments.len();
         let mut result: Vec<(usize, &'a Node<Expr>)> = Vec::with_capacity(given.min(most));

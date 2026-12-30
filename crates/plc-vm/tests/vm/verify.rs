@@ -10,8 +10,8 @@ use plc_vm::memory::{
 use plc_vm::op::{Give, Need, Reach, Slot, Take, OPS};
 use plc_vm::verify::Reason;
 use plc_vm::{
-    verify, CaseRange, CaseTable, Function, IndexTable, IntType, MemType, Op, Program, TaskInfo,
-    VerifyError,
+    verify, BlockInfo, CaseRange, CaseTable, Family, Function, IndexTable, IntType, MemType, Op,
+    Program, TaskInfo, VerifyError, NO_FUNCTION,
 };
 
 use crate::builder::{call, call_fb, load, store, Builder, FRAMES, WINDOW};
@@ -67,6 +67,28 @@ fn program(tested: &[Op], in_block: bool) -> Program {
     program.numbers = Box::new([1, 2]);
     program.indexes = Box::new([index(1, 4, 8), index(-1, 3, 5)]);
     program.cases = Box::new([case(START + 2), case(START + 4)]);
+    program.blocks = Box::new([
+        BlockInfo {
+            size: 16,
+            is: Box::new([0]),
+        },
+        BlockInfo {
+            size: 24,
+            is: Box::new([0, 1]),
+        },
+    ]);
+    program.families = Box::new([
+        Family {
+            in_outs: Box::new([]),
+            first: 0,
+            functions: Box::new([1, 1]),
+        },
+        Family {
+            in_outs: Box::new([]),
+            first: 0,
+            functions: Box::new([1, 1]),
+        },
+    ]);
     program
 }
 
@@ -111,6 +133,7 @@ const EFFECTS: &[(&str, &str)] = &[
     ("CASE", "I>"),
     ("CALL", ">"),
     ("CALL_FB", "Ainstance>"),
+    ("CALL_V", "A1>"),
     ("PUSH_B", ">B"),
     ("PUSH_I", ">I"),
     ("PUSH_I64", ">I"),
@@ -125,6 +148,7 @@ const EFFECTS: &[(&str, &str)] = &[
     ("DROP", "x>"),
     ("ADDR_FRAME", ">frame-1"),
     ("REF_ARG", "A1>"),
+    ("AS_BLOCK", "Ablock>same"),
     ("LOAD", ">I"),
     ("LOAD_THIS", ">I"),
     ("LOAD_AT", "A1>I"),
@@ -235,6 +259,7 @@ fn the_effect_of_every_instruction() {
         Take::Address(Need::Array(_)) => "Aarray".to_string(),
         Take::Address(Need::Ref(_)) => "Aref".to_string(),
         Take::Address(Need::Instance(_)) => "Ainstance".to_string(),
+        Take::Address(Need::Block(_)) => "Ablock".to_string(),
     };
     let give = |give: &Give| match *give {
         Give::Is(s) => slot(s).to_string(),
@@ -245,6 +270,7 @@ fn the_effect_of_every_instruction() {
         Give::Address(Reach::Rest(offset)) => format!("rest-{offset}"),
         Give::Address(Reach::Element(_)) => "element".to_string(),
         Give::Address(Reach::Ref(_)) => "ref".to_string(),
+        Give::Address(Reach::Same) => "same".to_string(),
     };
     assert_eq!(EFFECTS.len(), OPS.len());
     for (info, (name, expected)) in OPS.iter().zip(EFFECTS) {
@@ -335,6 +361,7 @@ fn needed(need: Need) -> u32 {
         Need::Array(_) => 15,
         Need::Ref(_) => 1,
         Need::Instance(_) => 16,
+        Need::Block(_) => 24,
     }
 }
 
@@ -397,6 +424,14 @@ fn operands_and_entries() {
         (
             vec![I, Op::Case { table: 0 }, RET],
             vec![I, Op::Case { table: 2 }, RET],
+        ),
+        (
+            vec![array, Op::AsBlock { block: 1 }, Op::Zero { len: 1 }, RET],
+            vec![array, Op::AsBlock { block: 2 }, Op::Zero { len: 1 }, RET],
+        ),
+        (
+            vec![array, Op::CallV { family: 1, by: 0 }, RET],
+            vec![array, Op::CallV { family: 2, by: 0 }, RET],
         ),
     ] {
         assert_eq!(main(&last), Ok(()));
@@ -476,6 +511,7 @@ fn the_memory_behind_an_address() {
         (element.to_vec(), false, 200 - 24),
         (vec![address(32), I, Op::Index { table: 0 }], false, 8),
         (vec![Op::RefGet { slot: 0 }], false, 8),
+        (vec![address(20), Op::AsBlock { block: 0 }], false, 20),
     ] {
         for (len, ok) in [(len, true), (len + 1, false)] {
             let ops = [&make[..], &[Op::Zero { len }, RET]].concat();
@@ -519,6 +555,7 @@ fn calls() {
 /// 1 byte, and the block `One` one of 8 bytes. Both have a hidden one too.
 fn with_in_outs(tested: &[Op]) -> Result<(), VerifyError> {
     let mut program = program(tested, false);
+    program.families = Box::new([]);
     for (function, in_outs, refs) in [(0, 2, &[8, 1, 99][..]), (1, 1, &[8, 99])] {
         program.functions[function].in_outs = in_outs;
         program.functions[function].refs = refs.into();
@@ -955,10 +992,38 @@ fn tables() {
         Box::new(|p| p.tasks[0].refs = 2),
         Box::new(|p| p.tasks[0].refs = MAX_TABLE as u32),
         Box::new(|p| p.tasks[0].every = MAX_TASK_EVERY),
-        Box::new(move |p| p.functions[1].this_size = memory),
+        Box::new(move |p| {
+            p.functions[1].this_size = memory;
+            p.blocks[0].size = memory;
+            p.blocks[1].size = memory;
+        }),
         Box::new(f(0, |f| f.name = "_a".to_string())),
         Box::new(f(0, |f| f.name = "a".repeat(128))),
         Box::new(|p| p.functions[0].refs = vec![1; MAX_TABLE - 4].into()),
+        Box::new(move |p| {
+            p.blocks = Box::new([
+                BlockInfo {
+                    size: 16,
+                    is: Box::new([]),
+                },
+                BlockInfo {
+                    size: memory,
+                    is: Box::new([0, 5, u16::MAX]),
+                },
+            ]);
+            p.families = Box::new([
+                Family {
+                    in_outs: Box::new([]),
+                    first: 0,
+                    functions: Box::new([NO_FUNCTION, 1]),
+                },
+                Family {
+                    in_outs: Box::new([]),
+                    first: 2,
+                    functions: Box::new([]),
+                },
+            ]);
+        }),
     ];
     for (number, change) in accepted.iter().enumerate() {
         let mut program = base();
@@ -1007,6 +1072,14 @@ fn tables() {
         (
             Reason::TooLarge,
             Box::new(|p| p.functions = vec![p.functions[0].clone(); MAX_TABLE + 1].into()),
+        ),
+        (
+            Reason::TooLarge,
+            Box::new(|p| p.blocks = vec![p.blocks[0].clone(); MAX_TABLE + 1].into()),
+        ),
+        (
+            Reason::TooLarge,
+            Box::new(|p| p.families = vec![p.families[0].clone(); MAX_TABLE + 1].into()),
         ),
         (Reason::Marks, Box::new(|p| p.marks = Box::new([]))),
         (Reason::Marks, Box::new(|p| p.marks = Box::new([0, 0]))),
@@ -1148,6 +1221,67 @@ fn tables() {
         // 2^32 bytes: 0 in 32 bits.
         (Reason::IndexTable, Box::new(index(0, 1 << 16, 1 << 16))),
         (Reason::IndexTable, Box::new(index(i32::MAX - 3, 5, 1))),
+        (Reason::Blocks, Box::new(|p| p.blocks[0].size = 0)),
+        (
+            Reason::Blocks,
+            Box::new(move |p| p.blocks[0].size = memory + 1),
+        ),
+        (
+            Reason::Blocks,
+            Box::new(|p| p.blocks[1].is = Box::new([2, 1])),
+        ),
+        (
+            Reason::Blocks,
+            Box::new(|p| p.blocks[1].is = Box::new([1, 1])),
+        ),
+        (
+            Reason::Families,
+            Box::new(|p| p.families[0].in_outs = Box::new([0])),
+        ),
+        (
+            Reason::Families,
+            Box::new(move |p| p.families[0].in_outs = Box::new([memory + 1])),
+        ),
+        (Reason::Families, Box::new(|p| p.families[0].first = 1)),
+        (
+            Reason::Families,
+            Box::new(|p| {
+                p.families[0].first = u16::MAX;
+                p.families[0].functions = Box::new([NO_FUNCTION]);
+            }),
+        ),
+        (
+            Reason::Families,
+            Box::new(|p| p.families[0].functions = Box::new([3])),
+        ),
+        (
+            Reason::Families,
+            Box::new(|p| p.families[0].functions = Box::new([0])),
+        ),
+        (
+            Reason::Families,
+            Box::new(|p| p.families[0].functions = Box::new([2])),
+        ),
+        (
+            Reason::Families,
+            Box::new(|p| {
+                p.blocks[0].size = 15;
+            }),
+        ),
+        (
+            Reason::Families,
+            Box::new(|p| {
+                p.families[0].in_outs = Box::new([8]);
+            }),
+        ),
+        (
+            Reason::Families,
+            Box::new(|p| {
+                p.functions[1].in_outs = 1;
+                p.families[0].in_outs = Box::new([4]);
+                p.families[1].in_outs = Box::new([8]);
+            }),
+        ),
     ];
     for (number, (reason, change)) in refused.iter().enumerate() {
         let mut program = base();
@@ -1313,4 +1447,124 @@ fn tasks_cannot_reach_each_others_frames_or_call_a_program() {
         verify(&bad_helper).unwrap_err().reason,
         Reason::OutsideMemory
     );
+}
+
+#[test]
+fn virtual_calls_and_as_block_verification() {
+    // AS_BLOCK requires at least block.size bytes behind the address and preserves exact reach.
+    assert_eq!(
+        main(&[
+            address(16),
+            Op::AsBlock { block: 0 },
+            Op::Zero { len: 16 },
+            RET
+        ]),
+        Ok(())
+    );
+    assert_eq!(
+        main(&[
+            address(15),
+            Op::AsBlock { block: 0 },
+            Op::Zero { len: 1 },
+            RET
+        ]),
+        refused(1, Reason::TooShort)
+    );
+    assert_eq!(
+        main(&[
+            address(24),
+            Op::AsBlock { block: 0 },
+            Op::Zero { len: 24 },
+            RET
+        ]),
+        Ok(())
+    );
+    assert_eq!(
+        main(&[
+            address(24),
+            Op::AsBlock { block: 0 },
+            Op::Zero { len: 25 },
+            RET
+        ]),
+        refused(2, Reason::TooShort)
+    );
+
+    // CALL_V may recurse (calling a family that includes the current or later block function).
+    let mut b = Builder::new();
+    let var = b.var(&[0; 16]);
+    b.op(Op::AddrThis { offset: 0 })
+        .op(Op::CallV { family: 0, by: 0 })
+        .op(RET);
+    let m = b.function("SelfRec", 16);
+    b.block_info(16, &[0]);
+    b.family(&[], 0, &[m]);
+    b.op(Op::Addr { at: var })
+        .op(Op::AsBlock { block: 0 })
+        .op(Op::CallV { family: 0, by: 0 })
+        .op(RET);
+    assert_eq!(verify(&b.build()), Ok(()));
+
+    // CALL_V checks VAR_IN_OUT Known::Given count and byte lengths, and reserves task.refs.
+    let mut prog = program(
+        &[
+            address(8),
+            Op::RefArg { slot: 0 },
+            address(16),
+            Op::AsBlock { block: 0 },
+            Op::CallV { family: 0, by: 0 },
+            RET,
+        ],
+        false,
+    );
+    prog.functions[1].in_outs = 1;
+    prog.functions[1].refs = Box::new([8, 1]);
+    prog.families[0].in_outs = Box::new([8]);
+    prog.families[1].in_outs = Box::new([8]);
+    assert_eq!(verify(&prog), Ok(()));
+
+    // Missing VAR_IN_OUT for CALL_V -> Reason::Given.
+    let mut missing = program(
+        &[
+            address(16),
+            Op::AsBlock { block: 0 },
+            Op::CallV { family: 0, by: 0 },
+            RET,
+        ],
+        false,
+    );
+    missing.functions[1].in_outs = 1;
+    missing.functions[1].refs = Box::new([8, 1]);
+    missing.families[0].in_outs = Box::new([8]);
+    missing.families[1].in_outs = Box::new([8]);
+    assert_eq!(verify(&missing), refused(2, Reason::Given));
+
+    // Too-short VAR_IN_OUT for CALL_V -> Reason::TooShort.
+    let mut short = program(
+        &[
+            address(7),
+            Op::RefArg { slot: 0 },
+            address(16),
+            Op::AsBlock { block: 0 },
+            Op::CallV { family: 0, by: 0 },
+            RET,
+        ],
+        false,
+    );
+    short.functions[1].in_outs = 1;
+    short.functions[1].refs = Box::new([8, 1]);
+    short.families[0].in_outs = Box::new([8]);
+    short.families[1].in_outs = Box::new([8]);
+    assert_eq!(verify(&short), refused(4, Reason::TooShort));
+
+    // task.refs must cover caller's refs + CALL_V family.in_outs.len() so REF_ARG stays in bounds.
+    prog.tasks[0].refs = 2; // Main has 2 refs + 1 in_out for CALL_V -> needs 3.
+    assert_eq!(
+        verify(&prog),
+        Err(VerifyError {
+            pc: None,
+            reason: Reason::RefPlaces,
+        })
+    );
+    prog.tasks[0].refs = 3;
+    assert_eq!(verify(&prog), Ok(()));
 }

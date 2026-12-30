@@ -40,6 +40,9 @@ impl<'a> Checker<'a, '_> {
             Stmt::Empty => return Ok(None),
             Stmt::Bad(reported) => Err(*reported),
             Stmt::Assign { target, value } => self.assignment(target, value),
+            Stmt::Cast { .. } => {
+                Err(self.report(codes::NOT_SUPPORTED, node.span, "'?=' is not supported yet"))
+            }
             Stmt::Call(call) => self.call_statement(call, node.span),
             Stmt::If {
                 branches,

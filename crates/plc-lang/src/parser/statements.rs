@@ -27,6 +27,15 @@ impl Parser<'_> {
             if token.kind == TokenKind::End
                 || is_part(token.keyword)
                 || is_end_of_pou(token.keyword)
+                || self.ends_member(token)
+            {
+                break;
+            }
+            if matches!(self.member_body, Some(MemberBody::Accessor(_)))
+                && self.open.is_empty()
+                && self.accessor_kind_at(0).is_some()
+                && !is_stmt_continuation(self.at(1))
+                && !is_bad_assign_start(self.at(1), self.at(2))
             {
                 break;
             }
@@ -35,6 +44,48 @@ impl Parser<'_> {
                     break;
                 }
                 self.stray(keyword);
+                continue;
+            }
+            if matches!(token.keyword, Some(Keyword::Method | Keyword::Property)) {
+                let is_method = token.keyword == Some(Keyword::Method);
+                let kind_word = if is_method { "METHOD" } else { "PROPERTY" };
+                if self.member_body.is_none() && self.current_pou == Some(PouKind::FunctionBlock) {
+                    self.report(
+                        codes::SYNTAX,
+                        token.span,
+                        format!(
+                            "{kind_word} must stand before the first statement of the \
+                             FUNCTION_BLOCK"
+                        ),
+                    );
+                    if is_method {
+                        let m = self.method(false);
+                        self.late_methods.push(m);
+                    } else {
+                        let p = self.property(false);
+                        self.late_properties.push(p);
+                    }
+                    continue;
+                }
+                let message = match self.current_pou {
+                    Some(pou) if self.member_body.is_none() => format!(
+                        "a {} has no {}",
+                        pou.text(),
+                        if is_method { "methods" } else { "properties" }
+                    ),
+                    _ => format!("{kind_word} cannot stand inside a method or property"),
+                };
+                self.advance();
+                let reported = self.report(codes::NOT_SUPPORTED, token.span, message);
+                if self.skip_to_end_of(kind_word) {
+                    self.take_symbol(Sym::Semicolon);
+                } else {
+                    self.skip_statement();
+                }
+                statements.push(Node {
+                    value: Stmt::Bad(reported),
+                    span: token.span.to(self.last().span),
+                });
                 continue;
             }
             if let Some(keyword) = token.keyword.filter(|k| section_kind(*k).is_some()) {
@@ -69,6 +120,33 @@ impl Parser<'_> {
         statements
     }
 
+    /// Whether `token` closes or exits the enclosing `METHOD`, `GET`, or `SET`.
+    fn ends_member(&self, token: Seen) -> bool {
+        match self.member_body {
+            None => false,
+            Some(MemberBody::Method) => matches!(
+                token.keyword,
+                Some(
+                    Keyword::EndMethod
+                        | Keyword::EndInterface
+                        | Keyword::Method
+                        | Keyword::Property
+                )
+            ),
+            Some(MemberBody::Accessor(_)) => matches!(
+                token.keyword,
+                Some(
+                    Keyword::EndGet
+                        | Keyword::EndSet
+                        | Keyword::EndProperty
+                        | Keyword::EndInterface
+                        | Keyword::Method
+                        | Keyword::Property
+                )
+            ),
+        }
+    }
+
     /// An end word, `ELSE`, `ELSIF` or `UNTIL` without its start.
     fn stray(&mut self, keyword: Keyword) {
         let start = match keyword {
@@ -80,6 +158,11 @@ impl Parser<'_> {
             Keyword::EndRepeat | Keyword::Until => "REPEAT",
             Keyword::EndVar => "VAR",
             Keyword::EndStruct => "STRUCT",
+            Keyword::EndInterface => "INTERFACE",
+            Keyword::EndMethod => "METHOD",
+            Keyword::EndProperty => "PROPERTY",
+            Keyword::EndGet => "GET",
+            Keyword::EndSet => "SET",
             _ => "TYPE",
         };
         self.fail(format!("this {} has no {start}", keyword.text()));
@@ -105,6 +188,8 @@ impl Parser<'_> {
                         | Keyword::Exit
                         | Keyword::Continue
                         | Keyword::Return
+                        | Keyword::Method
+                        | Keyword::Property
                 )
             ) || is_end(token.keyword)
                 || is_part(token.keyword)
@@ -121,11 +206,14 @@ impl Parser<'_> {
         }
     }
 
-    /// `x :=` or `t(IN :=`: what a new line rarely starts with inside a statement.
+    /// `x :=`, `x ?=` or `t(IN :=`: what a new line rarely starts with inside a statement.
     fn starts_simple_statement(&self) -> bool {
         let next = |ahead: usize, sym| self.at(ahead).kind == TokenKind::Symbol(sym);
-        self.is_name(self.cur())
+        let starts = self.is_name(self.cur())
+            || matches!(self.cur().keyword, Some(Keyword::This | Keyword::Super));
+        starts
             && (next(1, Sym::Assign)
+                || next(1, Sym::Cast)
                 || (next(1, Sym::Open)
                     && self.at(2).kind == TokenKind::Word
                     && next(3, Sym::Assign)))
@@ -138,7 +226,10 @@ impl Parser<'_> {
             p.end_of_line("';'")?;
             Ok(statement)
         };
-        if self.is_name(token) || token.kind == TokenKind::Address {
+        if self.is_name(token)
+            || token.kind == TokenKind::Address
+            || matches!(token.keyword, Some(Keyword::This | Keyword::Super))
+        {
             return self.assignment_or_call();
         }
         match token.keyword {
@@ -185,7 +276,7 @@ impl Parser<'_> {
             let variable = self.variable()?;
             if self.is_symbol(Sym::Open) {
                 let call = self.call(variable)?;
-                if self.is_symbol(Sym::Assign) {
+                if self.is_symbol(Sym::Assign) || self.is_symbol(Sym::Cast) {
                     return Err(self.fail("a value can't be assigned to a call"));
                 }
                 self.end_of_line("';'")?;
@@ -203,13 +294,19 @@ impl Parser<'_> {
         let token = self.cur();
         let next_is_equal = self.at(1).kind == TokenKind::Symbol(Sym::Equal)
             && self.at(1).span.start == token.span.end;
-        match token.kind {
+        let is_cast = match token.kind {
             TokenKind::Symbol(Sym::Assign) => {
                 self.advance();
+                false
+            }
+            TokenKind::Symbol(Sym::Cast) => {
+                self.advance();
+                true
             }
             TokenKind::Symbol(Sym::Equal) if self.known().is_none() => {
                 self.fail(format!("write {name} := ... to assign; = compares"));
                 self.advance();
+                false
             }
             TokenKind::Symbol(op @ (Sym::Plus | Sym::Minus | Sym::Times | Sym::Divide))
                 if next_is_equal =>
@@ -228,20 +325,24 @@ impl Parser<'_> {
                 }));
             }
             _ => {
-                let what = if name.contains(['.', '[', '%']) {
+                let what = if name.contains(['.', '[', '%', '^']) {
                     "':='".to_string()
                 } else {
                     format!("':=' to assign or '(' to call '{name}'")
                 };
                 return Err(self.missing(&what));
             }
-        }
+        };
         let value = self.expression()?;
-        if self.is_symbol(Sym::Assign) && !self.cur().starts_line {
+        if (self.is_symbol(Sym::Assign) || self.is_symbol(Sym::Cast)) && !self.cur().starts_line {
             return Err(self.fail("one assignment in each statement; write a := 5; b := 5;"));
         }
         self.end_of_line("';' or an operator")?;
-        Ok(Stmt::Assign { target, value })
+        Ok(if is_cast {
+            Stmt::Cast { target, value }
+        } else {
+            Stmt::Assign { target, value }
+        })
     }
 
     // Statements with a body
@@ -368,6 +469,8 @@ impl Parser<'_> {
                             | Keyword::Exit
                             | Keyword::Continue
                             | Keyword::Return
+                            | Keyword::Method
+                            | Keyword::Property
                     )
                 )
                 || (token.starts_line && self.starts_simple_statement());

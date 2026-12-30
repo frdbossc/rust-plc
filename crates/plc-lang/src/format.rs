@@ -300,6 +300,7 @@ impl<'a> Formatter<'a> {
     fn part_start(&self, part: &Part, cursor: u32) -> u32 {
         match part {
             Part::Pou(pou) => pou.span.start,
+            Part::Interface(iface) => iface.span.start,
             Part::Section(section) => section.span.start,
             Part::Types(types) => {
                 let limit = types.first().map_or(u32::MAX, |t| t.span.start);
@@ -312,8 +313,9 @@ impl<'a> Formatter<'a> {
     fn format_part(&mut self, part: &Part, part_start: u32) -> u32 {
         match part {
             Part::Types(types) => self.format_types(types, part_start),
-            Part::Section(section) => self.format_section(section),
+            Part::Section(section) => self.format_section(section, 0),
             Part::Pou(pou) => self.format_pou(pou),
+            Part::Interface(iface) => self.format_interface(iface),
         }
     }
 
@@ -428,7 +430,8 @@ impl<'a> Formatter<'a> {
         }
     }
 
-    fn format_section(&mut self, section: &Section) -> u32 {
+    fn format_section(&mut self, section: &Section, indent: usize) -> u32 {
+        self.push_indent(indent);
         self.out.push_str(section.kind.text());
         let mut header_end = section.keyword.end;
         if let Some(span) = section.constant {
@@ -439,15 +442,15 @@ impl<'a> Formatter<'a> {
             self.out.push_str(" RETAIN");
             header_end = header_end.max(span.end);
         }
-        self.finish_line(header_end, 0);
+        self.finish_line(header_end, indent);
 
         let mut prev_end = header_end;
         for (i, decl) in section.declarations.iter().enumerate() {
             if i > 0 && self.has_blank_between(prev_end, self.first_item_start(decl.span.start)) {
                 self.ensure_blank_line();
             }
-            self.flush_leading_comments(decl.span.start, 1, i > 0);
-            self.format_declaration(decl, 1);
+            self.flush_leading_comments(decl.span.start, indent + 1, i > 0);
+            self.format_declaration(decl, indent + 1);
             prev_end = self.end_after_semicolon(decl.span.end);
         }
 
@@ -457,10 +460,11 @@ impl<'a> Formatter<'a> {
                 start: section.span.end,
                 end: section.span.end,
             });
-        self.flush_leading_comments(end_kw.start, 1, !section.declarations.is_empty());
+        self.flush_leading_comments(end_kw.start, indent + 1, !section.declarations.is_empty());
+        self.push_indent(indent);
         self.out.push_str("END_VAR");
         let end_pos = self.end_after_semicolon(end_kw.end);
-        self.finish_line(end_pos, 0);
+        self.finish_line(end_pos, indent);
         end_pos
     }
 
@@ -490,28 +494,77 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_pou(&mut self, pou: &Pou) -> u32 {
-        self.out.push_str(pou.kind.text());
-        self.out.push(' ');
-        self.out.push_str(&pou.name.text);
+        let mut buf = String::from(pou.kind.text());
+        for modifier in &pou.modifiers {
+            self.collect_inline_comments(modifier.span.start, &mut buf, 1);
+            push_space(&mut buf);
+            buf.push_str(modifier.value.text());
+        }
+        self.collect_inline_comments(pou.name.span.start, &mut buf, 1);
+        push_space(&mut buf);
+        buf.push_str(&pou.name.text);
         let mut header_end = pou.name.span.end;
         if let Some(result) = &pou.result {
-            self.out.push_str(" : ");
-            let mut buf = String::new();
+            buf.push_str(" : ");
             self.write_type_expr(result, &mut buf, 0);
-            self.out.push_str(&buf);
             header_end = result.span.end;
         }
+        if let Some(base) = &pou.extends {
+            if let Some(kw) = self.find_keyword(Keyword::Extends, header_end, base.span.start) {
+                self.collect_inline_comments(kw.start, &mut buf, 1);
+            }
+            push_space(&mut buf);
+            buf.push_str("EXTENDS");
+            self.collect_inline_comments(base.span.start, &mut buf, 1);
+            push_space(&mut buf);
+            buf.push_str(&base.text);
+            header_end = base.span.end;
+        }
+        if !pou.implements.is_empty() {
+            if let Some(kw) = self.find_keyword(
+                Keyword::Implements,
+                header_end,
+                pou.implements[0].span.start,
+            ) {
+                self.collect_inline_comments(kw.start, &mut buf, 1);
+            }
+            push_space(&mut buf);
+            buf.push_str("IMPLEMENTS");
+            for (i, iface) in pou.implements.iter().enumerate() {
+                if i > 0 {
+                    buf.push(',');
+                }
+                self.collect_inline_comments(iface.span.start, &mut buf, 1);
+                push_space(&mut buf);
+                buf.push_str(&iface.text);
+                header_end = iface.span.end;
+            }
+        }
+        self.out.push_str(&buf);
         self.finish_line(header_end, 0);
 
         let mut prev_end = header_end;
         for section in &pou.sections {
             self.flush_leading_comments(section.span.start, 0, true);
-            prev_end = self.format_section(section);
+            prev_end = self.format_section(section, 0);
+        }
+
+        let has_members = !pou.methods.is_empty() || !pou.properties.is_empty();
+        if has_members {
+            prev_end = self.format_members(
+                &pou.methods,
+                &pou.properties,
+                0,
+                prev_end,
+                !pou.sections.is_empty(),
+            );
         }
 
         if let Some(first_stmt) = pou.body.first() {
             let next_start = self.first_item_start(first_stmt.span.start);
-            if !pou.sections.is_empty() && self.has_blank_between(prev_end, next_start) {
+            if (!pou.sections.is_empty() || has_members)
+                && self.has_blank_between(prev_end, next_start)
+            {
                 self.ensure_blank_line();
             }
         }
@@ -529,10 +582,229 @@ impl<'a> Formatter<'a> {
                 start: pou.span.end,
                 end: pou.span.end,
             });
-        self.flush_leading_comments(end_span.start, 1, !pou.body.is_empty());
+        self.flush_leading_comments(end_span.start, 1, !pou.body.is_empty() || has_members);
         self.out.push_str(end_kw.text());
         let end_pos = self.end_after_semicolon(end_span.end);
         self.finish_line(end_pos, 0);
+        end_pos
+    }
+
+    fn format_interface(&mut self, iface: &Interface) -> u32 {
+        let mut buf = String::from("INTERFACE");
+        self.collect_inline_comments(iface.name.span.start, &mut buf, 1);
+        push_space(&mut buf);
+        buf.push_str(&iface.name.text);
+        let mut header_end = iface.name.span.end;
+        if !iface.extends.is_empty() {
+            if let Some(kw) =
+                self.find_keyword(Keyword::Extends, header_end, iface.extends[0].span.start)
+            {
+                self.collect_inline_comments(kw.start, &mut buf, 1);
+            }
+            push_space(&mut buf);
+            buf.push_str("EXTENDS");
+            for (i, base) in iface.extends.iter().enumerate() {
+                if i > 0 {
+                    buf.push(',');
+                }
+                self.collect_inline_comments(base.span.start, &mut buf, 1);
+                push_space(&mut buf);
+                buf.push_str(&base.text);
+                header_end = base.span.end;
+            }
+        }
+        self.out.push_str(&buf);
+        self.finish_line(header_end, 0);
+
+        let has_members = !iface.methods.is_empty() || !iface.properties.is_empty();
+        let prev_end = self.format_members(&iface.methods, &iface.properties, 1, header_end, false);
+
+        let end_span = self
+            .find_keyword(Keyword::EndInterface, prev_end, iface.span.end)
+            .unwrap_or(Span {
+                start: iface.span.end,
+                end: iface.span.end,
+            });
+        self.flush_leading_comments(end_span.start, 1, has_members);
+        self.out.push_str("END_INTERFACE");
+        let end_pos = self.end_after_semicolon(end_span.end);
+        self.finish_line(end_pos, 0);
+        end_pos
+    }
+
+    fn format_members(
+        &mut self,
+        methods: &[Method],
+        properties: &[Property],
+        indent: usize,
+        mut prev_end: u32,
+        had_before: bool,
+    ) -> u32 {
+        enum MemberRef<'m> {
+            Method(&'m Method),
+            Property(&'m Property),
+        }
+        impl MemberRef<'_> {
+            fn start(&self) -> u32 {
+                match self {
+                    Self::Method(m) => m.span.start,
+                    Self::Property(p) => p.span.start,
+                }
+            }
+        }
+        let mut all: Vec<MemberRef<'_>> = methods
+            .iter()
+            .map(MemberRef::Method)
+            .chain(properties.iter().map(MemberRef::Property))
+            .collect();
+        all.sort_by_key(MemberRef::start);
+
+        for (i, member) in all.iter().enumerate() {
+            let allow_blank = had_before || i > 0;
+            if allow_blank
+                && self.has_blank_between(prev_end, self.first_item_start(member.start()))
+            {
+                self.ensure_blank_line();
+            }
+            self.flush_leading_comments(member.start(), indent, allow_blank);
+            prev_end = match member {
+                MemberRef::Method(method) => self.format_method(method, indent),
+                MemberRef::Property(prop) => self.format_property(prop, indent),
+            };
+        }
+        prev_end
+    }
+
+    fn format_method(&mut self, method: &Method, indent: usize) -> u32 {
+        self.push_indent(indent);
+        let mut buf = String::from("METHOD");
+        for modifier in &method.modifiers {
+            self.collect_inline_comments(modifier.span.start, &mut buf, indent + 1);
+            push_space(&mut buf);
+            buf.push_str(modifier.value.text());
+        }
+        self.collect_inline_comments(method.name.span.start, &mut buf, indent + 1);
+        push_space(&mut buf);
+        buf.push_str(&method.name.text);
+        let mut header_end = method.name.span.end;
+        if let Some(result) = &method.result {
+            buf.push_str(" : ");
+            self.write_type_expr(result, &mut buf, indent);
+            header_end = result.span.end;
+        }
+        self.out.push_str(&buf);
+        self.finish_line(header_end, indent);
+
+        let mut prev_end = header_end;
+        for section in &method.sections {
+            self.flush_leading_comments(section.span.start, indent, true);
+            prev_end = self.format_section(section, indent);
+        }
+
+        if let Some(first_stmt) = method.body.first() {
+            let next_start = self.first_item_start(first_stmt.span.start);
+            if !method.sections.is_empty() && self.has_blank_between(prev_end, next_start) {
+                self.ensure_blank_line();
+            }
+        }
+        prev_end = self.format_body(&method.body, indent + 1, prev_end);
+
+        let end_span = self
+            .find_keyword(Keyword::EndMethod, prev_end, method.span.end)
+            .unwrap_or(Span {
+                start: method.span.end,
+                end: method.span.end,
+            });
+        self.flush_leading_comments(end_span.start, indent + 1, !method.body.is_empty());
+        self.push_indent(indent);
+        self.out.push_str("END_METHOD");
+        let end_pos = self.end_after_semicolon(end_span.end);
+        self.finish_line(end_pos, indent);
+        end_pos
+    }
+
+    fn format_property(&mut self, prop: &Property, indent: usize) -> u32 {
+        self.push_indent(indent);
+        let mut buf = String::from("PROPERTY");
+        for modifier in &prop.modifiers {
+            self.collect_inline_comments(modifier.span.start, &mut buf, indent + 1);
+            push_space(&mut buf);
+            buf.push_str(modifier.value.text());
+        }
+        self.collect_inline_comments(prop.name.span.start, &mut buf, indent + 1);
+        push_space(&mut buf);
+        buf.push_str(&prop.name.text);
+        buf.push_str(" : ");
+        self.write_type_expr(&prop.ty, &mut buf, indent);
+        let header_end = prop.ty.span.end;
+        self.out.push_str(&buf);
+        self.finish_line(header_end, indent);
+
+        let mut prev_end = header_end;
+        for (i, acc) in prop.accessors.iter().enumerate() {
+            if i > 0 && self.has_blank_between(prev_end, self.first_item_start(acc.span.start)) {
+                self.ensure_blank_line();
+            }
+            self.flush_leading_comments(acc.span.start, indent, i > 0);
+            prev_end = self.format_accessor(acc, indent);
+        }
+
+        let end_span = self
+            .find_keyword(Keyword::EndProperty, prev_end, prop.span.end)
+            .unwrap_or(Span {
+                start: prop.span.end,
+                end: prop.span.end,
+            });
+        self.flush_leading_comments(end_span.start, indent + 1, !prop.accessors.is_empty());
+        self.push_indent(indent);
+        self.out.push_str("END_PROPERTY");
+        let end_pos = self.end_after_semicolon(end_span.end);
+        self.finish_line(end_pos, indent);
+        end_pos
+    }
+
+    fn format_accessor(&mut self, acc: &Accessor, indent: usize) -> u32 {
+        self.push_indent(indent);
+        let mut buf = String::from(acc.kind.text());
+        let mut header_end = acc.keyword.end;
+        for modifier in &acc.modifiers {
+            self.collect_inline_comments(modifier.span.start, &mut buf, indent + 1);
+            push_space(&mut buf);
+            buf.push_str(modifier.value.text());
+            header_end = modifier.span.end;
+        }
+        self.out.push_str(&buf);
+        self.finish_line(header_end, indent);
+
+        let mut prev_end = header_end;
+        for section in &acc.sections {
+            self.flush_leading_comments(section.span.start, indent, true);
+            prev_end = self.format_section(section, indent);
+        }
+
+        if let Some(first_stmt) = acc.body.first() {
+            let next_start = self.first_item_start(first_stmt.span.start);
+            if !acc.sections.is_empty() && self.has_blank_between(prev_end, next_start) {
+                self.ensure_blank_line();
+            }
+        }
+        prev_end = self.format_body(&acc.body, indent + 1, prev_end);
+
+        let end_kw = match acc.kind {
+            AccessorKind::Get => Keyword::EndGet,
+            AccessorKind::Set => Keyword::EndSet,
+        };
+        let end_span = self
+            .find_keyword(end_kw, prev_end, acc.span.end)
+            .unwrap_or(Span {
+                start: acc.span.end,
+                end: acc.span.end,
+            });
+        self.flush_leading_comments(end_span.start, indent + 1, !acc.body.is_empty());
+        self.push_indent(indent);
+        self.out.push_str(acc.kind.end_text());
+        let end_pos = self.end_after_semicolon(end_span.end);
+        self.finish_line(end_pos, indent);
         end_pos
     }
 
@@ -573,6 +845,18 @@ impl<'a> Formatter<'a> {
                 let mut buf = String::new();
                 self.write_expr(target, &mut buf, indent);
                 buf.push_str(" := ");
+                self.write_expr(value, &mut buf, indent);
+                self.out.push_str(&buf);
+                self.out.push(';');
+                let end_pos = self.end_after_semicolon(node.span.end);
+                self.finish_line(end_pos, indent);
+                end_pos
+            }
+            Stmt::Cast { target, value } => {
+                self.push_indent(indent);
+                let mut buf = String::new();
+                self.write_expr(target, &mut buf, indent);
+                buf.push_str(" ?= ");
                 self.write_expr(value, &mut buf, indent);
                 self.out.push_str(&buf);
                 self.out.push(';');
@@ -960,6 +1244,7 @@ impl<'a> Formatter<'a> {
                     buf.push_str(raw);
                 }
             }
+            Expr::Null => buf.push_str("NULL"),
             Expr::Address(_) => {
                 buf.push_str(&self.text[span.range()].to_ascii_uppercase());
             }
@@ -1015,7 +1300,11 @@ impl<'a> Formatter<'a> {
     }
 
     fn write_variable(&mut self, variable: &Variable, buf: &mut String, indent: usize) {
-        buf.push_str(&variable.name.text);
+        match &variable.base {
+            VarBase::Name(name) => buf.push_str(&name.text),
+            VarBase::This(_) => buf.push_str("THIS"),
+            VarBase::Super(_) => buf.push_str("SUPER"),
+        }
         for step in &variable.steps {
             match &step.value {
                 Step::Member(name) => {
@@ -1046,6 +1335,7 @@ impl<'a> Formatter<'a> {
                     }
                     buf.push(']');
                 }
+                Step::Deref => buf.push('^'),
             }
         }
     }
@@ -1127,6 +1417,9 @@ fn opens_block(kw: Keyword) -> bool {
         Keyword::Program
             | Keyword::Function
             | Keyword::FunctionBlock
+            | Keyword::Interface
+            | Keyword::Method
+            | Keyword::Property
             | Keyword::Type
             | Keyword::Struct
             | Keyword::Var
@@ -1150,6 +1443,9 @@ fn closes_block(kw: Keyword) -> bool {
         Keyword::EndProgram
             | Keyword::EndFunction
             | Keyword::EndFunctionBlock
+            | Keyword::EndInterface
+            | Keyword::EndMethod
+            | Keyword::EndProperty
             | Keyword::EndType
             | Keyword::EndStruct
             | Keyword::EndVar
@@ -1214,6 +1510,14 @@ fn strip_up_to_spaces(line: &str, max_spaces: usize) -> &str {
         i += 1;
     }
     &line[i..]
+}
+
+/// Appends a single space unless `buf` already ends with whitespace (for example after an inline
+/// `(* ... *)` or `//` comment).
+fn push_space(buf: &mut String) {
+    if !buf.ends_with([' ', '\n']) {
+        buf.push(' ');
+    }
 }
 
 #[cfg(test)]

@@ -116,7 +116,9 @@ impl Parser<'_> {
         let looks_like_statement = token.kind == TokenKind::Word
             && matches!(
                 self.at(1).kind,
-                TokenKind::Symbol(Sym::Assign | Sym::Open | Sym::OpenIndex | Sym::Point)
+                TokenKind::Symbol(
+                    Sym::Assign | Sym::Cast | Sym::Open | Sym::OpenIndex | Sym::Point | Sym::Deref
+                )
             );
         looks_like_statement && !self.end_var_follows()
     }
@@ -131,7 +133,19 @@ impl Parser<'_> {
             t.kind == TokenKind::End
                 || is_part(t.keyword)
                 || is_end_of_pou(t.keyword)
-                || t.keyword == Some(Keyword::EndVar)
+                || matches!(
+                    t.keyword,
+                    Some(
+                        Keyword::EndVar
+                            | Keyword::EndInterface
+                            | Keyword::EndMethod
+                            | Keyword::EndProperty
+                            | Keyword::EndGet
+                            | Keyword::EndSet
+                            | Keyword::Method
+                            | Keyword::Property
+                    )
+                )
                 || t.keyword.and_then(section_kind).is_some()
         };
         let Some(offset) = self.tokens[self.pos..].iter().position(stops) else {
@@ -269,7 +283,7 @@ impl Parser<'_> {
                 } else {
                     self.advance();
                     Expr::Variable(Variable {
-                        name: self.name_of(token),
+                        base: VarBase::Name(self.name_of(token)),
                         steps: Vec::new(),
                     })
                 };
@@ -477,15 +491,31 @@ impl Parser<'_> {
 
     /// Everything behind the name, with the `;`.
     fn type_body(&mut self) -> Outcome<TypeBody> {
-        if let Some(Keyword::Unsupported(feature)) = self.cur().keyword {
-            // `Name EXTENDS Base : STRUCT`
-            self.unsupported(feature, self.cur().span);
-            while !self.is_symbol(Sym::Colon)
-                && !self.cur().starts_line
-                && self.cur().kind != TokenKind::End
-            {
-                self.advance();
+        match self.cur().keyword {
+            Some(Keyword::Unsupported(feature)) => {
+                // `Name EXTENDS Base : STRUCT`
+                self.unsupported(feature, self.cur().span);
+                while !self.is_symbol(Sym::Colon)
+                    && !self.cur().starts_line
+                    && self.cur().kind != TokenKind::End
+                {
+                    self.advance();
+                }
             }
+            Some(Keyword::Extends) => {
+                self.report(
+                    codes::NOT_SUPPORTED,
+                    self.cur().span,
+                    "EXTENDS on a TYPE is not supported",
+                );
+                while !self.is_symbol(Sym::Colon)
+                    && !self.cur().starts_line
+                    && self.cur().kind != TokenKind::End
+                {
+                    self.advance();
+                }
+            }
+            _ => {}
         }
         self.expect(Sym::Colon)?;
         let token = self.cur();

@@ -38,7 +38,22 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
         match part {
             Part::Section(section) => globals += names(section),
             Part::Types(_) => {}
+            Part::Interface(iface) => {
+                return Some((file, iface.name.span, "an INTERFACE is missing".to_string()));
+            }
             Part::Pou(pou) => {
+                if !pou.modifiers.is_empty()
+                    || pou.extends.is_some()
+                    || !pou.implements.is_empty()
+                    || !pou.methods.is_empty()
+                    || !pou.properties.is_empty()
+                {
+                    return Some((
+                        file,
+                        pou.name.span,
+                        format!("members or inheritance of '{}' are missing", pou.name.text),
+                    ));
+                }
                 let source = in_source(pou);
                 let Some(made) = pous.next() else {
                     return Some((file, pou.name.span, "a POU is missing".to_string()));
@@ -126,6 +141,7 @@ fn count_statements(statements: &[Node<Stmt>], count: &mut Count) {
                 count_statements(body, count);
             }
             Stmt::Assign { .. }
+            | Stmt::Cast { .. }
             | Stmt::Call(_)
             | Stmt::Exit
             | Stmt::Continue

@@ -53,6 +53,10 @@ pub struct Program {
     pub numbers: Box<[u64]>,
     pub indexes: Box<[IndexTable]>,
     pub cases: Box<[CaseTable]>,
+    /// Block types for dynamic dispatch and type tests (`AS_BLOCK`, `CALL_V`).
+    pub blocks: Box<[BlockInfo]>,
+    /// Virtual dispatch families (`CALL_V`).
+    pub families: Box<[Family]>,
     /// The start of the memory from `DATA_START` on: start values of the variables, then the
     /// constants. What follows, with the frames, starts as 0.
     pub image: Box<[u8]>,
@@ -131,6 +135,28 @@ pub struct CaseRange {
     pub low: i64,
     pub high: i64,
     pub to: u32,
+}
+
+/// Sentinel in [`Family::functions`] meaning a block has no function in this family.
+pub const NO_FUNCTION: u16 = u16::MAX;
+
+/// One block type: its instance size and the sorted list of block/interface IDs that it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockInfo {
+    pub size: u32,
+    /// Sorted strictly ascending, no duplicates.
+    pub is: Box<[u16]>,
+}
+
+/// A virtual dispatch family: one for each method, GET, SET, or body that can have versions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Family {
+    /// Byte length of each `VAR_IN_OUT` parameter.
+    pub in_outs: Box<[u32]>,
+    /// First block number in `functions`.
+    pub first: u16,
+    /// Function index for block `first + i`, or [`NO_FUNCTION`] (`u16::MAX`) for none.
+    pub functions: Box<[u16]>,
 }
 
 /// The inputs and outputs of one scan, by byte of `%I` and `%Q`.

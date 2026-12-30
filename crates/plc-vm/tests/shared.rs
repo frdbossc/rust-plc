@@ -548,7 +548,7 @@ fn run_time_errors_have_the_codes_of_the_language() {
     let codes = VmError::ALL.map(VmError::code);
     assert_eq!(
         codes,
-        ["F0001", "F0002", "F0003", "F0004", "F0005", "F0008"]
+        ["F0001", "F0002", "F0003", "F0004", "F0005", "F0006", "F0007", "F0008"]
     );
 }
 
@@ -586,6 +586,8 @@ fn program(image: &[u8], data: u32) -> Arc<Program> {
         numbers: Box::new([]),
         indexes: Box::new([]),
         cases: Box::new([]),
+        blocks: Box::new([]),
+        families: Box::new([]),
         image: image.into(),
         written: [0; OUTPUT_BYTES],
     })
