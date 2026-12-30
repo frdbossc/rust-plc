@@ -1,0 +1,21 @@
+name = "An over-length stroke (> 200 ms) faults before sample 201 can be dropped and never passes as good"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 1000 }
+
+[[step]]
+set = { "%IX0.2" = true }
+
+# Hold RawIsDown for 210 ms (207 debounced samples, previously inside the 201..249 ms blind window).
+# StuckTimer (PT = 200 ms) MUST trip on scan 204, stopping the press and aborting the stroke before
+# any sample beyond 200 can be truncated and passed as GOOD.
+[[step]]
+set = { "%IX0.2" = false, "%IX0.1" = true, "%IW64" = 6000 }
+run_ms = 210
+expect = { "%QX0.0" = false, "%QX0.1" = false, "%QX0.2" = true, "Press.StuckAlarm.Active" = true, "LastStroke.Number" = 0, "Press.StrokesTotal" = 0, "Press.StrokesGood" = 0 }
+
+# Even after releasing IsDown and letting Quality run, no stroke was ever submitted or passed.
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 30
+expect = { "%QX0.0" = false, "%QX0.2" = true, "LastStroke.Number" = 0, "LastVerdict.Number" = 0, "Press.StrokesTotal" = 0, "Press.StrokesGood" = 0 }

@@ -1,0 +1,45 @@
+name = "Stopping mid-stroke discards the partial stroke and refuses restart until IsDown releases"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 1000 }
+
+[[step]]
+set = { "%IX0.2" = true }
+
+# Start a stroke and record 40 ms of force samples (3 ms debounce + 40 samples = 43 ms).
+[[step]]
+set = { "%IX0.2" = false, "%IX0.1" = true, "%IW64" = 6000 }
+run_ms = 43
+expect = { "%QX0.0" = true, "Press.i" = 40, "LastStroke.Number" = 0 }
+
+# Operator presses Stop while IsDown is still TRUE: partial stroke is aborted immediately.
+[[step]]
+set = { "%IX0.3" = false }
+expect = { "%QX0.0" = false, "%QX0.1" = false, "Press.i" = 0, "LastStroke.Number" = 0, "Press.StrokesTotal" = 0 }
+
+# Release Stop and press Start while IsDown is STILL TRUE: start interlock blocks PressEnable.
+[[step]]
+set = { "%IX0.3" = true, "%IX0.2" = true }
+run_ms = 20
+expect = { "%QX0.0" = false, "Press.i" = 0, "LastStroke.Number" = 0, "Press.StrokesTotal" = 0 }
+
+# Release Start and let IsDown release and settle (4 ms): still no stroke submitted.
+[[step]]
+set = { "%IX0.2" = false, "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 30
+expect = { "%QX0.0" = false, "LastStroke.Number" = 0, "LastVerdict.Number" = 0, "Press.StrokesTotal" = 0, "%QX0.1" = false }
+
+# Fresh Start edge while ram is up enables the press, and a full uninterrupted good stroke passes.
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = true }
+
+[[step]]
+set = { "%IX0.2" = false, "%IX0.1" = true, "%IW64" = 6000 }
+run_ms = 63
+
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 30
+tolerance = 0.01
+expect = { "LastStroke.Number" = 1, "LastVerdict.Number" = 1, "LastVerdict.IsGood" = true, "LastVerdict.Work" = 30000.0, "Press.StrokesTotal" = 1, "Press.StrokesGood" = 1 }

@@ -1,0 +1,32 @@
+name = "A good stroke passes quality inspection and increments the good counter"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 1000 }
+
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = true, "%QX0.1" = false, "%QX0.2" = false, "%QX0.3" = true }
+
+# Press down for 63 ms at 500.0 N (raw 6000): after 3 ms debounce, 60 samples at 500 N + 3 off-delay
+# samples at 0 N -> Count = 63, Highest = 500.0 < 900.0, Work = 30000.0 > 20000.0.
+[[step]]
+set = { "%IX0.2" = false, "%IX0.1" = true, "%IW64" = 6000 }
+run_ms = 63
+expect = { "LastStroke.Number" = 0, "Press.StrokesTotal" = 0 }
+
+# Ram lifts: after 3 ms off-delay debounce (4th scan), Press submits stroke 1.
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 4
+expect = { "LastStroke.Number" = 1, "LastStroke.Count" = 63, "Press.StrokesTotal" = 1 }
+
+# Within 20 ms, Quality evaluates stroke 1 and Press counts it once.
+[[step]]
+run_ms = 25
+tolerance = 0.01
+expect = { "LastVerdict.Number" = 1, "LastVerdict.IsGood" = true, "LastVerdict.Highest" = 500.0, "LastVerdict.Work" = 30000.0, "%QX0.1" = false, "Press.StrokesTotal" = 1, "Press.StrokesGood" = 1, "Press.StrokesRejected" = 0 }
+
+# Waiting longer must never double-count the same verdict.
+[[step]]
+run_ms = 100
+expect = { "Press.StrokesTotal" = 1, "Press.StrokesGood" = 1, "Press.StrokesRejected" = 0, "%QX0.1" = false }

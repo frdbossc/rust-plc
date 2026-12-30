@@ -1,0 +1,66 @@
+name = "After STOP/START or power cycle, outputs stay off, retained counters survive, and a new start edge is required"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 1000 }
+
+[[step]]
+set = { "%IX0.2" = true }
+
+# One bad stroke so RejectValve is pulsing ON and retained counters are non-zero.
+[[step]]
+set = { "%IX0.2" = false, "%IX0.1" = true, "%IW64" = 5000 }
+run_ms = 33
+
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 30
+expect = { "%QX0.0" = true, "%QX0.1" = true, "Press.StrokesTotal" = 1, "Press.StrokesGood" = 0, "Press.StrokesRejected" = 1 }
+
+# PLC STOP and START: PressEnable and RejectValve drop and stay off; retained counters keep their values.
+[[step]]
+restart = "stop"
+expect = { "%QX0.0" = false, "%QX0.1" = false, "Press.StrokesTotal" = 1, "Press.StrokesRejected" = 1 }
+
+[[step]]
+run_ms = 100
+expect = { "%QX0.0" = false, "%QX0.1" = false }
+
+# A new Start edge enables the press, and the pre-stop reject does not re-fire.
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = true, "%QX0.1" = false }
+
+# Complete a good stroke before a power cycle.
+[[step]]
+set = { "%IX0.2" = false, "%IX0.1" = true, "%IW64" = 6000 }
+run_ms = 63
+
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 30
+expect = { "Press.StrokesTotal" = 2, "Press.StrokesGood" = 1, "Press.StrokesRejected" = 1 }
+
+# Full power cycle with StartButton held: stuck-button guard blocks auto-start, RETAIN counters survive,
+# non-retain handoff structs reset cleanly to 0.
+[[step]]
+restart = "power"
+set = { "%IX0.2" = true }
+run_ms = 50
+expect = { "%QX0.0" = false, "%QX0.1" = false, "LastStroke.Number" = 0, "LastVerdict.Number" = 0, "Press.StrokesTotal" = 2, "Press.StrokesGood" = 1, "Press.StrokesRejected" = 1 }
+
+# Release and press Start, then run one more good stroke: counters continue cleanly from retained totals.
+[[step]]
+set = { "%IX0.2" = false }
+
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = true, "%QX0.1" = false }
+
+[[step]]
+set = { "%IX0.2" = false, "%IX0.1" = true, "%IW64" = 6000 }
+run_ms = 63
+
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 30
+expect = { "LastStroke.Number" = 1, "LastVerdict.Number" = 1, "LastVerdict.IsGood" = true, "Press.StrokesTotal" = 3, "Press.StrokesGood" = 2, "Press.StrokesRejected" = 1 }

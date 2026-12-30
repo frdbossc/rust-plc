@@ -1,0 +1,28 @@
+name = "RejectValve fires a bounded 150 ms pulse that survives a new stroke starting and ends automatically"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 1000 }
+
+[[step]]
+set = { "%IX0.2" = true }
+
+# Bad stroke (low work): 23 ms at 400.0 N (raw 5000) -> Work = 8000 <= 20000.
+[[step]]
+set = { "%IX0.2" = false, "%IX0.1" = true, "%IW64" = 5000 }
+run_ms = 23
+
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 30
+expect = { "LastVerdict.Number" = 1, "LastVerdict.IsGood" = false, "%QX0.1" = true, "Press.StrokesRejected" = 1 }
+
+# Starting a new good stroke while the 150 ms reject pulse is active MUST NOT cut the pulse short.
+[[step]]
+set = { "%IX0.1" = true, "%IW64" = 6000 }
+run_ms = 63
+expect = { "%QX0.1" = true }
+
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 120
+expect = { "LastVerdict.Number" = 2, "LastVerdict.IsGood" = true, "%QX0.0" = true, "%QX0.1" = false, "Press.StrokesTotal" = 2, "Press.StrokesGood" = 1, "Press.StrokesRejected" = 1 }

@@ -1,0 +1,37 @@
+name = "Safety relay off: press and reject valve off at once, and nothing restarts when it comes back"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 1000 }
+
+[[step]]
+set = { "%IX0.2" = true }
+
+# Produce a bad stroke so RejectValve is actively pulsing ON.
+[[step]]
+set = { "%IX0.1" = true, "%IW64" = 5000 }
+run_ms = 33
+
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 30
+expect = { "%QX0.0" = true, "%QX0.1" = true }
+
+# Safety relay drops: both PressEnable and RejectValve drop in the same scan; Info alarm becomes active.
+[[step]]
+set = { "%IX0.0" = false }
+expect = { "%QX0.0" = false, "%QX0.1" = false, "Press.SafetyAlarm.Active" = true, "Press.SafetyAlarm.Waiting" = false }
+
+# Safety returns while StartButton is still held: nothing restarts.
+[[step]]
+set = { "%IX0.0" = true }
+run_ms = 100
+expect = { "%QX0.0" = false, "%QX0.1" = false, "Press.SafetyAlarm.Active" = false }
+
+[[step]]
+set = { "%IX0.2" = false }
+
+# After a new Start edge, PressEnable comes on, and the pre-stop bad part does not re-fire RejectValve.
+[[step]]
+set = { "%IX0.2" = true }
+run_ms = 50
+expect = { "%QX0.0" = true, "%QX0.1" = false }

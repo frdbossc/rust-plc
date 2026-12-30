@@ -1,0 +1,43 @@
+name = "A button that goes on while the PLC is in STOP does nothing after the START"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 1000 }
+run_ms = 50
+
+# The start button sticks, or somebody leans on it during STOP.
+[[step]]
+restart = "stop"
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = false }
+
+[[step]]
+run_ms = 100
+expect = { "%QX0.0" = false }
+
+[[step]]
+set = { "%IX0.2" = false }
+
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = true }
+
+# The same for the reset button, with a broken-wire sensor fault waiting for it.
+[[step]]
+set = { "%IX0.2" = false, "%IW64" = 0 }
+expect = { "%QX0.0" = false, "%QX0.2" = true, "Press.SensorAlarm.Active" = true }
+
+[[step]]
+set = { "%IW64" = 1000 }
+
+[[step]]
+restart = "stop"
+set = { "%IX0.4" = true }
+run_ms = 100
+expect = { "%QX0.0" = false, "%QX0.2" = true, "Press.SensorAlarm.Active" = true }
+
+[[step]]
+set = { "%IX0.4" = false }
+
+[[step]]
+set = { "%IX0.4" = true }
+expect = { "%QX0.0" = false, "%QX0.2" = false, "Press.SensorAlarm.Active" = false }

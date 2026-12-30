@@ -1,0 +1,38 @@
+name = "1-2 ms switch bounces neither create phantom strokes nor split a good stroke in two"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 1000 }
+
+[[step]]
+set = { "%IX0.2" = true }
+
+# 2 ms contact bounce while idle: SwitchFilter ignores it completely (zero phantom strokes).
+[[step]]
+set = { "%IX0.2" = false, "%IX0.1" = true, "%IW64" = 6000 }
+run_ms = 2
+
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 25
+expect = { "LastStroke.Number" = 0, "Press.StrokesTotal" = 0, "%QX0.1" = false }
+
+# Real good stroke with a 2 ms contact dropout in the middle:
+# 33 ms down (3 ms debounce + 30 samples) + 2 ms bounce off (2 samples) + 30 ms down (30 samples)
+# + 3 ms off-delay -> 1 single stroke of 65 samples, Work = 62 * 500 = 31000 > 20000 -> GOOD!
+[[step]]
+set = { "%IX0.1" = true, "%IW64" = 6000 }
+run_ms = 33
+
+[[step]]
+set = { "%IX0.1" = false }
+run_ms = 2
+
+[[step]]
+set = { "%IX0.1" = true }
+run_ms = 30
+
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 30
+tolerance = 0.01
+expect = { "LastStroke.Number" = 1, "LastStroke.Count" = 65, "LastVerdict.Number" = 1, "LastVerdict.IsGood" = true, "LastVerdict.Work" = 31000.0, "Press.StrokesTotal" = 1, "Press.StrokesGood" = 1, "Press.StrokesRejected" = 0, "%QX0.1" = false }

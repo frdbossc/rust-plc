@@ -1,0 +1,17 @@
+name = "The reject valve stays off before the first stroke even while enabled"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 1000 }
+run_ms = 50
+expect = { "%QX0.0" = false, "%QX0.1" = false, "LastStroke.Number" = 0, "LastVerdict.Number" = 0 }
+
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = true, "%QX0.1" = false }
+
+# Run through multiple Quality task periods with zero strokes: LastVerdict.IsGood is FALSE by default,
+# but LastVerdict.Number = 0 must never energize RejectValve or increment StrokesRejected.
+[[step]]
+set = { "%IX0.2" = false }
+run_ms = 100
+expect = { "%QX0.0" = true, "%QX0.1" = false, "LastStroke.Number" = 0, "LastVerdict.Number" = 0, "Press.StrokesTotal" = 0, "Press.StrokesGood" = 0, "Press.StrokesRejected" = 0 }

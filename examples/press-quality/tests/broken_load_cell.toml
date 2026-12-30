@@ -1,0 +1,25 @@
+name = "Open load-cell wire (0 V / raw 0) trips SensorFault and blocks starting until live-zero returns and is reset"
+
+# Default raw 0 (< MinRawForce = 500) is an open wire or unpowered load-cell amplifier.
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 0 }
+expect = { "%QX0.0" = false, "%QX0.1" = false, "%QX0.2" = true, "Press.SensorAlarm.Active" = true, "Press.SensorAlarm.Waiting" = true }
+
+# Cannot reset or start while the load cell still reads 0.
+[[step]]
+set = { "%IX0.4" = true, "%IX0.2" = true }
+expect = { "%QX0.0" = false, "%QX0.2" = true, "Press.SensorAlarm.Active" = true }
+
+# Sensor live-zero returns (1000 = 0.0 N), but fault remains latched until a fresh Reset edge.
+[[step]]
+set = { "%IX0.4" = false, "%IX0.2" = false, "%IW64" = 1000 }
+run_ms = 50
+expect = { "%QX0.0" = false, "%QX0.2" = true, "Press.SensorAlarm.Active" = true }
+
+[[step]]
+set = { "%IX0.4" = true }
+expect = { "%QX0.0" = false, "%QX0.2" = false, "Press.SensorAlarm.Active" = false }
+
+[[step]]
+set = { "%IX0.4" = false, "%IX0.2" = true }
+expect = { "%QX0.0" = true, "%QX0.2" = false }

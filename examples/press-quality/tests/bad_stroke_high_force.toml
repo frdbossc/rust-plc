@@ -1,0 +1,38 @@
+name = "A stroke with peak force at or above 900 N fires a bounded reject pulse and increments StrokesRejected"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 1000 }
+
+[[step]]
+set = { "%IX0.2" = true }
+
+# 42 ms at 600.0 N (raw 7000: 3 ms debounce + 39 recorded samples) plus 1 ms spike at 950.0 N (raw 10500):
+# Work = 39 * 600 + 950 = 24350 > 20000, but Highest = 950 >= 900.
+[[step]]
+set = { "%IX0.2" = false, "%IX0.1" = true, "%IW64" = 7000 }
+run_ms = 42
+
+[[step]]
+set = { "%IW64" = 10500 }
+
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 25
+tolerance = 0.01
+expect = { "LastVerdict.Number" = 1, "LastVerdict.IsGood" = false, "LastVerdict.Highest" = 950.0, "LastVerdict.Work" = 24350.0, "%QX0.1" = true, "Press.StrokesTotal" = 1, "Press.StrokesGood" = 0, "Press.StrokesRejected" = 1 }
+
+# The 150 ms reject pulse turns off automatically without needing another stroke.
+[[step]]
+run_ms = 160
+expect = { "%QX0.0" = true, "%QX0.1" = false, "Press.StrokesRejected" = 1 }
+
+# A subsequent good stroke passes cleanly with RejectValve staying off.
+[[step]]
+set = { "%IX0.1" = true, "%IW64" = 6000 }
+run_ms = 63
+
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 30
+tolerance = 0.01
+expect = { "LastVerdict.Number" = 2, "LastVerdict.IsGood" = true, "%QX0.1" = false, "Press.StrokesTotal" = 2, "Press.StrokesGood" = 1, "Press.StrokesRejected" = 1 }

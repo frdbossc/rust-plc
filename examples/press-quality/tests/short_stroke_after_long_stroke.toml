@@ -1,0 +1,29 @@
+name = "A short stroke after a long stroke never sums leftover force samples from the older stroke"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 1000 }
+
+[[step]]
+set = { "%IX0.2" = true }
+
+# Stroke 1 (long, good): 103 ms at 500.0 N (raw 6000) -> 100 samples at 500 N -> Work = 50000.0 N*ms.
+[[step]]
+set = { "%IX0.2" = false, "%IX0.1" = true, "%IW64" = 6000 }
+run_ms = 103
+
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 30
+tolerance = 0.01
+expect = { "LastStroke.Count" = 103, "LastVerdict.Number" = 1, "LastVerdict.IsGood" = true, "LastVerdict.Work" = 50000.0, "%QX0.1" = false }
+
+# Stroke 2 (short, bad): 33 ms at 500.0 N -> Work MUST be 15000.0 (not 50000.0 from old Force[34..103]).
+[[step]]
+set = { "%IX0.1" = true, "%IW64" = 6000 }
+run_ms = 33
+
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 30
+tolerance = 0.01
+expect = { "LastStroke.Count" = 33, "LastVerdict.Number" = 2, "LastVerdict.IsGood" = false, "LastVerdict.Highest" = 500.0, "LastVerdict.Work" = 15000.0, "%QX0.1" = true, "Press.StrokesTotal" = 2, "Press.StrokesGood" = 1, "Press.StrokesRejected" = 1 }

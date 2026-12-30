@@ -1,0 +1,59 @@
+# Hydraulic/mechanical press with a fast sampling task (1 ms) and a slow quality task (20 ms)
+
+format_version = 1
+
+[plc]
+name = "Press_Quality_1"
+model = "Linux PREEMPT_RT Soft-PLC (x86_64)"
+scan_period_us = 1000
+fieldbus = "ethercat"
+interface = "enp2s0"
+dc_sync0 = false
+
+[[tasks]]
+name = "press"
+every_ms = 1
+programs = ["Press"]
+
+[[tasks]]
+name = "quality"
+every_ms = 20
+programs = ["Quality"]
+
+[[rack.slots]]
+slot = 0
+module = "IPC-CPU"
+part_number = "Linux-RT-x64"
+role = "CPU / EtherCAT Master"
+description = "Main deterministic cyclic scan engine"
+
+[[rack.slots]]
+slot = 1
+module = "EK1100"
+part_number = "EtherCAT Coupler"
+role = "Bus Coupler"
+description = "100BASE-TX EtherCAT coupler"
+
+[[rack.slots]]
+slot = 2
+module = "EL1008"
+part_number = "8x DI 24VDC"
+role = "Digital Input"
+address_range = "%IX0.0 .. %IX0.7"
+description = "0 safety relay, 1 press-down switch, 2 start, 3 stop (normally closed), 4 reset"
+
+[[rack.slots]]
+slot = 3
+module = "EL2008"
+part_number = "8x DO 24VDC"
+role = "Digital Output"
+address_range = "%QX0.0 .. %QX0.7"
+description = "0 press enable, 1 reject valve, 2 alarm lamp, 3 run lamp"
+
+[[rack.slots]]
+slot = 4
+module = "EL3104"
+part_number = "4x AI +/-10V 16 bit"
+role = "Analog Input"
+address_range = "%IW64 .. %IW70"
+description = "Live-zero load-cell amplifier, 1000..13000 = 0..1200 N (0.1 N/count), < 500 = broken wire"
