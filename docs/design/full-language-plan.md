@@ -32,12 +32,13 @@ These come before every feature. A step that breaks one of them isn't done.
 
 ## 3. Where it stands
 
-Step 1.3 is done: tasks in `plc-runtime`, `plc-testing`, and `plcctl`, plus removing the `[[tasks]]` refusal in `plc-project::Project::load` last of all, are implemented and proven.
+Phase 1 (steps 1.1–1.4: frames, tasks in VM/compiler/runtime/testing/`plcctl`, two-task example, and task generator) is done and proven.
 
 - **Proven in 1.1:** all sixteen deliberate mistakes caught, retain files round-trip byte-for-byte with pre-frame `main`, independent review signed off.
 - **Proven in 1.2:** all 27 rules of 16.1–16.6 have tests and are out of `rules-pending.txt`, threaded multi-task second interpreter agrees on random multi-task programs across random slices and `slice = 1`, disjoint tasks match across all slices, all 14 deliberate mistakes caught, single-task scan speed unchanged, and independent review caught and verified fixes for 6 findings before sign-off.
 - **Proven in 1.3:** `R-16.7.1`–`R-16.7.3` tested and out of `rules-pending.txt` (97 pending), real-scan + Modbus output logging (atomic commit & STOP/fault/bus-loss/watchdog turn-off), waiting online change + 8 s timeout + STOP-at-once, F0008 endless slow loop with fast task never late, zero-alloc trace `tasks_run`, 5x consecutive runtime stability runs, 8/8 deliberate mistakes caught, and independent review caught and verified fixes for 9 findings before sign-off.
-- **Next:** step 1.4 (two-task press + quality example in `examples/` with scenarios, random-input multi-scan test, task generator, and review).
+- **Proven in 1.4:** `examples/press-quality/` (1 ms `Press` + 20 ms `Quality` with 3 ms switch debounce, live-zero load-cell fault detection, start-while-down interlock, 200 ms over-length protection, quality-overrun fault latch, bounded 150 ms reject pulse, and 18 scenarios passing with 0 errors and 0 warnings), 96,000-scan decoupled random-input invariant test across 4 slices, 25 hand-worked multi-task table cases + independent Python task generator (`120` generated cases / `14,715` checked results across all slices), and independent review caught and verified fixes for 11 findings before sign-off.
+- **Next:** step 2.1 (parser and test printer for chapters 17 and 18; VM families, `AS_BLOCK`, `CALL_V`, verifier, and made-up files).
 
 ## 4. The steps
 

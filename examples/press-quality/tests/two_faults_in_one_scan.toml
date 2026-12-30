@@ -1,0 +1,44 @@
+name = "Stuck press switch and sensor overload in the same scan: both latch and both causes must clear before reset"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 1000 }
+
+[[step]]
+set = { "%IX0.2" = true }
+
+# Hold RawIsDown for 203 scans: 3 ms debounce + 200 scans of filtered IsDown (StuckTimer ET = 199 ms).
+[[step]]
+set = { "%IX0.2" = false, "%IX0.1" = true, "%IW64" = 6000 }
+run_ms = 203
+expect = { "%QX0.0" = true, "%QX0.2" = false, "Press.StuckAlarm.Active" = false, "Press.SensorAlarm.Active" = false }
+
+# On scan 204, StuckTimer.Q fires (200 ms) AND Sensor jumps to 14000 (1300 N overload) in the exact same scan.
+# Both latches and alarms trigger immediately, PressEnable drops in the same scan, and the partial stroke is aborted.
+[[step]]
+set = { "%IW64" = 14000 }
+expect = { "%QX0.0" = false, "%QX0.1" = false, "%QX0.2" = true, "Press.StuckAlarm.Active" = true, "Press.StuckAlarm.Waiting" = true, "Press.SensorAlarm.Active" = true, "Press.SensorAlarm.Waiting" = true, "LastStroke.Number" = 0 }
+
+# Clear only the sensor overload while IsDown is still stuck: Reset clears SensorFault, but StuckFault stays active.
+[[step]]
+set = { "%IW64" = 1000, "%IX0.4" = true }
+expect = { "%QX0.0" = false, "%QX0.2" = true, "Press.SensorAlarm.Active" = false, "Press.StuckAlarm.Active" = true }
+
+# Release Reset and free the stuck switch (wait 4 ms for off-delay debounce to settle), then press Start
+# without resetting first: still blocked by StuckFault.
+[[step]]
+set = { "%IX0.4" = false, "%IX0.1" = false }
+run_ms = 4
+
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = false, "%QX0.2" = true, "Press.StuckAlarm.Active" = true }
+
+# Press Reset now that both causes are gone: clears the remaining fault, and NEVER auto-restarts the press.
+[[step]]
+set = { "%IX0.2" = false, "%IX0.4" = true }
+expect = { "%QX0.0" = false, "%QX0.2" = false, "Press.StuckAlarm.Active" = false, "Press.SensorAlarm.Active" = false }
+
+# Only a fresh Start edge re-enables the press.
+[[step]]
+set = { "%IX0.4" = false, "%IX0.2" = true }
+expect = { "%QX0.0" = true, "%QX0.2" = false }

@@ -25,8 +25,13 @@
 //! | Line | Meaning |
 //! |---|---|
 //! | `@file src/b.st` | what follows is another file |
+//! | `@task fast 1 Main` | a task: name, period in scans, and its PROGRAMs |
+//! | `@scan_us 1000` | scan time in microseconds (default 10000, matching 10 ms) |
+//! | `@slice 100` | `steps_per_slice` for slow tasks |
+//! | `@all_slices` | runs the stage with slices 1, 2, 5, 17, 100 and 100000 |
 //! | `@scans 3` | so many scans |
 //! | `@input 3 255` | `%IB3` for all scans |
+//! | `@input_at 2 3 99` | set `%IB3` to 99 before scan 2 (1-based) |
 //! | `@then Main.x = 5` | the value of a variable at the end |
 //! | `@output 0 255` | `%QB0` at the end |
 //! | `@alarms 3` | how many alarms the program has |
@@ -34,6 +39,7 @@
 //! | `@stops F0002: division by zero` | the start of the message of the error that stops it |
 //! | `@errors E0401 E0404` | the compiler refuses it |
 //! | `@one_error E0401` | the compiler refuses it with only this error; warnings don't count |
+//! | `@warnings W0106` | the warnings of the compiler, or `ok` |
 //! | `@accepted` | it compiles and runs |
 //! | `@change` | an online change: what follows is the new program, which takes over the values |
 //!
@@ -53,6 +59,7 @@
 //! python flow.py 1 401 ../generated/flow.txt 3000
 //! python calls.py 1 221 ../generated/calls.txt 3000
 //! python alarms.py 1 71 ../generated/alarms.txt
+//! python tasks.py 1 121 ../generated/tasks.txt
 //! ```
 //!
 //! The first two numbers are seeds, and programs with more characters than the last one are left
@@ -69,10 +76,22 @@ mod printer;
 use std::fmt::Write;
 
 use plc_lang::tree::{ExpressionKind, StatementKind};
-use plc_lang::{analyze, compile, Diagnostic, Limits, Severity, SourceFile};
-use plc_vm::{plan, Artifact, Filter, IoBytes, Machine, Value};
+use plc_lang::{
+    analyze, compile, compile_tasks, Diagnostic, Limits, Output, Severity, SourceFile, TaskSpec,
+};
+use plc_vm::memory::{DATA_START, INPUTS_START, IO_BYTES, OUTPUTS_START};
+use plc_vm::{plan, Artifact, Filter, IoBytes, Leaf, Machine, Place, Symbols, Value};
 
 const SCAN_NS: u64 = 10_000_000;
+const DEFAULT_SCAN_US: u32 = (SCAN_NS / 1_000) as u32;
+const ALL_SLICES: [u32; 6] = [1, 2, 5, 17, 100, 100_000];
+
+fn default_limits() -> Limits {
+    Limits {
+        scan_us: DEFAULT_SCAN_US,
+        ..Limits::default()
+    }
+}
 
 /// A number as digits, a TIME in nanoseconds, a string in quotes, an enumeration as `#1`.
 fn text_of(value: &Value) -> String {
@@ -132,18 +151,72 @@ fn shown(diagnostics: &[Diagnostic]) -> String {
     lines.collect()
 }
 
+/// Parses `@task <name> <every_scans> <Prog1> [<Prog2> ...]`.
+fn parse_task(rest: &str) -> TaskSpec {
+    let mut parts = rest.split_whitespace();
+    let name = parts.next().expect("a task name").to_string();
+    let every_scans = parts
+        .next()
+        .expect("a task period in scans")
+        .parse()
+        .expect("a number of scans");
+    let programs: Vec<String> = parts.map(str::to_string).collect();
+    assert!(!programs.is_empty(), "a task needs at least one PROGRAM");
+    TaskSpec {
+        name,
+        every_scans,
+        programs,
+    }
+}
+
+fn compile_with(files: &[SourceFile], limits: &Limits, tasks: &[TaskSpec]) -> Output {
+    if tasks.is_empty() {
+        compile(files, limits)
+    } else {
+        compile_tasks(files, limits, tasks)
+    }
+}
+
+/// The program as it comes out of its file, with its warnings, or the diagnostics on error.
+fn compiled_with(
+    files: &[SourceFile],
+    limits: &Limits,
+    tasks: &[TaskSpec],
+) -> Result<(Artifact, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let output = compile_with(files, limits, tasks);
+    let artifact = output.artifact.ok_or(output.diagnostics.clone())?;
+    let decoded = Artifact::decode(&artifact.encode()).expect("the file");
+    Ok((decoded, output.diagnostics))
+}
+
 /// The program as it comes out of its file, or the diagnostics.
 fn compiled(files: &[SourceFile]) -> Result<Artifact, Vec<Diagnostic>> {
-    let output = compile(files, &Limits::default());
-    let artifact = output.artifact.ok_or(output.diagnostics)?;
-    Ok(Artifact::decode(&artifact.encode()).expect("the file"))
+    compiled_with(files, &default_limits(), &[]).map(|(artifact, _)| artifact)
+}
+
+fn read_leaf(symbols: &Symbols, leaf: &Leaf, machine: &Machine, io: &IoBytes) -> Option<Value> {
+    let address = match leaf.place {
+        Place::Byte(at) | Place::Bit(at, _) => at,
+    };
+    if address < DATA_START {
+        let mut bytes = [0u8; IO_BYTES];
+        bytes[INPUTS_START as usize..OUTPUTS_START as usize].copy_from_slice(&io.inputs);
+        bytes[OUTPUTS_START as usize..IO_BYTES].copy_from_slice(&io.outputs);
+        symbols.read(leaf, &bytes)
+    } else {
+        symbols.read(leaf, machine.data())
+    }
 }
 
 fn value_of(artifact: &Artifact, machine: &Machine, path: &str) -> String {
+    value_of_io(artifact, machine, &IoBytes::default(), path)
+}
+
+fn value_of_io(artifact: &Artifact, machine: &Machine, io: &IoBytes, path: &str) -> String {
     let symbols = &artifact.symbols;
     match symbols
         .find(path)
-        .map(|leaf| symbols.read(&leaf, machine.data()))
+        .map(|leaf| read_leaf(symbols, &leaf, machine, io))
     {
         Some(Some(value)) => text_of(&value),
         Some(None) => "no single value".to_string(),
@@ -182,8 +255,12 @@ fn result_of(parts: &str, variables: &str, before: &str, expression: &str) -> St
         Err(diagnostics) => return format!("{ty}, but {}", codes(&diagnostics)),
     };
     let mut machine = Machine::new(artifact.program.clone());
-    match machine.scan(SCAN_NS, &mut IoBytes::default()) {
-        Ok(()) => format!("{ty} {}", value_of(&artifact, &machine, "Main.result_")),
+    let mut io = IoBytes::default();
+    match machine.scan(SCAN_NS, &mut io) {
+        Ok(()) => format!(
+            "{ty} {}",
+            value_of_io(&artifact, &machine, &io, "Main.result_")
+        ),
         Err(fault) => fault.error.code().to_string(),
     }
 }
@@ -191,7 +268,11 @@ fn result_of(parts: &str, variables: &str, before: &str, expression: &str) -> St
 /// One program of a case. An online change gives the next one.
 struct Stage<'t> {
     files: Vec<SourceFile>,
+    tasks: Vec<TaskSpec>,
     scans: usize,
+    scan_us: Option<u32>,
+    slice: Option<u32>,
+    all_slices: bool,
     checks: Vec<(&'t str, &'t str)>,
 }
 
@@ -199,7 +280,11 @@ impl Default for Stage<'_> {
     fn default() -> Self {
         Self {
             files: vec![file("src/a.st", "")],
+            tasks: Vec::new(),
             scans: 1,
+            scan_us: None,
+            slice: None,
+            all_slices: false,
             checks: Vec::new(),
         }
     }
@@ -248,10 +333,14 @@ fn run_case(text: &str, report: &mut Report) {
             "@before" => before = before + rest + "\n",
             "@gives" | "@statement" | "@source" => expressions.push((word, rest)),
             "@scans" => stage.scans = rest.trim().parse().expect("a number of scans"),
+            "@scan_us" => stage.scan_us = Some(rest.trim().parse().expect("scan_us")),
+            "@task" => stage.tasks.push(parse_task(rest)),
+            "@slice" => stage.slice = Some(rest.trim().parse().expect("a slice")),
+            "@all_slices" => stage.all_slices = true,
             "@file" => stage.files.push(file(rest.trim(), "")),
             "@change" => stages.push(Stage::default()),
-            "@then" | "@input" | "@output" | "@stops" | "@errors" | "@one_error" | "@accepted"
-            | "@alarms" | "@alarm" => {
+            "@then" | "@input" | "@input_at" | "@output" | "@stops" | "@errors" | "@one_error"
+            | "@warnings" | "@accepted" | "@alarms" | "@alarm" => {
                 stage.checks.push((word, rest.trim()));
             }
             "#" => {}
@@ -284,27 +373,72 @@ fn run_case(text: &str, report: &mut Report) {
                 &format!("{source}\nPROGRAM Main END_PROGRAM"),
             )],
         };
-        let diagnostics = compile(&files, &Limits::default()).diagnostics;
+        let diagnostics = compile(&files, &default_limits()).diagnostics;
         let more = shown(&diagnostics);
         report.compare(&source, expected, &codes(&diagnostics), &more);
     }
 }
 
 fn run_program(stages: &[Stage], report: &mut Report) {
+    for stage in stages {
+        assert!(
+            !(stage.slice.is_some() && stage.all_slices),
+            "stage cannot specify both @slice and @all_slices"
+        );
+    }
+    if stages.iter().any(|stage| stage.all_slices) {
+        for (index, &slice) in ALL_SLICES.iter().enumerate() {
+            run_program_once(stages, Some(slice), index == 0, report);
+        }
+    } else {
+        run_program_once(stages, None, true, report);
+    }
+}
+
+fn parse_input_at(rest: &str) -> (usize, usize, u8) {
+    let mut parts = rest.split_whitespace();
+    let scan: usize = parts.next().expect("a scan").parse().expect("a scan");
+    assert!(scan >= 1, "@input_at scan number is 1-based");
+    let byte: usize = parts.next().expect("a byte").parse().expect("a byte");
+    let value: u8 = parts.next().expect("a value").parse().expect("a value");
+    assert!(parts.next().is_none(), "extra text in @input_at: {rest}");
+    (scan, byte, value)
+}
+
+fn run_program_once(
+    stages: &[Stage],
+    slice_override: Option<u32>,
+    check_attributes: bool,
+    report: &mut Report,
+) {
     let mut io = IoBytes::default();
     let mut old: Option<(Artifact, Machine)> = None;
     for (number, stage) in stages.iter().enumerate() {
         let has_text = |file: &&SourceFile| file.text.iter().any(|b| !b.is_ascii_whitespace());
         let files: Vec<_> = stage.files.iter().filter(has_text).cloned().collect();
+        let slice = if stage.all_slices {
+            slice_override
+        } else {
+            stage.slice
+        };
+        let mut limits = default_limits();
+        if let Some(us) = stage.scan_us {
+            limits.scan_us = us;
+        }
+        if let Some(steps) = slice {
+            limits.steps_per_slice = steps;
+        }
+        let scan_ns = u64::from(limits.scan_us) * 1_000;
         let mut checks = stage.checks.iter();
         if let Some((_, code)) = checks.find(|(word, _)| *word == "@one_error") {
-            let mut found = compile(&files, &Limits::default()).diagnostics;
+            let mut found = compile_with(&files, &limits, &stage.tasks).diagnostics;
             found.retain(|d| d.severity() == Severity::Error);
             return report.compare("the program", code, &codes(&found), &shown(&found));
         }
         let refused = stage.checks.iter().find(|(word, _)| *word == "@errors");
-        let artifact = match (compiled(&files), refused) {
-            (Ok(artifact), None) => artifact,
+        let (artifact, diagnostics) = match (compiled_with(&files, &limits, &stage.tasks), refused)
+        {
+            (Ok(compiled), None) => compiled,
             (Ok(_), Some((_, codes))) => {
                 return report.compare("the program", codes, "ok", "");
             }
@@ -313,14 +447,21 @@ fn run_program(stages: &[Stage], report: &mut Report) {
                 return report.compare("the program", &wanted, &codes(&found), &shown(&found));
             }
         };
-        report.compare(
-            "the declarations",
-            "",
-            &attributes::difference(&files).unwrap_or_default(),
-            "",
-        );
+        if check_attributes {
+            report.compare(
+                "the declarations",
+                "",
+                &attributes::difference(&files).unwrap_or_default(),
+                "",
+            );
+        }
         let mut machine = Machine::new(artifact.program.clone());
         if let Some((old, before)) = &old {
+            assert!(
+                !before.is_open(),
+                "online change into program {} requires all tasks to finish first (R-16.7.1)",
+                number + 1
+            );
             let (plan, _) = plan(&old.symbols, &artifact.symbols, Filter::All).expect("a plan");
             machine.take_over(before, &plan);
         }
@@ -329,20 +470,52 @@ fn run_program(stages: &[Stage], report: &mut Report) {
             io.inputs[byte.parse::<usize>().expect("a byte")] =
                 value.trim().parse().expect("a value");
         }
-        let mut scans = 0..stage.scans;
-        let fault = scans.find_map(|_| machine.scan(SCAN_NS, &mut io).err());
+        let scheduled_inputs: Vec<_> = stage
+            .checks
+            .iter()
+            .filter(|(word, _)| *word == "@input_at")
+            .map(|(_, rest)| parse_input_at(rest))
+            .collect();
+        let mut fault = None;
+        for scan_index in 0..stage.scans {
+            let scan_num = scan_index + 1;
+            for &(at_scan, byte, value) in &scheduled_inputs {
+                if at_scan == scan_num {
+                    io.inputs[byte] = value;
+                }
+            }
+            if let Err(err) = machine.scan(scan_ns, &mut io) {
+                fault = Some(err);
+                break;
+            }
+        }
         let message =
             fault.map(|f| f.message(&artifact.program, &artifact.symbols, &artifact.lines));
-        let what = |what: &str| match stages.len() {
-            1 => what.to_string(),
-            _ => format!("{what} in program {}", number + 1),
+        let what = |what: &str| {
+            let base = match stages.len() {
+                1 => what.to_string(),
+                _ => format!("{what} in program {}", number + 1),
+            };
+            match (stage.all_slices, slice) {
+                (true, Some(steps)) => format!("{base} (slice {steps})"),
+                _ => base,
+            }
         };
         let mut may_stop = false;
         for (word, rest) in &stage.checks {
             match *word {
+                "@warnings" => {
+                    let wanted = rest.replace(' ', "+");
+                    report.compare(
+                        &what("warnings"),
+                        &wanted,
+                        &codes(&diagnostics),
+                        &shown(&diagnostics),
+                    );
+                }
                 "@then" => {
                     let (path, expected) = rest.split_once(" = ").expect("a path and a value");
-                    let found = value_of(&artifact, &machine, path.trim());
+                    let found = value_of_io(&artifact, &machine, &io, path.trim());
                     report.compare(&what(path), expected, &found, "");
                 }
                 "@output" => {

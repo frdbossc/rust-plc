@@ -1,0 +1,105 @@
+# Names for the inputs and outputs, and for the variables that people want to see.
+
+format_version = 1
+
+[[tags]]
+name = "Safety.RelayOn"
+address = "%IX0.0"
+type = "BOOL"
+safety = true
+comment = "Contact of the external safety relay"
+
+[[tags]]
+name = "Press.IsDown"
+address = "%IX0.1"
+type = "BOOL"
+comment = "Ram-down stroke switch, on while the press is pressing a part"
+
+[[tags]]
+name = "Panel.Start"
+address = "%IX0.2"
+type = "BOOL"
+comment = "Start button"
+
+[[tags]]
+name = "Panel.StopNotPressed"
+address = "%IX0.3"
+type = "BOOL"
+comment = "Stop button, normally closed: off when pressed"
+
+[[tags]]
+name = "Panel.Reset"
+address = "%IX0.4"
+type = "BOOL"
+comment = "Reset button for an alarm"
+
+[[tags]]
+name = "Press.ForceRaw"
+address = "%IW64"
+type = "INT"
+comment = "Live-zero load-cell amplifier, 1000..13000 = 0..1200 N (0.1 N/count), < 500 = broken wire"
+
+[[tags]]
+name = "Press.Enable"
+address = "%QX0.0"
+type = "BOOL"
+comment = "Press enable relay"
+
+[[tags]]
+name = "Press.RejectValve"
+address = "%QX0.1"
+type = "BOOL"
+comment = "Pneumatic reject diverter valve (150 ms pulse on a bad part)"
+
+[[tags]]
+name = "Panel.AlarmLamp"
+address = "%QX0.2"
+type = "BOOL"
+comment = "On until the reset button"
+
+[[tags]]
+name = "Panel.RunLamp"
+address = "%QX0.3"
+type = "BOOL"
+comment = "On while the program runs"
+
+# Without an address a tag shows the variable with its name.
+[[tags]]
+name = "LastStroke.Number"
+type = "UDINT"
+comment = "Sequence number of the last completed stroke since power-up"
+
+[[tags]]
+name = "LastVerdict.Number"
+type = "UDINT"
+comment = "Sequence number of the last stroke evaluated by Quality"
+
+[[tags]]
+name = "LastVerdict.IsGood"
+type = "BOOL"
+comment = "Whether the last evaluated stroke met peak force and work limits"
+
+[[tags]]
+name = "LastVerdict.Highest"
+type = "REAL"
+comment = "Peak force of the last evaluated stroke, in Newtons"
+
+[[tags]]
+name = "LastVerdict.Work"
+type = "REAL"
+comment = "Sum of 1 ms force samples of the last evaluated stroke, in N*ms"
+
+[[tags]]
+name = "Press.StrokesTotal"
+type = "UDINT"
+comment = "Completed strokes submitted to Quality since the machine was built"
+
+[[tags]]
+name = "Press.StrokesGood"
+type = "UDINT"
+comment = "Evaluated strokes that passed quality inspection while running"
+
+[[tags]]
+name = "Press.StrokesRejected"
+type = "UDINT"
+comment = "Evaluated strokes that triggered the reject valve"

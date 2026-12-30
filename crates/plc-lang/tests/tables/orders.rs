@@ -2,10 +2,13 @@
 //! program of the tables runs in other orders too, and must do the same.
 
 use plc_lang::ast::{Part, SectionKind};
-use plc_lang::{compile, Limits, SourceFile, Sources, Span};
+use plc_lang::{SourceFile, Sources, Span, TaskSpec};
 use plc_vm::{IoBytes, Machine};
 
-use super::{cases, codes, compiled, file, tables, text_of, SCAN_NS};
+use super::{
+    cases, codes, compile_with, compiled_with, default_limits, file, parse_task, read_leaf, tables,
+    text_of, SCAN_NS,
+};
 
 /// Takes a number from 0 up to but not including `n`. The same sequence each time.
 pub struct Rng(pub u64);
@@ -103,9 +106,10 @@ fn declarations(section: &plc_lang::ast::Section, cut: &dyn Fn(Span) -> String) 
 }
 
 /// What a program does, without the lines, which are others in another order.
-fn result(files: &[SourceFile]) -> String {
-    let Ok(artifact) = compiled(files) else {
-        let mut all: Vec<_> = compile(files, &Limits::default()).diagnostics;
+fn result(files: &[SourceFile], tasks: &[TaskSpec]) -> String {
+    let limits = default_limits();
+    let Ok((artifact, _)) = compiled_with(files, &limits, tasks) else {
+        let mut all: Vec<_> = compile_with(files, &limits, tasks).diagnostics;
         // One wrong constant can have its error in one place or another.
         all.sort_by_key(|d| d.code);
         all.dedup_by_key(|d| d.code);
@@ -123,7 +127,7 @@ fn result(files: &[SourceFile]) -> String {
     let mut values: Vec<_> = symbols
         .leaves("")
         .map(|(path, leaf)| {
-            let value = symbols.read(&leaf, machine.data()).expect("a value");
+            let value = read_leaf(symbols, &leaf, &machine, &io).expect("a value");
             format!("{path} = {}", text_of(&value))
         })
         .collect();
@@ -131,8 +135,8 @@ fn result(files: &[SourceFile]) -> String {
     format!("{text}{values:?}{:?}", io.outputs)
 }
 
-/// The programs of the tables, each with its case.
-fn programs() -> Vec<(String, Vec<SourceFile>)> {
+/// The programs of the tables, each with its case and tasks.
+fn programs() -> Vec<(String, Vec<SourceFile>, Vec<TaskSpec>)> {
     let mut programs = Vec::new();
     for (table, text) in tables() {
         for (case, text) in cases(&text) {
@@ -153,14 +157,24 @@ fn programs() -> Vec<(String, Vec<SourceFile>)> {
                     programs.push((
                         name.clone(),
                         vec![file("src/a.st", &format!("{source}{main}"))],
+                        Vec::new(),
                     ));
                 }
                 continue;
             }
             for stage in text.split("@change") {
+                let tasks: Vec<_> = stage
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("@task "))
+                    .map(parse_task)
+                    .collect();
                 let lines = stage.lines().filter(|line| !line.starts_with(['@', '#']));
                 let text: Vec<_> = lines.collect();
-                programs.push((name.clone(), vec![file("src/a.st", &text.join("\n"))]));
+                programs.push((
+                    name.clone(),
+                    vec![file("src/a.st", &text.join("\n"))],
+                    tasks,
+                ));
             }
         }
     }
@@ -171,8 +185,8 @@ fn programs() -> Vec<(String, Vec<SourceFile>)> {
 fn the_order_of_parts_and_declarations_does_not_matter() {
     let mut rng = Rng(1);
     let (mut count, mut different) = (0, Vec::new());
-    for (name, files) in programs() {
-        let expected = result(&files);
+    for (name, files, tasks) in programs() {
+        let expected = result(&files, &tasks);
         for _ in 0..8 {
             let Some(mut pieces) = pieces(&files, &mut rng) else {
                 break;
@@ -185,7 +199,7 @@ fn the_order_of_parts_and_declarations_does_not_matter() {
             }
             let paths = ["src/a.st", "src/b.st", "src/c.st"];
             let files: Vec<_> = paths.iter().zip(&texts).map(|(p, t)| file(p, t)).collect();
-            let found = result(&files);
+            let found = result(&files, &tasks);
             count += 1;
             if found != expected {
                 different.push(format!(

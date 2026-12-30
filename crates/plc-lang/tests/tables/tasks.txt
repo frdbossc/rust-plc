@@ -1,0 +1,412 @@
+# Chapter 16: programs and tasks.
+
+=== priority order and tie break
+VAR_GLOBAL log : ARRAY[1..12] OF INT; n : INT; END_VAR
+FUNCTION Record VAR_INPUT id : INT; END_VAR
+IF n < 12 THEN n := n + 1; log[n] := id; END_IF;
+END_FUNCTION
+PROGRAM P1 Record(1); END_PROGRAM
+PROGRAM P2 Record(2); END_PROGRAM
+PROGRAM P3 Record(3); END_PROGRAM
+PROGRAM P4 Record(4); END_PROGRAM
+@task slow 3 P3
+@task fast_a 1 P1
+@task fast_b 1 P2
+@task mid 2 P4
+@slice 100000
+@scans 4
+@then n = 12
+@then log[1] = 1
+@then log[2] = 2
+@then log[3] = 4
+@then log[4] = 3
+@then log[5] = 1
+@then log[6] = 2
+@then log[7] = 1
+@then log[8] = 2
+@then log[9] = 4
+@then log[10] = 1
+@then log[11] = 2
+@then log[12] = 3
+
+=== multi program task runs in listed order
+VAR_GLOBAL g : INT := 1; END_VAR
+PROGRAM First VAR v : INT; END_VAR g := g + 10; v := g; END_PROGRAM
+PROGRAM Second VAR v : INT; END_VAR g := g + First.v; v := g; END_PROGRAM
+PROGRAM Third VAR v : INT; END_VAR g := g * 2; v := Second.v + g; END_PROGRAM
+@task main_t 1 First Second Third
+@scans 2
+@warnings ok
+@then g = 216
+@then First.v = 54
+@then Second.v = 108
+@then Third.v = 324
+
+=== single program in a slow task
+PROGRAM Main
+VAR n : INT; last_t : TIME; END_VAR
+n := n + 1;
+last_t := TIME();
+END_PROGRAM
+@task slow 2 Main
+@scans 6
+@all_slices
+@warnings ok
+@then Main.n = 3
+@then Main.last_t = 40000000ns
+
+=== two programs without tasks refused
+PROGRAM A END_PROGRAM
+PROGRAM B END_PROGRAM
+@errors E0307
+
+=== cross program read only and local shadowing
+TYPE Box : STRUCT Count : INT := 77; END_STRUCT; END_TYPE
+FUNCTION Peek : INT
+Peek := Vision.Count;
+END_FUNCTION
+PROGRAM Vision
+VAR Count : INT := 40; Ok : BOOL := TRUE; END_VAR
+Count := Count + 2;
+END_PROGRAM
+PROGRAM Main
+VAR Seen : INT; Self : INT := 5; END_VAR
+IF Vision.Ok THEN
+    Seen := Vision.Count + Peek();
+END_IF;
+Main.Self := Main.Self + 1;
+END_PROGRAM
+PROGRAM Shadow
+VAR Vision : Box; x : INT; END_VAR
+x := Vision.Count;
+END_PROGRAM
+@task all 1 Vision Main Shadow
+@scans 2
+@warnings ok
+@then Vision.Count = 44
+@then Main.Seen = 88
+@then Main.Self = 7
+@then Shadow.x = 77
+
+=== cross program write refused
+PROGRAM Vision VAR x : INT; END_VAR END_PROGRAM
+PROGRAM Main Vision.x := 1; END_PROGRAM
+@task all 1 Vision Main
+@errors E0402
+
+=== cross program call instance refused
+PROGRAM Vision VAR t : TON; END_VAR t(IN := FALSE); END_PROGRAM
+PROGRAM Main Vision.t(IN := TRUE); END_PROGRAM
+@task all 1 Vision Main
+@errors E0412
+
+=== cross program var in out refused
+FUNCTION Bump VAR_IN_OUT a : INT; END_VAR a := a + 1; END_FUNCTION
+PROGRAM Vision VAR x : INT; END_VAR END_PROGRAM
+PROGRAM Main Bump(Vision.x); END_PROGRAM
+@task all 1 Vision Main
+@errors E0509
+
+=== shared function concurrent calls frame isolation
+FUNCTION Mix : DINT
+VAR_INPUT a, b : DINT; END_VAR
+VAR t1, t2 : DINT; END_VAR
+t1 := a * 3 + 1;
+t2 := b * 5 - 2;
+Mix := t1 * 7 + t2;
+END_FUNCTION
+FUNCTION AddTo
+VAR_IN_OUT target : DINT; END_VAR
+VAR_INPUT delta : DINT; END_VAR
+VAR tmp : DINT; END_VAR
+tmp := delta * 2;
+target := target + tmp;
+END_FUNCTION
+PROGRAM Fast
+VAR n, acc : DINT; END_VAR
+n := n + 1;
+acc := acc + Mix(n, n + 1);
+AddTo(acc, n);
+END_PROGRAM
+PROGRAM Slow
+VAR k, last, acc : DINT; END_VAR
+k := k + 1;
+last := Mix(k * 10, k * 20);
+AddTo(acc, last);
+END_PROGRAM
+@task fast 1 Fast
+@task slow 10 Slow
+@scans 20
+@all_slices
+@warnings ok
+@then Fast.n = 20
+@then Fast.acc = 6080
+@then Slow.k = 2
+@then Slow.last = 625
+@then Slow.acc = 1880
+
+=== single writer struct handoff atomic
+TYPE Stroke : STRUCT
+    Number : DINT;
+    Double : DINT;
+    Triple : DINT;
+    Data : ARRAY[1..4] OF DINT;
+END_STRUCT; END_TYPE
+VAR_GLOBAL LastStroke : Stroke; END_VAR
+PROGRAM Press
+VAR n : DINT; Now : Stroke; END_VAR
+n := n + 1;
+Now.Number := n;
+Now.Double := n * 2;
+Now.Triple := n * 3;
+Now.Data[1] := n + 1;
+Now.Data[4] := n + 4;
+LastStroke := Now;
+END_PROGRAM
+PROGRAM Quality
+VAR Mine : Stroke; Torn : BOOL; Checks : DINT; END_VAR
+Mine := LastStroke;
+IF Mine.Double <> Mine.Number * 2 OR Mine.Triple <> Mine.Number * 3
+    OR Mine.Data[1] <> Mine.Number + 1 OR Mine.Data[4] <> Mine.Number + 4 THEN
+    Torn := TRUE;
+END_IF;
+Checks := Checks + 1;
+END_PROGRAM
+@task press 1 Press
+@task quality 8 Quality
+@scans 24
+@all_slices
+@warnings ok
+@then Press.n = 24
+@then Quality.Torn = FALSE
+@then Quality.Checks = 3
+
+=== io snapshot atomic output commit and visibility
+PROGRAM Fast
+VAR n : USINT; SeenScan : INT; In1, In2 : BYTE; END_VAR
+n := n + 1;
+IF n = 1 THEN In1 := %IB0; END_IF;
+IF n = 2 THEN In2 := %IB0; END_IF;
+%QB1 := USINT_TO_BYTE(n);
+IF %QB0 <> 0 AND SeenScan = 0 THEN
+    SeenScan := USINT_TO_INT(n);
+END_IF;
+END_PROGRAM
+PROGRAM Slow
+VAR
+    InAt AT %IB0 : BYTE;
+    OutAt AT %QB0 : BYTE;
+    In1, In2, Out1, Out2 : BYTE;
+    T1, T2 : TIME;
+END_VAR
+In1 := InAt;
+Out1 := %QB1;
+T1 := TIME();
+OutAt := 16#5A;
+Out2 := %QB1;
+In2 := InAt;
+T2 := TIME();
+END_PROGRAM
+@task fast 1 Fast
+@task slow 20 Slow
+@input_at 1 0 42
+@input_at 2 0 99
+@slice 1
+@scans 8
+@warnings ok
+@then Fast.n = 8
+@then Fast.In1 = 42
+@then Fast.In2 = 99
+@then Fast.SeenScan = 8
+@then Slow.In1 = 42
+@then Slow.In2 = 42
+@then Slow.InAt = 99
+@then Slow.Out1 = 1
+@then Slow.Out2 = 1
+@then Slow.T1 = 0ns
+@then Slow.T2 = 0ns
+@then Slow.OutAt = 90
+@output 0 90
+@output 1 8
+
+=== missed start realigns to next multiple of every
+PROGRAM Fast
+VAR n : INT; END_VAR
+n := n + 1;
+END_PROGRAM
+PROGRAM Slow
+VAR Runs : INT; LastStart, StartSum : TIME; END_VAR
+Runs := Runs + 1;
+LastStart := TIME();
+StartSum := StartSum + LastStart;
+END_PROGRAM
+@task fast 1 Fast
+@task slow 2 Slow
+@slice 1
+@scans 11
+@warnings ok
+@then Fast.n = 11
+@then Slow.Runs = 3
+@then Slow.LastStart = 80000000ns
+@then Slow.StartSum = 120000000ns
+
+=== disjoint output bits in same byte
+PROGRAM Fast
+%QX0.0 := TRUE;
+%QX0.2 := TRUE;
+END_PROGRAM
+PROGRAM Slow
+%QX0.1 := TRUE;
+%QX0.3 := TRUE;
+END_PROGRAM
+@task fast 1 Fast
+@task slow 4 Slow
+@scans 8
+@all_slices
+@warnings ok
+@output 0 15
+
+=== e0314 shared output bit
+PROGRAM Fast %QX0.0 := TRUE; END_PROGRAM
+PROGRAM Slow %QX0.0 := FALSE; END_PROGRAM
+@task fast 1 Fast
+@task slow 2 Slow
+@errors E0314
+
+=== e0314 overlapping output byte and bit
+PROGRAM Fast %QB0 := 16#01; END_PROGRAM
+PROGRAM Slow %QX0.7 := TRUE; END_PROGRAM
+@task fast 1 Fast
+@task slow 2 Slow
+@errors E0314
+
+=== e0314 shared global instance
+VAR_GLOBAL t : TON; END_VAR
+PROGRAM Fast t(IN := TRUE, PT := T#1s); END_PROGRAM
+PROGRAM Slow t(IN := FALSE, PT := T#1s); END_PROGRAM
+@task fast 1 Fast
+@task slow 2 Slow
+@errors E0314
+
+=== w0106 shared global write direct
+VAR_GLOBAL g : INT; END_VAR
+PROGRAM Fast g := g + 1; END_PROGRAM
+PROGRAM Slow g := g + 10; END_PROGRAM
+@task fast 1 Fast
+@task slow 2 Slow
+@slice 100000
+@scans 3
+@warnings W0106
+@then g = 23
+
+=== w0106 shared global write via function
+VAR_GLOBAL g : INT; END_VAR
+FUNCTION Bump g := g + 1; END_FUNCTION
+PROGRAM Fast Bump(); END_PROGRAM
+PROGRAM Slow Bump(); END_PROGRAM
+@task fast 1 Fast
+@task slow 2 Slow
+@slice 100000
+@scans 3
+@warnings W0106
+@then g = 5
+
+=== w0107 torn multi statement read
+TYPE Pair : STRUCT a, b : INT; END_STRUCT; END_TYPE
+VAR_GLOBAL P : Pair; END_VAR
+PROGRAM Fast VAR w : Pair; END_VAR w.a := 3; w.b := 4; P := w; END_PROGRAM
+PROGRAM Slow VAR x, y : INT; END_VAR x := P.a; y := P.b; END_PROGRAM
+@task fast 1 Fast
+@task slow 4 Slow
+@slice 100000
+@scans 1
+@warnings W0107
+@then Slow.x = 3
+@then Slow.y = 4
+
+=== w0107 torn loop read
+TYPE Rec : STRUCT v : ARRAY[1..3] OF INT; END_STRUCT; END_TYPE
+VAR_GLOBAL R : Rec; END_VAR
+PROGRAM Fast VAR w : Rec := (v := [1, 2, 3]); END_VAR R := w; END_PROGRAM
+PROGRAM Slow VAR i, s : INT; END_VAR FOR i := 1 TO 3 DO s := s + R.v[i]; END_FOR; END_PROGRAM
+@task fast 1 Fast
+@task slow 4 Slow
+@slice 100000
+@scans 1
+@warnings W0107
+@then Slow.s = 6
+
+=== w0107 clean copy first
+TYPE Rec : STRUCT v : ARRAY[1..3] OF INT; END_STRUCT; END_TYPE
+VAR_GLOBAL R : Rec; END_VAR
+PROGRAM Fast VAR w : Rec := (v := [1, 2, 3]); END_VAR R := w; END_PROGRAM
+PROGRAM Slow VAR Mine : Rec; i, s : INT; END_VAR Mine := R; FOR i := 1 TO 3 DO s := s + Mine.v[i]; END_FOR; END_PROGRAM
+@task fast 1 Fast
+@task slow 4 Slow
+@slice 100000
+@scans 1
+@warnings ok
+@then Slow.s = 6
+
+=== online change tasks added moved and removed
+VAR_GLOBAL G : INT; END_VAR
+PROGRAM Press VAR Count : INT; END_VAR Count := Count + 1; G := G + 10; END_PROGRAM
+PROGRAM Quality VAR Count : INT; END_VAR Count := Count + 1; END_PROGRAM
+@task fast 1 Press
+@task slow 2 Quality
+@slice 100000
+@scans 3
+@then Press.Count = 3
+@then Quality.Count = 2
+@then G = 30
+@change
+VAR_GLOBAL G : INT; END_VAR
+PROGRAM Press VAR Count : INT; END_VAR Count := Count + 1; G := G + 10; END_PROGRAM
+PROGRAM Quality VAR Count : INT; END_VAR Count := Count + 1; END_PROGRAM
+PROGRAM Stats VAR Count : INT; END_VAR Count := Count + 1; END_PROGRAM
+@task fast 1 Press Quality
+@task stats 2 Stats
+@slice 100000
+@scans 2
+@then Press.Count = 5
+@then Quality.Count = 4
+@then Stats.Count = 1
+@then G = 50
+@change
+VAR_GLOBAL G : INT; END_VAR
+PROGRAM Press VAR Count : INT; END_VAR Count := Count + 1; END_PROGRAM
+@scans 1
+@then Press.Count = 6
+@then G = 50
+
+=== f0008 endless loop in slow task
+PROGRAM Fast VAR Runs : INT; END_VAR Runs := Runs + 1; END_PROGRAM
+PROGRAM Slow VAR x : INT; END_VAR WHILE TRUE DO x := x + 1; END_WHILE; END_PROGRAM
+@task fast 1 Fast
+@task slow 2 Slow
+@slice 50
+@scans 25
+@stops F0008: task 'slow' did not finish within 200 ms
+@then Fast.Runs = 20
+
+=== f0008 100 ms floor for fast period
+PROGRAM Fast VAR Runs : INT; END_VAR Runs := Runs + 1; END_PROGRAM
+PROGRAM Slow VAR x : INT; END_VAR WHILE TRUE DO x := x + 1; END_WHILE; END_PROGRAM
+@task fast 1 Fast
+@task slow 2 Slow
+@scan_us 1000
+@slice 50
+@scans 105
+@stops F0008: task 'slow' did not finish within 100 ms
+@then Fast.Runs = 100
+
+=== fault in slow task drops uncommitted outputs
+PROGRAM Fast VAR Runs : INT; END_VAR Runs := Runs + 1; END_PROGRAM
+PROGRAM Slow VAR z : INT; r : INT; END_VAR %QB0 := 16#FF; r := 10 / z; END_PROGRAM
+@task fast 1 Fast
+@task slow 4 Slow
+@slice 1
+@scans 5
+@stops F0002: division by zero
+@then Fast.Runs = 2
+@output 0 0

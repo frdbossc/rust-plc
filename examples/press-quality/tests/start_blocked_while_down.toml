@@ -1,0 +1,34 @@
+name = "Pressing Start while the press-down switch is active or settling never energizes PressEnable"
+
+# Power-up with IsDown already stuck ON.
+[[step]]
+set = { "%IX0.0" = true, "%IX0.1" = true, "%IX0.3" = true, "%IW64" = 1000 }
+run_ms = 10
+expect = { "%QX0.0" = false }
+
+# Pressing Start while IsDown is ON MUST NOT energize PressEnable on any scan.
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = false }
+
+[[step]]
+run_ms = 50
+expect = { "%QX0.0" = false }
+
+# Release Start, then release IsDown: on the first scan after RawIsDown drops, debounced IsDown is
+# still settling (3 ms off-delay), so Start is STILL blocked!
+[[step]]
+set = { "%IX0.2" = false }
+
+[[step]]
+set = { "%IX0.1" = false, "%IX0.2" = true }
+expect = { "%QX0.0" = false }
+
+# Release Start and wait for the 3 ms off-delay to settle, then a fresh Start edge succeeds.
+[[step]]
+set = { "%IX0.2" = false }
+run_ms = 5
+
+[[step]]
+set = { "%IX0.2" = true }
+expect = { "%QX0.0" = true }

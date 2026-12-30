@@ -1,0 +1,23 @@
+name = "A stroke with too little total work (<= 20000 N*ms) fires the reject pulse"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 1000 }
+
+[[step]]
+set = { "%IX0.2" = true }
+
+# 43 ms at 400.0 N (raw 5000): 40 active samples * 400 N = 16000.0 <= 20000.0.
+[[step]]
+set = { "%IX0.2" = false, "%IX0.1" = true, "%IW64" = 5000 }
+run_ms = 43
+
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 30
+tolerance = 0.01
+expect = { "LastVerdict.Number" = 1, "LastVerdict.IsGood" = false, "LastVerdict.Highest" = 400.0, "LastVerdict.Work" = 16000.0, "%QX0.1" = true, "Press.StrokesTotal" = 1, "Press.StrokesGood" = 0, "Press.StrokesRejected" = 1 }
+
+# After 150 ms the reject pulse turns off.
+[[step]]
+run_ms = 160
+expect = { "%QX0.1" = false }

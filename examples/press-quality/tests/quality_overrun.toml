@@ -1,0 +1,47 @@
+name = "A second stroke completing before Quality evaluates the first trips QualityOverrunFault instead of overwriting"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.3" = true, "%IW64" = 1000 }
+
+[[step]]
+set = { "%IX0.2" = true }
+
+# Advance to scan 22 (just after Quality ran on scan 21) so Quality will not run again until scan 41.
+[[step]]
+set = { "%IX0.2" = false }
+run_ms = 20
+
+# Stroke 1: 4 ms down + 4 ms up = 8 ms (completes at scan 30, well before Quality's next run at scan 41).
+[[step]]
+set = { "%IX0.1" = true, "%IW64" = 5000 }
+run_ms = 4
+
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 4
+expect = { "LastStroke.Number" = 1, "LastVerdict.Number" = 0, "%QX0.0" = true, "%QX0.2" = false }
+
+# Stroke 2 completes at scan 38 while LastVerdict.Number is still 0 (< LastStroke.Number = 1):
+# Press MUST latch QualityOverrunFault, drop PressEnable, and NOT overwrite LastStroke!
+[[step]]
+set = { "%IX0.1" = true, "%IW64" = 6000 }
+run_ms = 4
+
+[[step]]
+set = { "%IX0.1" = false, "%IW64" = 1000 }
+run_ms = 4
+expect = { "%QX0.0" = false, "%QX0.1" = false, "%QX0.2" = true, "Press.QualityOverrunAlarm.Active" = true, "Press.QualityOverrunAlarm.Waiting" = true, "LastStroke.Number" = 1, "Press.StrokesTotal" = 1 }
+
+# Once Quality runs and finishes evaluating stroke 1, Reset clears the fault (without auto-restarting),
+# and pre-fault stroke 1 does NOT falsely increment StrokesRejected or fire RejectValve on restart.
+[[step]]
+run_ms = 25
+expect = { "LastVerdict.Number" = 1, "Press.StrokesRejected" = 0, "%QX0.1" = false }
+
+[[step]]
+set = { "%IX0.4" = true }
+expect = { "%QX0.0" = false, "%QX0.2" = false, "Press.QualityOverrunAlarm.Active" = false }
+
+[[step]]
+set = { "%IX0.4" = false, "%IX0.2" = true }
+expect = { "%QX0.0" = true, "%QX0.1" = false, "Press.StrokesRejected" = 0 }
