@@ -30,9 +30,9 @@ impl Rng {
 
 /// Pieces that are likely to meet in a wrong way.
 const PIECES: &[&str] = &[
-    " ", "\n", "\r", "\r\n", "\t", ";", ":", "=", ":=", "=>", "<", ">", "<>", "*", "**", "/", "//",
-    "(*", "*)", "/*", "*/", "(", ")", "[", "]", ",", ".", "..", "+", "-", "&", "#", "%", "'", "\"",
-    "$", "{", "}", "^", "?", "_", "0", "1", "9", "42", "16#", "2#", "1.5", "E", "e-", "1E3",
+    " ", "\n", "\r", "\r\n", "\t", ";", ":", "=", ":=", "?=", "=>", "<", ">", "<>", "*", "**", "/",
+    "//", "(*", "*)", "/*", "*/", "(", ")", "[", "]", ",", ".", "..", "+", "-", "&", "#", "%", "'",
+    "\"", "$", "{", "}", "^", "?", "_", "0", "1", "9", "42", "16#", "2#", "1.5", "E", "e-", "1E3",
     "INT#", "T#", "5s", "1h", "ms", "BOOL#", "%IX0.0", "%QW", "%M", "X3", "a", "b1", "Mode",
     "Auto", "é", "€", "\u{feff}", "\u{200b}", "\0", "\u{e000}", "😀",
 ];
@@ -129,8 +129,28 @@ const WORDS: &[&str] = &[
     "NOT",
     "MOD",
     "TRUE",
+    "INTERFACE",
+    "END_INTERFACE",
     "METHOD",
     "END_METHOD",
+    "PROPERTY",
+    "END_PROPERTY",
+    "GET",
+    "END_GET",
+    "SET",
+    "END_SET",
+    "EXTENDS",
+    "IMPLEMENTS",
+    "PUBLIC",
+    "PRIVATE",
+    "PROTECTED",
+    "INTERNAL",
+    "OVERRIDE",
+    "FINAL",
+    "ABSTRACT",
+    "THIS",
+    "SUPER",
+    "NULL",
     "UNION",
     "POINTER",
     "a",
@@ -144,7 +164,9 @@ const WORDS: &[&str] = &[
     "'x'",
     "%IX0.0",
     ":=",
+    "?=",
     "=>",
+    "^",
     ":",
     ";",
     ";",
@@ -253,12 +275,134 @@ const VALID: [&str; 2] = [
     include_str!("programs/constants.st"),
 ];
 
+/// Valid syntax covering Chapters 17 & 18 (methods, properties, inheritance, interfaces,
+/// modifiers, THIS/THIS^, SUPER/SUPER^, NULL, ?=).
+const OOP_SYNTAX: &str = "
+INTERFACE BaseDevice
+    METHOD Start : BOOL
+    END_METHOD
+    PROPERTY Ready : BOOL
+        GET
+        END_GET
+    END_PROPERTY
+END_INTERFACE
+
+INTERFACE Device EXTENDS BaseDevice
+    METHOD Stop
+    END_METHOD
+    METHOD Run
+    VAR_INPUT
+        Reset : BOOL;
+    END_VAR
+    END_METHOD
+    PROPERTY Speed : REAL
+        GET
+        END_GET
+        SET
+        END_SET
+    END_PROPERTY
+END_INTERFACE
+
+FUNCTION_BLOCK ABSTRACT Motor IMPLEMENTS Device
+VAR_OUTPUT
+    Running : BOOL;
+END_VAR
+VAR
+    Raw : REAL;
+    Starts : UDINT;
+END_VAR
+
+METHOD PUBLIC Start : BOOL
+VAR_INPUT
+    Speed : REAL := 50.0;
+END_VAR
+    IF Speed <= 0.0 THEN
+        RETURN;
+    END_IF;
+    THIS.Running := TRUE;
+    THIS^.Starts := THIS^.Starts + 1;
+    Start := TRUE;
+END_METHOD
+
+METHOD PRIVATE Log
+    ;
+END_METHOD
+
+METHOD PROTECTED ABSTRACT IsRunning : BOOL
+END_METHOD
+
+PROPERTY PUBLIC Speed : REAL
+GET
+    Speed := Raw / 10.0;
+END_GET
+SET PRIVATE
+VAR_TEMP
+    Clamped : REAL;
+END_VAR
+    Clamped := Speed;
+    Raw := Clamped * 10.0;
+END_SET
+END_PROPERTY
+
+PROPERTY Ready : BOOL
+GET INTERNAL
+    Ready := Running;
+END_GET
+END_PROPERTY
+    THIS.Log();
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK FINAL Belt EXTENDS Motor IMPLEMENTS Device, BaseDevice
+VAR
+    Length : REAL := 2.0;
+    Other : Device;
+END_VAR
+
+METHOD PUBLIC OVERRIDE Start : BOOL
+VAR_INPUT
+    Speed : REAL := 50.0;
+END_VAR
+    Start := SUPER.Start(Speed := Speed * 0.5);
+    IF Other <> NULL THEN
+        Other.Stop();
+    END_IF;
+END_METHOD
+
+METHOD PROTECTED FINAL OVERRIDE IsRunning : BOOL
+    IsRunning := SUPER^.Start(Speed := 1.0);
+END_METHOD
+
+    SUPER();
+    SUPER^();
+    Other ?= THIS;
+END_FUNCTION_BLOCK
+
+PROGRAM Main
+VAR
+    B : Belt;
+    D : Device;
+    H : BaseDevice;
+    Public : INT;
+    Private : INT;
+    Get : INT;
+    Set : INT;
+END_VAR
+    D := B;
+    H ?= D;
+    IF H <> NULL THEN
+        B.Start(Speed := 25.0);
+    END_IF;
+    Public := Private + Get + Set;
+END_PROGRAM
+";
+
 #[test]
 fn damaged_programs_are_read_to_the_end() {
     std::thread::scope(|scope| {
         for valid in VALID {
             scope.spawn(|| damage(valid));
         }
+        scope.spawn(|| damage(OOP_SYNTAX));
     });
 }
 
@@ -313,7 +457,7 @@ fn tree_of(text: &str) -> Option<String> {
 /// with one word twice, has an error or another tree.
 #[test]
 fn every_word_counts() {
-    for valid in VALID {
+    for (valid, min_words) in [(VALID[0], 500), (VALID[1], 500), (OOP_SYNTAX, 200)] {
         let tokens = tokenize(FileId(0), valid).tokens;
         let words: Vec<_> = tokens
             .iter()
@@ -321,7 +465,7 @@ fn every_word_counts() {
             .map(|t| t.span().range())
             .collect();
         let expected = tree_of(valid);
-        assert!(expected.is_some() && words.len() > 500);
+        assert!(expected.is_some() && words.len() > min_words);
         for word in &words {
             let once = &valid[word.clone()];
             for text in [String::new(), format!("{once} {once}")] {
@@ -331,7 +475,11 @@ fn every_word_counts() {
                 let start = word.start.saturating_sub(40);
                 let is_free = once == ";" && valid[start..word.start].contains("END_");
                 let is_same = tree_of(&changed) == expected;
-                assert!(!is_same || is_free, "{:?}", &changed[start..word.end + 10]);
+                assert!(
+                    !is_same || is_free,
+                    "{:?}",
+                    &changed[start..(word.end + 10).min(changed.len())]
+                );
             }
         }
     }
@@ -362,6 +510,17 @@ fn long_text_of_any_kind_is_read_in_bounded_time() {
         "1: ",
         "METHOD x ",
         "END_METHOD ",
+        "PROPERTY x : INT ",
+        "END_PROPERTY ",
+        "GET ",
+        "END_GET ",
+        "SET ",
+        "END_SET ",
+        "INTERFACE I ",
+        "END_INTERFACE ",
+        "IMPLEMENTS ",
+        "h ?= ",
+        "a^",
         "VAR x := 5; ",
         "VAR a : INT; ",
         "TYPE A : ",

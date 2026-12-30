@@ -138,6 +138,7 @@ impl Printer<'_> {
     fn value(&mut self, value: &Expr, span: Span) {
         match value {
             Expr::Literal(_) | Expr::Address(_) => self.source(span),
+            Expr::Null => self.word("NULL"),
             Expr::EnumValue(ty, name) => {
                 self.word(&ty.text);
                 self.word("#");
@@ -170,7 +171,11 @@ impl Printer<'_> {
     }
 
     fn variable(&mut self, variable: &Variable) {
-        self.word(&variable.name.text);
+        match &variable.base {
+            VarBase::Name(name) => self.word(&name.text),
+            VarBase::This(_) => self.word("THIS"),
+            VarBase::Super(_) => self.word("SUPER"),
+        }
         for step in &variable.steps {
             match &step.value {
                 Step::Member(name) => {
@@ -183,6 +188,7 @@ impl Printer<'_> {
                     self.list(indexes, |p, index| p.expression(index));
                     self.word("]");
                 }
+                Step::Deref => self.word("^"),
             }
         }
     }
@@ -216,6 +222,11 @@ impl Printer<'_> {
             Stmt::Assign { target, value } => {
                 self.expression(target);
                 self.word(":=");
+                self.expression(value);
+            }
+            Stmt::Cast { target, value } => {
+                self.expression(target);
+                self.word("?=");
                 self.expression(value);
             }
             Stmt::Call(call) => self.call(call),
@@ -327,6 +338,63 @@ impl Printer<'_> {
         }
     }
 
+    fn members(&mut self, methods: &[Method], properties: &[Property]) {
+        enum MemberRef<'m> {
+            Method(&'m Method),
+            Property(&'m Property),
+        }
+        let mut all: Vec<MemberRef<'_>> = methods
+            .iter()
+            .map(MemberRef::Method)
+            .chain(properties.iter().map(MemberRef::Property))
+            .collect();
+        all.sort_by_key(|m| match m {
+            MemberRef::Method(m) => m.span.start,
+            MemberRef::Property(p) => p.span.start,
+        });
+        for member in all {
+            match member {
+                MemberRef::Method(method) => self.method(method),
+                MemberRef::Property(prop) => self.property(prop),
+            }
+        }
+    }
+
+    fn method(&mut self, method: &Method) {
+        self.word("METHOD");
+        for modifier in &method.modifiers {
+            self.word(modifier.value.text());
+        }
+        self.word(&method.name.text);
+        if let Some(result) = &method.result {
+            self.word(":");
+            self.ty(result);
+        }
+        method.sections.iter().for_each(|s| self.section(s));
+        self.body(&method.body);
+        self.word("END_METHOD");
+    }
+
+    fn property(&mut self, prop: &Property) {
+        self.word("PROPERTY");
+        for modifier in &prop.modifiers {
+            self.word(modifier.value.text());
+        }
+        self.word(&prop.name.text);
+        self.word(":");
+        self.ty(&prop.ty);
+        for acc in &prop.accessors {
+            self.word(acc.kind.text());
+            for modifier in &acc.modifiers {
+                self.word(modifier.value.text());
+            }
+            acc.sections.iter().for_each(|s| self.section(s));
+            self.body(&acc.body);
+            self.word(acc.kind.end_text());
+        }
+        self.word("END_PROPERTY");
+    }
+
     fn part(&mut self, part: &Part) {
         match part {
             Part::Section(section) => self.section(section),
@@ -335,14 +403,36 @@ impl Printer<'_> {
                 types.iter().for_each(|ty| self.type_declaration(ty));
                 self.word("END_TYPE");
             }
+            Part::Interface(iface) => {
+                self.word("INTERFACE");
+                self.word(&iface.name.text);
+                if !iface.extends.is_empty() {
+                    self.word("EXTENDS");
+                    self.list(&iface.extends, |p, name| p.word(&name.text));
+                }
+                self.members(&iface.methods, &iface.properties);
+                self.word("END_INTERFACE");
+            }
             Part::Pou(pou) => {
                 self.word(pou.kind.text());
+                for modifier in &pou.modifiers {
+                    self.word(modifier.value.text());
+                }
                 self.word(&pou.name.text);
                 if let Some(result) = &pou.result {
                     self.word(":");
                     self.ty(result);
                 }
+                if let Some(base) = &pou.extends {
+                    self.word("EXTENDS");
+                    self.word(&base.text);
+                }
+                if !pou.implements.is_empty() {
+                    self.word("IMPLEMENTS");
+                    self.list(&pou.implements, |p, name| p.word(&name.text));
+                }
                 pou.sections.iter().for_each(|s| self.section(s));
+                self.members(&pou.methods, &pou.properties);
                 self.body(&pou.body);
                 self.word(&format!("END_{}", pou.kind.text()));
             }

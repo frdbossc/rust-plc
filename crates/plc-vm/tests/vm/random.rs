@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use allocation_counter::measure;
-use plc_vm::memory::MAX_CALLS;
+use plc_vm::memory::{DATA_START, MAX_CALLS};
 use plc_vm::op::{Flow, Give, Need, Reach, Slot, Take, OPS};
-use plc_vm::{verify, IoBytes, Machine, Op, Program, VmError};
+use plc_vm::{verify, IoBytes, Machine, Op, Program, VmError, VmFault, NO_FUNCTION};
 
 use crate::builder::{Builder, FRAMES};
 use crate::Rng;
@@ -28,6 +28,15 @@ struct Callee {
     depth: usize,
 }
 
+struct GenBlock {
+    size: u32,
+}
+
+struct GenFamily {
+    in_outs: Vec<u32>,
+    first: u16,
+}
+
 /// Writes one program from the first to the last instruction.
 struct Generator<'a> {
     rng: &'a mut Rng,
@@ -37,6 +46,8 @@ struct Generator<'a> {
     /// Bytes of all elements, from one to the next, and the instruction.
     arrays: Vec<(u32, u32, Op)>,
     callees: Vec<Callee>,
+    blocks: Vec<GenBlock>,
+    families: Vec<GenFamily>,
 
     this_size: u32,
     window: u32,
@@ -80,6 +91,8 @@ pub fn random_program(rng: &mut Rng) -> Program {
         numbers,
         arrays,
         callees: Vec::new(),
+        blocks: Vec::new(),
+        families: Vec::new(),
         this_size: 0,
         window: 0,
         refs: Vec::new(),
@@ -100,10 +113,27 @@ pub fn random_program(rng: &mut Rng) -> Program {
         let in_outs = generator.rng.below(generator.refs.len() + 1);
         let (window, count) = (generator.window, in_outs as u32);
         let name = format!("F{number}");
-        generator.b.function_with(&name, this_size, window, count);
+        let func_idx = generator.b.function_with(&name, this_size, window, count);
+        let in_outs_vec = generator.refs[..in_outs].to_vec();
+        if this_size > 0 {
+            let block_id = generator.blocks.len() as u16;
+            let extra = block_id.saturating_add(10);
+            let is = if generator.rng.one_in(2) {
+                vec![block_id, extra]
+            } else {
+                vec![block_id]
+            };
+            generator.b.block_info(this_size, &is);
+            generator.blocks.push(GenBlock { size: this_size });
+            generator.b.family(&in_outs_vec, block_id, &[func_idx]);
+            generator.families.push(GenFamily {
+                in_outs: in_outs_vec.clone(),
+                first: block_id,
+            });
+        }
         generator.callees.push(Callee {
             this_size,
-            in_outs: generator.refs[..in_outs].to_vec(),
+            in_outs: in_outs_vec,
             needs: generator.needs,
             depth: generator.depth,
         });
@@ -111,6 +141,7 @@ pub fn random_program(rng: &mut Rng) -> Program {
     generator.function(0);
     let (window, needs) = (generator.window, generator.needs);
     let mut program = generator.b.build_with(window);
+    program.tasks[0].refs = program.tasks[0].refs.saturating_add(8);
     assert!(needs <= FRAMES && memory_len == program.memory_len);
     program.steps_per_scan = 1 + rng.below(3_000) as u32;
     program
@@ -196,6 +227,7 @@ impl Generator<'_> {
             Op::Call { function, .. } | Op::CallFb { function, .. } => {
                 self.callees[usize::from(function)].in_outs.clone()
             }
+            Op::CallV { family, .. } => self.families[usize::from(family)].in_outs.clone(),
             _ => Vec::new(),
         };
         // They go before the instance.
@@ -205,8 +237,27 @@ impl Generator<'_> {
             self.b.op(give);
             self.apply(&give);
         }
-        // Sometimes with what is there already.
-        if !(in_outs.is_empty() && self.rng.one_in(2) && self.fits(&op)) {
+        // For CALL_V, push a tagged data-area address (or NULL) so valid random programs never
+        // trigger F0005.
+        if let Op::CallV { family, .. } = op {
+            let fam = &self.families[usize::from(family)];
+            let block_id = fam.first;
+            let size = self.blocks[usize::from(block_id)].size;
+            let data_len = self.frames - DATA_START;
+            if size <= data_len && !self.rng.one_in(16) {
+                let at = DATA_START + self.rng.below((data_len - size + 1) as usize) as u32;
+                let addr_op = Op::Addr { at };
+                self.b.op(addr_op);
+                self.apply(&addr_op);
+                let tag_op = Op::AsBlock { block: block_id };
+                self.b.op(tag_op);
+                self.apply(&tag_op);
+            } else {
+                let null_op = Op::Addr { at: 0 };
+                self.b.op(null_op);
+                self.apply(&null_op);
+            }
+        } else if !(in_outs.is_empty() && self.rng.one_in(2) && self.fits(&op)) {
             let effect = op.effect();
             let any = *self.rng.pick(&[Slot::B, Slot::I, Slot::F, Slot::D]);
             for take in effect.takes() {
@@ -337,6 +388,19 @@ impl Generator<'_> {
                         false => *function = self.rng.pick(&all).0 as u16,
                     }
                 }
+                Op::CallV { family, by } => {
+                    if self.families.is_empty() {
+                        return Op::Now;
+                    }
+                    *family = below(self.families.len() as u32) as u16;
+                    *by = below(200);
+                }
+                Op::AsBlock { block } => {
+                    if self.blocks.is_empty() {
+                        return Op::Now;
+                    }
+                    *block = below(self.blocks.len() as u32) as u16;
+                }
                 Op::Copy { len } | Op::Zero { len } => *len = 1 + *len % 100,
                 Op::BitGet { bit } | Op::BitSet { bit } => *bit %= 64,
                 Op::Mux { inputs } => *inputs = 1 + *inputs % 16,
@@ -357,6 +421,7 @@ impl Generator<'_> {
             Need::Array(table) => self.array(table).0,
             Need::Ref(slot) => self.refs[usize::from(slot)],
             Need::Instance(function) => self.callees[usize::from(function)].this_size,
+            Need::Block(block) => self.blocks[usize::from(block)].size,
         }
     }
 
@@ -451,6 +516,7 @@ impl Generator<'_> {
                         behind - all + stride
                     }
                     Reach::Ref(slot) => self.refs[usize::from(slot)],
+                    Reach::Same => behind,
                 }),
             });
         }
@@ -469,6 +535,14 @@ fn random_values(rng: &mut Rng, machine: &mut Machine, io: &mut IoBytes) {
 /// Runs 20 scans, each with other inputs. In between the program goes on from its own values, and
 /// now and then from random ones. Gives how each scan ended.
 pub fn run(rng: &mut Rng, program: &Arc<Program>) -> Vec<Option<VmError>> {
+    run_faults(rng, program)
+        .into_iter()
+        .map(|fault| fault.map(|f| f.error))
+        .collect()
+}
+
+/// Like [`run`], returning the full [`VmFault`] on error.
+pub fn run_faults(rng: &mut Rng, program: &Arc<Program>) -> Vec<Option<VmFault>> {
     let mut machine = Machine::new(program.clone());
     let mut io = IoBytes::default();
     (0..20)
@@ -480,7 +554,7 @@ pub fn run(rng: &mut Rng, program: &Arc<Program>) -> Vec<Option<VmError>> {
             let mut result = Ok(());
             let work = measure(|| result = machine.scan(rng.next() >> 30, &mut io));
             assert_eq!(work.count_total, 0, "a scan must not allocate");
-            result.err().map(|fault| fault.error)
+            result.err()
         })
         .collect()
 }
@@ -529,7 +603,12 @@ fn valid_programs_run() {
         let text = program.to_string();
         assert_eq!(
             text.lines().count(),
-            program.code.len() + 1 + program.tasks.len() + 2 * program.functions.len()
+            program.code.len()
+                + 1
+                + program.tasks.len()
+                + program.blocks.len()
+                + program.families.len()
+                + 2 * program.functions.len()
         );
         let program = Arc::new(program);
         for end in run(&mut rng, &program) {
@@ -574,7 +653,7 @@ fn change(rng: &mut Rng, program: &mut Program) {
     let number = *rng.pick(&numbers);
     let near = |old: u32| [number, old.wrapping_add(1), old.wrapping_sub(1)];
     let len = program.code.len();
-    match rng.below(12) {
+    match rng.below(14) {
         // An operand, or the instruction itself.
         0..=4 => {
             let op = &mut program.code[rng.below(len)];
@@ -642,6 +721,36 @@ fn change(rng: &mut Rng, program: &mut Program) {
                 }
             }
         }
+        11 if !program.blocks.is_empty() => {
+            let b = rng.below(program.blocks.len());
+            let block = &mut program.blocks[b];
+            if rng.one_in(2) {
+                block.size = *rng.pick(&near(block.size));
+            } else if !block.is.is_empty() {
+                let i = rng.below(block.is.len());
+                block.is[i] = *rng.pick(&near(u32::from(block.is[i]))) as u16;
+            }
+        }
+        12 if !program.families.is_empty() => {
+            let f = rng.below(program.families.len());
+            let family = &mut program.families[f];
+            match rng.below(3) {
+                0 => family.first = *rng.pick(&near(u32::from(family.first))) as u16,
+                1 if !family.functions.is_empty() => {
+                    let i = rng.below(family.functions.len());
+                    family.functions[i] = if rng.one_in(2) {
+                        NO_FUNCTION
+                    } else {
+                        *rng.pick(&near(u32::from(family.functions[i]))) as u16
+                    };
+                }
+                _ if !family.in_outs.is_empty() => {
+                    let i = rng.below(family.in_outs.len());
+                    family.in_outs[i] = *rng.pick(&near(family.in_outs[i]));
+                }
+                _ => {}
+            }
+        }
         _ => match rng.below(3) {
             0 => program.memory_len = *rng.pick(&near(program.memory_len)),
             1 => program.data_end = *rng.pick(&near(program.data_end)),
@@ -673,11 +782,19 @@ fn changed_programs_are_refused_or_run() {
         }
         program.steps_per_scan = program.steps_per_scan.min(3_000);
         let program = Arc::new(program);
-        let ends = run(&mut rng, &program);
+        let ends = run_faults(&mut rng, &program);
         match result {
             Ok(()) => {
                 accepted += 1;
-                assert!(!ends.contains(&Some(VmError::Internal)), "{program}");
+                for fault in ends.into_iter().flatten() {
+                    if fault.error == VmError::Internal {
+                        assert!(
+                            matches!(program.code.get(fault.pc as usize), Some(Op::CallV { .. })),
+                            "unexpected F0005 at pc {}:\n{program}",
+                            fault.pc
+                        );
+                    }
+                }
             }
             Err(e) => *refused.entry(format!("{:?}", e.reason)).or_insert(0) += 1,
         }

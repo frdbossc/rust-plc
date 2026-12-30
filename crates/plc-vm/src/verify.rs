@@ -36,7 +36,7 @@ use super::memory::{
 };
 use super::op::{Flow, Give, Need, Reach, Slot, Take, Within};
 use super::symbols::is_name;
-use super::{CaseTable, Function, IndexTable, Op, Program};
+use super::{CaseTable, Function, IndexTable, Op, Program, NO_FUNCTION};
 
 /// Why a program is refused.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -80,6 +80,8 @@ reasons! {
     RefPlaces "the calls have more references than there are places",
     IndexTable "an array is empty, larger than the memory, or has bounds outside DINT",
     CaseTable "the ranges of a CASE aren't sorted, or overlap",
+    Blocks "a block type is empty, larger than the memory, or its type list isn't sorted",
+    Families "a virtual call family has an invalid function, block range, or VAR_IN_OUT list",
 
     Operand "an operand is outside its range",
     NoEntry "a table doesn't have this entry",
@@ -118,7 +120,7 @@ impl fmt::Display for VerifyError {
 impl core::error::Error for VerifyError {}
 
 /// Checks that a program can't leave its memory, its stack or its functions. A program that
-/// passes ends by itself or with F0001 to F0004 or F0008.
+/// passes ends by itself or with F0001 to F0004, F0006 to F0008 (or F0005 on a made-up `CALL_V`).
 pub fn verify(program: &Program) -> Result<(), VerifyError> {
     let program_task = tables(program).map_err(|reason| VerifyError { pc: None, reason })?;
     let mut checker = Checker {
@@ -163,6 +165,8 @@ fn tables(program: &Program) -> Result<Vec<Option<usize>>, Reason> {
         program.functions.len(),
         program.indexes.len(),
         program.cases.len(),
+        program.blocks.len(),
+        program.families.len(),
         program.functions.iter().map(|f| f.refs.len()).sum(),
     ];
     ensure(
@@ -259,6 +263,42 @@ fn tables(program: &Program) -> Result<Vec<Option<usize>>, Reason> {
         )?;
     }
     ensure(program.cases.iter().all(is_sorted), Reason::CaseTable)?;
+
+    for block in &program.blocks {
+        ensure((1..=memory).contains(&block.size), Reason::Blocks)?;
+        ensure(block.is.windows(2).all(|w| w[0] < w[1]), Reason::Blocks)?;
+    }
+
+    for family in &program.families {
+        ensure(
+            family.in_outs.len() <= MAX_TABLE
+                && family.in_outs.iter().all(|len| (1..=memory).contains(len)),
+            Reason::Families,
+        )?;
+        let end_block = usize::from(family.first)
+            .checked_add(family.functions.len())
+            .ok_or(Reason::Families)?;
+        ensure(end_block <= program.blocks.len(), Reason::Families)?;
+        for (offset, &func_idx) in family.functions.iter().enumerate() {
+            if func_idx == NO_FUNCTION {
+                continue;
+            }
+            let block_idx = usize::from(family.first) + offset;
+            let f = program
+                .functions
+                .get(usize::from(func_idx))
+                .ok_or(Reason::Families)?;
+            ensure(
+                f.this_size > 0
+                    && program_task[usize::from(func_idx)].is_none()
+                    && f.this_size <= program.blocks[block_idx].size
+                    && f.in_outs as usize == family.in_outs.len()
+                    && f.refs[..f.in_outs as usize] == *family.in_outs,
+                Reason::Families,
+            )?;
+        }
+    }
+
     Ok(program_task)
 }
 
@@ -534,6 +574,17 @@ impl Checker<'_> {
             }
             Op::Index { table } => exists(table.into(), program.indexes.len()),
             Op::RefGet { slot } | Op::RefSet { slot } => exists(slot.into(), function.refs.len()),
+            Op::AsBlock { block } => exists(block.into(), program.blocks.len()),
+            Op::CallV { family, .. } => {
+                let fam = program
+                    .families
+                    .get(usize::from(family))
+                    .ok_or(Reason::NoEntry)?;
+                if let Some(caller) = self.needs.last_mut() {
+                    caller.refs = caller.refs.max(function.refs.len() + fam.in_outs.len());
+                }
+                Ok(())
+            }
             Op::Case { table } => {
                 let used = self.used_cases.get_mut(usize::from(table));
                 let used = used.ok_or(Reason::NoEntry)?;
@@ -596,6 +647,7 @@ impl Checker<'_> {
                         Need::Instance(callee) => {
                             u64::from(program.functions[usize::from(callee)].this_size)
                         }
+                        Need::Block(block) => u64::from(program.blocks[usize::from(block)].size),
                     };
                     ensure(needed <= u64::from(len), Reason::TooShort)?;
                     behind = len;
@@ -620,6 +672,7 @@ impl Checker<'_> {
                         behind - (count - 1) * stride
                     }
                     Reach::Ref(slot) => ref_len(slot),
+                    Reach::Same => behind,
                 }),
             };
             stack = self.stacks.push(stack, top)?;
@@ -632,7 +685,11 @@ impl Checker<'_> {
                 self.stacks.push(stack, Known::Given(behind))
             }
             Op::Call { function, .. } | Op::CallFb { function, .. } => {
-                self.take_given(&program.functions[usize::from(function)], stack)
+                let callee = &program.functions[usize::from(function)];
+                self.take_given(&callee.refs[..callee.in_outs as usize], stack)
+            }
+            Op::CallV { family, .. } => {
+                self.take_given(&program.families[usize::from(family)].in_outs, stack)
             }
             _ => Ok(stack),
         }
@@ -640,10 +697,9 @@ impl Checker<'_> {
 
     /// The stack without the `VAR_IN_OUT` of a call. None may be left for another one: the
     /// references of this call lie at the same place.
-    fn take_given(&self, callee: &Function, mut stack: Stack) -> Result<Stack, Reason> {
-        let in_outs = callee.in_outs as usize;
-        ensure(self.stacks.given(stack) == in_outs, Reason::Given)?;
-        for needed in callee.refs[..in_outs].iter().rev() {
+    fn take_given(&self, in_outs: &[u32], mut stack: Stack) -> Result<Stack, Reason> {
+        ensure(self.stacks.given(stack) == in_outs.len(), Reason::Given)?;
+        for needed in in_outs.iter().rev() {
             let (top, below) = self.stacks.pop(stack)?;
             let Known::Given(len) = top else {
                 return Err(Reason::Given);
@@ -858,4 +914,54 @@ impl RefInit {
     fn end(&mut self, falls_through: bool) {
         self.handed = falls_through.then(|| Rc::clone(&self.current));
     }
+}
+
+/// Static resource requirements of one function together with all functions it reaches via
+/// `CALL` and `CALL_FB`. Computed directly from [`Program`] in [`Machine::new`](super::Machine::new).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FunctionNeeds {
+    pub frames: u64,
+    pub refs: u32,
+    pub calls: usize,
+}
+
+/// Computes bottom-up static resource needs for each function in `program`. Never panics even on
+/// an unverified program.
+pub(crate) fn function_needs(program: &Program) -> Vec<FunctionNeeds> {
+    let mut all: Vec<FunctionNeeds> = Vec::with_capacity(program.functions.len());
+    for (func_idx, function) in program.functions.iter().enumerate() {
+        let mut frames = u64::from(function.window);
+        let own_refs = function.refs.len();
+        let mut refs = own_refs;
+        let mut calls = 1usize;
+        let start = function.start as usize;
+        let end = function.end as usize;
+        if start <= end && end <= program.code.len() {
+            for op in &program.code[start..end] {
+                match *op {
+                    Op::Call { function: n, by } | Op::CallFb { function: n, by } => {
+                        let callee = usize::from(n);
+                        if callee < func_idx {
+                            let need = all[callee];
+                            frames = frames.max(u64::from(by).saturating_add(need.frames));
+                            refs = refs.max(own_refs.saturating_add(need.refs as usize));
+                            calls = calls.max(1usize.saturating_add(need.calls));
+                        }
+                    }
+                    Op::CallV { family, .. } => {
+                        if let Some(fam) = program.families.get(usize::from(family)) {
+                            refs = refs.max(own_refs.saturating_add(fam.in_outs.len()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        all.push(FunctionNeeds {
+            frames,
+            refs: u32::try_from(refs).unwrap_or(u32::MAX),
+            calls,
+        });
+    }
+    all
 }

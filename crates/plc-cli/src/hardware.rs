@@ -272,14 +272,25 @@ impl RackLayout {
 /// Bytes of `VAR_IN_OUT` number `slot` of the next call after the instruction `pc`.
 fn in_out_len(program: &Program, pc: usize, slot: u16) -> usize {
     let mut rest = program.code.iter().skip(pc);
-    let callee = rest.find_map(|op| match *op {
-        Op::Call { function, .. } | Op::CallFb { function, .. } => Some(function),
+    rest.find_map(|op| match *op {
+        Op::Call { function, .. } | Op::CallFb { function, .. } => Some(
+            program
+                .functions
+                .get(usize::from(function))
+                .and_then(|callee| callee.refs.get(usize::from(slot)))
+                .copied(),
+        ),
+        Op::CallV { family, .. } => Some(
+            program
+                .families
+                .get(usize::from(family))
+                .and_then(|fam| fam.in_outs.get(usize::from(slot)))
+                .copied(),
+        ),
         _ => None,
-    });
-    callee
-        .and_then(|callee| program.functions.get(usize::from(callee)))
-        .and_then(|callee| callee.refs.get(usize::from(slot)))
-        .map_or(1, |len| *len as usize)
+    })
+    .flatten()
+    .map_or(1, |len| len as usize)
 }
 
 fn check_rack_hardware(
@@ -480,7 +491,7 @@ fn check_rack_hardware(
                         check_decls(&section.declarations, errors, &mut reported_st_missing);
                     }
                 }
-                Part::Types(_) => {}
+                Part::Types(_) | Part::Interface(_) => {}
             }
         }
     }
@@ -691,7 +702,7 @@ fn check_shared_outputs(
                     }
                     pou_inouts.insert(pou.name.text.to_ascii_lowercase(), info);
                 }
-                Part::Section(_) | Part::Types(_) => {}
+                Part::Section(_) | Part::Types(_) | Part::Interface(_) => {}
             }
         }
     }
@@ -860,7 +871,7 @@ impl<'a> PouWalker<'a> {
     fn walk_stmts(&mut self, stmts: &[Node<Stmt>]) {
         for stmt in stmts {
             match &stmt.value {
-                Stmt::Assign { target, value } => {
+                Stmt::Assign { target, value } | Stmt::Cast { target, value } => {
                     self.record_write(target);
                     self.walk_expr(value);
                 }
@@ -932,7 +943,11 @@ impl<'a> PouWalker<'a> {
                     }
                 }
             }
-            Expr::Literal(_) | Expr::Address(_) | Expr::EnumValue(_, _) | Expr::Bad(_) => {}
+            Expr::Literal(_)
+            | Expr::Null
+            | Expr::Address(_)
+            | Expr::EnumValue(_, _)
+            | Expr::Bad(_) => {}
         }
     }
 
@@ -962,7 +977,7 @@ impl<'a> PouWalker<'a> {
     }
 
     fn resolve_callee(&self, call: &Call) -> Option<&'a PouInOutInfo> {
-        let name_key = call.target.name.text.to_ascii_lowercase();
+        let name_key = call.target.base.name()?.text.to_ascii_lowercase();
         let all_indexes = call
             .target
             .steps
@@ -1016,7 +1031,10 @@ impl<'a> PouWalker<'a> {
                     },
                     _ => return,
                 };
-                let key = var.name.text.to_ascii_lowercase();
+                let Some(base_name) = var.base.name() else {
+                    return;
+                };
+                let key = base_name.text.to_ascii_lowercase();
                 let binding = self.local_at.get(&key).or_else(|| {
                     (!self.shadowed.contains(&key))
                         .then(|| self.global_at.get(&key))

@@ -109,6 +109,31 @@ const CLI_AND_VM: &[Entry] = &[
                  See docs/language.md: chapter 11.",
     },
     Entry {
+        code: "F0006",
+        kind: "fault",
+        summary: "a reference or interface is NULL",
+        detail: "While the program ran, a virtual call or dereference used a reference or\n\
+                 interface variable whose value was `NULL`. The PLC stopped the program at that\n\
+                 instruction and entered FAULT in the same scan. Outputs go off, or to\n\
+                 `[safe_outputs]`.\n\n\
+                 Fix: check that the reference or interface is not `NULL` before calling a\n\
+                 method or dereferencing it, and make sure every reference is assigned before\n\
+                 first use.\n\
+                 See docs/language.md: R-18.2.4, R-19.1.6.",
+    },
+    Entry {
+        code: "F0007",
+        kind: "fault",
+        summary: "too many calls are open",
+        detail: "A virtual call (`CALL_V`) exceeded the runtime limit of 128 open calls, or ran\n\
+                 out of per-task call frame memory (`call_memory_kib`) or reference slots. The\n\
+                 PLC stopped the program at that call and entered FAULT in the same scan.\n\
+                 Outputs go off, or to `[safe_outputs]`.\n\n\
+                 Fix: break unbounded recursion across methods or interfaces, reduce call depth\n\
+                 or frame size, or raise `call_memory_kib` under `[limits]` in `machine.toml`.\n\
+                 See docs/language.md: R-17.6.2.",
+    },
+    Entry {
         code: "F0008",
         kind: "fault",
         summary: "a run of a task took too long",

@@ -81,11 +81,11 @@ macro_rules! symbols {
 
 // Longer symbols come first, so that `<=` is not read as `<`.
 symbols! {
-    Assign ":=", Output "=>", NotEqual "<>", LessEqual "<=", GreaterEqual ">=", Power "**",
-    Range "..",
+    Assign ":=", Cast "?=", Output "=>", NotEqual "<>", LessEqual "<=", GreaterEqual ">=",
+    Power "**", Range "..",
     Colon ":", Semicolon ";", Comma ",", Point ".", Open "(", Close ")", OpenIndex "[",
     CloseIndex "]", Plus "+", Minus "-", Times "*", Divide "/", Equal "=", Less "<",
-    Greater ">", And "&", Hash "#",
+    Greater ">", And "&", Hash "#", Deref "^",
 }
 
 /// Signs from other languages, and what to write here. They count as that sign.
@@ -268,10 +268,6 @@ impl<'a> Lexer<'a> {
                 let len = end.map_or_else(|| run(|c| !matches!(c, '\r' | '\n')), |i| i + 1);
                 let message = "a pragma {...} is not supported; remove it";
                 self.unknown(codes::NOT_SUPPORTED, len, message);
-            }
-            '^' => {
-                let message = "^ is not supported: there are no pointers; use VAR_IN_OUT";
-                self.unknown(codes::NOT_SUPPORTED, 1, message);
             }
             _ if rest.starts_with("//") => {
                 let len = run(|c| !matches!(c, '\r' | '\n'));

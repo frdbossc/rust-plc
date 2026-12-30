@@ -46,6 +46,21 @@ impl<'a> Checker<'a, '_> {
             for part in &file.parts {
                 match part {
                     Part::Pou(pou) => self.declare_pou(pou),
+                    Part::Interface(iface) => {
+                        let reported = self.report(
+                            codes::NOT_SUPPORTED,
+                            iface.name.span,
+                            format!(
+                                "INTERFACE '{}': interfaces are not supported yet",
+                                iface.name.text
+                            ),
+                        );
+                        if !iface.name.text.is_empty() {
+                            self.names
+                                .entry(NoCase(&iface.name.text))
+                                .or_insert(Item::Wrong(reported, self.file, iface.name.span));
+                        }
+                    }
                     Part::Types(types) => {
                         for declaration in types {
                             let item = Item::Type(self.type_infos.len());
@@ -161,6 +176,51 @@ impl<'a> Checker<'a, '_> {
     }
 
     fn declare_pou(&mut self, pou: &'a ast::Pou) {
+        if let Some(modifier) = pou.modifiers.first() {
+            self.report(
+                codes::NOT_SUPPORTED,
+                modifier.span,
+                format!(
+                    "'{}' on {} is not supported yet",
+                    modifier.value.text(),
+                    pou.kind.text()
+                ),
+            );
+        }
+        if let Some(base) = &pou.extends {
+            self.report(
+                codes::NOT_SUPPORTED,
+                base.span,
+                "EXTENDS is not supported yet",
+            );
+        }
+        if let Some(first) = pou.implements.first() {
+            self.report(
+                codes::NOT_SUPPORTED,
+                first.span,
+                "IMPLEMENTS is not supported yet",
+            );
+        }
+        for method in &pou.methods {
+            self.report(
+                codes::NOT_SUPPORTED,
+                method.name.span,
+                format!(
+                    "METHOD '{}': methods are not supported yet",
+                    method.name.text
+                ),
+            );
+        }
+        for prop in &pou.properties {
+            self.report(
+                codes::NOT_SUPPORTED,
+                prop.name.span,
+                format!(
+                    "PROPERTY '{}': properties are not supported yet",
+                    prop.name.text
+                ),
+            );
+        }
         let index = self.pous.len();
         self.declare_name(&pou.name, Item::Pou(index));
         let block = (pou.kind == PouKind::FunctionBlock).then(|| {

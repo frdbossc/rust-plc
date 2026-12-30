@@ -5,19 +5,21 @@
 //! alternative is a panic. When a lookup finds nothing, the program stops with F0005.
 
 use super::fault::{VmError, VmFault};
-use super::memory::{MAX_CALLS, STACK_PLACES};
+use super::memory::{DATA_START, MAX_DYNAMIC_CALLS, STACK_PLACES};
 use super::num::{
     cmp32, cmp64, f32_to_int, f64_to_int, math1_32, math1_64, math2_32, math2_64, math3_32,
     math3_64, trunc32, trunc64,
 };
 use super::text::{self, Buffer, Text};
-use super::{blocks, int, CaseTable, Function, MemType, Op, Program};
+use super::verify::FunctionNeeds;
+use super::{blocks, int, CaseTable, Function, MemType, Op, Program, NO_FUNCTION};
 
 /// An open call: what its instructions count from.
 #[derive(Copy, Clone, Default)]
 pub(super) struct Call {
-    /// The current instance. 0 in a FUNCTION and a PROGRAM.
-    pub this: u32,
+    /// The current instance: low 32 bits = byte address, high 32 bits = block tag.
+    /// 0 in a FUNCTION and a PROGRAM.
+    pub this: u64,
     pub frame: u32,
     /// Its first reference, and the first one after them. The next call has its own from there.
     pub refs: u32,
@@ -59,14 +61,20 @@ pub(super) struct Entry {
     in_outs: u32,
     /// With the `VAR_IN_OUT`.
     refs: u32,
+    need_frames: u64,
+    need_refs: u32,
+    need_calls: usize,
 }
 
 impl Entry {
-    pub fn new(function: &Function) -> Self {
+    pub fn new(function: &Function, needs: FunctionNeeds) -> Self {
         Self {
             start: function.start,
             in_outs: function.in_outs,
             refs: function.refs.len() as u32,
+            need_frames: needs.frames,
+            need_refs: needs.refs,
+            need_calls: needs.calls,
         }
     }
 }
@@ -175,9 +183,11 @@ impl<H: Hook> Hook for PauseAtMark<'_, H> {
 pub(super) struct Parts<'a> {
     pub entries: &'a [Entry],
     pub memory: &'a mut [u8],
-    pub refs: &'a mut [u32],
+    pub refs: &'a mut [u64],
     pub stack: &'a mut [u64; STACK_PLACES],
-    pub callers: &'a mut [Caller; MAX_CALLS],
+    pub callers: &'a mut [Caller; MAX_DYNAMIC_CALLS],
+    /// Exclusive end of the current task's frame slice in `memory`.
+    pub frame_end: u32,
     /// The call that runs. Few instructions need it. As variables of [`run`] it would take the
     /// registers that every instruction needs.
     pub call: &'a mut Call,
@@ -265,7 +275,7 @@ impl Stack<'_> {
         f64::from_bits(self.pop())
     }
 
-    /// The addresses on the stack have 32 bits.
+    /// The byte address sits in the low 32 bits of a stack address.
     #[inline(always)]
     fn pop_address(&mut self) -> u32 {
         self.pop() as u32
@@ -437,6 +447,82 @@ fn text_op(op: Op, places: &mut [u64; STACK_PLACES], count: i64, memory: &mut [u
     Some(stack.count)
 }
 
+/// Cold path for `CALL_V`: validates the tagged instance address, resolves the virtual method in
+/// `family`, enforces dynamic call/frame/ref limits (`F0007`), and transfers control.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn call_v(
+    program: &Program,
+    entries: &[Entry],
+    memory_len: u32,
+    refs: &mut [u64],
+    callers: &mut [Caller; MAX_DYNAMIC_CALLS],
+    call: &mut Call,
+    calls: &mut usize,
+    frame_end: u32,
+    family: u16,
+    by: u32,
+    tagged: u64,
+    return_pc: u32,
+) -> Result<usize, VmError> {
+    let raw_addr = tagged as u32;
+    let block_id = (tagged >> 32) as u32;
+    if raw_addr == 0 {
+        return Err(VmError::NullRef);
+    }
+    let block = program
+        .blocks
+        .get(block_id as usize)
+        .ok_or(VmError::Internal)?;
+    let data_end = program.data_end.min(memory_len);
+    if raw_addr < DATA_START || u64::from(raw_addr) + u64::from(block.size) > u64::from(data_end) {
+        return Err(VmError::Internal);
+    }
+    let fam = program
+        .families
+        .get(usize::from(family))
+        .ok_or(VmError::Internal)?;
+    let offset = block_id
+        .checked_sub(u32::from(fam.first))
+        .ok_or(VmError::Internal)? as usize;
+    let &func_idx = fam.functions.get(offset).ok_or(VmError::Internal)?;
+    if func_idx == NO_FUNCTION {
+        return Err(VmError::Internal);
+    }
+    let callee = *entries
+        .get(usize::from(func_idx))
+        .ok_or(VmError::Internal)?;
+    if (*calls).saturating_add(1).saturating_add(callee.need_calls) > MAX_DYNAMIC_CALLS
+        || u64::from(call.frame)
+            .saturating_add(u64::from(by))
+            .saturating_add(callee.need_frames)
+            > u64::from(frame_end)
+        || u64::from(call.refs_end).saturating_add(u64::from(callee.need_refs)) > refs.len() as u64
+    {
+        return Err(VmError::TooDeep);
+    }
+    *callers.get_mut(*calls).ok_or(VmError::Internal)? = Caller {
+        call: *call,
+        pc: return_pc,
+    };
+    *calls += 1;
+    let next_refs = call.refs_end;
+    let next_refs_end = next_refs.wrapping_add(callee.refs);
+    if callee.refs > callee.in_outs {
+        let hidden = next_refs.wrapping_add(callee.in_outs) as usize;
+        refs.get_mut(hidden..next_refs_end as usize)
+            .ok_or(VmError::Internal)?
+            .fill(0);
+    }
+    *call = Call {
+        this: tagged,
+        frame: call.frame.wrapping_add(by),
+        refs: next_refs,
+        refs_end: next_refs_end,
+    };
+    Ok(callee.start as usize)
+}
+
 /// Runs instructions from `regs` with at most `budget` steps, notifying `hook` before each
 /// instruction.
 pub(super) fn run<H: Hook>(
@@ -453,6 +539,7 @@ pub(super) fn run<H: Hook>(
         refs,
         stack: places,
         callers,
+        frame_end,
         call,
     } = parts;
     let count = i64::from(budget) * STEP + regs.stack_depth as i64;
@@ -468,7 +555,7 @@ pub(super) fn run<H: Hook>(
                 return Err(VmFault {
                     error: VmError::$error,
                     pc: pc as u32,
-                    this: call.this,
+                    this: call.this as u32,
                     value: $value,
                     task: 0,
                 })
@@ -584,9 +671,37 @@ pub(super) fn run<H: Hook>(
                 }
                 next = callee.start as usize;
                 call.this = match op {
-                    Op::CallFb { .. } => stack.pop_address(),
+                    Op::CallFb { .. } => stack.pop(),
                     _ => 0,
                 };
+            }
+            Op::CallV { family, by } => {
+                let tagged = stack.pop();
+                match call_v(
+                    program,
+                    entries,
+                    memory.len() as u32,
+                    refs,
+                    callers,
+                    call,
+                    &mut calls,
+                    frame_end,
+                    family,
+                    by,
+                    tagged,
+                    next as u32,
+                ) {
+                    Ok(start) => next = start,
+                    Err(error) => {
+                        return Err(VmFault {
+                            error,
+                            pc: pc as u32,
+                            this: call.this as u32,
+                            value: 0,
+                            task: 0,
+                        });
+                    }
+                }
             }
 
             Op::PushB { value } => stack.push(u64::from(value)),
@@ -596,7 +711,13 @@ pub(super) fn run<H: Hook>(
                 stack.push(*sure!(program.numbers.get(number as usize)));
             }
             Op::Addr { at } => stack.push(u64::from(at)),
-            Op::AddrThis { offset } => stack.push(u64::from(call.this.wrapping_add(offset))),
+            Op::AddrThis { offset } => {
+                if offset == 0 {
+                    stack.push(call.this);
+                } else {
+                    stack.push(u64::from((call.this as u32).wrapping_add(offset)));
+                }
+            }
             Op::AddrFrame { offset } => stack.push(u64::from(call.frame.wrapping_add(offset))),
             Op::Offset { offset } => {
                 let address = stack.pop_address();
@@ -616,15 +737,19 @@ pub(super) fn run<H: Hook>(
             }
             Op::RefGet { slot } => {
                 let place = call.refs as usize + usize::from(slot);
-                stack.push(u64::from(*sure!(refs.get(place))));
+                stack.push(*sure!(refs.get(place)));
             }
             Op::RefSet { slot } => {
                 let place = call.refs as usize + usize::from(slot);
-                *sure!(refs.get_mut(place)) = stack.pop_address();
+                *sure!(refs.get_mut(place)) = stack.pop();
             }
             Op::RefArg { slot } => {
                 let place = call.refs_end as usize + usize::from(slot);
-                *sure!(refs.get_mut(place)) = stack.pop_address();
+                *sure!(refs.get_mut(place)) = stack.pop();
+            }
+            Op::AsBlock { block } => {
+                let raw = stack.pop_address();
+                stack.push(u64::from(raw) | (u64::from(block) << 32));
             }
             Op::Drop => {
                 stack.pop();
@@ -632,7 +757,11 @@ pub(super) fn run<H: Hook>(
 
             Op::Load { ty, at } => stack.push(sure!(load(memory, ty, at))),
             Op::LoadThis { ty, offset } => {
-                stack.push(sure!(load(memory, ty, call.this.wrapping_add(offset))));
+                stack.push(sure!(load(
+                    memory,
+                    ty,
+                    (call.this as u32).wrapping_add(offset)
+                )));
             }
             Op::LoadFrame { ty, offset } => {
                 stack.push(sure!(load(memory, ty, call.frame.wrapping_add(offset))));
@@ -646,7 +775,7 @@ pub(super) fn run<H: Hook>(
                 sure!(store(
                     memory,
                     ty,
-                    call.this.wrapping_add(offset),
+                    (call.this as u32).wrapping_add(offset),
                     stack.pop()
                 ));
             }

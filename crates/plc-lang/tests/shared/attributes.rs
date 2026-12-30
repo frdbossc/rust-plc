@@ -15,7 +15,7 @@ pub fn difference(files: &[SourceFile]) -> Option<String> {
     for file in Sources::new(files).parse() {
         for part in &file.parts {
             let different = match part {
-                Part::Types(_) => None,
+                Part::Types(_) | Part::Interface(_) => None,
                 Part::Section(section) => in_section(section, &mut globals, &checked.types),
                 Part::Pou(pou) => {
                     let mut variables = pous.next()?.variables.iter();

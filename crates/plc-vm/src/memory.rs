@@ -49,10 +49,12 @@ pub const MAX_NAMES: usize = 250_000;
 pub const MAX_ALARMS: u32 = 5_000;
 /// Most values on the stack in one function (R-12.1.3).
 pub const MAX_STACK: usize = 64;
-/// Most functions that are active at the same time, with the PROGRAM (R-12.1.4).
+/// Most functions that are active at the same time via static calls, with the PROGRAM (R-12.1.4).
 pub const MAX_CALLS: usize = 32;
+/// Most functions that are active at the same time with virtual calls (R-17.6.2).
+pub const MAX_DYNAMIC_CALLS: usize = 128;
 /// Places of the stack of the VM. A power of two, so that an index can be cut with `&`.
-pub const STACK_PLACES: usize = MAX_STACK * MAX_CALLS;
+pub const STACK_PLACES: usize = MAX_STACK * MAX_DYNAMIC_CALLS;
 const _: () = assert!(STACK_PLACES.is_power_of_two());
 
 /// The longest STRING.

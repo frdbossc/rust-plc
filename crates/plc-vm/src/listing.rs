@@ -31,6 +31,16 @@ impl fmt::Display for Program {
             }
             writeln!(f, "], frame of {} bytes, {} refs", task.frames, task.refs)?;
         }
+        for (number, block) in self.blocks.iter().enumerate() {
+            writeln!(f, "block {number}: {} bytes, is {:?}", block.size, block.is)?;
+        }
+        for (number, family) in self.families.iter().enumerate() {
+            writeln!(
+                f,
+                "family {number}: first {}, functions {:?}, in_outs {:?}",
+                family.first, family.functions, family.in_outs
+            )?;
+        }
         for (number, function) in self.functions.iter().enumerate() {
             write!(f, "\n{}: ", function.name)?;
             let is_program = self
@@ -94,6 +104,19 @@ impl Program {
                     None => Ok(()),
                 }
             }
+            Op::CallV { family, .. } => match self.families.get(usize::from(family)) {
+                Some(fam) => write!(
+                    f,
+                    " ; {} versions from block {}",
+                    fam.functions.len(),
+                    fam.first
+                ),
+                None => Ok(()),
+            },
+            Op::AsBlock { block } => match self.blocks.get(usize::from(block)) {
+                Some(info) => write!(f, " ; {} bytes", info.size),
+                None => Ok(()),
+            },
             Op::Case { table } => match self.cases.get(usize::from(table)) {
                 Some(table) => {
                     f.write_str(" ;")?;

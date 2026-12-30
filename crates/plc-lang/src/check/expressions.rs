@@ -64,6 +64,9 @@ impl<'a> Checker<'a, '_> {
         match value {
             Expr::Bad(reported) => Operand::Bad(*reported),
             Expr::Literal(literal) => self.literal(literal, span),
+            Expr::Null => {
+                Operand::Bad(self.report(codes::NOT_SUPPORTED, span, "'NULL' is not supported yet"))
+            }
             Expr::Brackets(inner) => self.expression(inner),
             Expr::Unary(op, operand) => {
                 let operand = self.expression(operand);
@@ -134,24 +137,27 @@ impl<'a> Checker<'a, '_> {
             return value;
         }
         if self.in_constant {
-            // Its type may not be known yet, so this can't wait for it.
-            if let Ok(Some(var)) = self.find_variable(&variable.name.text) {
-                if self.variable(var).class != Class::Constant {
-                    return self.not_constant(span, "a variable changes while the program runs");
-                }
-            } else if let Ok(Some(Item::Pou(prog))) = self.item(&variable.name.text) {
-                if self.pous[prog].ast.kind == PouKind::Program {
-                    if let Some(ast::Step::Member(member)) =
-                        variable.steps.first().map(|s| &s.value)
-                    {
-                        if let Some(Local::Variable(pos)) =
-                            self.pous[prog].names.get(&NoCase(&member.text))
+            if let ast::VarBase::Name(name) = &variable.base {
+                // Its type may not be known yet, so this can't wait for it.
+                if let Ok(Some(var)) = self.find_variable(&name.text) {
+                    if self.variable(var).class != Class::Constant {
+                        return self
+                            .not_constant(span, "a variable changes while the program runs");
+                    }
+                } else if let Ok(Some(Item::Pou(prog))) = self.item(&name.text) {
+                    if self.pous[prog].ast.kind == PouKind::Program {
+                        if let Some(ast::Step::Member(member)) =
+                            variable.steps.first().map(|s| &s.value)
                         {
-                            if self.pous[prog].variables[*pos].class != Class::Constant {
-                                return self.not_constant(
-                                    span,
-                                    "a variable changes while the program runs",
-                                );
+                            if let Some(Local::Variable(pos)) =
+                                self.pous[prog].names.get(&NoCase(&member.text))
+                            {
+                                if self.pous[prog].variables[*pos].class != Class::Constant {
+                                    return self.not_constant(
+                                        span,
+                                        "a variable changes while the program runs",
+                                    );
+                                }
                             }
                         }
                     }
@@ -179,7 +185,7 @@ impl<'a> Checker<'a, '_> {
             Type::Elementary(_) | Type::Text(_) | Type::Enumeration(_)
         );
         if is_constant && is_single && found.place.steps.is_empty() {
-            let value = match self.constant(var, variable.name.span) {
+            let value = match self.constant(var, variable.base.span()) {
                 Ok(Constant::Single(value)) => value,
                 Ok(Constant::Whole) => {
                     return Operand::Bad(self.bug(span, "a constant without its value"));
@@ -207,17 +213,20 @@ impl<'a> Checker<'a, '_> {
 
     /// `Mode.Auto`, when `Mode` is no variable (R-4.3.3).
     fn dotted_enum_value(&mut self, variable: &'a ast::Variable) -> Option<Operand> {
-        if !matches!(self.find_variable(&variable.name.text), Ok(None)) {
+        let ast::VarBase::Name(base_name) = &variable.base else {
+            return None;
+        };
+        if !matches!(self.find_variable(&base_name.text), Ok(None)) {
             return None;
         }
-        let Some(Item::Type(_)) = self.names.get(&NoCase(&variable.name.text)) else {
+        let Some(Item::Type(_)) = self.names.get(&NoCase(&base_name.text)) else {
             return None;
         };
         let (first, rest) = variable.steps.split_first()?;
         let ast::Step::Member(name) = &first.value else {
             return None;
         };
-        let value = self.enum_value(&variable.name, name);
+        let value = self.enum_value(base_name, name);
         if let (Some(step), Operand::Typed(_)) = (rest.first(), &value) {
             let message = "a value of an enumeration has no members or bits";
             let reported = self.report(codes::NO_SUCH_MEMBER, step.span, message);

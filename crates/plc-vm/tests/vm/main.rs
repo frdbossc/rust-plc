@@ -14,6 +14,7 @@ mod run;
 mod tasks;
 mod values;
 mod verify;
+mod virtual_calls;
 
 /// SplitMix64. The same seed gives the same sequence.
 struct Rng(u64);

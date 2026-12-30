@@ -3,7 +3,9 @@
 use plc_vm::memory::{
     align_up, DATA_START, DEFAULT_SCAN_US, DEFAULT_STEPS_PER_SLICE, MAX_TEXT, OUTPUT_BYTES,
 };
-use plc_vm::{CaseRange, CaseTable, Function, IndexTable, MemType, Op, Program, TaskInfo};
+use plc_vm::{
+    BlockInfo, CaseRange, CaseTable, Family, Function, IndexTable, MemType, Op, Program, TaskInfo,
+};
 
 /// While building, `to` of a jump is the number of a label. `build` puts the instruction there.
 pub struct Builder {
@@ -13,6 +15,8 @@ pub struct Builder {
     numbers: Vec<u64>,
     indexes: Vec<IndexTable>,
     cases: Vec<CaseTable>,
+    blocks: Vec<BlockInfo>,
+    families: Vec<Family>,
     /// Those of the function that is built now.
     refs: Vec<u32>,
     image: Vec<u8>,
@@ -35,6 +39,8 @@ impl Builder {
             numbers: Vec::new(),
             indexes: Vec::new(),
             cases: Vec::new(),
+            blocks: Vec::new(),
+            families: Vec::new(),
             refs: Vec::new(),
             image: Vec::new(),
             labels: Vec::new(),
@@ -123,6 +129,27 @@ impl Builder {
     pub fn reference(&mut self, len: u32) -> u16 {
         self.refs.push(len);
         self.refs.len() as u16 - 1
+    }
+
+    /// Adds a block type to `Program::blocks` and returns its block number.
+    #[allow(dead_code)]
+    pub fn block_info(&mut self, size: u32, is: &[u16]) -> u16 {
+        self.blocks.push(BlockInfo {
+            size,
+            is: is.into(),
+        });
+        self.blocks.len() as u16 - 1
+    }
+
+    /// Adds a virtual dispatch family to `Program::families` and returns its family number.
+    #[allow(dead_code)]
+    pub fn family(&mut self, in_outs: &[u32], first: u16, functions: &[u16]) -> u16 {
+        self.families.push(Family {
+            in_outs: in_outs.into(),
+            first,
+            functions: functions.into(),
+        });
+        self.families.len() as u16 - 1
     }
 
     /// Everything since the last function is one. `this_size` is 0 when it isn't a block.
@@ -220,6 +247,8 @@ impl Builder {
             numbers: self.numbers.into(),
             indexes: self.indexes.into(),
             cases: self.cases.into(),
+            blocks: self.blocks.into(),
+            families: self.families.into(),
             image: self.image.into(),
             written,
         }

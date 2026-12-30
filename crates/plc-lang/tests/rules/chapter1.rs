@@ -637,7 +637,6 @@ fn signs_of_other_languages_are_explained_and_read_on() {
         ("a && b", "E0201", "AND", 3),
         ("a || b", "E0101", "OR", 2),
         ("{attribute 'x'} a", "E0204", "pragma", 1),
-        ("p^", "E0204", "VAR_IN_OUT", 1),
         ("%", "E0103", "MOD", 0),
         ("\"", "E0105", "'text'", 0),
     ] {
@@ -655,10 +654,22 @@ fn signs_of_other_languages_are_explained_and_read_on() {
 // R-15.1.1
 #[test]
 fn pragmas_and_pointers_are_refused() {
-    for text in ["{attribute 'pack_mode' := '1'}", "{a\nb}", "p^", "p^.x"] {
+    for text in ["{attribute 'pack_mode' := '1'}", "{a\nb}"] {
         assert_eq!(lexer_errors(text), [("E0204", 1)], "{text}");
     }
-    statements_refused("E0204", &["{region}", "x := p^;", "p^ := 1;"]);
+    statements_refused("E0204", &["{region}"]);
+    // `^` tokenizes as Sym::Deref for Ch. 17/19 syntax, and is refused with E0204 by the checker.
+    refused_in(
+        "p, x : INT;",
+        "E0204",
+        &["x := p^;", "x := p^.x;", "p^ := 1;"],
+    );
+    let found = check(&main_with("p, x : INT;", "x := p^;"));
+    assert!(
+        found[0].message.contains("VAR_IN_OUT"),
+        "{}",
+        found[0].message
+    );
 }
 
 #[test]

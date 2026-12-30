@@ -78,6 +78,13 @@ struct Open {
     not_closed: Option<Reported>,
 }
 
+/// Which member body the parser is currently reading, if any.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MemberBody {
+    Method,
+    Accessor(AccessorKind),
+}
+
 struct Parser<'a> {
     file: FileId,
     text: &'a str,
@@ -90,10 +97,17 @@ struct Parser<'a> {
     /// Levels inside each other at this place.
     nesting: usize,
     open: Vec<Open>,
-    /// This POU is nested too deep to go on.
+    /// This POU or member is nested too deep to go on.
     gave_up: Option<Reported>,
+    /// Kind of the enclosing POU, when reading one.
+    current_pou: Option<PouKind>,
+    /// The enclosing METHOD, GET or SET, when reading one.
+    member_body: Option<MemberBody>,
     /// Sections that stand between the statements. That is an error, but their names count.
     late_sections: Vec<Section>,
+    /// Methods and properties that stand behind the first statement of a FUNCTION_BLOCK.
+    late_methods: Vec<Method>,
+    late_properties: Vec<Property>,
     /// Words of the language that this file declares as names. That is an error, but their uses
     /// are none.
     as_names: HashSet<NoCase<'a>>,
@@ -143,7 +157,11 @@ impl<'a> Parser<'a> {
             nesting: 0,
             open: Vec::new(),
             gave_up: None,
+            current_pou: None,
+            member_body: None,
             late_sections: Vec::new(),
+            late_methods: Vec::new(),
+            late_properties: Vec::new(),
             as_names: HashSet::new(),
             missing_ends: HashSet::new(),
             has_end_var: (0, 0),
@@ -205,6 +223,87 @@ impl<'a> Parser<'a> {
     fn is_name(&self, token: Seen) -> bool {
         token.kind == TokenKind::Word
             && (token.keyword.is_none() || self.as_names.contains(&NoCase(self.slice(token.span))))
+    }
+
+    /// Contextual modifier (`PUBLIC`, `PRIVATE`, `ABSTRACT`, ...) at `ahead` tokens from `pos`.
+    fn modifier_at(&self, ahead: usize) -> Option<Modifier> {
+        let token = self.at(ahead);
+        if token.kind != TokenKind::Word || token.keyword.is_some() {
+            return None;
+        }
+        Modifier::from_word(self.slice(token.span))
+    }
+
+    /// Contextual `GET` or `SET` word at `ahead` tokens from `pos`.
+    fn accessor_kind_at(&self, ahead: usize) -> Option<AccessorKind> {
+        let token = self.at(ahead);
+        if token.kind != TokenKind::Word || token.keyword.is_some() {
+            return None;
+        }
+        let word = self.slice(token.span);
+        if word.eq_ignore_ascii_case("GET") {
+            Some(AccessorKind::Get)
+        } else if word.eq_ignore_ascii_case("SET") {
+            Some(AccessorKind::Set)
+        } else {
+            None
+        }
+    }
+
+    /// Contextual modifiers before a declared name (in FUNCTION_BLOCK, METHOD, PROPERTY).
+    /// A modifier word is only taken as a modifier when another word follows it that does not
+    /// start a statement (R-17.1.10).
+    fn modifiers_before_name(&mut self) -> Vec<Node<Modifier>> {
+        let mut modifiers = Vec::new();
+        while let Some(modifier) = self.modifier_at(0) {
+            let next = self.at(1);
+            if next.kind != TokenKind::Word {
+                break;
+            }
+            if next.keyword.is_some() {
+                // A same-line reserved word followed by `:` (e.g. `PROPERTY PUBLIC INT : INT`)
+                // is a mistaken declaration name rather than a statement or section keyword.
+                let reserved_as_name =
+                    !next.starts_line && self.at(2).kind == TokenKind::Symbol(Sym::Colon);
+                if !reserved_as_name {
+                    break;
+                }
+            }
+            let bad_assign = is_bad_assign_start(self.at(2), self.at(3))
+                && self.at(2).kind != TokenKind::Symbol(Sym::Colon);
+            if is_stmt_continuation(self.at(2)) || bad_assign {
+                break;
+            }
+            let span = self.advance().span;
+            modifiers.push(Node {
+                value: modifier,
+                span,
+            });
+        }
+        modifiers
+    }
+
+    /// Contextual modifiers directly after `GET` or `SET` (R-17.2.4, R-17.1.10).
+    /// A modifier word is only taken as a modifier when the next token does not continue it
+    /// as a variable/call statement (`Private := 1;`, `Public();`, or a broken `Private;` on a
+    /// new line).
+    fn modifiers_after_accessor(&mut self) -> Vec<Node<Modifier>> {
+        let mut modifiers = Vec::new();
+        while let Some(modifier) = self.modifier_at(0) {
+            let next = self.at(1);
+            if is_stmt_continuation(next)
+                || is_bad_assign_start(next, self.at(2))
+                || (self.cur().starts_line && next.kind == TokenKind::Symbol(Sym::Semicolon))
+            {
+                break;
+            }
+            let span = self.advance().span;
+            modifiers.push(Node {
+                value: modifier,
+                span,
+            });
+        }
+        modifiers
     }
 
     /// The text of a word without the signs of SCL.
@@ -398,9 +497,27 @@ impl<'a> Parser<'a> {
                 Some(Keyword::Program) => parts.push(self.pou(PouKind::Program)),
                 Some(Keyword::FunctionBlock) => parts.push(self.pou(PouKind::FunctionBlock)),
                 Some(Keyword::Function) => parts.push(self.pou(PouKind::Function)),
+                Some(Keyword::Interface) => parts.push(self.interface()),
                 Some(Keyword::Type) => parts.push(Part::Types(self.types())),
                 Some(keyword) if section_kind(keyword).is_some() => {
                     parts.push(Part::Section(self.section()));
+                }
+                Some(Keyword::Method | Keyword::Property) => {
+                    self.advance();
+                    let word = self.slice(token.span).to_string();
+                    if !was_lost {
+                        let kind = word.to_ascii_uppercase();
+                        self.report(
+                            codes::NOT_SUPPORTED,
+                            token.span,
+                            format!("{kind} can only stand in a FUNCTION_BLOCK or INTERFACE"),
+                        );
+                    }
+                    let skipped = self.skip_to_end_of(&word);
+                    if skipped {
+                        self.take_symbol(Sym::Semicolon);
+                    }
+                    lost = !skipped;
                 }
                 Some(Keyword::Unsupported(feature)) => {
                     self.advance();
@@ -428,6 +545,11 @@ impl<'a> Parser<'a> {
             (Keyword::EndProgram, "PROGRAM"),
             (Keyword::EndFunction, "FUNCTION"),
             (Keyword::EndFunctionBlock, "FUNCTION_BLOCK"),
+            (Keyword::EndInterface, "INTERFACE"),
+            (Keyword::EndMethod, "METHOD"),
+            (Keyword::EndProperty, "PROPERTY"),
+            (Keyword::EndGet, "GET"),
+            (Keyword::EndSet, "SET"),
             (Keyword::EndType, "TYPE"),
             (Keyword::EndVar, "VAR"),
         ];
@@ -454,6 +576,11 @@ impl<'a> Parser<'a> {
             PouKind::FunctionBlock => Keyword::EndFunctionBlock,
             PouKind::Function => Keyword::EndFunction,
         };
+        let modifiers = if kind == PouKind::FunctionBlock {
+            self.modifiers_before_name()
+        } else {
+            Vec::new()
+        };
         let name = self.name_of_part(kind.text());
         let mut result = None;
         if kind == PouKind::Function && self.take_symbol(Sym::Colon) {
@@ -463,21 +590,7 @@ impl<'a> Parser<'a> {
             self.advance();
             self.type_expr();
         }
-        let word = self.slice(self.cur().span);
-        let inherits = ["EXTENDS", "IMPLEMENTS"]
-            .iter()
-            .any(|w| w.eq_ignore_ascii_case(word));
-        if inherits {
-            self.unsupported("a class or interface", self.cur().span);
-            // `EXTENDS Base IMPLEMENTS IFirst, ISecond`
-            while self.is_name(self.at(1)) && !self.at(1).starts_line
-                || matches!(self.at(1).keyword, Some(Keyword::Unsupported(_)))
-                || self.at(1).kind == TokenKind::Symbol(Sym::Comma)
-            {
-                self.advance();
-            }
-            self.advance();
-        }
+        let (extends, implements) = self.pou_inheritance(kind);
         if self.is_symbol(Sym::Semicolon) && !self.cur().starts_line {
             self.fail("no ';' behind the first line of a POU");
             self.advance();
@@ -487,10 +600,33 @@ impl<'a> Parser<'a> {
         while self.cur().keyword.and_then(section_kind).is_some() {
             sections.push(self.section());
         }
+        let mut methods = Vec::new();
+        let mut properties = Vec::new();
+        if kind == PouKind::FunctionBlock {
+            while matches!(
+                self.cur().keyword,
+                Some(Keyword::Method | Keyword::Property)
+            ) {
+                if self.is_keyword(Keyword::Method) {
+                    methods.push(self.method(false));
+                } else {
+                    properties.push(self.property(false));
+                }
+            }
+        }
+
         self.gave_up = None;
         self.open.clear();
+        self.late_sections.clear();
+        self.late_methods.clear();
+        self.late_properties.clear();
+        self.current_pou = Some(kind);
+        self.member_body = None;
         let body = self.statements();
+        self.current_pou = None;
         sections.append(&mut self.late_sections);
+        methods.append(&mut self.late_methods);
+        properties.append(&mut self.late_properties);
 
         if self.gave_up.is_some() {
             while !is_part(self.cur().keyword)
@@ -515,12 +651,428 @@ impl<'a> Parser<'a> {
         self.take_symbol(Sym::Semicolon);
         Part::Pou(Pou {
             kind,
+            modifiers,
+            name,
+            result,
+            extends,
+            implements,
+            sections,
+            methods,
+            properties,
+            body,
+            span,
+        })
+    }
+
+    /// `EXTENDS Base` and `IMPLEMENTS I1, I2` on a POU header.
+    fn pou_inheritance(&mut self, kind: PouKind) -> (Option<Name>, Vec<Name>) {
+        let mut extends = None;
+        let mut implements = Vec::new();
+        while matches!(
+            self.cur().keyword,
+            Some(Keyword::Extends | Keyword::Implements)
+        ) {
+            let kw_tok = self.advance();
+            let is_extends = kw_tok.keyword == Some(Keyword::Extends);
+            if kind != PouKind::FunctionBlock {
+                self.report(
+                    codes::SYNTAX,
+                    kw_tok.span,
+                    format!(
+                        "a {} cannot have {}",
+                        kind.text(),
+                        if is_extends { "EXTENDS" } else { "IMPLEMENTS" }
+                    ),
+                );
+                let _ = self.name_list("a name");
+                continue;
+            }
+            if is_extends {
+                if extends.is_some() {
+                    self.report(codes::SYNTAX, kw_tok.span, "EXTENDS can only appear once");
+                } else if !implements.is_empty() {
+                    self.report(
+                        codes::SYNTAX,
+                        kw_tok.span,
+                        "EXTENDS must stand before IMPLEMENTS",
+                    );
+                }
+                let names = self.name_list("a FUNCTION_BLOCK name");
+                if names.len() > 1 {
+                    self.report(
+                        codes::SYNTAX,
+                        names[1].span,
+                        "a FUNCTION_BLOCK can extend only one block",
+                    );
+                }
+                if extends.is_none() {
+                    extends = names.into_iter().next();
+                }
+            } else {
+                if !implements.is_empty() {
+                    self.report(
+                        codes::SYNTAX,
+                        kw_tok.span,
+                        "IMPLEMENTS can only appear once",
+                    );
+                }
+                implements.extend(self.name_list("an interface name"));
+            }
+        }
+        (extends, implements)
+    }
+
+    /// Comma-separated list of declared/referenced names in a header (`EXTENDS`, `IMPLEMENTS`).
+    fn name_list(&mut self, what: &str) -> Vec<Name> {
+        let mut names = Vec::new();
+        loop {
+            let token = self.cur();
+            if token.kind == TokenKind::Word && token.keyword.is_none() {
+                self.advance();
+                names.push(self.name_of(token));
+            } else if token.kind == TokenKind::Word && !token.starts_line {
+                // Reserved word used as a type/interface name: report clearly.
+                if let Ok(name) = self.declared_name() {
+                    names.push(name);
+                }
+            } else {
+                self.missing(what);
+                break;
+            }
+            if !self.take_symbol(Sym::Comma) {
+                break;
+            }
+        }
+        names
+    }
+
+    /// `INTERFACE Name [EXTENDS A, B] ... END_INTERFACE`.
+    fn interface(&mut self) -> Part {
+        let start = self.advance().span;
+        let name = self.name_of_part("INTERFACE");
+        let mut extends = Vec::new();
+        while matches!(
+            self.cur().keyword,
+            Some(Keyword::Extends | Keyword::Implements)
+        ) {
+            let kw_tok = self.advance();
+            if kw_tok.keyword == Some(Keyword::Implements) {
+                self.report(
+                    codes::SYNTAX,
+                    kw_tok.span,
+                    "an INTERFACE uses EXTENDS, not IMPLEMENTS",
+                );
+                let _ = self.name_list("an interface name");
+            } else {
+                if !extends.is_empty() {
+                    self.report(codes::SYNTAX, kw_tok.span, "EXTENDS can only appear once");
+                }
+                extends.extend(self.name_list("an interface name"));
+            }
+        }
+        if self.is_symbol(Sym::Semicolon) && !self.cur().starts_line {
+            self.fail("no ';' behind the first line of an INTERFACE");
+            self.advance();
+        }
+
+        let mut methods = Vec::new();
+        let mut properties = Vec::new();
+        loop {
+            if self.take_keyword(Keyword::EndInterface) {
+                break;
+            }
+            let token = self.cur();
+            if token.kind == TokenKind::End
+                || is_part(token.keyword)
+                || is_end_of_pou(token.keyword)
+            {
+                self.no_end(start.to(name.span), "this INTERFACE has no END_INTERFACE");
+                break;
+            }
+            match token.keyword {
+                Some(Keyword::Method) => methods.push(self.method(true)),
+                Some(Keyword::Property) => properties.push(self.property(true)),
+                Some(kw) if section_kind(kw).is_some() => {
+                    self.report(codes::SYNTAX, token.span, "an INTERFACE has no variables");
+                    let _ = self.section();
+                }
+                _ => {
+                    self.fail(format!(
+                        "expected METHOD, PROPERTY or END_INTERFACE, got {}",
+                        self.describe(token)
+                    ));
+                    self.advance();
+                    while self.cur().kind != TokenKind::End
+                        && !is_part(self.cur().keyword)
+                        && !is_end_of_pou(self.cur().keyword)
+                        && !matches!(
+                            self.cur().keyword,
+                            Some(Keyword::EndInterface | Keyword::Method | Keyword::Property)
+                        )
+                    {
+                        self.advance();
+                    }
+                }
+            }
+        }
+        let span = start.to(self.last().span);
+        self.take_symbol(Sym::Semicolon);
+        Part::Interface(Interface {
+            name,
+            extends,
+            methods,
+            properties,
+            span,
+        })
+    }
+
+    /// `METHOD [modifiers...] Name [: Type] [sections...] [body...] END_METHOD`.
+    pub(super) fn method(&mut self, in_interface: bool) -> Method {
+        let start = self.advance().span;
+        let modifiers = self.modifiers_before_name();
+        let name = self.name_of_part("METHOD");
+        let result = if self.take_symbol(Sym::Colon) {
+            Some(self.type_expr())
+        } else {
+            None
+        };
+        if self.is_symbol(Sym::Semicolon) && !self.cur().starts_line {
+            self.fail("no ';' behind the first line of a METHOD");
+            self.advance();
+        }
+        let mut sections = Vec::new();
+        while self.cur().keyword.and_then(section_kind).is_some() {
+            sections.push(self.section());
+        }
+
+        let prev_open = std::mem::take(&mut self.open);
+        let prev_late = std::mem::take(&mut self.late_sections);
+        let prev_gave_up = self.gave_up.take();
+        let prev_member = self.member_body.replace(MemberBody::Method);
+
+        let body = self.statements();
+        sections.append(&mut self.late_sections);
+
+        if in_interface {
+            if let Some(first) = body.first() {
+                if !matches!(first.value, Stmt::Bad(_)) {
+                    self.report(
+                        codes::SYNTAX,
+                        first.span,
+                        "a method in an INTERFACE has no statements",
+                    );
+                }
+            }
+        }
+
+        if self.gave_up.is_some() {
+            while !is_part(self.cur().keyword)
+                && !is_end_of_pou(self.cur().keyword)
+                && !matches!(
+                    self.cur().keyword,
+                    Some(
+                        Keyword::EndMethod
+                            | Keyword::EndInterface
+                            | Keyword::Method
+                            | Keyword::Property
+                    )
+                )
+                && self.cur().kind != TokenKind::End
+            {
+                self.advance();
+            }
+        }
+
+        self.open = prev_open;
+        self.late_sections = prev_late;
+        self.gave_up = prev_gave_up;
+        self.member_body = prev_member;
+
+        if !self.take_keyword(Keyword::EndMethod) {
+            self.no_end(start.to(name.span), "this METHOD has no END_METHOD");
+        }
+        let span = start.to(self.last().span);
+        self.take_symbol(Sym::Semicolon);
+        Method {
+            modifiers,
             name,
             result,
             sections,
             body,
             span,
-        })
+        }
+    }
+
+    /// `PROPERTY [modifiers...] Name : Type [GET ... END_GET | SET ... END_SET]... END_PROPERTY`.
+    pub(super) fn property(&mut self, in_interface: bool) -> Property {
+        let start = self.advance().span;
+        let modifiers = self.modifiers_before_name();
+        let name = self.name_of_part("PROPERTY");
+        let mut had_error = false;
+        let ty = if self.take_symbol(Sym::Colon) {
+            let ty = self.type_expr();
+            if matches!(ty.value, TypeExpr::Bad(_)) {
+                had_error = true;
+            }
+            ty
+        } else {
+            had_error = true;
+            let reported = self.missing("':' and the type of the property");
+            Node {
+                value: TypeExpr::Bad(reported),
+                span: name.span.after(),
+            }
+        };
+        if self.is_symbol(Sym::Semicolon) && !self.cur().starts_line {
+            self.fail("no ';' behind the first line of a PROPERTY");
+            self.advance();
+        }
+
+        let mut accessors = Vec::new();
+        loop {
+            if self.take_keyword(Keyword::EndProperty) {
+                break;
+            }
+            let token = self.cur();
+            if token.kind == TokenKind::End
+                || is_part(token.keyword)
+                || is_end_of_pou(token.keyword)
+                || matches!(
+                    token.keyword,
+                    Some(Keyword::EndInterface | Keyword::Method | Keyword::Property)
+                )
+            {
+                had_error = true;
+                self.no_end(start.to(name.span), "this PROPERTY has no END_PROPERTY");
+                break;
+            }
+            if let Some(kind) = self.accessor_kind_at(0) {
+                accessors.push(self.accessor(kind, in_interface));
+            } else {
+                had_error = true;
+                self.fail(format!(
+                    "expected GET, SET or END_PROPERTY, got {}",
+                    self.describe(token)
+                ));
+                self.advance();
+                while self.cur().kind != TokenKind::End
+                    && self.accessor_kind_at(0).is_none()
+                    && !is_part(self.cur().keyword)
+                    && !is_end_of_pou(self.cur().keyword)
+                    && !matches!(
+                        self.cur().keyword,
+                        Some(
+                            Keyword::EndProperty
+                                | Keyword::EndInterface
+                                | Keyword::Method
+                                | Keyword::Property
+                        )
+                    )
+                {
+                    self.advance();
+                }
+            }
+        }
+        if accessors.is_empty() && !had_error {
+            self.report(
+                codes::SYNTAX,
+                start.to(name.span),
+                "a PROPERTY must have GET, SET, or both",
+            );
+        }
+        let span = start.to(self.last().span);
+        self.take_symbol(Sym::Semicolon);
+        Property {
+            modifiers,
+            name,
+            ty,
+            accessors,
+            span,
+        }
+    }
+
+    fn accessor(&mut self, kind: AccessorKind, in_interface: bool) -> Accessor {
+        let keyword = self.advance().span;
+        let (end_kw, other_end) = match kind {
+            AccessorKind::Get => (Keyword::EndGet, Keyword::EndSet),
+            AccessorKind::Set => (Keyword::EndSet, Keyword::EndGet),
+        };
+        let modifiers = self.modifiers_after_accessor();
+        if self.is_symbol(Sym::Semicolon) && !self.cur().starts_line {
+            self.fail(format!("no ';' behind {}", kind.text()));
+            self.advance();
+        }
+
+        let mut sections = Vec::new();
+        while self.cur().keyword.and_then(section_kind).is_some() {
+            sections.push(self.section());
+        }
+
+        let prev_open = std::mem::take(&mut self.open);
+        let prev_late = std::mem::take(&mut self.late_sections);
+        let prev_gave_up = self.gave_up.take();
+        let prev_member = self.member_body.replace(MemberBody::Accessor(kind));
+
+        let body = self.statements();
+        sections.append(&mut self.late_sections);
+
+        if in_interface {
+            if let Some(first) = body.first() {
+                if !matches!(first.value, Stmt::Bad(_)) {
+                    self.report(
+                        codes::SYNTAX,
+                        first.span,
+                        "a property in an INTERFACE has no statements",
+                    );
+                }
+            }
+        }
+
+        if self.gave_up.is_some() {
+            while !is_part(self.cur().keyword)
+                && !is_end_of_pou(self.cur().keyword)
+                && !matches!(
+                    self.cur().keyword,
+                    Some(
+                        Keyword::EndGet
+                            | Keyword::EndSet
+                            | Keyword::EndProperty
+                            | Keyword::EndInterface
+                            | Keyword::Method
+                            | Keyword::Property
+                    )
+                )
+                && self.cur().kind != TokenKind::End
+            {
+                self.advance();
+            }
+        }
+
+        self.open = prev_open;
+        self.late_sections = prev_late;
+        self.gave_up = prev_gave_up;
+        self.member_body = prev_member;
+
+        if !self.take_keyword(end_kw) {
+            if self.cur().keyword == Some(other_end) {
+                let text = self.describe(self.cur());
+                self.fail(format!("expected {}, got {text}", end_kw.text()));
+                self.advance();
+            } else {
+                let message = format!("this {} has no {}", kind.text(), end_kw.text());
+                self.no_end(keyword, message);
+            }
+        }
+        let span = keyword.to(self.last().span);
+        self.take_symbol(Sym::Semicolon);
+        Accessor {
+            kind,
+            modifiers,
+            sections,
+            body,
+            keyword,
+            span,
+        }
     }
 
     /// The name behind `PROGRAM` and so on. Empty when it is missing.
@@ -553,11 +1105,39 @@ fn section_kind(keyword: Keyword) -> Option<SectionKind> {
     })
 }
 
+/// Whether `token` continues an identifier as a variable/call statement (`x :=`, `x ?=`,
+/// `x(`, `x.y`, `x[i]`, `x^`).
+fn is_stmt_continuation(token: Seen) -> bool {
+    matches!(
+        token.kind,
+        TokenKind::Symbol(
+            Sym::Assign | Sym::Cast | Sym::Open | Sym::Point | Sym::OpenIndex | Sym::Deref
+        )
+    )
+}
+
+/// Whether `first` and `second` look like a mistaken assignment (`x =`, `x +=`, `x :`).
+fn is_bad_assign_start(first: Seen, second: Seen) -> bool {
+    match first.kind {
+        TokenKind::Symbol(Sym::Equal | Sym::Colon) => true,
+        TokenKind::Symbol(Sym::Plus | Sym::Minus | Sym::Times | Sym::Divide) => {
+            second.kind == TokenKind::Symbol(Sym::Equal) && second.span.start == first.span.end
+        }
+        _ => false,
+    }
+}
+
 /// Whether a part of the file starts here. Sections don't count: they stand in a POU too.
 fn is_part(keyword: Option<Keyword>) -> bool {
     matches!(
         keyword,
-        Some(Keyword::Program | Keyword::Function | Keyword::FunctionBlock | Keyword::Type)
+        Some(
+            Keyword::Program
+                | Keyword::Function
+                | Keyword::FunctionBlock
+                | Keyword::Interface
+                | Keyword::Type
+        )
     )
 }
 
@@ -574,7 +1154,12 @@ fn is_end(keyword: Option<Keyword>) -> bool {
         || matches!(
             keyword,
             Some(
-                Keyword::EndVar
+                Keyword::EndInterface
+                    | Keyword::EndMethod
+                    | Keyword::EndProperty
+                    | Keyword::EndGet
+                    | Keyword::EndSet
+                    | Keyword::EndVar
                     | Keyword::EndType
                     | Keyword::EndStruct
                     | Keyword::EndIf

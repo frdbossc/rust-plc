@@ -175,6 +175,11 @@ impl Parser<'_> {
                     self.advance();
                     return Ok(node(boolean(false)));
                 }
+                Some(Keyword::Null) => {
+                    self.advance();
+                    return Ok(node(Expr::Null));
+                }
+                Some(Keyword::This | Keyword::Super) => {}
                 // `TIME()` is a function.
                 Some(Keyword::Time) if self.at(1).kind == TokenKind::Symbol(Sym::Open) => {}
                 Some(Keyword::Unsupported(feature)) => {
@@ -195,7 +200,10 @@ impl Parser<'_> {
         }
         if self.is_symbol(Sym::Open) {
             let call = self.call(variable)?;
-            if self.is_symbol(Sym::Point) || self.is_symbol(Sym::OpenIndex) {
+            if self.is_symbol(Sym::Point)
+                || self.is_symbol(Sym::OpenIndex)
+                || self.is_symbol(Sym::Deref)
+            {
                 return Err(self.fail(
                     "a part of a result can't be used directly; assign the result to a variable \
                      first",
@@ -214,22 +222,29 @@ impl Parser<'_> {
 
     /// The `#Auto` of `Mode#Auto`.
     fn enum_value(&mut self, ty: &Variable) -> Outcome<Option<Node<Expr>>> {
+        let VarBase::Name(ty_name) = &ty.base else {
+            return Ok(None);
+        };
         if !self.is_symbol(Sym::Hash) || !ty.steps.is_empty() {
             return Ok(None);
         }
         self.advance();
         let token = self.advance();
-        let value = Expr::EnumValue(ty.name.clone(), self.name_of(token));
+        let value = Expr::EnumValue(ty_name.clone(), self.name_of(token));
         Ok(Some(Node {
             value,
-            span: ty.name.span.to(token.span),
+            span: ty_name.span.to(token.span),
         }))
     }
 
-    /// A name and what follows it: `.Member`, `[i]` and `.3`.
+    /// A name (or `THIS`/`SUPER`) and what follows it: `.Member`, `[i]`, `.3`, and `^`.
     pub(super) fn variable(&mut self) -> Outcome<Variable> {
         let token = self.advance();
-        let name = self.name_of(token);
+        let base = match token.keyword {
+            Some(Keyword::This) if !self.is_name(token) => VarBase::This(token.span),
+            Some(Keyword::Super) if !self.is_name(token) => VarBase::Super(token.span),
+            _ => VarBase::Name(self.name_of(token)),
+        };
         let mut steps = Vec::new();
         loop {
             let first = self.cur().span;
@@ -237,6 +252,8 @@ impl Parser<'_> {
                 self.step()?
             } else if self.is_symbol(Sym::OpenIndex) {
                 self.nested(first, Self::index)?
+            } else if self.take_symbol(Sym::Deref) {
+                Step::Deref
             } else {
                 break;
             };
@@ -245,7 +262,7 @@ impl Parser<'_> {
                 span: first.to(self.last().span),
             });
         }
-        Ok(Variable { name, steps })
+        Ok(Variable { base, steps })
     }
 
     /// Behind a point.

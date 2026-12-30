@@ -29,13 +29,69 @@ pub struct Name {
     pub wrong: Option<Reported>,
 }
 
+/// Contextual modifiers on FUNCTION_BLOCK, METHOD, PROPERTY, GET and SET (R-17.1.10).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Modifier {
+    Public,
+    Private,
+    Protected,
+    Internal,
+    Override,
+    Final,
+    Abstract,
+}
+
+impl Modifier {
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::Public => "PUBLIC",
+            Self::Private => "PRIVATE",
+            Self::Protected => "PROTECTED",
+            Self::Internal => "INTERNAL",
+            Self::Override => "OVERRIDE",
+            Self::Final => "FINAL",
+            Self::Abstract => "ABSTRACT",
+        }
+    }
+
+    pub fn from_word(word: &str) -> Option<Self> {
+        if word.eq_ignore_ascii_case("PUBLIC") {
+            Some(Self::Public)
+        } else if word.eq_ignore_ascii_case("PRIVATE") {
+            Some(Self::Private)
+        } else if word.eq_ignore_ascii_case("PROTECTED") {
+            Some(Self::Protected)
+        } else if word.eq_ignore_ascii_case("INTERNAL") {
+            Some(Self::Internal)
+        } else if word.eq_ignore_ascii_case("OVERRIDE") {
+            Some(Self::Override)
+        } else if word.eq_ignore_ascii_case("FINAL") {
+            Some(Self::Final)
+        } else if word.eq_ignore_ascii_case("ABSTRACT") {
+            Some(Self::Abstract)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Part {
     Pou(Pou),
+    Interface(Interface),
     /// `TYPE ... END_TYPE`.
     Types(Vec<TypeDecl>),
     /// A section outside a POU. The checker accepts only `VAR_GLOBAL`.
     Section(Section),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Interface {
+    pub name: Name,
+    pub extends: Vec<Name>,
+    pub methods: Vec<Method>,
+    pub properties: Vec<Property>,
+    pub span: Span,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -59,11 +115,68 @@ impl PouKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pou {
     pub kind: PouKind,
+    pub modifiers: Vec<Node<Modifier>>,
     pub name: Name,
     /// Type of the result of a FUNCTION.
     pub result: Option<Node<TypeExpr>>,
+    pub extends: Option<Name>,
+    pub implements: Vec<Name>,
+    pub sections: Vec<Section>,
+    pub methods: Vec<Method>,
+    pub properties: Vec<Property>,
+    pub body: Vec<Node<Stmt>>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Method {
+    pub modifiers: Vec<Node<Modifier>>,
+    pub name: Name,
+    pub result: Option<Node<TypeExpr>>,
     pub sections: Vec<Section>,
     pub body: Vec<Node<Stmt>>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Property {
+    pub modifiers: Vec<Node<Modifier>>,
+    pub name: Name,
+    pub ty: Node<TypeExpr>,
+    pub accessors: Vec<Accessor>,
+    pub span: Span,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AccessorKind {
+    Get,
+    Set,
+}
+
+impl AccessorKind {
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Set => "SET",
+        }
+    }
+
+    pub const fn end_text(self) -> &'static str {
+        match self {
+            Self::Get => "END_GET",
+            Self::Set => "END_SET",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Accessor {
+    pub kind: AccessorKind,
+    pub modifiers: Vec<Node<Modifier>>,
+    pub sections: Vec<Section>,
+    pub body: Vec<Node<Stmt>>,
+    /// The `GET` or `SET` word.
+    pub keyword: Span,
     pub span: Span,
 }
 
@@ -237,6 +350,7 @@ impl BinaryOp {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Literal(Literal),
+    Null,
     Address(Address),
     /// `Mode#Auto`.
     EnumValue(Name, Name),
@@ -253,10 +367,34 @@ pub enum Expr {
     Bad(Reported),
 }
 
-/// `a.b[i].3`.
+/// What a variable path starts with: a name, `THIS`, or `SUPER`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VarBase {
+    Name(Name),
+    This(Span),
+    Super(Span),
+}
+
+impl VarBase {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Name(name) => name.span,
+            Self::This(span) | Self::Super(span) => *span,
+        }
+    }
+
+    pub fn name(&self) -> Option<&Name> {
+        match self {
+            Self::Name(name) => Some(name),
+            Self::This(_) | Self::Super(_) => None,
+        }
+    }
+}
+
+/// `a.b[i].3`, `THIS^.Name`, `SUPER^.Start`, `r^`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Variable {
-    pub name: Name,
+    pub base: VarBase,
     pub steps: Vec<Node<Step>>,
 }
 
@@ -266,6 +404,8 @@ pub enum Step {
     /// `.3` or `.%X3`. Too large for `u32` is `u32::MAX`.
     Bit(u32),
     Index(Vec<Node<Expr>>),
+    /// `^`.
+    Deref,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -291,6 +431,11 @@ pub struct Argument {
 pub enum Stmt {
     /// The target is a `Variable`, an `Address` or `Bad`.
     Assign {
+        target: Node<Expr>,
+        value: Node<Expr>,
+    },
+    /// `h ?= d;` (R-18.2.6, R-19.2.3).
+    Cast {
         target: Node<Expr>,
         value: Node<Expr>,
     },

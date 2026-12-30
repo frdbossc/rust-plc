@@ -46,22 +46,11 @@ const NOT_SUPPORTED: &[&str] = &[
     "END_NAMESPACE",
     "CLASS",
     "END_CLASS",
-    "METHOD",
-    "END_METHOD",
-    "INTERFACE",
-    "END_INTERFACE",
-    "PROPERTY",
-    "END_PROPERTY",
-    "EXTENDS",
-    "IMPLEMENTS",
-    "THIS",
-    "SUPER",
     "UNION",
     "END_UNION",
     "POINTER",
     "REFERENCE",
     "REF_TO",
-    "NULL",
     "CHAR",
     "WCHAR",
     "WSTRING",
@@ -95,12 +84,13 @@ fn reserved_words_that_are_not_supported() {
         &[
             "GOTO there;",
             "METHOD Go : BOOL x := 1; END_METHOD",
-            "x := THIS;",
             "x := a AND_THEN b;",
             "x := (a OR_ELSE b);",
             "IF a AND_THEN b THEN x := 1; END_IF;",
         ],
     );
+    // Chapter 17/18 keywords are parsed, and refused with E0204 by the checker in Step 2.1.
+    refused_in("x : INT;", "E0204", &["x := THIS;", "x := NULL;"]);
     let message = &syntax("PROGRAM P\nVAR\nx : LTIME;\nEND_VAR\nEND_PROGRAM")[0].message;
     assert!(message.contains("use TIME"), "{message}");
 }
@@ -123,6 +113,7 @@ fn parts_of_a_file() {
         .iter()
         .map(|part| match part {
             Part::Pou(pou) => format!("{} {}", pou.kind.text(), pou.name.text),
+            Part::Interface(iface) => format!("INTERFACE {}", iface.name.text),
             Part::Types(types) => format!("{} types", types.len()),
             Part::Section(section) => format!(
                 "{} {} {}",
@@ -752,7 +743,6 @@ fn a_wrong_literal_gives_no_second_error() {
         ("x := %IX9.9 AND b;", "E0103"),
         ("CASE a OF 1x: y := 1; 2: y := 2; END_CASE;", "E0102"),
         ("x := T#5;", "E0106"),
-        ("x := p^;", "E0204"),
         ("x := (* open", "E0202"),
     ] {
         let errors = syntax_errors(&in_program(statement));

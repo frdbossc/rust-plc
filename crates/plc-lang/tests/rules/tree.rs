@@ -1,6 +1,6 @@
 //! Expressions as text with every bracket, to see what binds first.
 
-use plc_lang::ast::{Expr, Literal, Node, Part, Start, Step, Stmt, Variable};
+use plc_lang::ast::{Expr, Literal, Node, Part, Start, Step, Stmt, VarBase, Variable};
 use plc_lang::{parse, FileId};
 
 /// The tree of an expression. It must have no errors.
@@ -23,6 +23,7 @@ fn show(node: &Node<Expr>) -> String {
         Expr::Literal(Literal::Integer(value)) => value.to_string(),
         Expr::Literal(Literal::Real(value)) => format!("{value:?}"),
         Expr::Literal(other) => format!("{other:?}"),
+        Expr::Null => "NULL".to_string(),
         Expr::Address(address) => format!("{address:?}"),
         Expr::EnumValue(ty, name) => format!("{}#{}", ty.text, name.text),
         Expr::Variable(variable) => show_variable(variable),
@@ -45,7 +46,11 @@ fn show(node: &Node<Expr>) -> String {
 }
 
 fn show_variable(variable: &Variable) -> String {
-    let mut text = variable.name.text.to_string();
+    let mut text = match &variable.base {
+        VarBase::Name(name) => name.text.to_string(),
+        VarBase::This(_) => "THIS".to_string(),
+        VarBase::Super(_) => "SUPER".to_string(),
+    };
     for step in &variable.steps {
         text += &match &step.value {
             Step::Member(name) => format!(".{}", name.text),
@@ -54,6 +59,7 @@ fn show_variable(variable: &Variable) -> String {
                 let indexes: Vec<_> = indexes.iter().map(show).collect();
                 format!("[{}]", indexes.join(","))
             }
+            Step::Deref => "^".to_string(),
         };
     }
     text

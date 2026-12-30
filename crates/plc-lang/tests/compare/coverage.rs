@@ -188,10 +188,12 @@ pub fn check(seen: &Seen) {
         .filter(|what| count(what) < LEAST)
         .collect();
     assert!(missing.is_empty(), "seldom or never done: {missing:#?}");
-    // Every instruction is in some program, so the compiler can make all of them.
+    // Every instruction that the compiler emits is in some program.
+    // `CALL_V` and `AS_BLOCK` were added to `plc-vm` in step 2.1 and are emitted from step 2.3.
+    const NOT_EMITTED_YET: &[&str] = &["CALL_V", "AS_BLOCK"];
     let missing: Vec<_> = OPS
         .iter()
-        .filter(|op| !seen.ops.contains(op.name))
+        .filter(|op| !seen.ops.contains(op.name) && !NOT_EMITTED_YET.contains(&op.name))
         .map(|op| op.name)
         .collect();
     assert!(

@@ -440,6 +440,8 @@ pub fn emit(
             numbers: code.numbers.into(),
             indexes: code.indexes.into(),
             cases: code.cases.into(),
+            blocks: Box::default(),
+            families: Box::default(),
             image: image.into(),
             written: all_written,
         }
