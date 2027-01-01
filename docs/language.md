@@ -589,7 +589,7 @@ END_CASE;
 - **R-8.4.6** An instance that isn't called does nothing and keeps all its values. Its timers use R-9.1.4 at the next call.
 - **R-8.4.7** Two instances never share memory.
 - **R-8.4.8** An element of an array of instances is called with its index: `t[i](IN := a);`. The index is evaluated once, before the arguments.
-- **R-8.4.9** An instance that is called nowhere and isn't passed as `VAR_IN_OUT` gives the warning W0102. An array of instances counts as one. For a global instance only the POUs count that the PROGRAM calls, directly or through others. A call counts also when it never runs, such as after `RETURN` or in `IF FALSE`.
+- **R-8.4.9** An instance that is called nowhere and isn't passed as `VAR_IN_OUT` gives the warning W0102. An array of instances counts as one. For a global instance, and for one in a block that runs, only the POUs, methods and properties count that the PROGRAM calls, directly or through others. A call counts also when it never runs, such as after `RETURN` or in `IF FALSE`.
 
 ## 9. Standard library
 
@@ -1291,7 +1291,7 @@ END_FUNCTION_BLOCK
   In the standard no word means `PROTECTED`, in TwinCAT `PUBLIC`. Here it is `PUBLIC`: every program that is right with the rule of the standard is also right with this one, and code from TwinCAT works.
 - **R-17.1.7** `inst.Start(Speed := 30.0)` calls it. Inside the block `Start()` and `THIS.Start()` do the same. The rules of 8.1 to 8.3 hold as for a FUNCTION: with or without names, inputs that are left out get their start value, and a result may be dropped. The method doesn't run the body of the block.
 - **R-17.1.8** The instance stands in front, with its indexes evaluated once and before the arguments: `m[i].Start()`.
-- **R-17.1.9** A call of a method counts for the warning W0102: such an instance is used.
+- **R-17.1.9** A call of a method counts for the warning W0102: such an instance is used. An instance or `ALARM` that only a method calls which nobody calls isn't (R-8.4.9).
 - **R-17.1.10** `PUBLIC PRIVATE PROTECTED INTERNAL OVERRIDE FINAL ABSTRACT GET SET` have a meaning only at the places of this chapter, and are names everywhere else. `END_GET` and `END_SET` become reserved words (E0303). In front of a name they may stand in any order, each once, and at most one of the first four (E0315).
 
 ### 17.2 Properties
@@ -1366,7 +1366,7 @@ END_FUNCTION_BLOCK
 
 ### 17.6 Calls that come back
 
-- **R-17.6.1** A POU, method or property that calls itself is refused (E0312), directly or through others, when each call on the way names a FUNCTION, an instance, `THIS` or `SUPER`. For `THIS` this is looked at with the versions that each block has. When a call through a `VAR_IN_OUT`, a reference or an interface is on the way, it is allowed, because that is normally another instance: a device that starts the next one, or a node that asks its branches.
+- **R-17.6.1** A POU, method or property that calls itself is refused (E0312), directly or through others, when each call on the way names a FUNCTION, an instance, `THIS` or `SUPER`. For `THIS` this is looked at with the versions that each block has, and the same method counts apart for instances of different blocks. So a device can have another device of its base in it and call its methods, also from a method with the same name: that ends by itself. When a call through a `VAR_IN_OUT`, a reference or an interface is on the way, it is allowed, because that is normally another instance: a device that starts the next one, or a node that asks its branches.
 - **R-17.6.2** The compiler follows all calls, with every version that fits (R-17.5.3). When none can come back to itself, it knows how deep they go: at most 32 (R-12.1.4), and nothing can happen when the program runs. When one can come back, at most 128 calls can be open at the same time in a task, with the PROGRAM as the first, and their variables can use `call_memory_kib` of `[limits]`, on top of what each POU needs once: 64 by default, 16 to 1,024. More stops the program (F0007). Each task that can reach such a call gets this memory, and it counts for R-12.2.1. The build prints which call can come back. A row of more than 32 POUs without a call through a `VAR_IN_OUT`, a reference or an interface in it is refused also then (E0604).
 - **R-17.6.3** Each open call has its own variables. When a call comes back to an instance that is in the middle of a method, it finds the variables of the block as they are at that moment.
 

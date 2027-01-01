@@ -166,6 +166,7 @@ The reviewer says at the end whether they would switch real outputs with it. The
 ## 8. Not a part of the language, and still open
 
 - Three small points of an outside check of the tasks, which found no mistake in 12,000 random programs: the status of the terminals (`IO_AI_ERROR` and the others) isn't frozen for a slow run, while R-16.4.1 says "all inputs"; if RESET and START ever came in one turn of the scan, the safe outputs would stay until the first run ends, so clear the outputs whenever a run begins after another state; and F0008 names the task that was starved, and could also name the one that used the slices.
+- Two small points of the outside review of methods: two instances of a block that writes a fixed output write the same one, and nothing warns; and `EXTENDS` of a `FINAL` block can give a second error for the same mistake.
 - Two people who deploy at the same moment: `PUT /api/program?replaces=CRC`, with 409 when another program runs. It must be a query, because `plcctl serve` doesn't pass on unknown headers.
 - One lamp and one reset button for all alarms of a program.
 - The open line at 4.6 in [PLAN.md](../../PLAN.md): small points of the alarm list.

@@ -21,9 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use generator::{program, Rng};
 use interpreter::{Interpreter, Stop, V};
 use plc_lang::lexer::tokenize;
-use plc_lang::{
-    analyze, compile, compile_tasks, listing, FileId, Limits, Severity, SourceFile, TaskSpec,
-};
+use plc_lang::{analyze, compile, compile_tasks, listing, FileId, Limits, SourceFile, TaskSpec};
 use plc_vm::{Artifact, IoBytes, Leaf, Machine, Place, Value, VmError, VmFault};
 
 /// A scan time that isn't a whole number of milliseconds.
@@ -37,8 +35,6 @@ struct Seen {
     statements: u64,
     scans: u64,
     too_long: u64,
-    /// Programs with a call that comes back in a way that is refused.
-    rings: u64,
 }
 
 impl Seen {
@@ -50,7 +46,6 @@ impl Seen {
         self.statements += other.statements;
         self.scans += other.scans;
         self.too_long += other.too_long;
-        self.rings += other.rings;
     }
 }
 
@@ -136,15 +131,7 @@ fn compare(seed: u64, seen: &mut Seen) -> Result<(), String> {
     let program = program(&mut rng);
     let count = program.statements.len() as i16;
     let steps: Vec<_> = (1..=count).chain([0, 0]).chain(1..=count).collect();
-    let artifact = match compiled(&program.text) {
-        // A block whose method calls an instance of its base: the generator can't see that the
-        // same POU is on the way twice (R-17.6.1).
-        Err(why) if is_ring(&program.text) && !why.contains("E0901") => {
-            seen.rings += 1;
-            return Ok(());
-        }
-        other => other?,
-    };
+    let artifact = compiled(&program.text)?;
     run_both(&program.text, &artifact, &steps, &mut rng, seen).map_err(|(step, why)| {
         let statement = match step {
             0 => "all statements",
@@ -152,12 +139,6 @@ fn compare(seed: u64, seen: &mut Seen) -> Result<(), String> {
         };
         format!("step {step}: {statement}\n{why}")
     })
-}
-
-fn is_ring(text: &str) -> bool {
-    let found = analyze(&[file(text)]).diagnostics;
-    let mut errors = found.iter().filter(|d| d.severity() == Severity::Error);
-    errors.all(|d| d.code == "E0312")
 }
 
 /// Why it isn't accepted, or the program, as it comes out of its file.
@@ -296,8 +277,6 @@ fn random_programs_do_the_same_in_both() {
         }
     });
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
-    println!("{} programs with a ring", seen.rings);
-    assert!(seen.rings * 20 < seeds.len() as u64, "{}", seen.rings);
     coverage::check(&seen);
 }
 
@@ -306,8 +285,7 @@ fn random_programs_do_the_same_in_both() {
 fn compare_sliced(seed: u64) -> Result<usize, String> {
     const EVERY: u32 = 300;
     let mut rng = Rng(seed);
-    let main = program(&mut rng).text;
-    let text = main.clone() + "PROGRAM Idle END_PROGRAM\n";
+    let text = program(&mut rng).text + "PROGRAM Idle END_PROGRAM\n";
     let task = |name: &str, every_scans, program: &str| TaskSpec {
         name: name.to_string(),
         every_scans,
@@ -322,10 +300,7 @@ fn compare_sliced(seed: u64) -> Result<usize, String> {
     let whole = made(&[task("idle", 1, "Idle"), task("main", 1, "Main")]);
     let sliced = made(&[task("idle", 1, "Idle"), task("main", EVERY, "Main")]);
     let (Some(whole), Some(sliced)) = (whole, sliced) else {
-        return match is_ring(&main) {
-            true => Ok(0),
-            false => Err("not accepted".to_string()),
-        };
+        return Err("not accepted".to_string());
     };
     let (mut a, mut b) = (
         Machine::new(whole.program.clone()),

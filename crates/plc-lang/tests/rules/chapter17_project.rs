@@ -391,7 +391,7 @@ END_FUNCTION_BLOCK\n";
         (in_block("METHOD FB_EXIT END_METHOD"), "E0204", 6, "start values"),
         (in_block("METHOD M VAR_INST t : INT; END_VAR END_METHOD"), "E0204", 6, "VAR of its block"),
         (in_block("METHOD M VAR t : TON; END_VAR t(); END_METHOD"), "E0305", 6, "keeps nothing"),
-        (in_main("m.Start;"), "E0201", 6, ""),
+        (in_main("m.Start;"), "E0201", 6, "write m.Start();"),
         (in_main("ok := m.Start;"), "E0401", 6, "brackets"),
         (in_main("x := m.Speed();"), "E0501", 6, "PROPERTY"),
         (in_main("m.Speed := 5.0;"), "E0402", 6, "no SET"),

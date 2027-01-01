@@ -345,3 +345,94 @@ fn retained_variables_of_a_base_block() {
     plc.scan();
     assert_eq!(plc.show_all(&paths[..4]), "3 30 1 20000000ns");
 }
+
+/// A device with another one of its base in it. The same methods run for both, and it ends.
+// R-17.6.1
+#[test]
+fn a_device_in_a_device_of_the_same_base() {
+    let text = "FUNCTION_BLOCK A VAR n : INT; END_VAR VAR_INPUT w : INT := 1; END_VAR
+            METHOD Run : INT Run := Step() + 1; END_METHOD METHOD Step : INT n := n + w; Step := n; END_METHOD
+            PROPERTY Sum : INT GET Sum := Step() * 10; END_GET END_PROPERTY n := n + Run(); END_FUNCTION_BLOCK
+        FUNCTION_BLOCK B EXTENDS A VAR inner : A := (w := 5); END_VAR
+            METHOD OVERRIDE Step : INT Step := inner.Run() + SUPER.Step(); END_METHOD
+            METHOD Body inner(); inner.w := inner.Sum; END_METHOD SUPER(); END_FUNCTION_BLOCK
+        FUNCTION_BLOCK C EXTENDS B VAR more : ARRAY[1..2] OF B; END_VAR
+            METHOD OVERRIDE Step : INT VAR i : INT; END_VAR FOR i := 1 TO 2 DO Step := Step + more[i].Run(); END_FOR; Step := Step + SUPER.Step(); END_METHOD SUPER(); END_FUNCTION_BLOCK
+        PROGRAM Main VAR b : B; c : C; x, y : INT; END_VAR x := b.Run(); b.Body(); y := c.Run(); END_PROGRAM";
+    // b: inner.n = 5, inner.Run = 6, b.n = 1, so x = 8. Each B in c gives 8 too, and its own part 7.
+    let mut plc = Plc::new(text);
+    plc.scan();
+    assert_eq!(
+        plc.show_all(&["Main.x", "Main.y", "Main.b.n", "Main.c.n"]),
+        "8 24 1 1"
+    );
+    // inner(): n := 5 + (10 + 1) reads n first, and then Sum adds 5 more.
+    assert_eq!(
+        plc.show_all(&["Main.b.inner.n", "Main.b.inner.w"]),
+        "21 210"
+    );
+    // Nothing of it needs memory for calls that come back.
+    assert_eq!(
+        compile(&[source("src/a.st", text)], &Limits::default()).comes_back,
+        [""; 0]
+    );
+
+    // A real circle through two instances is still refused, and so is one that is 32 deep.
+    let errors = crate::support::errors;
+    let circle = "FUNCTION_BLOCK A METHOD M g.N(); END_METHOD END_FUNCTION_BLOCK FUNCTION_BLOCK B EXTENDS A METHOD N h.M(); END_METHOD END_FUNCTION_BLOCK
+        VAR_GLOBAL g : B; h : A; END_VAR PROGRAM P h.M(); END_PROGRAM";
+    assert!(!errors(circle).is_empty() && errors(circle).iter().all(|(code, _)| *code == "E0312"));
+    let circle = circle.replace("h : A;", "h : B;");
+    assert!(
+        !errors(&circle).is_empty() && errors(&circle).iter().all(|(code, _)| *code == "E0312")
+    );
+    // Each device calls a global one of the block in front of it.
+    let row = |count: usize| {
+        let mut text = "FUNCTION_BLOCK B1 METHOD M END_METHOD END_FUNCTION_BLOCK VAR_GLOBAL g1 : B1; END_VAR\n".to_string();
+        for i in 2..=count {
+            // At most 16 blocks extend each other.
+            let (base, word) = match i % 16 {
+                1 => (String::new(), ""),
+                _ => (format!(" EXTENDS B{}", i - 1), "OVERRIDE "),
+            };
+            text += &format!("FUNCTION_BLOCK B{i}{base} METHOD {word}M g{}.M(); END_METHOD END_FUNCTION_BLOCK VAR_GLOBAL g{i} : B{i}; END_VAR\n", i - 1);
+        }
+        text + &format!("PROGRAM P g{count}.M(); END_PROGRAM")
+    };
+    assert_eq!(result(&row(31), &Limits::default()), Ok(()));
+    let codes: Vec<_> = errors(&row(32)).iter().map(|(code, _)| *code).collect();
+    assert_eq!(codes, ["E0604"]);
+}
+
+// R-8.4.9, R-17.1.9
+#[test]
+fn an_alarm_that_only_an_unused_method_calls() {
+    let warnings = |blocks: &str, call: &str| -> Vec<(&'static str, String)> {
+        let text = format!("{blocks}\nPROGRAM P VAR x : B; END_VAR {call} END_PROGRAM");
+        let found = crate::support::check(&text).into_iter();
+        found.map(|d| (d.code, d.message)).collect()
+    };
+    let blocks = "FUNCTION_BLOCK A VAR Bad : ALARM := (Text := 'x'); t : TON; END_VAR METHOD Watch Bad(); Clock(); END_METHOD METHOD Clock t(); END_METHOD METHOD Other END_METHOD END_FUNCTION_BLOCK
+        FUNCTION_BLOCK B EXTENDS A PROPERTY P : BOOL GET Watch(); END_GET END_PROPERTY END_FUNCTION_BLOCK";
+    let alarm = (
+        "W0102",
+        "the alarm 'Bad' is never called, so it can never come".to_string(),
+    );
+    let timer = (
+        "W0102",
+        "'t' is never called, so it does nothing".to_string(),
+    );
+    assert_eq!(warnings(blocks, "x.Watch();"), []);
+    assert_eq!(warnings(blocks, "IF x.P THEN ; END_IF;"), []);
+    assert_eq!(warnings(blocks, "x.Other();"), [alarm.clone(), timer]);
+    assert_eq!(warnings(blocks, "x.Clock();"), [alarm]);
+    // A block that nobody uses, such as one of a library, and an instance that isn't called.
+    assert_eq!(warnings(&format!("{blocks} FUNCTION_BLOCK C VAR u : TON; END_VAR METHOD M u(); END_METHOD END_FUNCTION_BLOCK"), "x.Watch();"), []);
+    assert_eq!(
+        warnings(blocks, ""),
+        [(
+            "W0102",
+            "'x' is never called, so it does nothing".to_string()
+        )]
+    );
+}

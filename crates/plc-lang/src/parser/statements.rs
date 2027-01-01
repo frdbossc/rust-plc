@@ -355,7 +355,12 @@ impl Parser<'_> {
                 } else {
                     format!("':=' to assign or '(' to call '{name}'")
                 };
-                return Err(self.missing(&what));
+                let is_end = self.is_symbol(Sym::Semicolon);
+                let missing = self.missing(&what);
+                if is_end && !name.contains(['[', '%']) {
+                    self.help(format!("to call a method, write {name}();"));
+                }
+                return Err(missing);
             }
         };
         let value = self.expression()?;

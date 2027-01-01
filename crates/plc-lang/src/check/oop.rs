@@ -2398,48 +2398,18 @@ impl<'a> Checker<'a, '_> {
             }
         }
 
-        let mut pou_active_count = vec![0usize; self.pous.len()];
-        for (u, &(_, pou)) in nodes.iter().enumerate() {
-            if active[u] {
-                pou_active_count[pou] += 1;
-            }
-        }
-
         let static_sccs = graph::components(&static_edges);
         let mut reported_recursion: HashSet<(usize, Span)> = HashSet::new();
         let mut had_static_recursion = false;
-        let mut seen_stamp = vec![0u32; nodes.len()];
-        let mut stamp = 0u32;
-        let mut stack = Vec::new();
         for u in 0..nodes.len() {
             if !active[u] {
                 continue;
             }
             let (_, caller_pou) = nodes[u];
             for (&v, &(callee_pou, span)) in static_edges[u].iter().zip(&edge_meta[u]) {
-                // Otherwise it ends by itself, in another instance (R-17.6.1).
-                let is_circle = static_sccs.of[u] == static_sccs.of[v];
-                let mut is_recursive = is_circle;
-                if !is_recursive && pou_active_count[caller_pou] > 1 {
-                    // Also catch cross-context recursion where `(ctx1, pou)` reaches `(ctx2, pou)`
-                    // using only static/THIS/SUPER calls (e.g. `A.M1 -> THIS.M2 (B.M2) -> g_a.M1`).
-                    stamp += 1;
-                    stack.clear();
-                    seen_stamp[v] = stamp;
-                    stack.push(v);
-                    while let Some(cur) = stack.pop() {
-                        if nodes[cur].1 == caller_pou {
-                            is_recursive = true;
-                            break;
-                        }
-                        for &next in &static_edges[cur] {
-                            if seen_stamp[next] != stamp {
-                                seen_stamp[next] = stamp;
-                                stack.push(next);
-                            }
-                        }
-                    }
-                }
+                // The same POU for an instance of another block isn't the same: a device can call
+                // one of its base. Such a way ends by itself, because there are fewer blocks left.
+                let is_recursive = static_sccs.of[u] == static_sccs.of[v];
                 if is_recursive {
                     had_static_recursion = true;
                     if reported_recursion.insert((caller_pou, span)) {
@@ -2454,14 +2424,7 @@ impl<'a> Checker<'a, '_> {
                             )
                         };
                         self.report(codes::RECURSION, span, message);
-                        let help = match is_circle {
-                            true => "a loop can do this work: FOR or WHILE",
-                            false => {
-                                "another instance of the same block is called on the way; give \
-                                 it to a FUNCTION with a VAR_IN_OUT that calls it, which is allowed"
-                            }
-                        };
-                        self.help(help);
+                        self.help("a loop can do this work: FOR or WHILE");
                     }
                 }
             }
@@ -2880,7 +2843,8 @@ mod verify_findings {
             .filter(|p| crate::diag::severity(p.code) == crate::diag::Severity::Error)
             .map(|p| p.code)
             .collect();
-        assert_eq!(errs, vec!["E0312"]);
+        // B.M1 (A.M1), B.M2 and then A.M1 of another instance, which runs A.M2: it ends.
+        assert_eq!(errs, Vec::<&str>::new());
         assert!(!checked.has_dynamic_recursion);
 
         // Non-recursive when B overrides M1 without calling SUPER.M1().
@@ -2905,7 +2869,7 @@ mod verify_findings {
         assert_eq!(errs2, Vec::<&str>::new());
         assert!(!checked2.has_dynamic_recursion);
 
-        // Recursive when B overrides M1 AND calls SUPER.M1().
+        // The same when B overrides M1 and calls SUPER.M1().
         let rec_super = "
             VAR_GLOBAL g_a : A; END_VAR
             FUNCTION_BLOCK A
@@ -2918,7 +2882,7 @@ mod verify_findings {
             END_FUNCTION_BLOCK
             PROGRAM Main VAR b : B; END_VAR b.M1(); END_PROGRAM
         ";
-        assert_eq!(err_codes(rec_super), vec!["E0312"]);
+        assert_eq!(err_codes(rec_super), Vec::<&str>::new());
     }
 
     #[test]

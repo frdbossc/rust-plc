@@ -590,11 +590,31 @@ impl<'a, 's> Checker<'a, 's> {
     fn unused_instances(&mut self) {
         let runs = self.running_pous();
         // Skip inherited copies on derived FUNCTION_BLOCKs so each declaration is checked once.
-        let locals = self
-            .pous
-            .iter()
-            .flat_map(|pou| &pou.variables[pou.inherited_vars..]);
-        let locals = locals.filter(|v| v.used_in.is_empty());
+        let locals = self.pous.iter().enumerate().flat_map(|(i, pou)| {
+            pou.variables[pou.inherited_vars..]
+                .iter()
+                .map(move |v| (i, v))
+        });
+        // Of a block that runs, only calls count that the program reaches: in its methods, its body
+        // and those of the blocks that extend it. Of another one, any call.
+        let mut is_alive = vec![false; self.pous.len()];
+        for pou in (0..self.pous.len()).filter(|pou| runs[*pou]) {
+            let mut next = match self.pous[pou].role {
+                PouRole::TopLevel => Some(pou),
+                PouRole::Method { owner, .. }
+                | PouRole::PropertyGet { owner, .. }
+                | PouRole::PropertySet { owner, .. } => Some(owner.0 as usize),
+            };
+            while let Some(block) = next {
+                is_alive[block] = true;
+                next = self.pous[block].extends;
+            }
+        }
+        let locals = locals.filter(|(pou, v)| match is_alive[*pou] {
+            true => !v.used_in.iter().any(|user| runs[*user]),
+            false => v.used_in.is_empty(),
+        });
+        let locals = locals.map(|(_, v)| v);
         let globals = self.globals.iter();
         let globals = globals.filter(|v| !v.used_in.iter().any(|pou| runs[*pou]));
         let unused: Vec<_> = globals

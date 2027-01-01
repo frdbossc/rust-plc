@@ -3,11 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use plc_lang::{compile, Limits};
 use plc_vm::{Filter, Value};
 
 use crate::run::*;
-use crate::support::{errors, source};
 
 // R-17.7.1
 #[test]
@@ -253,46 +251,4 @@ fn members_keep_their_value_wherever_they_are_declared() {
         check(&plc, true);
     }
     assert!(kept > 5_000 && moved > 2_000, "{kept} {moved}");
-}
-
-/// What to do when a method calls another instance of the same block on its way.
-// R-17.6.1
-#[test]
-fn the_message_for_another_instance_of_the_same_block() {
-    let text = |call: &str| {
-        format!("FUNCTION_BLOCK A VAR n : INT; END_VAR METHOD M n := n + 1; END_METHOD M(); END_FUNCTION_BLOCK
-FUNCTION_BLOCK B EXTENDS A VAR other : A; END_VAR
-METHOD OVERRIDE M {call} END_METHOD SUPER(); END_FUNCTION_BLOCK
-FUNCTION Body VAR_IN_OUT a : A; END_VAR a(); END_FUNCTION
-PROGRAM Main VAR b : B; END_VAR b(); END_PROGRAM")
-    };
-    let output = compile(&[source("src/a.st", &text("other();"))], &Limits::default());
-    let found: Vec<_> = output
-        .diagnostics
-        .iter()
-        .filter(|d| d.code == "E0312")
-        .collect();
-    assert!(!found.is_empty());
-    for error in found {
-        let help = error.help.as_deref().unwrap_or_default();
-        assert!(help.contains("VAR_IN_OUT"), "{error:?}");
-    }
-    // The help is right.
-    assert_eq!(errors(&text("Body(other);")), []);
-    let mut plc = Plc::new(&text("Body(other);"));
-    plc.scan().scan();
-    assert_eq!(plc.show_all(&["Main.b.other.n", "Main.b.n"]), "2 0");
-    // A real circle still gets the advice of a loop.
-    let output = compile(
-        &[source(
-            "src/a.st",
-            "FUNCTION F F(); END_FUNCTION PROGRAM P F(); END_PROGRAM",
-        )],
-        &Limits::default(),
-    );
-    assert!(output.diagnostics[0]
-        .help
-        .as_deref()
-        .unwrap()
-        .contains("loop"));
 }

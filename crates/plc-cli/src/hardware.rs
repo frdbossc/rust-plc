@@ -646,6 +646,8 @@ fn format_lang_address(addr: LangAddress) -> String {
 /// Only a warning: two blocks of which one runs at a time, such as hand and automatic, are right.
 /// What one POU writes several times is its own business.
 fn check_shared_outputs(writes: &[OutputWrite], warnings: &mut Vec<Diagnostic>) {
+    // The body, methods and properties of a block are one place: `On` and `Off` of an output.
+    let place = |pou: &str| pou.split('.').next().map(str::to_ascii_lowercase);
     let mut first_writer: [[Option<usize>; 8]; OUTPUT_BYTES] = [[None; 8]; OUTPUT_BYTES];
     let mut reported: HashSet<(&str, &str, String)> = HashSet::new();
 
@@ -663,7 +665,7 @@ fn check_shared_outputs(writes: &[OutputWrite], warnings: &mut Vec<Diagnostic>) 
                     None => first_writer[b][usize::from(bit)] = Some(idx),
                     Some(prev_idx) => {
                         let prev = &writes[prev_idx];
-                        if prev.pou == current.pou {
+                        if place(&prev.pou) == place(&current.pou) {
                             continue;
                         }
                         let address = format_overlap_address(prev, current, byte, bit);

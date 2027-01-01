@@ -435,7 +435,7 @@ END_PROGRAM
 #[test]
 fn outputs_in_methods_and_properties_count() {
     let block = "FUNCTION_BLOCK A METHOD On Set(%QB0); END_METHOD METHOD PRIVATE Set VAR_IN_OUT q : BYTE; END_VAR q := 1; END_METHOD
-PROPERTY P : BOOL SET %QX0.1 := P; END_SET END_PROPERTY END_FUNCTION_BLOCK
+PROPERTY P : BOOL SET %QX0.1 := P; END_SET END_PROPERTY %QB0 := 0; END_FUNCTION_BLOCK
 FUNCTION_BLOCK B EXTENDS A PROPERTY OVERRIDE P : BOOL SET %QX0.1 := NOT P; END_SET END_PROPERTY END_FUNCTION_BLOCK\n";
     for (statements, expected) in [
         (
@@ -451,6 +451,8 @@ FUNCTION_BLOCK B EXTENDS A PROPERTY OVERRIDE P : BOOL SET %QX0.1 := NOT P; END_S
             vec!["%QX0.1 is written in both A.P.SET and B.P.SET"],
         ),
         ("b.On(); a.On();", vec![]),
+        // One block: its methods, properties and body are one place.
+        ("a.On(); a.P := TRUE; a();", vec![]),
     ] {
         let project = Folder::project();
         let main = format!("PROGRAM Main VAR a : A; b : B; END_VAR {statements} END_PROGRAM");

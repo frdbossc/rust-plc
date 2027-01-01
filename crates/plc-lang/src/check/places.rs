@@ -460,7 +460,7 @@ impl<'a> Checker<'a, '_> {
     fn method_needs_brackets(&mut self, name: &ast::Name) -> Reported {
         let message = format!("'{}' is a METHOD and needs brackets", name.text);
         let reported = self.report(codes::TYPE_MISMATCH, name.span, message);
-        self.help(format!("call it: {}(...)", name.text));
+        self.help(format!("write {}() to call it", name.text));
         reported
     }
 
