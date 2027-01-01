@@ -270,10 +270,11 @@ fn compiles(files: &[SourceFile]) -> Option<&'static str> {
 
 /// Valid programs: with every kind of part and statement, and with constants and types that need
 /// each other.
-const VALID: [&str; 3] = [
+const VALID: [&str; 4] = [
     include_str!("programs/all_statements.st"),
     include_str!("programs/constants.st"),
     include_str!("programs/objects.st"),
+    include_str!("programs/comes_back.st"),
 ];
 
 /// Valid syntax covering Chapters 17 & 18 (methods, properties, inheritance, interfaces,

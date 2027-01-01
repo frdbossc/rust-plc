@@ -1,7 +1,7 @@
 //! Chapter 17 in a program that runs. Most cases stand in `tests/tables/objects.txt`.
 
 use plc_lang::{compile, compile_tasks, Limits, TaskSpec};
-use plc_vm::{IoBytes, Machine};
+use plc_vm::{Filter, IoBytes, Machine, Value};
 
 use crate::run::*;
 use crate::support::source;
@@ -316,4 +316,32 @@ fn a_call_that_no_way_leads_to_writes_nothing() {
     // One way is enough, whichever is looked at first.
     assert_eq!(written("a.N(); REPEAT RETURN; UNTIL a.L() END_REPEAT;"), 1);
     assert_eq!(written("a.L(); REPEAT RETURN; UNTIL a.N() END_REPEAT;"), 1);
+}
+
+/// Retained variables of a base block come back, each in its own instance. The rules of 17.7
+/// have their tests in step 2.4.
+#[test]
+fn retained_variables_of_a_base_block() {
+    let text = "FUNCTION_BLOCK A VAR RETAIN Hours : DINT; END_VAR VAR Lost : DINT; END_VAR VAR RETAIN t : TON; END_VAR
+            METHOD Run Hours := Hours + 1; Lost := Lost + 1; t(IN := TRUE, PT := T#1s); END_METHOD END_FUNCTION_BLOCK
+        FUNCTION_BLOCK B EXTENDS A VAR RETAIN Own : DINT; END_VAR METHOD OVERRIDE Run SUPER.Run(); Own := Own + 10; END_METHOD END_FUNCTION_BLOCK
+        PROGRAM Main VAR a, b : B; twice : BOOL; END_VAR a.Run(); IF twice THEN b.Run(); END_IF; END_PROGRAM";
+    let mut plc = Plc::new(text);
+    plc.scan();
+    plc.step("Main.twice", Value::Bool(true), &[]);
+    let paths = [
+        "Main.a.Hours",
+        "Main.a.Own",
+        "Main.a.Lost",
+        "Main.a.t.ET",
+        "Main.b.Hours",
+        "Main.b.Own",
+        "Main.b.Lost",
+        "Main.b.t.ET",
+    ];
+    assert_eq!(plc.show_all(&paths), "2 20 2 10000000ns 1 10 1 0ns");
+    let mut plc = plc.change_to(Plc::new(text), Filter::Retained);
+    assert_eq!(plc.show_all(&paths), "2 20 0 10000000ns 1 10 0 0ns");
+    plc.scan();
+    assert_eq!(plc.show_all(&paths[..4]), "3 30 1 20000000ns");
 }

@@ -408,10 +408,11 @@ fn a_run_that_is_cut_in_slices_does_the_same() {
 
 /// Programs with every kind of part, declaration and statement, and with constants and types that
 /// need each other, written by hand.
-const VALID: [&str; 3] = [
+const VALID: [&str; 4] = [
     include_str!("../programs/all_statements.st"),
     include_str!("../programs/constants.st"),
     include_str!("../programs/objects.st"),
+    include_str!("../programs/comes_back.st"),
 ];
 
 /// One or two words of it become other words of it. Many of those programs are still right,

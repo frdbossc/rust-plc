@@ -22,6 +22,12 @@ cargo +nightly fuzz run scenario_parse -- -max_total_time=60
 cargo +nightly fuzz run retain_decode -- -max_total_time=60
 ```
 
+The programs in `crates/plc-lang/tests/programs` have every kind of part and statement, with methods, inheritance and calls that come back. They are good seeds, as a second folder that only is read:
+
+```bash
+cargo +nightly fuzz run lang_compile fuzz/corpus/lang_compile crates/plc-lang/tests/programs -- -max_total_time=60
+```
+
 ## Lock-free buffer verification (`plc-rt::spsc` & `plc-rt::triple_buffer`)
 
 ```bash

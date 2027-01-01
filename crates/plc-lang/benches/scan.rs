@@ -28,6 +28,13 @@ FUNCTION_BLOCK Calls VAR_INPUT x : DINT; END_VAR VAR_OUTPUT y : DINT; END_VAR
     y := Add(x, 1); y := Add(y, x); y := Add(y, 2); y := Add(x, y); END_FUNCTION_BLOCK
 ";
 
+/// What an older compiler may not know. Only for the kinds that need it.
+const METHODS: &str = "FUNCTION_BLOCK Base VAR x : DINT; END_VAR
+    METHOD Add1 x := x + 1; END_METHOD METHOD Add2 VAR_INPUT n : DINT; END_VAR x := x + n; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK Derived EXTENDS Base METHOD OVERRIDE Add1 x := x + 2; END_METHOD END_FUNCTION_BLOCK
+FUNCTION Both VAR_IN_OUT b : Base; END_VAR b.Add1(); b.Add1(); b.Add1(); b.Add1(); END_FUNCTION
+";
+
 /// The variables stand in this section. Those with other names are in `VAR`.
 fn variables(section: &str) -> String {
     let mut text = section.to_string();
@@ -56,7 +63,7 @@ fn integers(n: usize, text: &mut String) -> usize {
     1
 }
 
-const KINDS: [Kind; 17] = [
+const KINDS: [Kind; 19] = [
     ("integers", "VAR", integers),
     ("integers, VAR_TEMP", "VAR_TEMP", integers),
     ("booleans", "VAR", |n, text| {
@@ -132,6 +139,14 @@ const KINDS: [Kind; 17] = [
         *text += "t := Name(s);\n";
         2
     }),
+    ("method", "VAR", |n, text| {
+        let _ = writeln!(text, "h[{}].Add1();", n % 10);
+        2
+    }),
+    ("method by VAR_IN_OUT", "VAR", |n, text| {
+        let _ = writeln!(text, "Both(h[{}]);", n % 10);
+        9
+    }),
 ];
 
 fn main() {
@@ -141,6 +156,9 @@ fn main() {
     );
     for (name, section, write) in KINDS {
         let mut text = format!("{PARTS}PROGRAM Main\n{}", variables(section));
+        if name.starts_with("method") {
+            text = format!("{METHODS}{text}VAR h : ARRAY[0..9] OF Derived; d : Base; END_VAR\n");
+        }
         let (mut count, mut n) = (0, 0);
         while count < STATEMENTS {
             count += write(n, &mut text);
