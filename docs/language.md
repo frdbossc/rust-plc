@@ -1374,7 +1374,7 @@ END_FUNCTION_BLOCK
 
 - **R-17.7.1** The variables of `A` have the path of the instance and their own name: `Main.c.Starts`. Which block declares them doesn't show.
 - **R-17.7.2** So for R-14.1.1 the type of the instance is `Belt`, and all variables are compared by name. A variable that moves from `B` to `A` keeps its value.
-- **R-17.7.3** An online change can change, add and remove methods, properties and `EXTENDS`.
+- **R-17.7.3** An online change can change, add and remove methods, properties and `EXTENDS`. It waits for a run that is in the middle of a method, as for every run (R-16.7.1).
 
 | New code | Meaning |
 |---|---|

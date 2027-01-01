@@ -232,3 +232,80 @@ END_PROGRAM
 @output 0 1
 @output 1 147
 @output 66 128
+
+=== a member moves to the base and back
+FUNCTION_BLOCK A VAR aa : INT; END_VAR METHOD M aa := aa + 1; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A VAR bb : INT; t : TON; w : ALARM := (Text := 'w'); END_VAR METHOD N bb := bb + 10; t(IN := TRUE, PT := T#35ms); w(Signal := t.Q); END_METHOD END_FUNCTION_BLOCK
+PROGRAM Main VAR x, y : B; END_VAR x.M(); x.N(); END_PROGRAM
+@scans 2
+@then Main.x.t.ET = 10000000ns
+@change
+FUNCTION_BLOCK A VAR w : ALARM := (Text := 'w'); t : TON; bb : INT; aa : INT; END_VAR METHOD M aa := aa + 1; END_METHOD METHOD N bb := bb + 10; t(IN := TRUE, PT := T#35ms); w(Signal := t.Q); END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A END_FUNCTION_BLOCK
+PROGRAM Main VAR x, y : B; END_VAR x.M(); x.N(); END_PROGRAM
+@scans 3
+@then Main.x.aa = 5
+@then Main.x.bb = 50
+@then Main.x.t.Q = TRUE
+@then Main.x.w.Active = TRUE
+@then Main.y.bb = 0
+@change
+FUNCTION_BLOCK A VAR aa : INT; END_VAR METHOD M aa := aa + 1; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A VAR t : TON; bb : INT; w : ALARM := (Text := 'w'); END_VAR METHOD N bb := bb + 10; t(IN := TRUE, PT := T#35ms); w(Signal := t.Q); END_METHOD END_FUNCTION_BLOCK
+PROGRAM Main VAR x, y : B; END_VAR x.M(); x.N(); END_PROGRAM
+@scans 1
+@then Main.x.aa = 6
+@then Main.x.bb = 60
+@then Main.x.t.ET = 35000000ns
+@then Main.x.w.Active = TRUE
+
+=== EXTENDS is taken away and comes back
+FUNCTION_BLOCK A VAR aa, c : INT; END_VAR METHOD M aa := aa + 1; c := c + 1; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A VAR bb : INT; END_VAR bb := bb + 1; END_FUNCTION_BLOCK
+PROGRAM Main VAR x : B; END_VAR x(); x.M(); END_PROGRAM
+@scans 3
+@change
+FUNCTION_BLOCK B VAR bb, aa : INT; END_VAR METHOD M aa := aa + 100; END_METHOD bb := bb + 1; END_FUNCTION_BLOCK
+PROGRAM Main VAR x : B; END_VAR x(); x.M(); END_PROGRAM
+@then Main.x.aa = 103
+@then Main.x.bb = 4
+@change
+FUNCTION_BLOCK A VAR aa, c : INT; END_VAR METHOD M aa := aa + 1; c := c + 1; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A VAR bb : INT; END_VAR bb := bb + 1; END_FUNCTION_BLOCK
+PROGRAM Main VAR x : B; END_VAR x(); x.M(); END_PROGRAM
+@then Main.x.aa = 104
+@then Main.x.bb = 5
+@then Main.x.c = 1
+
+=== another base with the same names
+FUNCTION_BLOCK A VAR v : INT; w : INT; END_VAR METHOD M v := v + 1; w := w + 1; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK C VAR w : DINT; v : INT; END_VAR METHOD M v := v + 10; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A END_FUNCTION_BLOCK
+PROGRAM Main VAR x : B; y : C; END_VAR x.M(); y.M(); END_PROGRAM
+@scans 2
+@change
+FUNCTION_BLOCK A VAR v : INT; w : INT; END_VAR METHOD M v := v + 1; w := w + 1; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK C VAR w : DINT; v : INT; END_VAR METHOD M v := v + 10; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS C END_FUNCTION_BLOCK
+PROGRAM Main VAR x : B; y : C; END_VAR x.M(); y.M(); END_PROGRAM
+@then Main.x.v = 12
+@then Main.x.w = 0
+@then Main.y.v = 30
+
+=== a version comes and goes and the instance is the same one
+FUNCTION_BLOCK A VAR v : INT; END_VAR METHOD M v := v + 1; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A END_FUNCTION_BLOCK
+FUNCTION F VAR_IN_OUT a : A; END_VAR a.M(); END_FUNCTION
+PROGRAM Main VAR x : B; END_VAR F(x); END_PROGRAM
+@change
+FUNCTION_BLOCK A VAR v : INT; END_VAR METHOD M v := v + 1; END_METHOD PROPERTY P : INT GET P := 2 * v; END_GET END_PROPERTY END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A METHOD OVERRIDE M v := v + 10; SUPER.M(); v := v + THIS.P; END_METHOD END_FUNCTION_BLOCK
+FUNCTION F VAR_IN_OUT a : A; END_VAR a.M(); END_FUNCTION
+PROGRAM Main VAR x : B; END_VAR F(x); END_PROGRAM
+@then Main.x.v = 36
+@change
+FUNCTION_BLOCK A VAR v : INT; END_VAR METHOD M v := v + 1; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A END_FUNCTION_BLOCK
+FUNCTION F VAR_IN_OUT a : A; END_VAR a.M(); END_FUNCTION
+PROGRAM Main VAR x : B; END_VAR F(x); END_PROGRAM
+@then Main.x.v = 37

@@ -165,6 +165,93 @@ END_PROGRAM
     assert!(plc.runtime.shutdown());
 }
 
+/// A slow task is in the middle of a method when the change comes. The new program has the same
+/// members in another block. Paths, alarms and values don't show that.
+// R-17.7.1, R-17.7.2, R-17.7.3
+#[test]
+fn online_change_of_a_base_block_while_a_slow_task_runs_its_method() {
+    let project = Project::new("VAR Boot : INT; END_VAR");
+    let plc = project.start();
+    let program = |blocks: &str| {
+        let text = format!(
+            "{blocks}
+PROGRAM Fast
+VAR Count : DINT; END_VAR
+    Count := Count + 1;
+END_PROGRAM
+PROGRAM Slow
+VAR d : ARRAY[1..2] OF Device; END_VAR
+    d[2].Work(2000);
+END_PROGRAM"
+        );
+        let tasks = [task("fast", 1, &["Fast"]), task("slow", 8, &["Slow"])];
+        compile_with(&text, &slice_limits(5_000), &tasks).encode()
+    };
+    let old = program(
+        "FUNCTION_BLOCK Base VAR Sum, Runs : DINT; END_VAR
+METHOD Work VAR_INPUT n : DINT; END_VAR VAR i : DINT; END_VAR FOR i := 1 TO n DO Step(); END_FOR; Runs := Runs + 1; END_METHOD
+METHOD Step END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK Device EXTENDS Base VAR t : TON; Bad : ALARM := (Text := 'old'); END_VAR
+METHOD OVERRIDE Step Sum := Sum + 1; t(IN := TRUE, PT := T#1h); Bad(Signal := TRUE); END_METHOD END_FUNCTION_BLOCK",
+    );
+    let new = program(
+        "FUNCTION_BLOCK Root VAR Bad : ALARM := (Text := 'new'); More : DINT := 5; t : TON; END_VAR
+METHOD Step t(IN := TRUE, PT := T#1h); Bad(Signal := TRUE); END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK Device EXTENDS Root VAR Runs, Sum : DINT; END_VAR
+METHOD Work VAR_INPUT n : DINT; END_VAR VAR i : DINT; END_VAR FOR i := 1 TO n DO Step(); Sum := Sum + 1; END_FOR; Runs := Runs + 1; END_METHOD
+END_FUNCTION_BLOCK",
+    );
+    let number = |name: &str| plc.variable(&format!("Slow.d[2].{name}")).as_i64().unwrap();
+    plc.call("PUT", "/api/program", &old).ok();
+    for next in [&new, &old, &new] {
+        plc.wait_for("/api/status", |s| {
+            s["tasks"][1]["ends"].as_u64() >= Some(2) && s["tasks"][1]["open_ms"].is_u64()
+        });
+        let before = (number("Sum"), number("Runs"));
+        plc.call("PUT", "/api/program", next).ok();
+        plc.wait_for("/api/variables/Slow.d[2].Runs", |v| {
+            v["value"].as_i64() > Some(before.1)
+        });
+        // One page is from one moment. Each run adds 2,000, and the change has cut none off: that
+        // would leave a piece of a run in the sum.
+        let page = plc.get("/api/variables?prefix=Slow.d[2]");
+        let value = |name: &str| {
+            let all = page["variables"].as_array().unwrap();
+            let path = format!("Slow.d[2].{name}");
+            let found = all.iter().find(|v| v["name"] == path.as_str());
+            found.unwrap_or_else(|| panic!("{path} in {page}"))["value"]
+                .as_i64()
+                .unwrap()
+        };
+        let (sum, runs) = (value("Sum"), value("Runs"));
+        assert!(sum >= before.0 && runs > before.1, "{before:?} {page}");
+        assert!(
+            (2_000 * runs..=2_000 * (runs + 1)).contains(&sum),
+            "{sum} {runs}"
+        );
+        // That of the other instance has never run.
+        assert_ne!(
+            plc.variable("Slow.d[2].t.ET"),
+            plc.variable("Slow.d[1].t.ET")
+        );
+        assert_eq!(plc.variable("Slow.d[1].Runs"), 0);
+        let alarms = plc.get("/api/alarms");
+        let names: Vec<_> = alarms["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["name"].clone())
+            .collect();
+        assert_eq!(names, ["Slow.d[2].Bad"]);
+    }
+    assert_eq!(number("More"), 5);
+    // A tool can write an inherited member, by its path.
+    plc.put("/api/variables/Slow.d[1].More", json!({ "value": 77 }))
+        .ok();
+    assert_eq!(plc.variable("Slow.d[1].More"), 77);
+    assert!(plc.runtime.shutdown());
+}
+
 // R-16.7.3
 #[test]
 fn online_change_adds_moves_removes_tasks_and_refuses_wrong_scan_us() {

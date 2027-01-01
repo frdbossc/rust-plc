@@ -1,0 +1,51 @@
+name = "A belt in the middle loses its contact: all devices stop, with one alarm"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.2" = true }
+
+[[step]]
+set = { "%IX0.1" = true }
+expect = { "%QX0.5" = true, "%QX0.4" = false }
+
+[[step]]
+set = { "%IX0.1" = false }
+
+[[step]]
+set = { "%IX1.5" = true }
+expect = { "%QX0.4" = true }
+
+[[step]]
+set = { "%IX1.4" = true }
+expect = { "%QX0.3" = true }
+
+[[step]]
+set = { "%IX1.3" = true }
+expect = { "%QX1.1" = true }
+
+[[step]]
+set = { "%IW66" = 14000 }
+expect = { "%QX0.2" = true }
+
+[[step]]
+set = { "%IX1.2" = true }
+expect = { "%QX0.1" = true }
+
+[[step]]
+set = { "%IX1.1" = true }
+expect = { "%QX0.0" = true }
+
+[[step]]
+set = { "%IX1.0" = true }
+expect = { "%QX1.0" = true }
+
+[[step]]
+set = { "%IW64" = 14000 }
+
+# Those in front of it stop in the same scan.
+[[step]]
+set = { "%IX1.2" = false }
+expect = { "%QX0.2" = false, "%QX0.1" = false, "%QX0.0" = false, "%QX1.0" = false, "%QX1.2" = true, "Main.Belts[3].NotRunning.Active" = true, "Main.Belts[2].NotRunning.Active" = false }
+
+# The others one scan later.
+[[step]]
+expect = { "%QX0.0" = false, "%QX0.1" = false, "%QX0.2" = false, "%QX0.3" = false, "%QX0.4" = false, "%QX0.5" = false, "%QX1.0" = false, "%QX1.1" = false, "%QX1.2" = true }

@@ -92,7 +92,7 @@ After a crash, SIGKILL or a power failure, nothing here can turn an output off a
 
 ## Not there yet
 
-- No methods, interfaces or pointers in the language, and one PROGRAM in each project.
+- No interfaces, references or namespaces in the language yet. Methods, properties, `EXTENDS` and several tasks are there.
 - The program tab of the web page shows blocks that are stored in the browser, not the program of the PLC. Don't trust its "Code in sync", its compare view and its safety check yet. Use `plcctl deploy --plan`, which asks the PLC.
 - Programs can't move servo axes.
 - The API has no login. It listens on this computer only, unless you change that. Don't open it to a network.
@@ -101,7 +101,7 @@ After a crash, SIGKILL or a power failure, nothing here can turn an output off a
 
 | Folder | Content |
 |---|---|
-| `examples/` | Two complete projects |
+| `examples/` | Complete projects: a sorter, a heater, a press with two tasks, and a line of devices with a base block |
 | `crates/plc-lang` | Compiler |
 | `crates/plc-vm` | Checks and runs compiled programs |
 | `crates/plc-project` | Reads the project files |

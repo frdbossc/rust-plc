@@ -1,0 +1,51 @@
+name = "Safety relay off: everything off. When it comes back, nothing starts by itself"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.2" = true }
+
+[[step]]
+set = { "%IX0.1" = true }
+expect = { "%QX0.5" = true, "%QX0.4" = false }
+
+[[step]]
+set = { "%IX0.1" = false }
+
+[[step]]
+set = { "%IX1.5" = true }
+expect = { "%QX0.4" = true }
+
+[[step]]
+set = { "%IX1.4" = true }
+expect = { "%QX0.3" = true }
+
+[[step]]
+set = { "%IX1.3" = true }
+expect = { "%QX1.1" = true }
+
+[[step]]
+set = { "%IW66" = 14000 }
+expect = { "%QX0.2" = true }
+
+[[step]]
+set = { "%IX1.2" = true }
+expect = { "%QX0.1" = true }
+
+[[step]]
+set = { "%IX1.1" = true }
+expect = { "%QX0.0" = true }
+
+[[step]]
+set = { "%IX1.0" = true }
+expect = { "%QX1.0" = true }
+
+[[step]]
+set = { "%IW64" = 14000 }
+
+[[step]]
+set = { "%IX0.0" = false }
+expect = { "%QX0.0" = false, "%QX0.1" = false, "%QX0.2" = false, "%QX0.3" = false, "%QX0.4" = false, "%QX0.5" = false, "%QX1.0" = false, "%QX1.1" = false, "%QX1.2" = false, "Main.SafetyAlarm.Active" = true }
+
+[[step]]
+set = { "%IX1.0" = false, "%IX1.1" = false, "%IX1.2" = false, "%IX1.3" = false, "%IX1.4" = false, "%IX1.5" = false, "%IW64" = 0, "%IW66" = 0, "%IX0.0" = true }
+run_ms = 1000
+expect = { "%QX0.0" = false, "%QX0.1" = false, "%QX0.2" = false, "%QX0.3" = false, "%QX0.4" = false, "%QX0.5" = false, "%QX1.0" = false, "%QX1.1" = false, "%QX1.2" = false, "Main.SafetyAlarm.Active" = false }

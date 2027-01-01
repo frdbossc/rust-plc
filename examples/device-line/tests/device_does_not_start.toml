@@ -1,0 +1,43 @@
+name = "A belt without a contact: a fault after 3 s, and everything stops"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.2" = true }
+
+[[step]]
+set = { "%IX0.1" = true }
+expect = { "%QX0.5" = true, "%QX0.4" = false }
+
+[[step]]
+set = { "%IX0.1" = false }
+
+[[step]]
+set = { "%IX1.5" = true }
+expect = { "%QX0.4" = true }
+
+[[step]]
+set = { "%IX1.4" = true }
+expect = { "%QX0.3" = true }
+
+[[step]]
+run_ms = 2999
+expect = { "%QX0.3" = true, "%QX1.2" = false }
+
+[[step]]
+run_ms = 3
+expect = { "%QX0.0" = false, "%QX0.1" = false, "%QX0.2" = false, "%QX0.3" = false, "%QX0.4" = false, "%QX0.5" = false, "%QX1.0" = false, "%QX1.1" = false, "%QX1.2" = true, "Main.Belts[4].NotRunning.Active" = true, "Main.Belts[5].NotRunning.Active" = false }
+
+# No start with a fault.
+[[step]]
+set = { "%IX1.5" = false, "%IX1.4" = false, "%IX0.1" = true }
+run_ms = 100
+expect = { "%QX0.0" = false, "%QX0.1" = false, "%QX0.2" = false, "%QX0.3" = false, "%QX0.4" = false, "%QX0.5" = false, "%QX1.0" = false, "%QX1.1" = false, "%QX1.2" = true }
+
+# A reset starts nothing.
+[[step]]
+set = { "%IX0.1" = false, "%IX0.3" = true }
+run_ms = 100
+expect = { "%QX0.0" = false, "%QX0.1" = false, "%QX0.2" = false, "%QX0.3" = false, "%QX0.4" = false, "%QX0.5" = false, "%QX1.0" = false, "%QX1.1" = false, "%QX1.2" = false, "Main.Belts[4].NotRunning.Active" = false, "Main.Belts[4].NotRunning.Waiting" = false }
+
+[[step]]
+set = { "%IX0.1" = true }
+expect = { "%QX0.5" = true }

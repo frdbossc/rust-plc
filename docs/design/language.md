@@ -1214,7 +1214,7 @@ Each step ends with `cargo xtask ci` green, takes its rules out of `rules-pendin
 | 2.1 | parser and printer for all of chapters 17 and 18 | VM: families, `AS_BLOCK`, `CALL_V`, verifier, made-up files | both alone, with their own tests |
 | 2.2 | checker: methods, properties, who can use what | checker: `EXTENDS`, versions, `THIS`, `SUPER`, recursion for each block | after a common start with the names of a block |
 | 2.3 | layout, emitter, `complete`, F0007 | second interpreter, generator with classes, table by hand | both agree |
-| 2.4 | online change, retain, paths | an example; review | |
+| 2.4 | online change, retain, paths: nothing to build, all of it goes by name | proofs, an example; review | |
 | **3. Interfaces** | | | |
 | 3.1 | references and interfaces in `Symbols`, in the plan, the translation in the scan, the API and tests of a project | checker for chapter 18 | |
 | 3.2 | emitter, `?=`, F0006 | interpreter, generator, the line of fifty devices as an example; review | |
@@ -1371,6 +1371,8 @@ END_VAR
     END_FOR;
 END_PROGRAM
 ```
+
+**What exists now.** `examples/device-line` is this line with eight devices and without interfaces: a FUNCTION takes each device as `VAR_IN_OUT` of the base block, and the PROGRAM names them in the order of the machine. Step 3.2 can turn that into the list above. The example has more than this text: a contactor that sticks, no start by itself after a reset, and a count of the starts that is retained. Two things that this text leaves out showed there: `Now` keeps its value in a STOP while the outputs go off, so the first scan must stop all devices; and a fault must take the order to run away, or the line starts again with the reset.
 
 **Judgement.** This is what the user asked for: fifty devices, one loop, and a new kind of device in ten lines. In TIA the same machine is fifty calls, or an array for each kind with a loop for each. A few things showed while writing.
 

@@ -2417,7 +2417,9 @@ impl<'a> Checker<'a, '_> {
             }
             let (_, caller_pou) = nodes[u];
             for (&v, &(callee_pou, span)) in static_edges[u].iter().zip(&edge_meta[u]) {
-                let mut is_recursive = static_sccs.of[u] == static_sccs.of[v];
+                // Otherwise it ends by itself, in another instance (R-17.6.1).
+                let is_circle = static_sccs.of[u] == static_sccs.of[v];
+                let mut is_recursive = is_circle;
                 if !is_recursive && pou_active_count[caller_pou] > 1 {
                     // Also catch cross-context recursion where `(ctx1, pou)` reaches `(ctx2, pou)`
                     // using only static/THIS/SUPER calls (e.g. `A.M1 -> THIS.M2 (B.M2) -> g_a.M1`).
@@ -2452,7 +2454,14 @@ impl<'a> Checker<'a, '_> {
                             )
                         };
                         self.report(codes::RECURSION, span, message);
-                        self.help("a loop can do this work: FOR or WHILE");
+                        let help = match is_circle {
+                            true => "a loop can do this work: FOR or WHILE",
+                            false => {
+                                "another instance of the same block is called on the way; give \
+                                 it to a FUNCTION with a VAR_IN_OUT that calls it, which is allowed"
+                            }
+                        };
+                        self.help(help);
                     }
                 }
             }

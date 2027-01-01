@@ -1,0 +1,63 @@
+name = "A belt fails and two motors go on although they are off: all three are in the list"
+
+[[step]]
+set = { "%IX0.0" = true, "%IX0.2" = true }
+
+[[step]]
+set = { "%IX0.1" = true }
+expect = { "%QX0.5" = true, "%QX0.4" = false }
+
+[[step]]
+set = { "%IX0.1" = false }
+
+[[step]]
+set = { "%IX1.5" = true }
+expect = { "%QX0.4" = true }
+
+[[step]]
+set = { "%IX1.4" = true }
+expect = { "%QX0.3" = true }
+
+[[step]]
+set = { "%IX1.3" = true }
+expect = { "%QX1.1" = true }
+
+[[step]]
+set = { "%IW66" = 14000 }
+expect = { "%QX0.2" = true }
+
+[[step]]
+set = { "%IX1.2" = true }
+expect = { "%QX0.1" = true }
+
+[[step]]
+set = { "%IX1.1" = true }
+expect = { "%QX0.0" = true }
+
+[[step]]
+set = { "%IX1.0" = true }
+expect = { "%QX1.0" = true }
+
+[[step]]
+set = { "%IW64" = 14000 }
+
+# Belt 1 is told to stop in this scan, because belt 5 behind it has stopped. So it has no fault of its own.
+[[step]]
+set = { "%IX1.0" = false, "%IX1.4" = false }
+expect = { "%QX1.2" = true, "Main.Belts[5].NotRunning.Active" = true }
+
+[[step]]
+expect = { "%QX0.0" = false, "%QX0.1" = false, "%QX0.2" = false, "%QX0.3" = false, "%QX0.4" = false, "%QX0.5" = false, "%QX1.0" = false, "%QX1.1" = false, "%QX1.2" = true, "Main.Belts[1].NotRunning.Active" = false }
+
+# Belt 6 and the incline go on although they are off.
+[[step]]
+set = { "%IX1.1" = false, "%IX1.2" = false, "%IX1.3" = false, "%IW64" = 0 }
+run_ms = 2100
+expect = { "Main.Belts[6].StillRunning.Active" = true, "Main.Incline.StillRunning.Active" = true, "Main.Belts[5].NotRunning.Active" = true }
+
+[[step]]
+set = { "%IX1.5" = false, "%IW66" = 0 }
+
+[[step]]
+set = { "%IX0.3" = true }
+expect = { "%QX1.2" = false }

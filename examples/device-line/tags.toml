@@ -1,0 +1,148 @@
+# Names for the inputs and outputs.
+
+format_version = 1
+
+[[tags]]
+name = "Safety.RelayOn"
+address = "%IX0.0"
+type = "BOOL"
+safety = true
+comment = "Contact of the external safety relay"
+
+[[tags]]
+name = "Panel.Start"
+address = "%IX0.1"
+type = "BOOL"
+comment = "Start button"
+
+[[tags]]
+name = "Panel.StopNotPressed"
+address = "%IX0.2"
+type = "BOOL"
+comment = "Stop button, normally closed: off when pressed"
+
+[[tags]]
+name = "Panel.Reset"
+address = "%IX0.3"
+type = "BOOL"
+comment = "Reset button, after a fault"
+
+[[tags]]
+name = "Belt1.Contact"
+address = "%IX1.0"
+type = "BOOL"
+comment = "Contact of the contactor of belt 1"
+
+[[tags]]
+name = "Belt2.Contact"
+address = "%IX1.1"
+type = "BOOL"
+comment = "Contact of the contactor of belt 2"
+
+[[tags]]
+name = "Belt3.Contact"
+address = "%IX1.2"
+type = "BOOL"
+comment = "Contact of the contactor of belt 3"
+
+[[tags]]
+name = "Belt4.Contact"
+address = "%IX1.3"
+type = "BOOL"
+comment = "Contact of the contactor of belt 4"
+
+[[tags]]
+name = "Belt5.Contact"
+address = "%IX1.4"
+type = "BOOL"
+comment = "Contact of the contactor of belt 5"
+
+[[tags]]
+name = "Belt6.Contact"
+address = "%IX1.5"
+type = "BOOL"
+comment = "Contact of the contactor of belt 6"
+
+[[tags]]
+name = "Belt1.On"
+address = "%QX0.0"
+type = "BOOL"
+comment = "Contactor of belt 1"
+
+[[tags]]
+name = "Belt2.On"
+address = "%QX0.1"
+type = "BOOL"
+comment = "Contactor of belt 2"
+
+[[tags]]
+name = "Belt3.On"
+address = "%QX0.2"
+type = "BOOL"
+comment = "Contactor of belt 3"
+
+[[tags]]
+name = "Belt4.On"
+address = "%QX0.3"
+type = "BOOL"
+comment = "Contactor of belt 4"
+
+[[tags]]
+name = "Belt5.On"
+address = "%QX0.4"
+type = "BOOL"
+comment = "Contactor of belt 5"
+
+[[tags]]
+name = "Belt6.On"
+address = "%QX0.5"
+type = "BOOL"
+comment = "Contactor of belt 6"
+
+[[tags]]
+name = "Infeed.On"
+address = "%QX1.0"
+type = "BOOL"
+comment = "Infeed drive on"
+
+[[tags]]
+name = "Incline.On"
+address = "%QX1.1"
+type = "BOOL"
+comment = "Incline drive on"
+
+[[tags]]
+name = "Panel.AlarmLamp"
+address = "%QX1.2"
+type = "BOOL"
+comment = "On while a device is faulted"
+
+[[tags]]
+name = "Panel.RunLamp"
+address = "%QX1.3"
+type = "BOOL"
+comment = "The program runs"
+
+[[tags]]
+name = "Infeed.Speed"
+address = "%IW64"
+type = "INT"
+comment = "0..30000 = 0..100 %"
+
+[[tags]]
+name = "Incline.Speed"
+address = "%IW66"
+type = "INT"
+comment = "0..30000 = 0..100 %"
+
+[[tags]]
+name = "Infeed.Setpoint"
+address = "%QW64"
+type = "INT"
+comment = "0..30000 = 0..100 %"
+
+[[tags]]
+name = "Incline.Setpoint"
+address = "%QW66"
+type = "INT"
+comment = "0..30000 = 0..100 %"
