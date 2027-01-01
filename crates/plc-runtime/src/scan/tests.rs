@@ -91,9 +91,15 @@ fn a_run_of_the_whole_engine_allocates_and_frees_nothing() {
     let period = Duration::from_micros(200);
     let mut bus = plc_sim::SimulatedFieldbus::new(period);
     let mut setup = setup(compile(
-        "VAR RETAIN Count : INT; END_VAR VAR Delay : TON; Text : STRING; END_VAR
+        "FUNCTION_BLOCK A VAR n : INT; END_VAR METHOD M VAR_INPUT left : INT; END_VAR VAR_IN_OUT o : A; END_VAR
+         n := n + 1; IF left > 1 THEN o.M(left - 1, THIS); END_IF; END_METHOD
+         PROPERTY P : INT GET P := n; END_GET END_PROPERTY END_FUNCTION_BLOCK
+         FUNCTION_BLOCK B EXTENDS A METHOD OVERRIDE M VAR_INPUT left : INT; END_VAR VAR_IN_OUT o : A; END_VAR
+         SUPER.M(left, o); END_METHOD END_FUNCTION_BLOCK
+         PROGRAM Main VAR a : A; b : B; x : INT; END_VAR
+         VAR RETAIN Count : INT; END_VAR VAR Delay : TON; Text : STRING; END_VAR
          Count := Count + 1; Delay(IN := %IX0.0, PT := T#1ms); %QX0.0 := Delay.Q;
-         Text := CONCAT(INT_TO_STRING(Count), 'x');",
+         Text := CONCAT(INT_TO_STRING(Count), 'x'); a.M(20, b); x := b.P; END_PROGRAM",
     ));
     setup.period = period;
     setup.sim = Some(bus.inputs());

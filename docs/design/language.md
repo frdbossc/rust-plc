@@ -438,9 +438,9 @@ The properties of an `ALARM` belong to the declaration and not to the instance (
 
 `Lines` has a sorted list of `(first instruction, file, line)`, one entry for each change of line, and the names of the files. A search gives the line of an instruction. The line is that of the operator or the `[` that failed. The function list gives the POU, and `this` with the symbols gives the path of the instance. All of this is done outside the scan; the scan only passes on `VmFault`.
 
-### The `.plcb` file, version 6
+### The `.plcb` file, version 7
 
-Little-endian. `PLCB`, version (2 bytes, currently 6: v5 added multi-task `scan_us`, `steps_per_slice`, `marks`, and `tasks`; v6 added `blocks` and `families` for virtual dispatch), source hash (32), then the parts of `Program`, `Symbols`, `Lines` and `Alarms` in the order above, each list with its number of items (4 bytes) first, and a CRC-32 of everything before it at the end.
+Little-endian. `PLCB`, version (2 bytes, currently 7: v5 added multi-task `scan_us`, `steps_per_slice`, `marks`, and `tasks`; v6 added `blocks` and `families` for virtual dispatch; v7 added `extends`, which block extends which, by name), source hash (32), then the parts of `Program`, `Symbols`, `Lines` and `Alarms` in the order above, each list with its number of items (4 bytes) first, and a CRC-32 of everything before it at the end.
 
 `decode` first checks the magic, version and CRC. It checks each number of items against the bytes that are left, and a list grows with what is really there. What has few bytes in the file and many in memory has its own limit: 1,000,000 instructions, 65,536 types, 250,000 names in the symbols (R-12.1.9), 5,000 declarations of alarms, and 65,536 entries in each table. So the largest file that the HTTP API takes, 64 MiB, needs a few times its length and not more, whatever is in it. Only the memory of the `Machine` is larger, with its own limit of 16 MiB. It checks everything in section 6 before it returns, and it never panics. Bytes that are left at the end are refused too, so a file has one form. The source hash is the SHA-256 of, for each file in order of path: the length of the path and the path, the length of the text and the text. Lengths have 8 bytes. In the text CR LF counts as LF, so the same commit makes the same file on Windows and Linux. Nothing else in the file depends on line ends: it has line numbers, no positions, and no text can hold a line end (R-1.1.4).
 
@@ -1051,6 +1051,14 @@ pub struct Family {                                             // one for each 
 - The parameters stand at the start of the frame, in the order of the declaration. All versions of a family have the same ones (R-17.3.5), so the caller writes them without knowing which version it will be.
 - A `GET` is a function with a result, and a `SET` one with an input. The checker turns `a.P := x` into a call.
 
+### What the compiler does (step 2.3)
+
+- **Which calls go through a table.** Those of which the version isn't known, and those that can come back: the callee doesn't stand before the caller in `Checked.order`. All others are `CALL_FB`.
+- **Numbers of blocks.** Only a block with an instance in the program and a version in one of those families has one. Its instances get it with `AS_BLOCK`, in front of a call and when they are given to a `VAR_IN_OUT`. `THIS` and a `VAR_IN_OUT` have it already, and it can be that of a block that extends the one in the declaration. So a program without such a call has none of these instructions, and is the same as before.
+- **Positions of parameters.** `Target::Method` has `declared`, the version that the type of the instance has. The caller goes by its frame. It can be abstract: then it is laid out and not in the program.
+- **What a PROGRAM needs** is worked out from pairs: the block that `THIS` is, and the POU (`emit/versions.rs`). A method of a base block calls other versions for each block, so one number for each method would be too much, and the outputs of two tasks would seem to overlap. In a circle each POU counts once, and `call_memory_kib` comes on top.
+- **A fault** in a method names it as `Motor.Start`, or `Motor.Speed.GET`. The instance can be of a block that extends `Motor`; `Program.extends` tells which.
+
 ### How the verifier proves it
 
 It can't know which block comes. It proves that every one that can come is right:
@@ -1116,7 +1124,7 @@ At the start with retained values the same code runs. The file has all symbols o
 - **Syntax tree.** `Pou` gets `extends`, `implements`, `methods` and `properties`; `Part` gets `Interface` and `Namespace`. `Step` gets `Deref`, and `Variable` can start with `THIS` or `SUPER`. All `Bad` nodes hold a `Reported`, as now.
 - **Names.** The list of names has the whole name as its key, and a lookup goes through the levels of R-20.1.3. That is built in step 5.1; until then there is one level.
 - **Checked tree.** Methods, `GET`, `SET` and bodies are `Pou`s with an owner, so everything that walks through POUs sees them. `Target` gets `Method { family, version: Option<PouId>, place }`. A property that is written is a call, but keeps its span.
-- **What 2.2 gives to 2.3.** `Checked.order` puts a POU behind every one that it calls with a known version; a callee that doesn't stand before its caller goes through the table. `Checked.reached` has for each PROGRAM all POUs that it can run, worked out for each block with its own versions. `Checked.comes_back` has the calls that can come back, for F0007, `call_memory_kib` and what the build prints. It has only the first call of each POU to each method or body, so whether a call is direct or goes through the table is decided by the position in `order` alone. `families` has the version of each block that isn't abstract.
+- **What the checker gives to the emitter.** `Checked.order` puts a POU behind every one that it calls with a known version; a callee that doesn't stand before its caller goes through the table. `Checked.reached` has for each PROGRAM all POUs that it can run, worked out for each block with its own versions. `Checked.comes_back` has the calls that can come back, for F0007, `call_memory_kib` and what the build prints. It has only the first call of each POU to each method or body, so whether a call is direct or goes through the table is decided by the position in `order` alone. `families` has the version of each block that isn't abstract.
 - **Whole-project checks** at the end, next to the call graph: recursion for each block with its own versions (R-17.6.1), abstract methods, W0104, `written` for each task, W0106 and E0314.
 - **`complete`** also counts methods, both parts of each property, interfaces with what is in them, the entries in `IMPLEMENTS`, and `USING`. For each family it checks that every block that isn't abstract has a function in it. Without that, a missing version would be F0005 in the machine and not an error in the office.
 - **The printer** of the tests writes all new nodes back, and leaving out or doubling a word finds what the parser passes over.

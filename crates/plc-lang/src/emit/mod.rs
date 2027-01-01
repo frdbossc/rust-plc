@@ -366,7 +366,8 @@ pub fn emit(
         let task_frames = task_pous
             .iter()
             .map(|p| match totals[p].comes_back {
-                true => totals[p].bytes.max(limits.call_memory.into()),
+                // On top, so that large variables of the PROGRAM take nothing of it.
+                true => totals[p].bytes + u64::from(limits.call_memory),
                 false => totals[p].bytes,
             })
             .max()

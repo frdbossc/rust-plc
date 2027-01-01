@@ -214,7 +214,19 @@ fn how_many_calls_and_how_much_memory() {
         .program
         .clone();
     let frames: Vec<_> = program.tasks.iter().map(|t| t.frames).collect();
-    assert_eq!(frames, [64 * 1024, 64 * 1024, 0]);
+    // On top of one call without the one that comes back.
+    let is_for_calls = |bytes: u32| (64 * 1024..65 * 1024).contains(&bytes);
+    assert!(
+        is_for_calls(frames[0]) && is_for_calls(frames[1]) && frames[2] == 0,
+        "{frames:?}"
+    );
+
+    // Large variables of the PROGRAM take nothing of it.
+    let large_main = nodes(large, 60).replace(
+        "a, b : N; END_VAR",
+        "a, b : N; END_VAR VAR_TEMP t : ARRAY[1..60000] OF BYTE; END_VAR",
+    );
+    assert_eq!(result(&large_main, &limits), Ok(()));
 }
 
 /// The text for the one who builds it.

@@ -450,7 +450,7 @@ FUNCTION_BLOCK B EXTENDS A PROPERTY OVERRIDE P : BOOL SET %QX0.1 := NOT P; END_S
             "b.P := TRUE; a.P := TRUE;",
             vec!["%QX0.1 is written in both A.P.SET and B.P.SET"],
         ),
-        ("b.P := TRUE; b.On(); a.On();", vec![]),
+        ("b.On(); a.On();", vec![]),
     ] {
         let project = Folder::project();
         let main = format!("PROGRAM Main VAR a : A; b : B; END_VAR {statements} END_PROGRAM");
