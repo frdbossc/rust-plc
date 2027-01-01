@@ -84,6 +84,12 @@ pub(crate) fn is_name(name: &str) -> bool {
         && name.contains(|c| c != '_')
 }
 
+/// The name of a POU, or that of a method or of a part of a property behind its block:
+/// `Motor.Start`, `Motor.Speed.GET`.
+pub(crate) fn is_function_name(name: &str) -> bool {
+    name.split('.').count() <= 3 && name.split('.').all(is_name)
+}
+
 /// Position in [`Symbols::types`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TypeId(pub u32);

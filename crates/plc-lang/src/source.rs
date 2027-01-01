@@ -172,6 +172,14 @@ impl<'a> Sources<'a> {
         }
     }
 
+    /// Line and column of a byte.
+    pub fn position(&self, file: FileId, offset: u32) -> (u32, u32) {
+        match self.files.get(usize::from(file.0)) {
+            Some((file, lines)) => lines.position(&file.text, offset),
+            None => (1, 1),
+        }
+    }
+
     /// A piece of a file. Empty when it isn't UTF-8.
     pub fn text(&self, file: FileId, span: Span) -> &str {
         let bytes = self.files.get(usize::from(file.0));

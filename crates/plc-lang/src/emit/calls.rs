@@ -6,11 +6,12 @@ use plc_vm::{Block, Op};
 
 use super::places::Spot;
 use super::values::{has_call, place_has_call, reads};
+use super::versions::{self, callee};
 use super::Emitter;
 use crate::ast::PouKind;
 use crate::layout::Home;
-use crate::tree::{Argument, Base, Call, Class, Expression, Output, Place, Target};
-use crate::types::{Layout, TypeId};
+use crate::tree::{Argument, Base, Call, Class, Expression, Output, Place, PouId, Step, Target};
+use crate::types::{Layout, Type, TypeId};
 
 /// Where the parameters of a call are.
 #[derive(Copy, Clone)]
@@ -36,13 +37,36 @@ impl<'a> Emitter<'a> {
     /// temporary variable, until [`Emitter::release`]. A call that comes in between, also one in
     /// its own arguments, has its frame behind them.
     pub fn call(&mut self, call: &'a Call) -> Option<Spot> {
+        let target = callee(self.checked, self.pou, call);
+        let family = target.map_or(Ok(None), |target| self.tables.family(target, self.pou));
+        let Ok(family) = family else {
+            self.broken();
+            return None;
+        };
+        let mut method = None;
         let (callee, instance) = match &call.target {
             Target::Function(pou) => {
                 let pou = pou.0 as usize;
                 let start = self.frame_start(self.homes.frames[pou].parameters);
                 (Callee::Function(pou, start), None)
             }
-            Target::Block(pou, place) => {
+            // The instance first, and then the arguments (R-17.1.8).
+            Target::Method {
+                declared, place, ..
+            } => {
+                let pou = declared.0 as usize;
+                method = Some(self.instance(place));
+                let start = self.frame_start(self.homes.frames[pou].parameters);
+                (Callee::Function(pou, start), None)
+            }
+            Target::SuperBody(pou) => {
+                self.super_body(target?, pou.0 as usize);
+                return None;
+            }
+            Target::Block(pou, place)
+            | Target::VirtualBlock {
+                block: pou, place, ..
+            } => {
                 let spot = self.instance(place);
                 let callee = Callee::Instance(spot, place.ty, Some(pou.0 as usize));
                 (callee, Some(place))
@@ -51,46 +75,56 @@ impl<'a> Emitter<'a> {
                 let spot = self.instance(place);
                 (Callee::Instance(spot, place.ty, None), Some(place))
             }
-            Target::VirtualBlock { .. } | Target::SuperBody(_) | Target::Method { .. } => {
-                self.broken();
-                return None;
-            }
         };
         let in_outs = self.arguments_of(&call.arguments, callee, instance);
         match (callee, &call.target) {
             (Callee::Function(pou, by), _) => {
                 self.missing_inputs(pou, by, &call.arguments);
                 self.give(pou, in_outs);
-                let function = self.numbers[pou];
-                self.calls(pou, by);
-                self.code.op(Op::Call { function, by });
+                match (&call.target, method) {
+                    (Target::Method { version, place, .. }, Some(instance)) => {
+                        self.push_instance(instance, place);
+                        self.call_block(target?, family, *version, by);
+                    }
+                    _ => {
+                        let function = self.numbers[pou];
+                        self.calls(target?, Some(pou), by);
+                        self.code.op(Op::Call { function, by });
+                    }
+                }
                 // What the arguments needed isn't there any more: the function has used it.
                 self.temps.end = u64::from(by) + u64::from(self.homes.frames[pou].parameters);
             }
-            (Callee::Instance(spot, ..), Target::Block(pou, _)) => {
-                let pou = pou.0 as usize;
-                self.give(pou, in_outs);
-                self.push(spot);
-                let function = self.numbers[pou];
+            (
+                Callee::Instance(spot, ..),
+                Target::Block(pou, place)
+                | Target::VirtualBlock {
+                    block: pou, place, ..
+                },
+            ) => {
+                self.give(pou.0 as usize, in_outs);
+                self.push_instance(spot, place);
                 let by = self.frame_start(0);
-                self.calls(pou, by);
-                self.code.op(Op::CallFb { function, by });
+                let known = matches!(call.target, Target::Block(..)).then_some(*pou);
+                self.call_block(target?, family, known, by);
             }
             (Callee::Instance(spot, ..), Target::Standard(Block::Alarm, place)) => {
                 self.push(spot);
                 // An ALARM is never an element or a member, so the variable is its declaration.
-                let variable = match place.base {
-                    Base::Global(i) => self.checked.globals.get(i as usize),
-                    Base::Local(i) => self.current().variables.get(i as usize),
-                    Base::Program(pou, i) => self
-                        .checked
-                        .pous
-                        .get(pou.0 as usize)
-                        .and_then(|pou| pou.variables.get(i as usize)),
-                    Base::Io(_) | Base::This => None,
+                // A method reaches that of its block through THIS.
+                let of = |pou: usize, i: u32| self.checked.pous[pou].variables.get(i as usize);
+                let variable = match (place.base, place.steps.as_slice()) {
+                    (Base::Global(i), []) => self.checked.globals.get(i as usize),
+                    (Base::Local(i), []) => of(self.pou, i),
+                    (Base::Program(pou, i), []) => of(pou.0 as usize, i),
+                    (Base::This, [Step::Member(i)]) => {
+                        let owner = self.checked.owner(self.pou);
+                        owner.and_then(|owner| of(owner.0 as usize, *i))
+                    }
+                    _ => None,
                 };
                 match variable.and_then(|variable| variable.alarm.as_ref()) {
-                    Some(alarm) if place.steps.is_empty() => {
+                    Some(alarm) => {
                         let needs_ack = alarm.needs_ack;
                         self.code.op(Op::RunAlarm { needs_ack });
                     }
@@ -106,6 +140,66 @@ impl<'a> Emitter<'a> {
         self.outputs(call, callee)
     }
 
+    /// Calls the body or method of the instance on the stack.
+    fn call_block(
+        &mut self,
+        callee: versions::Callee,
+        family: Option<u16>,
+        known: Option<PouId>,
+        by: u32,
+    ) {
+        let known = known.map(|pou| pou.0 as usize);
+        match (family, known) {
+            (Some(family), _) => {
+                self.calls(callee, None, by);
+                self.code.op(Op::CallV { family, by });
+            }
+            (None, Some(pou)) => {
+                self.calls(callee, Some(pou), by);
+                let function = self.numbers[pou];
+                self.code.op(Op::CallFb { function, by });
+            }
+            (None, None) => self.broken(),
+        }
+    }
+
+    /// `SUPER()`: the other body gets the same instance and the same `VAR_IN_OUT`, which are the
+    /// first ones of this block.
+    fn super_body(&mut self, callee: versions::Callee, pou: usize) {
+        let count = self.homes.frames[pou].in_outs.len() as u16;
+        for slot in 0..count {
+            self.code.op(Op::RefGet { slot });
+            self.code.op(Op::RefArg { slot });
+        }
+        self.code.op(Op::AddrThis { offset: 0 });
+        let by = self.frame_start(0);
+        self.call_block(callee, None, Some(PouId(pou as u32)), by);
+    }
+
+    /// The address of an instance, with the number of its block when a call through a table can
+    /// need it.
+    fn push_instance(&mut self, spot: Spot, place: &Place) {
+        self.push(spot);
+        if let Some(block) = self.block_number(place) {
+            self.code.op(Op::AsBlock { block });
+        }
+    }
+
+    /// `None` also for THIS and a `VAR_IN_OUT`: they have the number already, and it can be
+    /// that of a block that extends the one in the declaration.
+    fn block_number(&self, place: &Place) -> Option<u16> {
+        let has_number = place.steps.is_empty()
+            && match place.base {
+                Base::This => true,
+                Base::Local(i) => self.current().variables[i as usize].class == Class::InOut,
+                _ => false,
+            };
+        match self.checked.types.get(place.ty) {
+            Type::Block(block, _) if !has_number => self.tables.block(*block),
+            _ => None,
+        }
+    }
+
     /// Where the frame of a call starts, with room for its parameters.
     fn frame_start(&mut self, parameters: u32) -> u32 {
         self.take_temp(Layout {
@@ -116,13 +210,16 @@ impl<'a> Emitter<'a> {
     }
 
     /// Hands the `VAR_IN_OUT` on, just before the call.
-    fn give(&mut self, pou: usize, mut in_outs: Vec<(u16, Spot)>) {
-        in_outs.sort_unstable_by_key(|(slot, _)| *slot);
+    fn give(&mut self, pou: usize, mut in_outs: Vec<(u16, Spot, Option<u16>)>) {
+        in_outs.sort_unstable_by_key(|(slot, ..)| *slot);
         if in_outs.len() != self.homes.frames[pou].in_outs.len() {
             self.broken();
         }
-        for (slot, spot) in in_outs {
+        for (slot, spot, block) in in_outs {
             self.push(spot);
+            if let Some(block) = block {
+                self.code.op(Op::AsBlock { block });
+            }
             self.code.op(Op::RefArg { slot });
         }
     }
@@ -171,7 +268,7 @@ impl<'a> Emitter<'a> {
         arguments: &'a [Argument],
         callee: Callee,
         instance: Option<&'a Place>,
-    ) -> Vec<(u16, Spot)> {
+    ) -> Vec<(u16, Spot, Option<u16>)> {
         // For each argument, what those behind it do.
         let mut behind = vec![(true, false); arguments.len()];
         for i in (1..arguments.len()).rev() {
@@ -203,7 +300,9 @@ impl<'a> Emitter<'a> {
                         Callee::Instance(..) => None,
                     };
                     match home {
-                        Some(Home::Ref(slot)) => in_outs.push((*slot, spot)),
+                        Some(Home::Ref(slot)) => {
+                            in_outs.push((*slot, spot, self.block_number(place)))
+                        }
                         _ => self.broken(),
                     }
                     continue;
@@ -275,7 +374,9 @@ impl<'a> Emitter<'a> {
         let Some(instance) = instance else {
             return false;
         };
-        let instance_is_ref = self.is_ref(instance.base);
+        // What a name can be another name for: a VAR_IN_OUT, and in a block its own variables,
+        // because its instance can be a global one.
+        let is_open = |base| self.is_ref(base) || self.is_in_this(base);
         reads(value, &mut |place| {
             if place.base == instance.base {
                 return true;
@@ -291,7 +392,10 @@ impl<'a> Emitter<'a> {
                 {
                     false
                 }
-                _ => instance_is_ref || self.is_ref(place.base),
+                _ if self.is_in_this(place.base) && self.is_in_this(instance.base) => {
+                    matches!(place.base, Base::This) || matches!(instance.base, Base::This)
+                }
+                _ => is_open(instance.base) || is_open(place.base),
             }
         })
     }

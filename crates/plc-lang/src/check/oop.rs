@@ -2463,6 +2463,7 @@ impl<'a> Checker<'a, '_> {
         // versions of that block, and not those of every other one.
         let mut instantiated: Vec<usize> = self.instantiated_blocks().into_iter().collect();
         instantiated.sort_unstable();
+        self.instances = instantiated.iter().map(|i| PouId(*i as u32)).collect();
         let mut edges: Vec<Vec<(usize, Span)>> = static_edges
             .iter()
             .zip(&edge_meta)
@@ -2507,7 +2508,6 @@ impl<'a> Checker<'a, '_> {
         let components = graph::components(&targets);
 
         // What can come back, and how deep the rest goes (R-12.1.4).
-        let mut back: HashSet<(usize, usize)> = HashSet::new();
         let mut comes_back: Vec<(PouId, Span)> = Vec::new();
         let mut depth = vec![1; nodes.len()];
         let mut too_deep = false;
@@ -2515,7 +2515,6 @@ impl<'a> Checker<'a, '_> {
             let pou = nodes[u].1;
             for &(v, span) in &edges[u] {
                 if components.of[u] == components.of[v] {
-                    back.insert((pou, nodes[v].1));
                     let is_in_out = !static_edges[u].contains(&v);
                     if active[u] && is_in_out && !comes_back.contains(&(PouId(pou as u32), span)) {
                         comes_back.push((PouId(pou as u32), span));
@@ -2530,6 +2529,22 @@ impl<'a> Checker<'a, '_> {
                     self.report(codes::CALLS_TOO_DEEP, span, message);
                 }
                 depth[u] = depth[u].max(below);
+            }
+        }
+        // A row without a call through a VAR_IN_OUT may not be longer either (R-17.6.2).
+        if !had_static_recursion {
+            let mut depth = vec![1; nodes.len()];
+            for &u in &static_sccs.order {
+                for (&v, &(_, span)) in static_edges[u].iter().zip(&edge_meta[u]) {
+                    depth[u] = depth[u].max(depth[v] + 1);
+                    if depth[u] > MAX_CALLS && !std::mem::replace(&mut too_deep, true) {
+                        self.file = self.pous[nodes[u].1].file;
+                        let message = format!(
+                            "this is a row of more than {MAX_CALLS} POUs that call each other"
+                        );
+                        self.report(codes::CALLS_TOO_DEEP, span, message);
+                    }
+                }
             }
         }
         comes_back.sort_unstable();
@@ -2561,6 +2576,11 @@ impl<'a> Checker<'a, '_> {
 
         // An instruction that calls a known function needs it to stand before. The others go
         // through a table: those with more than one version, and those that can come back.
+        let mut between: Vec<Vec<usize>> = vec![Vec::new(); self.pous.len()];
+        for (u, to) in targets.iter().enumerate() {
+            between[nodes[u].1].extend(to.iter().map(|v| nodes[*v].1));
+        }
+        let rings = graph::components(&between).of;
         let known: Vec<Vec<usize>> = self
             .pous
             .iter()
@@ -2572,7 +2592,7 @@ impl<'a> Checker<'a, '_> {
                     }
                     CallSite::ViaThis { known, .. } => known,
                     CallSite::ViaInOut { known, .. } => {
-                        known.filter(|callee| !back.contains(&(pou, *callee)))
+                        known.filter(|callee| rings[pou] != rings[*callee])
                     }
                 });
                 callees.collect()

@@ -4,6 +4,7 @@
 //! - `places` finds the memory of variables, reads and writes them
 //! - `values` calculates single values, `texts` strings and whole structures
 //! - `calls` calls POUs and standard blocks
+//! - `versions` knows which version of a method runs
 //! - `symbols` makes the table of variables
 //!
 //! A value on the stack is what it was when it was read. A string or structure stands there as
@@ -16,6 +17,7 @@ mod places;
 mod symbols;
 mod texts;
 mod values;
+mod versions;
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -29,12 +31,15 @@ use plc_vm::{Artifact, Elementary, Function, Lines, Op, Program, TaskInfo};
 
 use code::{Code, Label, Line};
 use places::Spot;
+use versions::{Callee, Cost, Tables};
 
 use super::ast::PouKind;
 use super::layout::{Bump, Home, Homes, Layouts, Starts};
 use super::literal::Value;
 use super::source::Span;
-use super::tree::{Checked, Class, Expression, Pou, PouId, Statement, StatementKind, Variable};
+use super::tree::{
+    each_call, Checked, Class, Expression, Pou, PouId, Statement, StatementKind, Target, Variable,
+};
 use super::types::{Start, Type, TypeId};
 use super::{codes, Limits, Problem, Sources, TaskSpec};
 
@@ -127,7 +132,9 @@ struct Emitter<'a> {
     loops: Vec<Loop>,
     written: [u8; OUTPUT_BYTES],
     written_by_pou: Vec<[u8; OUTPUT_BYTES]>,
-    actual_calls: Vec<Vec<usize>>,
+    /// What each POU needs itself, and what it calls.
+    costs: Vec<Cost>,
+    tables: &'a Tables,
     problems: Vec<Problem>,
     /// Something that the checker should have refused.
     is_broken: bool,
@@ -141,23 +148,6 @@ pub fn emit(
     tasks: &[TaskSpec],
     source_hash: [u8; 32],
 ) -> Result<Artifact, Vec<Problem>> {
-    // Step 2.2 checks Chapter 17 (methods, properties, inheritance, dynamic recursion);
-    // Step 2.3 emits them.
-    if let Some((file, span)) = unsupported_ch17_feature(&checked) {
-        let is_back =
-            |(pou, at): &(PouId, Span)| checked.pous[pou.0 as usize].file == file && *at == span;
-        let message = match checked.comes_back.iter().any(is_back) {
-            true => "a call that can come back to its own POU can't be compiled yet",
-            false => "methods, properties and inheritance can't be compiled yet",
-        };
-        return Err(vec![Problem {
-            code: codes::NOT_SUPPORTED,
-            file,
-            span,
-            message: message.to_string(),
-            help: None,
-        }]);
-    }
     let layouts = Layouts::new(&mut checked);
     let checked = &checked;
     let Some(main) = checked.order.last().map(|id| &checked.pous[id.0 as usize]) else {
@@ -167,7 +157,8 @@ pub fn emit(
         return Err(vec![internal(Some(main), "a type has no size")]);
     }
     let is_used = used(checked);
-    let homes = Homes::new(checked, &layouts, &is_used);
+    let tables = Tables::new(checked, &is_used);
+    let homes = Homes::new(checked, &layouts, &is_used, &declared(checked, &is_used));
     let order = checked.order.iter().map(|id| id.0 as usize);
     let order: Vec<usize> = order.filter(|pou| is_used[*pou]).collect();
     let at_main = |code, message, help| Problem {
@@ -214,7 +205,7 @@ pub fn emit(
         return Err(vec![problem]);
     }
     let in_outs: usize = homes.frames.iter().map(|frame| frame.in_outs.len()).sum();
-    if order.len() > MAX_TABLE || in_outs > MAX_TABLE {
+    if order.len() > MAX_TABLE || in_outs > MAX_TABLE || tables.is_too_large {
         return Err(vec![too_large()]);
     }
 
@@ -254,7 +245,8 @@ pub fn emit(
         loops: Vec::new(),
         written: [0; OUTPUT_BYTES],
         written_by_pou: vec![[0; OUTPUT_BYTES]; checked.pous.len()],
-        actual_calls: vec![Vec::new(); checked.pous.len()],
+        costs: vec![Cost::default(); checked.pous.len()],
+        tables: &tables,
         problems: Vec::new(),
         is_broken: false,
     };
@@ -264,17 +256,19 @@ pub fn emit(
     for position in order {
         let start = emitter.code.ops.len() as u32;
         emitter.pou(position);
-        let pou = &checked.pous[position];
         refs += emitter.refs.len();
         // Every emitted function has its window, instance size, refs, and index tables checked
         // against `memory_len`, also when its only call was skipped as unreachable.
         let need = emitter.all_needs[position];
         most_pou_bytes = most_pou_bytes.max(need.bytes);
         functions.push(Function {
-            name: pou.name.clone(),
+            name: checked.full_name(PouId(position as u32)),
             start,
             end: emitter.code.ops.len() as u32,
-            this_size: pou.block.map_or(0, |block| layouts.size(block)),
+            this_size: checked
+                .owner(position)
+                .and_then(|owner| checked.pous[owner.0 as usize].block)
+                .map_or(0, |block| layouts.size(block)),
             window: u32::try_from(emitter.window).unwrap_or(u32::MAX),
             in_outs: homes.frames[position].in_outs.len() as u32,
             refs: std::mem::take(&mut emitter.refs).into(),
@@ -344,6 +338,15 @@ pub fn emit(
         }
     }
 
+    let mut all_programs = Vec::new();
+    for spec in task_specs {
+        let names = spec.programs.iter().map(|name| name.to_ascii_lowercase());
+        all_programs.extend(names.filter_map(|name| prog_by_name.get(&name).copied()));
+    }
+    let written = &emitter.written_by_pou;
+    let totals = versions::totals(checked, &tables, &emitter.costs, written, &all_programs);
+    let totals: HashMap<usize, versions::Total> = all_programs.into_iter().zip(totals).collect();
+
     let mut frame_cursor = u64::from(frames);
     let mut all_written = [0u8; OUTPUT_BYTES];
     let mut task_infos = Vec::with_capacity(task_specs.len());
@@ -362,15 +365,14 @@ pub fn emit(
         }
         let task_frames = task_pous
             .iter()
-            .map(|&p| emitter.all_needs[p].bytes)
+            .map(|p| match totals[p].comes_back {
+                true => totals[p].bytes.max(limits.call_memory.into()),
+                false => totals[p].bytes,
+            })
             .max()
             .unwrap_or(0)
             .next_multiple_of(8);
-        let task_refs = task_pous
-            .iter()
-            .map(|&p| emitter.all_needs[p].refs)
-            .max()
-            .unwrap_or(0);
+        let task_refs = task_pous.iter().map(|p| totals[p].refs).max().unwrap_or(0);
         if task_refs > MAX_TABLE {
             return Err(vec![too_large()]);
         }
@@ -391,16 +393,10 @@ pub fn emit(
         }
         frame_cursor = frame_cursor.saturating_add(task_frames);
 
-        // Outputs written by this task: reachable POUs via actually emitted calls.
         let mut task_written = [0u8; OUTPUT_BYTES];
-        let mut seen = vec![false; checked.pous.len()];
-        let mut open = task_pous;
-        while let Some(p) = open.pop() {
-            if !std::mem::replace(&mut seen[p], true) {
-                for (dst, src) in task_written.iter_mut().zip(&emitter.written_by_pou[p]) {
-                    *dst |= *src;
-                }
-                open.extend(&emitter.actual_calls[p]);
+        for program in &task_pous {
+            for (dst, src) in task_written.iter_mut().zip(&totals[program].written) {
+                *dst |= *src;
             }
         }
         for (dst, src) in all_written.iter_mut().zip(&task_written) {
@@ -439,6 +435,7 @@ pub fn emit(
         );
         return Err(vec![at_main(codes::PROGRAM_TOO_LARGE, message, None)]);
     }
+    let (blocks, families) = tables.build(checked, &layouts, &homes, &is_used, &emitter.numbers);
     let code = emitter.code;
     let marks = code.marks_bytes();
     Ok(Artifact {
@@ -457,8 +454,9 @@ pub fn emit(
             numbers: code.numbers.into(),
             indexes: code.indexes.into(),
             cases: code.cases.into(),
-            blocks: Box::default(),
-            families: Box::default(),
+            blocks,
+            families,
+            extends: extends(checked),
             image: image.into(),
             written: all_written,
         }
@@ -482,6 +480,39 @@ fn used(checked: &Checked) -> Vec<bool> {
         is_used[pou.0 as usize] = true;
     }
     is_used
+}
+
+/// The POUs that a call goes by: the version that the type of the instance has. It isn't in the
+/// program when it is abstract, or when no such instance is there.
+fn declared(checked: &Checked, is_used: &[bool]) -> Vec<bool> {
+    let mut is_declared = vec![false; checked.pous.len()];
+    for (pou, _) in checked.pous.iter().zip(is_used).filter(|(_, used)| **used) {
+        each_call(&pou.body, &mut |call| match &call.target {
+            Target::Method { declared, .. } => is_declared[declared.0 as usize] = true,
+            Target::VirtualBlock { block, .. } => is_declared[block.0 as usize] = true,
+            _ => {}
+        });
+    }
+    is_declared
+}
+
+/// Each block with an instance that extends another one, and the blocks between them.
+fn extends(checked: &Checked) -> Box<[(String, String)]> {
+    let mut is_known = vec![false; checked.pous.len()];
+    let mut pairs = Vec::new();
+    for &instance in &checked.instances {
+        let mut next = Some(instance);
+        while let Some(block) = next {
+            let pou = &checked.pous[block.0 as usize];
+            next = pou.extends;
+            if std::mem::replace(&mut is_known[block.0 as usize], true) {
+                break;
+            }
+            let base = next.map(|base| checked.pous[base.0 as usize].name.clone());
+            pairs.extend(base.map(|base| (pou.name.clone(), base)));
+        }
+    }
+    pairs.into()
 }
 
 /// A mistake in the compiler itself.
@@ -549,14 +580,18 @@ impl<'a> Emitter<'a> {
         Spot::in_frame(self.take_temp(ty))
     }
 
-    /// A call of the POU at this position, with its frame `by` bytes behind this one.
-    fn calls(&mut self, pou: usize, by: u32) {
-        let callee = self.all_needs[pou];
-        self.needs.bytes = self.needs.bytes.max(u64::from(by) + callee.bytes);
-        self.needs.refs = self.needs.refs.max(callee.refs);
-        if self.code.reachable && !self.actual_calls[self.pou].contains(&pou) {
-            self.actual_calls[self.pou].push(pou);
+    /// A call, with the frame of the callee `by` bytes behind this one. `pou` is its position
+    /// when the instruction names it.
+    fn calls(&mut self, callee: Callee, pou: Option<usize>, by: u32) {
+        if let Some(pou) = pou {
+            let needs = self.all_needs[pou];
+            self.needs.bytes = self.needs.bytes.max(u64::from(by) + needs.bytes);
+            self.needs.refs = self.needs.refs.max(needs.refs);
         }
+        let is_reached = self.code.reachable;
+        let known = self.costs[self.pou].calls.entry(callee);
+        let known = known.or_insert((by, is_reached));
+        *known = (known.0.max(by), known.1 || is_reached);
     }
 
     /// A hidden temporary variable for a value of this type.
@@ -621,6 +656,8 @@ impl<'a> Emitter<'a> {
             self.broken();
         }
         self.written_by_pou[position] = self.written;
+        self.costs[position].window = self.window;
+        self.costs[position].refs = self.refs.len();
         self.all_needs[position] = Needs {
             bytes: self.needs.bytes.max(self.window),
             refs: self.refs.len() + self.needs.refs,
@@ -922,147 +959,6 @@ impl<'a> Emitter<'a> {
 enum LoopPart {
     Constant(Value),
     Temp(Spot, TypeId),
-}
-
-/// Returns the place of the first Chapter 17 feature that Step 2.2 checks but Step 2.3 will emit
-/// (methods, properties, inheritance, `THIS`, `SUPER`, or dynamic recursion).
-fn unsupported_ch17_feature(checked: &Checked) -> Option<(super::source::FileId, Span)> {
-    use super::tree::{Argument, Base, Call, ExpressionKind, Place, PouRole, Step, Target};
-
-    if let Some(pou) = checked.pous.iter().find(|p| {
-        p.role != PouRole::TopLevel
-            || p.extends.is_some()
-            || p.is_abstract
-            || p.is_final
-            || p.body_family.is_some()
-    }) {
-        return Some((pou.file, pou.span));
-    }
-    if let Some((pou, span)) = checked.comes_back.first() {
-        return Some((checked.pous[pou.0 as usize].file, *span));
-    }
-
-    fn has_in_place(place: &Place) -> bool {
-        if matches!(place.base, Base::This) {
-            return true;
-        }
-        place.steps.iter().any(|s| match s {
-            Step::Member(_) => false,
-            Step::Index(idxs) => idxs.iter().any(has_in_expr),
-        })
-    }
-    fn has_in_call(call: &Call) -> bool {
-        match &call.target {
-            Target::VirtualBlock { .. } | Target::SuperBody(_) | Target::Method { .. } => {
-                return true;
-            }
-            Target::Block(_, place) | Target::Standard(_, place) if has_in_place(place) => {
-                return true;
-            }
-            _ => {}
-        }
-        call.arguments.iter().any(|a| match a {
-            Argument::Input { value, .. } => has_in_expr(value),
-            Argument::InOut { place, .. } => has_in_place(place),
-        }) || call.outputs.iter().any(|o| has_in_place(&o.to))
-    }
-    fn has_in_expr(expr: &Expression) -> bool {
-        match &expr.kind {
-            ExpressionKind::Const(_) => false,
-            ExpressionKind::Load(place) => has_in_place(place),
-            ExpressionKind::Negate(e)
-            | ExpressionKind::Not(e)
-            | ExpressionKind::Convert(e)
-            | ExpressionKind::ConvertTo(e) => has_in_expr(e),
-            ExpressionKind::Chain { first, rest } => {
-                has_in_expr(first) || rest.iter().any(|l| has_in_expr(&l.right))
-            }
-            ExpressionKind::Call(call) => has_in_call(call),
-            ExpressionKind::Standard { arguments, .. } => arguments.iter().any(has_in_expr),
-        }
-    }
-    fn has_in_stmts(stmts: &[Statement]) -> Option<Span> {
-        for s in stmts {
-            let found = match &s.kind {
-                StatementKind::Assign { to, value } => has_in_place(to) || has_in_expr(value),
-                StatementKind::Call(call) => has_in_call(call),
-                StatementKind::Evaluate(e) => has_in_expr(e),
-                StatementKind::If {
-                    branches,
-                    otherwise,
-                } => {
-                    for (c, b) in branches {
-                        if has_in_expr(c) {
-                            return Some(c.span);
-                        }
-                        if let Some(sp) = has_in_stmts(b) {
-                            return Some(sp);
-                        }
-                    }
-                    if let Some(sp) = has_in_stmts(otherwise) {
-                        return Some(sp);
-                    }
-                    false
-                }
-                StatementKind::Case {
-                    selector,
-                    branches,
-                    otherwise,
-                } => {
-                    if has_in_expr(selector) {
-                        return Some(selector.span);
-                    }
-                    for br in branches {
-                        if let Some(sp) = has_in_stmts(&br.body) {
-                            return Some(sp);
-                        }
-                    }
-                    if let Some(sp) = has_in_stmts(otherwise) {
-                        return Some(sp);
-                    }
-                    false
-                }
-                StatementKind::For {
-                    from, to, by, body, ..
-                } => {
-                    if has_in_expr(from) || has_in_expr(to) || has_in_expr(by) {
-                        return Some(s.span);
-                    }
-                    if let Some(sp) = has_in_stmts(body) {
-                        return Some(sp);
-                    }
-                    false
-                }
-                StatementKind::While { condition, body } => {
-                    if has_in_expr(condition) {
-                        return Some(condition.span);
-                    }
-                    if let Some(sp) = has_in_stmts(body) {
-                        return Some(sp);
-                    }
-                    false
-                }
-                StatementKind::Repeat { body, until } => {
-                    if let Some(sp) = has_in_stmts(body) {
-                        return Some(sp);
-                    }
-                    has_in_expr(until)
-                }
-                StatementKind::Exit | StatementKind::Continue | StatementKind::Return => false,
-            };
-            if found {
-                return Some(s.span);
-            }
-        }
-        None
-    }
-
-    for pou in &checked.pous {
-        if let Some(span) = has_in_stmts(&pou.body) {
-            return Some((pou.file, span));
-        }
-    }
-    None
 }
 
 /// Whether the program and its table of variables belong together. The verifier looks at the

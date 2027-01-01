@@ -57,6 +57,9 @@ pub struct Program {
     pub blocks: Box<[BlockInfo]>,
     /// Virtual dispatch families (`CALL_V`).
     pub families: Box<[Family]>,
+    /// A block and the one that it extends, by name: for the message of a fault in a method that
+    /// another block has written.
+    pub extends: Box<[(String, String)]>,
     /// The start of the memory from `DATA_START` on: start values of the variables, then the
     /// constants. What follows, with the frames, starts as 0.
     pub image: Box<[u8]>,
@@ -69,6 +72,23 @@ impl Program {
     pub fn function_at(&self, pc: u32) -> Option<&Function> {
         let after = self.functions.partition_point(|f| f.end <= pc);
         self.functions.get(after)
+    }
+
+    /// Whether the block with this name is `base` or extends it, directly or through others.
+    pub fn is_a(&self, block: &str, base: &str) -> bool {
+        let mut name = block;
+        // At most 16 in a right file. A wrong one could have a circle.
+        for _ in 0..=self.extends.len() {
+            if name.eq_ignore_ascii_case(base) {
+                return true;
+            }
+            let mut all = self.extends.iter();
+            match all.find(|(block, _)| block.eq_ignore_ascii_case(name)) {
+                Some((_, base)) => name = base,
+                None => return false,
+            }
+        }
+        false
     }
 
     /// Whether instruction `pc` is a mark where a slow task may pause (R-16.3.1).

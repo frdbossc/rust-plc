@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use generator::{program, Rng};
 use interpreter::{Interpreter, Stop, V};
 use plc_lang::lexer::tokenize;
-use plc_lang::{analyze, compile, listing, FileId, Limits, SourceFile};
+use plc_lang::{analyze, compile, listing, FileId, Limits, Severity, SourceFile};
 use plc_vm::{Artifact, IoBytes, Leaf, Machine, Place, Value};
 
 /// A scan time that isn't a whole number of milliseconds.
@@ -35,6 +35,8 @@ struct Seen {
     statements: u64,
     scans: u64,
     too_long: u64,
+    /// Programs with a call that comes back in a way that is refused.
+    rings: u64,
 }
 
 impl Seen {
@@ -46,6 +48,7 @@ impl Seen {
         self.statements += other.statements;
         self.scans += other.scans;
         self.too_long += other.too_long;
+        self.rings += other.rings;
     }
 }
 
@@ -131,7 +134,15 @@ fn compare(seed: u64, seen: &mut Seen) -> Result<(), String> {
     let program = program(&mut rng);
     let count = program.statements.len() as i16;
     let steps: Vec<_> = (1..=count).chain([0, 0]).chain(1..=count).collect();
-    let artifact = compiled(&program.text)?;
+    let artifact = match compiled(&program.text) {
+        // A block whose method calls an instance of its base: the generator can't see that the
+        // same POU is on the way twice (R-17.6.1).
+        Err(why) if is_ring(&program.text) && !why.contains("E0901") => {
+            seen.rings += 1;
+            return Ok(());
+        }
+        other => other?,
+    };
     run_both(&program.text, &artifact, &steps, &mut rng, seen).map_err(|(step, why)| {
         let statement = match step {
             0 => "all statements",
@@ -139,6 +150,12 @@ fn compare(seed: u64, seen: &mut Seen) -> Result<(), String> {
         };
         format!("step {step}: {statement}\n{why}")
     })
+}
+
+fn is_ring(text: &str) -> bool {
+    let found = analyze(&[file(text)]).diagnostics;
+    let mut errors = found.iter().filter(|d| d.severity() == Severity::Error);
+    errors.all(|d| d.code == "E0312")
 }
 
 /// Why it isn't accepted, or the program, as it comes out of its file.
@@ -152,7 +169,7 @@ fn compiled(text: &str) -> Result<Artifact, String> {
     let errors: Vec<_> = output
         .diagnostics
         .iter()
-        .filter(|d| !matches!(d.code, "W0102" | "W0103"))
+        .filter(|d| !matches!(d.code, "W0102" | "W0103" | "W0104" | "W0105"))
         .collect();
     let Some(artifact) = output.artifact.filter(|_| errors.is_empty()) else {
         let lines: Vec<_> = errors
@@ -277,14 +294,17 @@ fn random_programs_do_the_same_in_both() {
         }
     });
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    println!("{} programs with a ring", seen.rings);
+    assert!(seen.rings * 20 < seeds.len() as u64, "{}", seen.rings);
     coverage::check(&seen);
 }
 
 /// Programs with every kind of part, declaration and statement, and with constants and types that
 /// need each other, written by hand.
-const VALID: [&str; 2] = [
+const VALID: [&str; 3] = [
     include_str!("../programs/all_statements.st"),
     include_str!("../programs/constants.st"),
+    include_str!("../programs/objects.st"),
 ];
 
 /// One or two words of it become other words of it. Many of those programs are still right,

@@ -23,6 +23,7 @@ pub mod types;
 
 use diag::severity;
 use plc_vm::{source_hash, verify, Artifact};
+use tree::PouId;
 
 pub use check::check;
 pub use diag::{codes, Diagnostic, Severity};
@@ -61,6 +62,9 @@ pub struct Limits {
     pub steps_per_slice: u32,
     /// Scan period in microseconds (250..=1_000_000).
     pub scan_us: u32,
+    /// Bytes for the variables of the calls in a task that has a call that can come back
+    /// (R-17.6.2).
+    pub call_memory: u32,
 }
 
 impl Default for Limits {
@@ -70,6 +74,7 @@ impl Default for Limits {
             steps_per_scan: 1_000_000,
             steps_per_slice: plc_vm::memory::DEFAULT_STEPS_PER_SLICE,
             scan_us: plc_vm::memory::DEFAULT_SCAN_US,
+            call_memory: 64 * 1024,
         }
     }
 }
@@ -129,7 +134,7 @@ pub fn compile(files: &[SourceFile], limits: &Limits) -> Output {
 
 /// Makes a program of the source files with the configured tasks.
 pub fn compile_tasks(files: &[SourceFile], limits: &Limits, tasks: &[TaskSpec]) -> Output {
-    let (made, mut diagnostics) = make(files, limits, tasks);
+    let (made, mut diagnostics, notes) = make(files, limits, tasks);
     let artifact = made.and_then(|artifact| {
         // A program that doesn't pass is a mistake in the compiler, never in the source.
         let refused = verify(&artifact.program).map_err(|e| {
@@ -149,6 +154,8 @@ pub fn compile_tasks(files: &[SourceFile], limits: &Limits, tasks: &[TaskSpec]) 
     Output {
         artifact,
         diagnostics,
+        comes_back: notes.comes_back,
+        output_writes: notes.output_writes,
     }
 }
 
@@ -160,8 +167,45 @@ pub fn listing(files: &[SourceFile], limits: &Limits) -> Option<String> {
 
 /// Like [`listing`], with configured tasks.
 pub fn listing_tasks(files: &[SourceFile], limits: &Limits, tasks: &[TaskSpec]) -> Option<String> {
-    let (made, _) = make(files, limits, tasks);
+    let (made, ..) = make(files, limits, tasks);
     made.map(|artifact| artifact.program.to_string())
+}
+
+/// What people and tools want to know about a program without errors.
+#[derive(Default)]
+struct Notes {
+    comes_back: Vec<String>,
+    output_writes: Vec<OutputWrite>,
+}
+
+impl Notes {
+    fn new(checked: &Checked, sources: &Sources) -> Self {
+        let place = |pou: PouId, span: Span| {
+            let file = checked.pous[pou.0 as usize].file;
+            let (line, column) = sources.position(file, span.start);
+            (sources.place(file, span.start).0.to_string(), line, column)
+        };
+        let comes_back = checked.comes_back.iter().map(|&(pou, span)| {
+            let (file, line, _) = place(pou, span);
+            let name = checked.full_name(pou);
+            format!("{file}:{line}: this call in {name} can come back to {name}")
+        });
+        let writes = check::tasks::output_writes(checked).into_iter();
+        let output_writes = writes.map(|(pou, span, bytes)| {
+            let (file, line, column) = place(pou, span);
+            OutputWrite {
+                pou: checked.full_name(pou),
+                file,
+                line,
+                column,
+                bytes,
+            }
+        });
+        Self {
+            comes_back: comes_back.collect(),
+            output_writes: output_writes.collect(),
+        }
+    }
 }
 
 /// Everything except the checks of the result.
@@ -169,32 +213,49 @@ fn make(
     files: &[SourceFile],
     limits: &Limits,
     tasks: &[TaskSpec],
-) -> (Option<Artifact>, Vec<Diagnostic>) {
+) -> (Option<Artifact>, Vec<Diagnostic>, Notes) {
     let Analysis {
         checked,
         mut diagnostics,
     } = analyze_tasks(files, tasks);
     if diagnostics.iter().any(|d| d.severity() == Severity::Error) {
-        return (None, diagnostics);
+        return (None, diagnostics, Notes::default());
     }
     let sources = Sources::new(files);
+    let notes = Notes::new(&checked, &sources);
     let texts: Vec<_> = files
         .iter()
         .map(|file| (file.path.clone(), file.text.clone()))
         .collect();
     match emit::emit(checked, &sources, limits, tasks, source_hash(&texts)) {
-        Ok(artifact) => (Some(artifact), diagnostics),
+        Ok(artifact) => (Some(artifact), diagnostics, notes),
         Err(problems) => {
             diagnostics.extend(sources.diagnostics(problems));
             diagnostics.sort_by(|a, b| (&a.file, a.span.start).cmp(&(&b.file, b.span.start)));
-            (None, diagnostics)
+            (None, diagnostics, Notes::default())
         }
     }
+}
+
+/// A statement that writes outputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputWrite {
+    /// Such as `Motor` or `Motor.Start`.
+    pub pou: String,
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    /// The bits, by byte of `%Q`.
+    pub bytes: Vec<(u8, u8)>,
 }
 
 /// What the compiler gives back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Output {
+    /// For people: each call that can come back to its own POU (R-17.6.2).
+    pub comes_back: Vec<String>,
+    /// Where the program writes outputs. Empty when there is an error.
+    pub output_writes: Vec<OutputWrite>,
     /// `None` when there is an error. A warning doesn't matter.
     pub artifact: Option<Artifact>,
     /// By file name and place.

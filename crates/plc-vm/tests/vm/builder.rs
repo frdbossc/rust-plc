@@ -249,6 +249,7 @@ impl Builder {
             cases: self.cases.into(),
             blocks: self.blocks.into(),
             families: self.families.into(),
+            extends: Box::default(),
             image: self.image.into(),
             written,
         }

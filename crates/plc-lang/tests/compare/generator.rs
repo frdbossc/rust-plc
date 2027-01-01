@@ -2,6 +2,8 @@
 //! and type. Few variables of each type and functions that change global ones, so that what
 //! happens too early or too late shows.
 
+use std::collections::HashMap;
+
 use plc_lang::stdlib::{conversion_exists, Side, Signature};
 use plc_lang::types::{as_real, converts, is_bits, is_integer, is_number, is_real};
 use plc_vm::{Block, Elementary as E};
@@ -113,10 +115,44 @@ struct Pou {
     outputs: Vec<(String, Ty)>,
 }
 
+/// A method of a block, or a property with both parts.
+#[derive(Clone)]
+struct Method {
+    /// Position of the block in `Gen::pous`.
+    owner: usize,
+    /// A method only calls those with a lower number, also in a version of another block. So
+    /// nothing calls itself, except through a `VAR_IN_OUT`.
+    number: usize,
+    name: String,
+    is_property: bool,
+    is_abstract: bool,
+    result: Option<Ty>,
+    inputs: Vec<(String, Ty)>,
+    in_outs: Vec<(String, Ty)>,
+    outputs: Vec<(String, Ty)>,
+    /// The sections with the parameters. Every version has the same.
+    head: String,
+}
+
+/// What a block can have besides its body.
+#[derive(Clone, Default)]
+struct Shape {
+    base: Option<usize>,
+    is_abstract: bool,
+    /// Its variables and those of its bases, as its methods see them.
+    members: Vec<Access>,
+}
+
 struct Gen<'r> {
     rng: &'r mut Rng,
     pous: Vec<Pou>,
     scope: Vec<Access>,
+    shapes: HashMap<usize, Shape>,
+    methods: Vec<Method>,
+    /// The block of which this is a method or the body.
+    this: Option<usize>,
+    /// Only methods with a lower number can be called here.
+    below: usize,
     /// Loops around this statement.
     loops: usize,
     is_program: bool,
@@ -513,6 +549,11 @@ impl Gen<'_> {
         let all: Vec<_> = (0..self.pous.len())
             .filter(|i| self.pous[*i].result.as_ref() == Some(ty))
             .collect();
+        if self.rng.chance(35) {
+            if let Some(call) = self.method_call(Some(ty), d) {
+                return Some(call);
+            }
+        }
         if all.is_empty() {
             return None;
         }
@@ -851,7 +892,94 @@ impl Gen<'_> {
             ..
         } = &self.pous[i];
         let (name, is_block) = (name.clone(), *is_block);
-        let (inputs, in_outs, outputs) = (inputs.clone(), in_outs.clone(), outputs.clone());
+        let lists = [inputs.clone(), in_outs.clone(), outputs.clone()];
+        let callee = if is_block { instance } else { &name };
+        self.call_with(callee, is_block, lists, d)
+    }
+
+    /// The block and those that it extends, from the nearest to the farthest.
+    fn bases(&self, block: usize) -> Vec<usize> {
+        let base = |block: &usize| self.shapes.get(block).and_then(|shape| shape.base);
+        std::iter::successors(Some(block), base).collect()
+    }
+
+    /// The nearest version of each method that a block has.
+    fn methods_of(&self, block: usize) -> Vec<Method> {
+        let mut found: Vec<Method> = Vec::new();
+        for block in self.bases(block) {
+            for method in self.methods.iter().filter(|m| m.owner == block) {
+                if found.iter().all(|f| f.name != method.name) {
+                    found.push(method.clone());
+                }
+            }
+        }
+        found.retain(|method| method.number < self.below);
+        found
+    }
+
+    /// A method of any instance that is there, of this one, or of SUPER: one that is called, and
+    /// the text in front of its name.
+    fn some_method(&mut self, fits: impl Fn(&Method) -> bool) -> Option<(Method, String)> {
+        let is_instance = |a: &Access| matches!(a.ty, Ty::Block(_)) && a.in_out;
+        let (block, before) = match self.this {
+            Some(this) if self.rng.chance(50) => match self.shapes[&this].base {
+                Some(base) if self.rng.chance(30) => {
+                    (base, self.rng.pick(&["SUPER.", "SUPER^."]).to_string())
+                }
+                _ => (this, self.rng.pick(&["", "THIS.", "THIS^."]).to_string()),
+            },
+            _ => {
+                let access = self.accesses(|a| is_instance(a) && a.write)?;
+                let Ty::Block(block) = access.ty else {
+                    return None;
+                };
+                (block, self.render(&access, 1) + ".")
+            }
+        };
+        let mut all = self.methods_of(block);
+        all.retain(|m| fits(m) && !(m.is_abstract && before.starts_with("SUPER")));
+        if all.is_empty() {
+            return None;
+        }
+        Some((self.rng.pick(&all).clone(), before))
+    }
+
+    /// A call of a method, or a property that is read.
+    fn method_call(&mut self, result: Option<&Ty>, d: usize) -> Option<String> {
+        let (method, before) = self.some_method(|m| match result {
+            Some(ty) => m.result.as_ref() == Some(ty),
+            None => !m.is_property,
+        })?;
+        let callee = before + &method.name;
+        if method.is_property {
+            return Some(callee);
+        }
+        let lists = [method.inputs, method.in_outs, method.outputs];
+        self.call_with(&callee, false, lists, d)
+    }
+
+    fn property_write(&mut self) -> Option<String> {
+        let (property, before) = self.some_method(|m| m.is_property)?;
+        let d = self.depth();
+        let value = self.exact(&property.result?, d);
+        Some(format!("{before}{} := {value};", property.name))
+    }
+
+    /// Whether an instance or variable fits for a `VAR_IN_OUT` of this type.
+    fn is_for(&self, ty: &Ty, wanted: &Ty) -> bool {
+        match (ty, wanted) {
+            (Ty::Block(block), Ty::Block(wanted)) => self.bases(*block).contains(wanted),
+            _ => ty == wanted,
+        }
+    }
+
+    fn call_with(
+        &mut self,
+        callee: &str,
+        is_block: bool,
+        [inputs, in_outs, outputs]: [Vec<(String, Ty)>; 3],
+        d: usize,
+    ) -> Option<String> {
         let is_named = is_block || self.rng.chance(60);
         let mut arguments = Vec::new();
         for (name, ty) in inputs {
@@ -874,12 +1002,20 @@ impl Gen<'_> {
             arguments.push((name, ":=", value));
         }
         for (name, ty) in in_outs {
-            let access = self.accesses(|a| a.in_out && a.ty == ty)?;
+            let all = self
+                .scope
+                .iter()
+                .filter(|a| a.in_out && self.is_for(&a.ty, &ty));
+            let all: Vec<_> = all.cloned().collect();
+            if all.is_empty() {
+                return None;
+            }
+            let access = self.rng.pick(&all).clone();
             arguments.push((name, ":=", self.render(&access, d.min(1))));
         }
         if !is_named {
             let values: Vec<_> = arguments.into_iter().map(|(_, _, value)| value).collect();
-            return Some(format!("{name}({})", values.join(", ")));
+            return Some(format!("{callee}({})", values.join(", ")));
         }
         for (name, ty) in outputs {
             if self.rng.chance(40) {
@@ -899,7 +1035,6 @@ impl Gen<'_> {
             .into_iter()
             .map(|(name, sign, value)| format!("{name} {sign} {value}"))
             .collect();
-        let callee = if is_block { instance } else { &name };
         Some(format!("{callee}({})", arguments.join(", ")))
     }
 
@@ -980,6 +1115,15 @@ impl Gen<'_> {
         let is_deep = self.loops >= 3;
         let bool = Ty::El(E::Bool);
         match self.rng.below(24) {
+            0..2 if !self.methods.is_empty() => {
+                let d = self.depth();
+                let call = self.method_call(None, d).map(|call| call + ";");
+                call.unwrap_or_else(|| self.assignment())
+            }
+            2 if !self.methods.is_empty() => {
+                let text = self.property_write();
+                text.unwrap_or_else(|| self.assignment())
+            }
             0..9 => self.assignment(),
             9 => {
                 let d = self.depth();
@@ -1305,12 +1449,32 @@ impl Gen<'_> {
         let globals = self.scope.len();
         let result = (!is_block && self.rng.chance(90)).then(|| self.random_type());
         let name = format!("{}{i}", if is_block { "Block" } else { "Func" });
-        let pou = Pou {
+        let earlier: Vec<_> = (0..i).filter(|i| self.pous[*i].is_block).collect();
+        let base = (is_block && !earlier.is_empty() && self.rng.chance(65))
+            .then(|| *self.rng.pick(&earlier));
+        let shape = Shape {
+            base,
+            is_abstract: is_block && self.rng.chance(20),
+            members: base.map_or(Vec::new(), |base| self.shapes[&base].members.clone()),
+        };
+        if is_block {
+            self.shapes.insert(i, shape.clone());
+        }
+        // All blocks of a row have other names.
+        let own = if base.is_some() {
+            format!("{i}_")
+        } else {
+            String::new()
+        };
+        let mut pou = Pou {
             name: name.clone(),
             is_block,
             result: result.clone(),
-            inputs: self.parameters("in", 4),
-            in_outs: {
+            inputs: self.parameters(&format!("in{own}"), 4),
+            // With more VAR_IN_OUT than the base, its body couldn't be called (R-17.5.2).
+            in_outs: if base.is_some() {
+                Vec::new()
+            } else {
                 let mut all = self.parameters("io", 2);
                 if self.rng.chance(40) {
                     let mut blocks: Vec<_> = (0..i)
@@ -1322,8 +1486,9 @@ impl Gen<'_> {
                 }
                 all
             },
-            outputs: self.parameters("out", 3),
+            outputs: self.parameters(&format!("out{own}"), 3),
         };
+        let start = self.scope.len();
         let mut text = Section {
             text: String::new(),
         };
@@ -1345,17 +1510,41 @@ impl Gen<'_> {
         text.text += "END_VAR\nVAR\n";
         for n in 0..2 {
             let ty = self.random_type();
-            self.declare(&mut text, &format!("v{n}"), &ty, (true, true));
+            self.declare(&mut text, &format!("v{own}{n}"), &ty, (true, true));
         }
         if is_block {
             let mut blocks: Vec<_> = (0..i)
-                .filter(|i| self.pous[*i].is_block)
+                .filter(|i| self.pous[*i].is_block && !self.shapes[i].is_abstract)
                 .map(Ty::Block)
                 .collect();
             blocks.push(Ty::Std(*self.rng.pick(Block::ALL)));
             let ty = self.rng.pick(&blocks).clone();
-            self.declare(&mut text, "inner", &ty, (true, true));
+            self.declare(&mut text, &format!("inner{own}"), &ty, (true, true));
+            text.text += "END_VAR\nVAR CONSTANT\n";
+            let ty = array(&[(0, 2)], Ty::El(E::Int));
+            text.text += &format!("    fix{own} : {} := [3, -{i}, 1];\n", self.name(&ty));
+            self.add(&format!("fix{own}"), &ty, false, false);
         }
+        if let Some(base) = base {
+            // The parameters and variables of the base are also those of this block.
+            let of = &self.pous[base];
+            pou.inputs = [of.inputs.clone(), pou.inputs].concat();
+            pou.outputs = [of.outputs.clone(), pou.outputs].concat();
+            pou.in_outs = of.in_outs.clone();
+            for (name, ty) in pou.in_outs.clone() {
+                self.add(&name, &ty, true, true);
+            }
+            let inherited = shape.members.iter().cloned();
+            self.scope.splice(start..start, inherited);
+        }
+        let in_outs: Vec<String> = pou.in_outs.iter().map(|(name, _)| name.clone()).collect();
+        let is_in_out = |a: &Access| {
+            let Part::Text(name) = &a.parts[0] else {
+                return false;
+            };
+            in_outs.contains(name)
+        };
+        let members_end = self.scope.len() - globals;
         text.text += "END_VAR\nVAR_TEMP\n";
         for n in 0..2 {
             let ty = self.random_type();
@@ -1366,10 +1555,25 @@ impl Gen<'_> {
         if let Some(ty) = &result {
             self.add(&name, ty, true, true);
         }
+        if is_block {
+            let of_body = self.scope.split_off(globals);
+            let members = of_body[..members_end]
+                .iter()
+                .filter(|a| !is_in_out(a))
+                .cloned();
+            self.shapes.get_mut(&i).expect("this block").members = members.collect();
+            self.this = Some(i);
+            text.text += &self.methods_for(i);
+            self.scope.extend(of_body);
+            if base.is_some() && self.rng.chance(70) {
+                text.text += "    SUPER();\n";
+            }
+        }
         let count = 2 + self.rng.below(4);
         for _ in 0..count {
             text.text += &format!("    {}\n", self.statement());
         }
+        self.this = None;
         self.scope.truncate(globals);
         self.pous.push(pou);
         let (word, of) = match (is_block, result) {
@@ -1377,7 +1581,150 @@ impl Gen<'_> {
             (false, Some(ty)) => ("FUNCTION", format!(" : {}", self.name(&ty))),
             (false, None) => ("FUNCTION", String::new()),
         };
-        format!("{word} {name}{of}\n{}END_{word}\n", text.text)
+        let extends = base.map_or(String::new(), |base| {
+            format!(" EXTENDS {}", self.pous[base].name)
+        });
+        let is_abstract = if shape.is_abstract { "ABSTRACT " } else { "" };
+        format!(
+            "{word} {is_abstract}{name}{extends}{of}\n{}END_{word}\n",
+            text.text
+        )
+    }
+
+    /// Other versions of what block `i` has from its base, and some new ones.
+    fn methods_for(&mut self, i: usize) -> String {
+        let is_abstract = self.shapes[&i].is_abstract;
+        let mut text = String::new();
+        for old in self.methods_of(i) {
+            let must = old.is_abstract && !is_abstract;
+            if must || self.rng.chance(45) {
+                let new = Method {
+                    owner: i,
+                    is_abstract: false,
+                    ..old
+                };
+                text += &self.method(new, "OVERRIDE ");
+            }
+        }
+        for _ in 0..self.rng.below(3) {
+            let number = self.methods.len();
+            let is_property = self.rng.chance(35);
+            let mut method = Method {
+                owner: i,
+                number,
+                name: format!("{}{number}", if is_property { "Prop" } else { "Meth" }),
+                is_property,
+                is_abstract: is_abstract && self.rng.chance(50),
+                result: (is_property || self.rng.chance(70)).then(|| self.random_type()),
+                inputs: Vec::new(),
+                in_outs: Vec::new(),
+                outputs: Vec::new(),
+                head: String::new(),
+            };
+            if !is_property {
+                method.inputs = self.parameters("min", 3);
+                method.in_outs = self.parameters("mio", 2);
+                let blocks: Vec<_> = (0..i).filter(|i| self.pous[*i].is_block).collect();
+                if !blocks.is_empty() && self.rng.chance(35) {
+                    let block = Ty::Block(*self.rng.pick(&blocks));
+                    method.in_outs.push(("mob".to_string(), block));
+                }
+                method.outputs = self.parameters("mout", 2);
+                let from = self.scope.len();
+                let mut head = Section {
+                    text: String::new(),
+                };
+                for (word, list) in [("INPUT", &method.inputs), ("OUTPUT", &method.outputs)] {
+                    head.text += &format!("VAR_{word}\n");
+                    for (name, ty) in list {
+                        self.declare(&mut head, name, ty, (false, false));
+                    }
+                    head.text += "END_VAR\n";
+                }
+                head.text += "VAR_IN_OUT\n";
+                for (name, ty) in &method.in_outs {
+                    head.text += &format!("    {name} : {};\n", self.name(ty));
+                }
+                method.head = head.text + "END_VAR\n";
+                self.scope.truncate(from);
+            }
+            text += &self.method(method, "");
+        }
+        self.below = usize::MAX;
+        text
+    }
+
+    /// The text of one version. It can be called from now on.
+    fn method(&mut self, method: Method, word: &str) -> String {
+        self.below = method.number;
+        let Method { name, head, .. } = &method;
+        let word = match method.is_abstract {
+            true => format!("{word}ABSTRACT "),
+            false => word.to_string(),
+        };
+        let result = method
+            .result
+            .as_ref()
+            .map(|ty| format!(" : {}", self.name(ty)));
+        let result = result.unwrap_or_default();
+        let text = if method.is_property {
+            let (get, set) = match method.is_abstract {
+                true => (String::new(), String::new()),
+                false => (
+                    self.method_body(&method, (true, true)),
+                    self.method_body(&method, (false, false)),
+                ),
+            };
+            format!("PROPERTY {word}{name}{result}\nGET\n{get}END_GET\nSET\n{set}END_SET\nEND_PROPERTY\n")
+        } else {
+            let body = match method.is_abstract {
+                true => String::new(),
+                false => self.method_body(&method, (true, true)),
+            };
+            format!("METHOD {word}{name}{result}\n{head}{body}END_METHOD\n")
+        };
+        self.methods.push(method);
+        text
+    }
+
+    /// `rights` are those of the variable with the name of the method.
+    fn method_body(&mut self, method: &Method, rights: (bool, bool)) -> String {
+        let from = self.scope.len();
+        let i = method.owner;
+        for mut access in self.shapes[&i].members.clone() {
+            if let (Part::Text(name), true) = (&mut access.parts[0], self.rng.chance(30)) {
+                *name = format!("THIS.{name}");
+            }
+            self.scope.push(access);
+        }
+        self.scope.push(Access {
+            parts: vec![Part::Text("THIS".to_string())],
+            ty: Ty::Block(i),
+            write: false,
+            in_out: true,
+        });
+        for (name, ty) in &method.inputs {
+            self.add(name, ty, false, false);
+        }
+        for (name, ty) in method.in_outs.iter().chain(&method.outputs) {
+            self.add(name, ty, true, true);
+        }
+        if let Some(ty) = &method.result {
+            self.add(&method.name, ty, rights.0, rights.1);
+        }
+        let mut text = Section {
+            text: "VAR\n".to_string(),
+        };
+        let ty = self.random_type();
+        self.declare(&mut text, "mv", &ty, (true, true));
+        text.text += "END_VAR\nVAR_TEMP\n";
+        text.text += &self.loop_variables();
+        text.text += "END_VAR\n";
+        for _ in 0..1 + self.rng.below(3) {
+            text.text += &format!("    {}\n", self.statement());
+        }
+        self.scope.truncate(from);
+        text.text
     }
 }
 
@@ -1398,6 +1745,10 @@ pub fn program(rng: &mut Rng) -> Program {
         rng,
         pous: Vec::new(),
         scope: Vec::new(),
+        shapes: HashMap::new(),
+        methods: Vec::new(),
+        this: None,
+        below: usize::MAX,
         loops: 0,
         is_program: false,
     };
@@ -1468,7 +1819,8 @@ pub fn program(rng: &mut Rng) -> Program {
         &array(&[(1, 3)], Ty::Std(Block::Ton)),
         (true, true),
     );
-    let blocks: Vec<_> = (0..g.pous.len()).filter(|i| g.pous[*i].is_block).collect();
+    let blocks = (0..g.pous.len()).filter(|i| g.pous[*i].is_block);
+    let blocks: Vec<_> = blocks.filter(|i| !g.shapes[i].is_abstract).collect();
     for i in blocks {
         g.declare(&mut main, &format!("fb{i}"), &Ty::Block(i), (true, true));
         g.declare(

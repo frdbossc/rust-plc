@@ -57,6 +57,8 @@ struct Ref {
     path: Vec<usize>,
     /// How messages call it.
     name: String,
+    /// The block that an instance really is, whatever the variable says that leads to it.
+    block: Option<usize>,
 }
 
 struct Frame {
@@ -268,7 +270,77 @@ impl<'a> Interpreter<'a> {
         let mut part = of.clone();
         part.path.push(position);
         part.name += name;
+        part.block = None;
         part
+    }
+
+    fn block_of(&self, ty: TypeId) -> Option<usize> {
+        match self.checked.types.get(ty) {
+            Type::Block(pou, _) => Some(pou.0 as usize),
+            _ => None,
+        }
+    }
+
+    /// Where variable `i` of `block` is in an instance that can be of a block that extends it.
+    /// Only the name counts: such a block has more variables, and no temporary ones of others.
+    fn position(&self, of: &Ref, block: usize, i: usize) -> usize {
+        let name = &self.checked.pous[block].variables[i].name;
+        let real = of.block.expect("an instance");
+        let mut all = self.checked.pous[real].variables.iter();
+        all.position(|v| v.name.eq_ignore_ascii_case(name) && v.class != Class::Temp)
+            .expect("the variable of the other block")
+    }
+
+    fn member(&self, of: &Ref, block: usize, i: usize) -> Ref {
+        let variable = &self.checked.pous[block].variables[i];
+        let position = self.position(of, block, i);
+        Ref {
+            block: self.block_of(variable.ty),
+            ..Self::part(of, position, &format!(".{}", variable.name))
+        }
+    }
+
+    /// The block whose variables and methods the current POU uses.
+    fn owner(&self) -> usize {
+        let pou = self.frames.last().expect("a call").pou;
+        self.checked.owner(pou).expect("a block").0 as usize
+    }
+
+    /// The version of a method or part of a property for an instance: that of its block, or of
+    /// the nearest one that it extends. By name, and without the families of the compiler.
+    fn version(&self, block: usize, declared: usize) -> usize {
+        let pous = &self.checked.pous;
+        let kind = |pou: &Pou| match pou.role {
+            PouRole::TopLevel => None,
+            PouRole::Method { owner, .. } => Some((owner, 0)),
+            PouRole::PropertyGet { owner, .. } => Some((owner, 1)),
+            PouRole::PropertySet { owner, .. } => Some((owner, 2)),
+        };
+        let (_, what) = kind(&pous[declared]).expect("a method");
+        let mut next = Some(PouId(block as u32));
+        while let Some(block) = next {
+            let is_it = |pou: &Pou| {
+                kind(pou) == Some((block, what))
+                    && pou.name.eq_ignore_ascii_case(&pous[declared].name)
+            };
+            if let Some(found) = pous.iter().position(is_it) {
+                assert!(!pous[found].is_abstract, "an abstract method runs");
+                return found;
+            }
+            next = pous[block.0 as usize].extends;
+        }
+        panic!("no version of {}", pous[declared].name);
+    }
+
+    /// An instance that stands there by itself and not as a part: it can be of another block.
+    fn is_open(&self, place: &Place) -> bool {
+        let pou = &self.checked.pous[self.frames.last().expect("a call").pou];
+        place.steps.is_empty()
+            && match place.base {
+                Base::This => true,
+                Base::Local(i) => pou.variables[i as usize].class == Class::InOut,
+                _ => false,
+            }
     }
 
     /// A variable of the current POU.
@@ -282,24 +354,28 @@ impl<'a> Interpreter<'a> {
                 root: Root::Io(address),
                 path: Vec::new(),
                 name: variable.name.clone(),
+                block: None,
             };
         }
+        let block = self.block_of(variable.ty);
         let keeps = matches!(variable.class, Class::Var | Class::Input | Class::Output);
         match (&pou.kind, variable.class) {
             (_, Class::InOut) => frame.in_outs[&i].clone(),
             (PouKind::FunctionBlock, _) if keeps => {
                 let this = frame.this.as_ref().expect("an instance");
-                Self::part(this, i, &format!(".{}", variable.name))
+                self.member(this, frame.pou, i)
             }
             (PouKind::Program, Class::Var) => Ref {
                 root: Root::Main(i),
                 path: Vec::new(),
                 name: format!("{}.{}", pou.name, variable.name),
+                block,
             },
             _ => Ref {
                 root: Root::Local(current, i),
                 path: Vec::new(),
                 name: String::new(),
+                block,
             },
         }
     }
@@ -314,6 +390,7 @@ impl<'a> Interpreter<'a> {
                     root: variable.at.map_or(Root::Global(i as usize), Root::Io),
                     path: Vec::new(),
                     name: variable.name.clone(),
+                    block: self.block_of(variable.ty),
                 };
                 (found, variable.ty)
             }
@@ -329,6 +406,7 @@ impl<'a> Interpreter<'a> {
                     root: variable.at.map_or(Root::Main(i as usize), Root::Io),
                     path: Vec::new(),
                     name: format!("{}.{}", p.name, variable.name),
+                    block: self.block_of(variable.ty),
                 };
                 (found, variable.ty)
             }
@@ -337,22 +415,35 @@ impl<'a> Interpreter<'a> {
                     root: Root::Io(address),
                     path: Vec::new(),
                     name: String::new(),
+                    block: None,
                 };
                 (found, place.ty)
             }
-            Base::This => panic!("THIS is not supported in compare interpreter until step 2.3"),
+            Base::This => {
+                let this = self.frames.last().expect("a call").this.clone();
+                let owner = self.checked.pous[self.owner()].block;
+                (this.expect("an instance"), owner.expect("its type"))
+            }
         };
         for step in &place.steps {
             match (step, types.get(ty)) {
                 (Step::Member(i), of) => {
                     let i = *i as usize;
+                    if let Type::Block(pou, _) = of {
+                        let block = pou.0 as usize;
+                        ty = self.checked.pous[block].variables[i].ty;
+                        let is_constant =
+                            self.checked.pous[block].variables[i].class == Class::Constant;
+                        self.saw(match is_constant {
+                            true => "a constant of a block",
+                            false => "a variable of a block",
+                        });
+                        found = self.member(&found, block, i);
+                        continue;
+                    }
                     let name;
                     (name, ty) = match of {
                         Type::Structure(s) => (s.members[i].name.as_str(), s.members[i].ty),
-                        Type::Block(pou, _) => {
-                            let variable = &self.checked.pous[pou.0 as usize].variables[i];
-                            (variable.name.as_str(), variable.ty)
-                        }
                         Type::StandardBlock(block) => {
                             let member = &block.members()[i];
                             (member.name, TypeId::of(member.ty))
@@ -385,6 +476,7 @@ impl<'a> Interpreter<'a> {
                     });
                     found = Self::part(&found, number, &format!("[{}]", names.join(",")));
                     ty = *element;
+                    found.block = self.block_of(ty);
                 }
                 _ => panic!("an index of something else"),
             }
@@ -449,9 +541,11 @@ impl<'a> Interpreter<'a> {
     /// The message as in R-11.1.2.
     fn stop<T>(&mut self, why: &str, span: Span) -> Result<T> {
         let frame = self.frames.last().expect("a call");
-        let pou = &self.checked.pous[frame.pou];
         let line = self.lines.line(span.start);
-        let mut text = format!("{why}, at src/a.st:{line} in {}", pou.name);
+        let mut text = format!(
+            "{why}, at src/a.st:{line} in {}",
+            self.checked.full_name(PouId(frame.pou as u32))
+        );
         if let Some(this) = &frame.this {
             text += &format!(" ({})", this.name);
         }
@@ -479,6 +573,10 @@ impl<'a> Interpreter<'a> {
         in_outs: BTreeMap<usize, Ref>,
         inputs: Vec<(usize, V)>,
     ) -> Result<Vec<V>> {
+        // More calls than the PLC has room for. The tables have the exact number.
+        if self.frames.len() >= 60 {
+            return Err(Stop::TooLong);
+        }
         let variables = &self.checked.pous[pou].variables;
         let mut values = self.all_starts(variables);
         for (i, value) in inputs {
@@ -664,9 +762,12 @@ impl<'a> Interpreter<'a> {
         Ok(Flow::Next)
     }
 
-    /// Runs a call, and gives the result of a FUNCTION.
     /// What the declaration of an alarm says.
     fn needs_ack(&self, place: &Place) -> bool {
+        if let (Base::This, [Step::Member(i)]) = (place.base, place.steps.as_slice()) {
+            let alarm = &self.checked.pous[self.owner()].variables[*i as usize].alarm;
+            return alarm.as_ref().expect("its properties").needs_ack;
+        }
         assert!(place.steps.is_empty(), "an alarm is a variable of its own");
         let variable = match place.base {
             Base::Global(i) => &self.checked.globals[i as usize],
@@ -679,17 +780,31 @@ impl<'a> Interpreter<'a> {
         variable.alarm.as_ref().expect("its properties").needs_ack
     }
 
+    /// Runs a call, and gives the result of a FUNCTION or method.
     fn call(&mut self, call: &'a Call) -> Result<Option<V>> {
         let instance = match &call.target {
             Target::Function(_) => None,
-            Target::Block(_, place) | Target::Standard(_, place) => {
-                Some((self.place(place)?, place.ty))
+            Target::SuperBody(base) => {
+                self.saw("call of SUPER()");
+                let frame = self.frames.last().expect("a call");
+                let (own, base) = (frame.pou, base.0 as usize);
+                // The other body has the same VAR_IN_OUT, by name.
+                let mut in_outs = BTreeMap::new();
+                for (i, to) in &frame.in_outs {
+                    let name = &self.checked.pous[own].variables[*i].name;
+                    let mut all = self.checked.pous[base].variables.iter();
+                    if let Some(i) = all.position(|v| v.name == *name) {
+                        in_outs.insert(i, to.clone());
+                    }
+                }
+                let this = frame.this.clone();
+                self.run(base, this, in_outs, Vec::new())?;
+                return Ok(None);
             }
-            Target::VirtualBlock { .. } | Target::SuperBody(_) | Target::Method { .. } => {
-                panic!(
-                    "virtual/method calls are not supported in compare interpreter until step 2.3"
-                )
-            }
+            Target::Block(_, place)
+            | Target::Standard(_, place)
+            | Target::VirtualBlock { place, .. }
+            | Target::Method { place, .. } => Some((self.place(place)?, place.ty)),
         };
         let mut inputs = Vec::new();
         let mut in_outs = BTreeMap::new();
@@ -711,13 +826,90 @@ impl<'a> Interpreter<'a> {
                 self.calls += 1;
                 self.run(pou.0 as usize, None, in_outs, inputs)?
             }
-            (Target::Block(..) | Target::Standard(..), Some((this, ty))) => {
+            (
+                Target::Method {
+                    version,
+                    declared,
+                    place,
+                    ..
+                },
+                Some((this, _)),
+            ) => {
+                let declared = declared.0 as usize;
+                let real = this.block.expect("an instance");
+                let mut pou = self.version(real, declared);
+                if let Some(version) = version.map(|version| version.0 as usize) {
+                    // SUPER, or a PRIVATE method, when another block has one with this name.
+                    let is_this = place.base == Base::This && place.steps.is_empty();
+                    assert!(version == pou || is_this, "the wrong version");
+                    self.saw("a call of a known version");
+                    pou = version;
+                } else {
+                    self.saw("a call of a version that the instance decides");
+                }
+                self.saw(match self.checked.pous[pou].role {
+                    PouRole::PropertyGet { .. } => "GET",
+                    PouRole::PropertySet { .. } => "SET",
+                    _ => "a method",
+                });
+                if self.is_open(place)
+                    && self.checked.pous[pou].role != self.checked.pous[declared].role
+                {
+                    self.saw("another version than the declared one");
+                }
+                let to = |i: usize| {
+                    let to = self.checked.parameter_in(declared, i as u32, pou);
+                    to.expect("the same parameter") as usize
+                };
+                let inputs = inputs
+                    .into_iter()
+                    .map(|(i, value)| (to(i), value))
+                    .collect();
+                let in_outs = in_outs
+                    .into_iter()
+                    .map(|(i, place)| (to(i), place))
+                    .collect();
+                let outputs: Vec<usize> = call
+                    .outputs
+                    .iter()
+                    .map(|o| to(o.variable as usize))
+                    .collect();
+                self.calls += 1;
+                let after = self.run(pou, Some(this), in_outs, inputs)?;
+                return self.outputs(call, after, &outputs);
+            }
+            (
+                Target::Block(..) | Target::VirtualBlock { .. } | Target::Standard(..),
+                Some((this, ty)),
+            ) => {
+                let block = self.block_of(ty);
+                let to = |i: usize| match block {
+                    Some(block) => self.position(&this, block, i),
+                    None => i,
+                };
+                let inputs: Vec<_> = inputs.into_iter().map(|(i, v)| (to(i), v)).collect();
+                let outputs: Vec<usize> = call
+                    .outputs
+                    .iter()
+                    .map(|o| to(o.variable as usize))
+                    .collect();
                 for (i, value) in inputs {
                     self.set(&Self::part(&this, i, ""), value);
                 }
-                if let Target::Block(pou, _) = &call.target {
+                if let Some(declared) = block {
                     self.saw("call of a FUNCTION_BLOCK");
-                    self.run(pou.0 as usize, Some(this.clone()), in_outs, Vec::new())?;
+                    let real = this.block.expect("an instance");
+                    if let Target::Block(pou, _) = &call.target {
+                        assert_eq!(pou.0 as usize, real, "the wrong body");
+                    } else {
+                        self.saw("call of a body that the instance decides");
+                    }
+                    let to = |i: usize| {
+                        let to = self.checked.parameter_in(declared, i as u32, real);
+                        to.expect("the same parameter") as usize
+                    };
+                    let in_outs = in_outs.into_iter().map(|(i, place)| (to(i), place));
+                    self.run(real, Some(this.clone()), in_outs.collect(), Vec::new())?;
                 } else if let Target::Standard(block, _) = &call.target {
                     self.saw(&format!("block {}", block.name()));
                     let V::List(mut members) = self.get(&this, ty) else {
@@ -735,14 +927,20 @@ impl<'a> Interpreter<'a> {
                 let V::List(values) = self.get(&this, ty) else {
                     panic!("an instance");
                 };
-                values
+                return self.outputs(call, values, &outputs);
             }
             _ => panic!("a call without an instance"),
         };
-        for output in &call.outputs {
+        let outputs: Vec<usize> = call.outputs.iter().map(|o| o.variable as usize).collect();
+        self.outputs(call, after, &outputs)
+    }
+
+    /// `from` has the position of each output in `after`.
+    fn outputs(&mut self, call: &'a Call, after: Vec<V>, from: &[usize]) -> Result<Option<V>> {
+        for (output, from) in call.outputs.iter().zip(from) {
             self.saw(&format!("output {}", self.type_name(output.ty)));
             let before = self.calls;
-            let value = after[output.variable as usize].clone();
+            let value = after[*from].clone();
             let to = if output.to.bit.is_some() {
                 TypeId::BOOL
             } else {
@@ -943,6 +1141,7 @@ impl<'a> Interpreter<'a> {
                 root: variable.at.map_or(root, Root::Io),
                 path: Vec::new(),
                 name: String::new(),
+                block: None,
             };
             self.leaf(variable.ty, self.get(&from, variable.ty), name, &mut leaves);
         }

@@ -56,6 +56,8 @@ pub struct Checked {
     /// For each PROGRAM, by its position: itself and all POUs that it calls, directly or through
     /// others, with the versions of the blocks that it uses (R-17.5.3). Empty for other POUs.
     pub reached: Vec<Vec<PouId>>,
+    /// The blocks that have an instance in the program.
+    pub instances: Vec<PouId>,
     /// The calls through a `VAR_IN_OUT` that can come back to their own POU (R-17.6.2): the first
     /// one of each POU to each method or body.
     pub comes_back: Vec<(PouId, Span)>,
@@ -85,6 +87,152 @@ pub struct Pou {
     /// derived FUNCTION_BLOCK, inherited variables of ancestors come first.
     pub variables: Vec<Variable>,
     pub body: Vec<Statement>,
+}
+
+impl Checked {
+    /// How people call it: `Motor`, `Motor.Start`, `Motor.Speed.GET`.
+    pub fn full_name(&self, pou: PouId) -> String {
+        let pou = &self.pous[pou.0 as usize];
+        let (owner, end) = match pou.role {
+            PouRole::TopLevel => return pou.name.clone(),
+            PouRole::Method { owner, .. } => (owner, ""),
+            PouRole::PropertyGet { owner, .. } => (owner, ".GET"),
+            PouRole::PropertySet { owner, .. } => (owner, ".SET"),
+        };
+        format!("{}.{}{end}", self.pous[owner.0 as usize].name, pou.name)
+    }
+
+    /// The block that `THIS` is in this POU: itself, or that of a method. `None` outside a block.
+    pub fn owner(&self, pou: usize) -> Option<PouId> {
+        match self.pous[pou].role {
+            PouRole::TopLevel => self.pous[pou].block.map(|_| PouId(pou as u32)),
+            PouRole::Method { owner, .. }
+            | PouRole::PropertyGet { owner, .. }
+            | PouRole::PropertySet { owner, .. } => Some(owner),
+        }
+    }
+
+    /// Whether `block` is `base` or extends it, directly or through others.
+    pub fn is_a(&self, block: PouId, base: PouId) -> bool {
+        let mut next = Some(block);
+        while let Some(block) = next {
+            if block == base {
+                return true;
+            }
+            next = self.pous[block.0 as usize].extends;
+        }
+        false
+    }
+
+    /// Where a parameter of one version stands in another one. Their sections may have another
+    /// order, and a block that extends another one has more variables.
+    pub fn parameter_in(&self, from: usize, variable: u32, to: usize) -> Option<u32> {
+        if from == to {
+            return Some(variable);
+        }
+        let of = self.pous[from].variables.get(variable as usize)?;
+        if of.class == Class::Result {
+            return Some(0);
+        }
+        let mut all = self.pous[to].variables.iter();
+        let found = all.position(|v| v.class == of.class && v.name.eq_ignore_ascii_case(&of.name));
+        found.map(|i| i as u32)
+    }
+}
+
+/// Every call in these statements, also those in expressions and indexes.
+pub fn each_call<'a>(body: &'a [Statement], found: &mut dyn FnMut(&'a Call)) {
+    for statement in body {
+        match &statement.kind {
+            StatementKind::Assign { to, value } => {
+                calls_in_place(to, found);
+                calls_in(value, found);
+            }
+            StatementKind::Call(call) => calls_in_call(call, found),
+            StatementKind::Evaluate(value) => calls_in(value, found),
+            StatementKind::If {
+                branches,
+                otherwise,
+            } => {
+                for (condition, body) in branches {
+                    calls_in(condition, found);
+                    each_call(body, found);
+                }
+                each_call(otherwise, found);
+            }
+            StatementKind::Case {
+                selector,
+                branches,
+                otherwise,
+            } => {
+                calls_in(selector, found);
+                branches.iter().for_each(|b| each_call(&b.body, found));
+                each_call(otherwise, found);
+            }
+            StatementKind::For {
+                from, to, by, body, ..
+            } => {
+                [from, to, by].into_iter().for_each(|e| calls_in(e, found));
+                each_call(body, found);
+            }
+            StatementKind::While {
+                condition: value,
+                body,
+            }
+            | StatementKind::Repeat { body, until: value } => {
+                calls_in(value, found);
+                each_call(body, found);
+            }
+            StatementKind::Exit | StatementKind::Continue | StatementKind::Return => {}
+        }
+    }
+}
+
+fn calls_in_place<'a>(place: &'a Place, found: &mut dyn FnMut(&'a Call)) {
+    for step in &place.steps {
+        if let Step::Index(indexes) = step {
+            indexes.iter().for_each(|index| calls_in(index, found));
+        }
+    }
+}
+
+fn calls_in_call<'a>(call: &'a Call, found: &mut dyn FnMut(&'a Call)) {
+    found(call);
+    match &call.target {
+        Target::Function(_) | Target::SuperBody(_) => {}
+        Target::Block(_, place)
+        | Target::VirtualBlock { place, .. }
+        | Target::Method { place, .. }
+        | Target::Standard(_, place) => calls_in_place(place, found),
+    }
+    for argument in &call.arguments {
+        match argument {
+            Argument::Input { value, .. } => calls_in(value, found),
+            Argument::InOut { place, .. } => calls_in_place(place, found),
+        }
+    }
+    for output in &call.outputs {
+        calls_in_place(&output.to, found);
+    }
+}
+
+fn calls_in<'a>(e: &'a Expression, found: &mut dyn FnMut(&'a Call)) {
+    match &e.kind {
+        ExpressionKind::Const(_) => {}
+        ExpressionKind::Load(place) => calls_in_place(place, found),
+        ExpressionKind::Negate(inner)
+        | ExpressionKind::Not(inner)
+        | ExpressionKind::Convert(inner)
+        | ExpressionKind::ConvertTo(inner) => calls_in(inner, found),
+        ExpressionKind::Chain { first, rest } => {
+            calls_in(first, found);
+            rest.iter().for_each(|link| calls_in(&link.right, found));
+        }
+        ExpressionKind::Call(call) => calls_in_call(call, found),
+        ExpressionKind::Standard { arguments, .. } => {
+            arguments.iter().for_each(|a| calls_in(a, found));
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -259,9 +407,12 @@ pub enum Target {
     SuperBody(PouId),
     /// A method or property `GET`/`SET` call (section 18 of `docs/design/language.md`).
     /// `version` is `Some(pou)` when statically known, and `None` for virtual dispatch.
+    /// `declared` is the version that the type of the instance has, also when it is abstract: the
+    /// positions of the parameters are those of it. All versions have the same parameters.
     Method {
         family: FamilyId,
         version: Option<PouId>,
+        declared: PouId,
         place: Place,
     },
     Standard(Block, Place),

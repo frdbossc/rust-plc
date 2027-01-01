@@ -229,6 +229,7 @@ impl<'a> Checker<'a, '_> {
             target: tree::Target::Method {
                 family: set.family,
                 version,
+                declared: PouId(set.pou as u32),
                 place: prop.receiver,
             },
             arguments: vec![Argument::Input {

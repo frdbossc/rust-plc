@@ -147,8 +147,14 @@ pub struct Frame {
 }
 
 impl Homes {
-    /// `is_used` tells for each POU whether it needs a frame.
-    pub fn new(checked: &Checked, layouts: &Layouts, is_used: &[bool]) -> Self {
+    /// `is_used` tells for each POU whether it needs a frame. Of those in `is_declared` only the
+    /// parameters count: calls of another version go by them.
+    pub fn new(
+        checked: &Checked,
+        layouts: &Layouts,
+        is_used: &[bool],
+        is_declared: &[bool],
+    ) -> Self {
         let mut data = Bump::default();
         let mut keep = |variable: &Variable| match (variable.class, variable.at) {
             (Class::Constant, _) => Home::Constant,
@@ -158,9 +164,11 @@ impl Homes {
         let globals = checked.globals.iter().map(&mut keep).collect();
         let mut frames = vec![Frame::default(); checked.pous.len()];
         let mut pous = Vec::with_capacity(checked.pous.len());
-        for ((pou, is_used), frame) in checked.pous.iter().zip(is_used).zip(&mut frames) {
+        let uses = is_used.iter().zip(is_declared);
+        for ((pou, (is_used, is_declared)), frame) in checked.pous.iter().zip(uses).zip(&mut frames)
+        {
             let mut homes = vec![Home::Constant; pou.variables.len()];
-            if !is_used {
+            if !is_used && !is_declared {
                 pous.push(homes);
                 continue;
             }
@@ -173,7 +181,8 @@ impl Homes {
             };
             for number in 0..3 {
                 for (home, variable) in homes.iter_mut().zip(&pou.variables) {
-                    if part(variable.class) != number {
+                    let is_own = matches!(variable.class, Class::Var | Class::Temp);
+                    if part(variable.class) != number || (is_own && !is_used) {
                         continue;
                     }
                     *home = match (pou.kind, variable.class) {

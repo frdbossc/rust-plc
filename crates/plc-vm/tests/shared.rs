@@ -588,6 +588,7 @@ fn program(image: &[u8], data: u32) -> Arc<Program> {
         cases: Box::new([]),
         blocks: Box::new([]),
         families: Box::new([]),
+        extends: Box::new([]),
         image: image.into(),
         written: [0; OUTPUT_BYTES],
     })

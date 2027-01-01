@@ -33,6 +33,17 @@ fn wanted() -> Vec<String> {
         "call of a FUNCTION",
         "call of a FUNCTION_BLOCK",
         "the right side is left out",
+        "call of SUPER()",
+        "call of a body that the instance decides",
+        "a call of a known version",
+        "a call of a version that the instance decides",
+        "another version than the declared one",
+        "a method",
+        "GET",
+        "SET",
+        "read THIS",
+        "write THIS",
+        "a constant of a block",
         "a standard function with another order",
         "a call in an index behind =>",
         "a call in an index of a target INT",
@@ -189,11 +200,9 @@ pub fn check(seen: &Seen) {
         .collect();
     assert!(missing.is_empty(), "seldom or never done: {missing:#?}");
     // Every instruction that the compiler emits is in some program.
-    // `CALL_V` and `AS_BLOCK` were added to `plc-vm` in step 2.1 and are emitted from step 2.3.
-    const NOT_EMITTED_YET: &[&str] = &["CALL_V", "AS_BLOCK"];
     let missing: Vec<_> = OPS
         .iter()
-        .filter(|op| !seen.ops.contains(op.name) && !NOT_EMITTED_YET.contains(&op.name))
+        .filter(|op| !seen.ops.contains(op.name))
         .map(|op| op.name)
         .collect();
     assert!(

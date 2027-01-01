@@ -292,9 +292,24 @@ fn callees(call: &Call, checked: &Checked) -> Vec<usize> {
     }
 }
 
-/// Whether one of them writes this `VAR_IN_OUT`. All versions have the same parameters.
-fn writes_in_out(callees: &[usize], variable: u32, written: &[HashSet<u32>]) -> bool {
-    callees.iter().any(|c| written[*c].contains(&variable))
+/// Whether one of them writes this `VAR_IN_OUT`.
+fn writes_in_out(
+    call: &Call,
+    callees: &[usize],
+    variable: u32,
+    checked: &Checked,
+    written: &[HashSet<u32>],
+) -> bool {
+    let declared = match &call.target {
+        Target::VirtualBlock { block, .. } => block.0 as usize,
+        Target::Method { declared, .. } => declared.0 as usize,
+        Target::Function(id) | Target::Block(id, _) | Target::SuperBody(id) => id.0 as usize,
+        Target::Standard(..) => return false,
+    };
+    callees.iter().any(|callee| {
+        let variable = checked.parameter_in(declared, variable, *callee);
+        variable.is_some_and(|variable| written[*callee].contains(&variable))
+    })
 }
 
 fn collect_call_in_out_writes(
@@ -315,6 +330,12 @@ fn collect_call_in_out_writes(
         }
     }
     let callees = callees(call, checked);
+    if let Target::SuperBody(base) = &call.target {
+        // The body of the other block has the VAR_IN_OUT of this one.
+        let base = base.0 as usize;
+        let written = callee_written[base].iter();
+        out.extend(written.filter_map(|i| checked.parameter_in(base, *i, pou_idx)));
+    }
     for arg in &call.arguments {
         match arg {
             Argument::Input { value, .. } => {
@@ -322,7 +343,7 @@ fn collect_call_in_out_writes(
             }
             Argument::InOut { variable, place } => {
                 collect_place_expr_in_out_writes(place, pou_idx, checked, callee_written, out);
-                let written = writes_in_out(&callees, *variable, callee_written);
+                let written = writes_in_out(call, &callees, *variable, checked, callee_written);
                 if written {
                     if let Base::Local(i) = place.base {
                         if pou.variables.get(i as usize).map(|v| v.class) == Some(Class::InOut) {
@@ -621,7 +642,8 @@ fn walk_call(
                     on_instance(place, call.span);
                 }
                 let is_output = output_bits(place, pou_idx, checked).is_some();
-                let writes = is_output || writes_in_out(&callees, *variable, in_out_writes);
+                let writes =
+                    is_output || writes_in_out(call, &callees, *variable, checked, in_out_writes);
                 if writes {
                     let is_whole = place.steps.is_empty() && place.bit.is_none();
                     on_write(place, call.span, is_whole, is_block_call);
@@ -660,6 +682,40 @@ fn output_bits(place: &Place, pou_idx: usize, checked: &Checked) -> Option<(u32,
         (_, Some(bit)) => (address.byte + u32::from(bit / 8), 1, 1 << (bit % 8)),
         (size, None) => (address.byte, size.bytes(), 0xFF),
     })
+}
+
+/// Every place where a POU of the program writes outputs: the POU, where, and the bits by byte of
+/// `%Q`. In the order of the source.
+#[allow(clippy::type_complexity)]
+pub fn output_writes(checked: &Checked) -> Vec<(PouId, Span, Vec<(u8, u8)>)> {
+    let in_out_writes = written_in_outs(checked);
+    let mut is_reached = vec![false; checked.pous.len()];
+    for pou in checked.reached.iter().flatten() {
+        is_reached[pou.0 as usize] = true;
+    }
+    let mut found = Vec::new();
+    for (i, pou) in checked.pous.iter().enumerate() {
+        if !is_reached[i] {
+            continue;
+        }
+        let mut on_write = |place: &Place, span: Span, _: bool, _: bool| {
+            if let Some((start, len, bits)) = output_bits(place, i, checked) {
+                let bytes = (start..start + len).filter(|byte| (*byte as usize) < OUTPUT_BYTES);
+                let bytes = bytes.map(|byte| (byte as u8, bits)).collect();
+                found.push((PouId(i as u32), span, bytes));
+            }
+        };
+        let on_instance = &mut |_: &Place, _| {};
+        walk_writes_and_instances(
+            &pou.body,
+            i,
+            checked,
+            &in_out_writes,
+            &mut on_write,
+            on_instance,
+        );
+    }
+    found
 }
 
 /// R-16.4.4: an output bit written by two tasks is E0314.
@@ -1411,6 +1467,7 @@ fn scan_call_part_reads(
             family,
             version,
             place,
+            ..
         } => {
             scan_place_indexes(place, pou_idx, var, checked, pou_reads, direct, calls);
             if let Some(id) = version {

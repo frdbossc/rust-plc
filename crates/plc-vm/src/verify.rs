@@ -35,7 +35,7 @@ use super::memory::{
     MAX_STEPS_PER_SCAN, MAX_TABLE, MAX_TASKS, MAX_TASK_EVERY, MIN_SCAN_US, OUTPUT_BYTES,
 };
 use super::op::{Flow, Give, Need, Reach, Slot, Take, Within};
-use super::symbols::is_name;
+use super::symbols::{is_function_name, is_name};
 use super::{CaseTable, Function, IndexTable, Op, Program, NO_FUNCTION};
 
 /// Why a program is refused.
@@ -198,7 +198,7 @@ fn tables(program: &Program) -> Result<Vec<Option<usize>>, Reason> {
             Reason::Functions,
         )?;
         end = function.end;
-        ensure(is_name(&function.name), Reason::FunctionName)?;
+        ensure(is_function_name(&function.name), Reason::FunctionName)?;
         ensure(function.this_size <= memory, Reason::InstanceSize)?;
         ensure(function.window <= memory, Reason::Frames)?;
         let refs = &function.refs;
@@ -268,6 +268,12 @@ fn tables(program: &Program) -> Result<Vec<Option<usize>>, Reason> {
         ensure((1..=memory).contains(&block.size), Reason::Blocks)?;
         ensure(block.is.windows(2).all(|w| w[0] < w[1]), Reason::Blocks)?;
     }
+
+    let names = program.extends.iter().flat_map(|(a, b)| [a, b]);
+    ensure(
+        program.extends.len() <= MAX_TABLE && names.into_iter().all(|name| is_name(name)),
+        Reason::Blocks,
+    )?;
 
     for family in &program.families {
         ensure(

@@ -380,6 +380,7 @@ impl<'a> Checker<'a, '_> {
                 target: tree::Target::Method {
                     family: get.family,
                     version,
+                    declared: PouId(get.pou as u32),
                     place: prop.receiver,
                 },
                 arguments: Vec::new(),

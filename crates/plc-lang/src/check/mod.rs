@@ -13,11 +13,11 @@ mod calls;
 mod constants;
 mod declarations;
 mod expressions;
-mod graph;
+pub(super) mod graph;
 mod oop;
 mod places;
 mod statements;
-mod tasks;
+pub(super) mod tasks;
 
 use std::collections::{HashMap, HashSet};
 
@@ -184,6 +184,7 @@ struct Checker<'a, 's> {
     has_dynamic_recursion: bool,
     comes_back: Vec<(PouId, Span)>,
     reached: Vec<Vec<PouId>>,
+    instances: Vec<PouId>,
 
     // Where the checker is
     file: FileId,
@@ -227,6 +228,7 @@ impl<'a, 's> Checker<'a, 's> {
             has_dynamic_recursion: false,
             comes_back: Vec::new(),
             reached: Vec::new(),
+            instances: Vec::new(),
             file: FileId(0),
             pou: None,
             in_constant: false,
@@ -553,6 +555,7 @@ impl<'a, 's> Checker<'a, 's> {
             has_dynamic_recursion: self.has_dynamic_recursion,
             comes_back: self.comes_back,
             reached: self.reached,
+            instances: self.instances,
         };
         let mut problems = self.problems.into_vec();
         if !has_errors && tasks.len() > 1 {

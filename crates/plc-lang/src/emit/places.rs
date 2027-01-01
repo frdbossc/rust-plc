@@ -4,10 +4,11 @@ use plc_vm::memory::{DATA_START, OUTPUTS_START};
 use plc_vm::{Elementary, IndexTable, IntType, MemType, Op};
 
 use super::Emitter;
+use crate::ast::PouKind;
 use crate::consts::{evaluate, integer_value};
 use crate::layout::Home;
 use crate::literal::{AddressSize, Value};
-use crate::tree::{Base, Class, Expression, Place, Step};
+use crate::tree::{Base, Class, Expression, Place, Step, Variable};
 use crate::types::{Type, TypeId, TypeTable};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -153,17 +154,22 @@ impl<'a> Emitter<'a> {
                 else {
                     return self.no_place();
                 };
-                let key = (key, position);
-                if let Some(at) = self.placed.get(&key) {
-                    return Spot::at(*at);
-                }
-                let bytes = self.starts.bytes(variable.ty, &variable.start);
-                let align = self.layouts.of(variable.ty).align as usize;
-                let at = self.constant(bytes, align);
-                self.placed.insert(key, at);
-                Spot::at(at)
+                self.constant_spot(key, position, variable)
             }
         }
+    }
+
+    /// The memory of a constant structure or array.
+    fn constant_spot(&mut self, pou: Option<usize>, position: u32, variable: &Variable) -> Spot {
+        let key = (pou, position);
+        if let Some(at) = self.placed.get(&key) {
+            return Spot::at(*at);
+        }
+        let bytes = self.starts.bytes(variable.ty, &variable.start);
+        let align = self.layouts.of(variable.ty).align as usize;
+        let at = self.constant(bytes, align);
+        self.placed.insert(key, at);
+        Spot::at(at)
     }
 
     /// For a place that can't exist.
@@ -176,15 +182,46 @@ impl<'a> Emitter<'a> {
     /// index is checked before the next one is evaluated (R-6.9.4).
     pub fn spot(&mut self, place: &'a Place) -> Spot {
         let checked = self.checked;
-        let types = &checked.types;
-        let mut spot = self.base_spot(place.base);
-        let mut ty = match place.base {
+        let mut steps = place.steps.as_slice();
+        // A member of THIS is a variable of the block, and that can be a constant.
+        if let (Base::This, [Step::Member(member), rest @ ..]) = (place.base, steps) {
+            let owner = checked.owner(self.pou);
+            let owner = owner.map(|owner| (owner.0 as usize, &checked.pous[owner.0 as usize]));
+            let variable = owner.and_then(|(_, pou)| pou.variables.get(*member as usize));
+            let (Some((owner, pou)), Some(variable)) = (owner, variable) else {
+                return self.no_place();
+            };
+            let base = match (variable.class, pou.block) {
+                (Class::Constant, _) => self.constant_spot(Some(owner), *member, variable),
+                (Class::Var | Class::Input | Class::Output, Some(block)) => Spot {
+                    location: Location::This(self.layouts.offset(block, *member as usize)),
+                    bit: None,
+                },
+                _ => return self.no_place(),
+            };
+            steps = rest;
+            return self.steps(base, variable.ty, steps, place.bit);
+        }
+        let spot = self.base_spot(place.base);
+        let ty = match place.base {
             Base::Global(i) => checked.globals[i as usize].ty,
             Base::Local(i) => self.current().variables[i as usize].ty,
             Base::Program(pou, i) => checked.pous[pou.0 as usize].variables[i as usize].ty,
             Base::Io(_) | Base::This => place.ty,
         };
-        for step in &place.steps {
+        self.steps(spot, ty, steps, place.bit)
+    }
+
+    fn steps(
+        &mut self,
+        mut spot: Spot,
+        mut ty: TypeId,
+        steps: &'a [Step],
+        bit: Option<u8>,
+    ) -> Spot {
+        let checked = self.checked;
+        let types = &checked.types;
+        for step in steps {
             match (step, types.get(ty)) {
                 (Step::Member(member), of) => {
                     let member = *member as usize;
@@ -227,7 +264,7 @@ impl<'a> Emitter<'a> {
                 _ => return self.no_place(),
             }
         }
-        if let (Some(bit), Some(whole)) = (place.bit, mem_type(types, ty)) {
+        if let (Some(bit), Some(whole)) = (bit, mem_type(types, ty)) {
             spot.bit = Some((whole, bit));
         }
         spot
@@ -347,6 +384,18 @@ impl<'a> Emitter<'a> {
         let types = &self.checked.types;
         let value = evaluate(types, value).ok()?;
         (!matches!(value, Value::Text(_))).then_some(value)
+    }
+
+    /// Whether it is in the instance of this POU.
+    pub fn is_in_this(&self, base: Base) -> bool {
+        match base {
+            Base::This => true,
+            Base::Local(i) => {
+                let variable = &self.current().variables[i as usize];
+                self.current().kind == PouKind::FunctionBlock && crate::layout::is_member(variable)
+            }
+            Base::Global(_) | Base::Program(..) | Base::Io(_) => false,
+        }
     }
 
     /// Whether something with this base lies behind a reference.

@@ -265,8 +265,8 @@ impl Symbols {
         leaves
     }
 
-    /// The path of the instance of the block `block` at this address.
-    pub(super) fn instance(&self, address: u32, block: &str) -> Option<String> {
+    /// The path of the instance at this address of a block for which `is_block` says true.
+    pub(super) fn instance(&self, address: u32, is_block: &dyn Fn(&str) -> bool) -> Option<String> {
         for root in &self.roots {
             let size = self.size(root.ty);
             let may_hold = match root.place {
@@ -274,7 +274,7 @@ impl Symbols {
                 Place::Bit(..) => false,
             };
             if may_hold {
-                if let Some(found) = self.instance_in(root, address, block) {
+                if let Some(found) = self.instance_in(root, address, is_block) {
                     return Some(found);
                 }
             }
@@ -282,7 +282,12 @@ impl Symbols {
         None
     }
 
-    fn instance_in(&self, root: &Symbol, address: u32, block: &str) -> Option<String> {
+    fn instance_in(
+        &self,
+        root: &Symbol,
+        address: u32,
+        is_block: &dyn Fn(&str) -> bool,
+    ) -> Option<String> {
         let mut path = root.name.clone();
         let mut around = Leaf::ALL.member(root);
         loop {
@@ -299,8 +304,7 @@ impl Symbols {
                         ..
                     } => {
                         // The first member has the same address, but its type has another name.
-                        let is_block = *kind == Kind::Block && name.eq_ignore_ascii_case(block);
-                        if at == address && is_block {
+                        if at == address && *kind == Kind::Block && is_block(name) {
                             return Some(path);
                         }
                         break members;

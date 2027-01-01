@@ -54,7 +54,7 @@ pub fn source_hash(files: &[(String, Vec<u8>)]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-pub const FORMAT_VERSION: u16 = 6;
+pub const FORMAT_VERSION: u16 = 7;
 const MAGIC: [u8; 4] = *b"PLCB";
 
 /// Why a file is refused.
@@ -203,7 +203,7 @@ pub(super) struct Reader<'b> {
 impl<'b> Reader<'b> {
     fn new(bytes: &'b [u8]) -> Self {
         // Names of POUs and files, and texts of alarms.
-        let texts = 2 * MAX_TABLE;
+        let texts = 4 * MAX_TABLE;
         Self { bytes, texts }
     }
 }
@@ -359,7 +359,7 @@ fn take_bounded<T: Part>(from: &mut Reader, most: usize) -> Option<Box<[T]>> {
 }
 
 impl Part for Program {
-    const MIN: usize = 6 * <u32 as Part>::MIN + 10 * <Vec<u8> as Part>::MIN + OUTPUT_BYTES;
+    const MIN: usize = 6 * <u32 as Part>::MIN + 11 * <Vec<u8> as Part>::MIN + OUTPUT_BYTES;
     fn put(&self, out: &mut Vec<u8>) {
         self.scan_us.put(out);
         self.steps_per_scan.put(out);
@@ -376,6 +376,7 @@ impl Part for Program {
         self.cases.put(out);
         self.blocks.put(out);
         self.families.put(out);
+        self.extends.put(out);
         self.image.put(out);
         self.written.put(out);
     }
@@ -397,6 +398,7 @@ impl Part for Program {
             cases: Part::take(from)?,
             blocks: Part::take(from)?,
             families: Part::take(from)?,
+            extends: Part::take(from)?,
             image: Part::take(from)?,
             written: Part::take(from)?,
         })
@@ -489,7 +491,7 @@ impl Part for Symbols {
             types: Part::take(from)?,
             roots: Part::take(from)?,
         };
-        from.texts = 2 * MAX_TABLE;
+        from.texts = 4 * MAX_TABLE;
         Some(symbols)
     }
 }

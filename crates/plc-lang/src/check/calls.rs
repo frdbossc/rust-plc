@@ -934,6 +934,7 @@ impl<'a> Checker<'a, '_> {
             target: tree::Target::Method {
                 family,
                 version,
+                declared: PouId(pou as u32),
                 place,
             },
             arguments,
@@ -1006,6 +1007,8 @@ impl<'a> Checker<'a, '_> {
                     }
                 }
                 if self.is_in_out_receiver(&place) {
+                    // When it can come back, it goes through the table of the body.
+                    self.ensure_body_family(a_pou);
                     self.record_call_site(CallSite::ViaInOut {
                         target: InOutTarget::Direct(a_pou),
                         known: Some(a_pou),

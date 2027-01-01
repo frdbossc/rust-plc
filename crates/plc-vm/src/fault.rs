@@ -119,7 +119,9 @@ impl VmFault {
         if let Some(function) = program.function_at(self.pc) {
             text += &format!(" in {}", function.name);
             if function.this_size > 0 {
-                if let Some(path) = symbols.instance(self.this, &function.name) {
+                let owner = function.name.split('.').next().unwrap_or_default();
+                let is_block = |name: &str| program.is_a(name, owner);
+                if let Some(path) = symbols.instance(self.this, &is_block) {
                     text += &format!(" ({path})");
                 }
             }
