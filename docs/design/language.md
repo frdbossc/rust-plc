@@ -1183,12 +1183,18 @@ The first version was up to 13% slower. Three things made up for it, and more:
 - What only calls need is in memory, so the loop has more registers.
 - The steps and the number of values on the stack are one variable (section 7). This helps every program, with or without frames.
 
+**Methods, as built in step 2.3**, measured in the same way on 1 January 2027, three rounds, before against after. The loop of the VM didn't change, and 675 programs of the tables and examples have the same instructions as before. So all 17 lines above lie between -0.5% and +0.4%, and the mean is 0.0%. New are, for 10,000 statements:
+
+| | Microseconds | One call with its statement |
+|---|---|---|
+| a method with one statement, version known | 49.1 | 10 ns |
+| the same through a `VAR_IN_OUT` with more versions | 59.1 | about 13 ns |
+
 **What isn't built yet**, measured before in a copy of the VM:
 
 | One call or statement | ns |
 |---|---|
-| a method with one statement, version known | 11 |
-| the same through an interface or a reference, with all checks | 12 |
+| a method through an interface or a reference, with all checks | 12 |
 | `r^ := r^ + 1;`, where `a := a + 1` takes about 7 | 12 |
 
 Not measured yet: the second loop with the marks, putting a task aside, which I expect to take less than a microsecond, and translating references.
