@@ -201,45 +201,77 @@ fn a_known_version_is_called_directly() {
     assert_eq!(versions("B.Q.SET"), [Some("A.Q.SET".to_string())]);
 }
 
-/// Each call with a known version goes to a POU that stands before the caller. The others go
-/// through a table.
-fn check_order(checked: &Checked) {
-    let position = |pou: PouId| {
-        checked
-            .order
-            .iter()
-            .position(|other| *other == pou)
-            .unwrap()
-    };
+/// The numbers behind each `mark` in the printed body of a POU, so also those of calls in
+/// nested statements, in expressions and in indexes.
+fn numbers(body: &str, mark: &str) -> Vec<usize> {
+    let behind = body.split(mark).skip(1);
+    behind
+        .map(|rest| rest[..rest.find(')').unwrap()].parse().unwrap())
+        .collect()
+}
+
+/// Each call with a known version goes to a POU that stands before the caller. Only one that can
+/// come back goes through the table. Gives the number of calls with a known version.
+fn check_order(checked: &Checked) -> usize {
     assert_eq!(checked.order.len(), checked.pous.len());
-    for (i, pou) in checked.pous.iter().enumerate() {
-        for statement in &pou.body {
-            let StatementKind::Call(call) = &statement.kind else {
+    let count = checked.pous.len();
+    let mut position = vec![0; count];
+    for (at, pou) in checked.order.iter().enumerate() {
+        position[pou.0 as usize] = at;
+    }
+    let bodies = checked.pous.iter().map(|pou| format!("{:?}", pou.body));
+    let bodies: Vec<String> = bodies.collect();
+    let known: Vec<Vec<usize>> = bodies
+        .iter()
+        .map(|body| {
+            let marks = [
+                "Function(PouId(",
+                "Block(PouId(",
+                "SuperBody(PouId(",
+                "version: Some(PouId(",
+            ];
+            marks.iter().flat_map(|mark| numbers(body, mark)).collect()
+        })
+        .collect();
+    // Everything that a call can run, with all versions of a family.
+    let can_run = |pou: usize| {
+        let families = numbers(&bodies[pou], "family: FamilyId(").into_iter();
+        let versions = families.flat_map(|family| &checked.families[family].versions);
+        let versions = versions.map(|(_, callee)| callee.0 as usize);
+        known[pou]
+            .iter()
+            .copied()
+            .chain(versions)
+            .collect::<Vec<_>>()
+    };
+    let mut is_reached = vec![false; count];
+    for pou in checked.reached.iter().flatten() {
+        is_reached[pou.0 as usize] = true;
+    }
+    for caller in (0..count).filter(|pou| is_reached[*pou]) {
+        for &callee in &known[caller] {
+            if position[callee] < position[caller] {
                 continue;
-            };
-            let callee = match &call.target {
-                Target::Function(callee) | Target::Block(callee, _) | Target::SuperBody(callee) => {
-                    *callee
+            }
+            let (mut seen, mut open) = (vec![false; count], vec![callee]);
+            while let Some(pou) = open.pop() {
+                if !std::mem::replace(&mut seen[pou], true) {
+                    open.extend(can_run(pou));
                 }
-                Target::Method {
-                    version: Some(callee),
-                    ..
-                } => *callee,
-                _ => continue,
-            };
-            let me = PouId(i as u32);
-            let comes_back = checked.comes_back.contains(&(me, call.span))
-                || checked.comes_back.iter().any(|(pou, at)| {
-                    *pou == me && call.span.start <= at.start && at.end <= call.span.end
-                });
+            }
+            let is_listed = checked
+                .comes_back
+                .iter()
+                .any(|(pou, _)| pou.0 as usize == caller);
             assert!(
-                comes_back || position(callee) < position(me),
-                "{} {}",
-                name(checked, me),
-                name(checked, callee)
+                seen[caller] && is_listed,
+                "{} calls {}, which stands behind it",
+                name(checked, PouId(caller as u32)),
+                name(checked, PouId(callee as u32))
             );
         }
     }
+    known.iter().map(Vec::len).sum()
 }
 
 /// `M1`, `M2` and `M3` call each other in a ring only when one block had all versions.
@@ -456,7 +488,8 @@ fn summary(checked: &Checked) -> Vec<String> {
 fn files_and_parts_in_any_order() {
     let expected = {
         let result = checked(ALL);
-        check_order(&result);
+        let calls = check_order(&result);
+        assert_eq!(calls, 15);
         summary(&result)
     };
     assert!(
