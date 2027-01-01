@@ -114,6 +114,7 @@ fn compile_example(steps_per_slice: u32) -> (Artifact, u64) {
         steps_per_scan: project.config.limits.steps_per_scan,
         steps_per_slice,
         scan_us: project.config.plc.scan_period_us as u32,
+        call_memory: project.config.limits.call_memory_kib * 1024,
     };
     let tasks: Vec<TaskSpec> = project
         .config

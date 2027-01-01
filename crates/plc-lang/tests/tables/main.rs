@@ -60,6 +60,7 @@
 //! python calls.py 1 221 ../generated/calls.txt 3000
 //! python alarms.py 1 71 ../generated/alarms.txt
 //! python tasks.py 1 121 ../generated/tasks.txt
+//! python objects.py 1 201 ../generated/objects.txt
 //! ```
 //!
 //! The first two numbers are seeds, and programs with more characters than the last one are left

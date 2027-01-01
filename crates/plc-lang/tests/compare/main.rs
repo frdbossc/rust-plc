@@ -21,8 +21,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use generator::{program, Rng};
 use interpreter::{Interpreter, Stop, V};
 use plc_lang::lexer::tokenize;
-use plc_lang::{analyze, compile, listing, FileId, Limits, Severity, SourceFile};
-use plc_vm::{Artifact, IoBytes, Leaf, Machine, Place, Value};
+use plc_lang::{
+    analyze, compile, compile_tasks, listing, FileId, Limits, Severity, SourceFile, TaskSpec,
+};
+use plc_vm::{Artifact, IoBytes, Leaf, Machine, Place, Value, VmError, VmFault};
 
 /// A scan time that isn't a whole number of milliseconds.
 const SCAN_NS: u64 = 3_700_001;
@@ -297,6 +299,111 @@ fn random_programs_do_the_same_in_both() {
     println!("{} programs with a ring", seen.rings);
     assert!(seen.rings * 20 < seeds.len() as u64, "{}", seen.rings);
     coverage::check(&seen);
+}
+
+/// Runs a program as a slow task of which each run is cut in many slices, and as the only task.
+/// Gives how many runs were compared.
+fn compare_sliced(seed: u64) -> Result<usize, String> {
+    const EVERY: u32 = 300;
+    let mut rng = Rng(seed);
+    let main = program(&mut rng).text;
+    let text = main.clone() + "PROGRAM Idle END_PROGRAM\n";
+    let task = |name: &str, every_scans, program: &str| TaskSpec {
+        name: name.to_string(),
+        every_scans,
+        programs: vec![program.to_string()],
+    };
+    let limits = Limits {
+        steps_per_slice: [7, 40, 300, 2_000][rng.below(4)],
+        ..Limits::default()
+    };
+    let files = [file(&text)];
+    let made = |tasks: &[TaskSpec]| compile_tasks(&files, &limits, tasks).artifact;
+    let whole = made(&[task("idle", 1, "Idle"), task("main", 1, "Main")]);
+    let sliced = made(&[task("idle", 1, "Idle"), task("main", EVERY, "Main")]);
+    let (Some(whole), Some(sliced)) = (whole, sliced) else {
+        return match is_ring(&main) {
+            true => Ok(0),
+            false => Err("not accepted".to_string()),
+        };
+    };
+    let (mut a, mut b) = (
+        Machine::new(whole.program.clone()),
+        Machine::new(sliced.program.clone()),
+    );
+    let (mut io_a, mut io_b) = (IoBytes::default(), IoBytes::default());
+    for run in 0..6 {
+        for byte in (0..8).chain(64..96) {
+            io_a.inputs[byte] = rng.next() as u8;
+        }
+        io_b.inputs = io_a.inputs;
+        let expected = a.scan(SCAN_NS * u64::from(EVERY), &mut io_a);
+        let mut got = Ok(());
+        for _ in 0..EVERY {
+            got = got.and_then(|()| b.scan(SCAN_NS, &mut io_b));
+        }
+        let message = |fault: VmFault, of: &Artifact| {
+            let text = fault.message(&of.program, &of.symbols, &of.lines);
+            text.split(" at ").nth(1).unwrap_or_default().to_string()
+        };
+        // It didn't get that many slices.
+        if got.is_ok() && b.is_open() {
+            return Ok(run);
+        }
+        match (expected, got) {
+            (Ok(()), Ok(())) => {}
+            // It can't be done in these slices, or in one scan.
+            (_, Err(fault)) | (Err(fault), _)
+                if matches!(fault.error, VmError::TaskTooLong | VmError::TooManySteps) =>
+            {
+                return Ok(run);
+            }
+            (Err(x), Err(y)) if message(x, &whole) == message(y, &sliced) => return Ok(run + 1),
+            (x, y) => return Err(format!("run {run}: {x:?} and {y:?}")),
+        }
+        for (path, leaf) in whole.symbols.leaves("") {
+            let other = sliced.symbols.find(&path).expect("the same variables");
+            let x = whole.symbols.read(&leaf, a.data());
+            let y = sliced.symbols.read(&other, b.data());
+            // NaN isn't equal to itself.
+            if format!("{x:?}") != format!("{y:?}") {
+                return Err(format!("run {run}: {path} is {x:?} and {y:?}"));
+            }
+        }
+        if io_a.outputs != io_b.outputs {
+            return Err(format!("run {run}: the outputs differ"));
+        }
+    }
+    Ok(6)
+}
+
+/// A slow task can stop in a method, between two calls and inside an instance, and goes on with
+/// the same instance, references and variables.
+#[test]
+fn a_run_that_is_cut_in_slices_does_the_same() {
+    let count: u64 = number("PROGRAMS").unwrap_or(1_000);
+    let run = |seeds: std::ops::Range<u64>| {
+        let mut runs = 0;
+        for seed in seeds {
+            match compare_sliced(seed) {
+                Ok(count) => runs += count,
+                Err(why) => panic!("seed {seed}: {why}"),
+            }
+        }
+        runs
+    };
+    let part = count.div_ceil(8);
+    let runs: usize = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..8)
+            .map(|i| scope.spawn(move || run(1_000_000 + i * part..1_000_000 + (i + 1) * part)))
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().expect("no panic"))
+            .sum()
+    });
+    println!("{runs} runs");
+    assert!(runs as u64 > count, "only {runs} runs");
 }
 
 /// Programs with every kind of part, declaration and statement, and with constants and types that

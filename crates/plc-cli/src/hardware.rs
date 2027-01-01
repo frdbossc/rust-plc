@@ -7,11 +7,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 
-use plc_lang::ast::{
-    Call, Declaration, Expr, Node, Part, Pou, PouKind, SectionKind, Step, Stmt, TypeExpr,
-};
+use plc_lang::ast::{Declaration, Node, Part};
 use plc_lang::literal::{Address as LangAddress, AddressSize};
-use plc_lang::{parse, FileId, LineIndex, Parsed, SourceFile};
+use plc_lang::{parse, FileId, LineIndex, OutputWrite, Parsed, SourceFile};
 use plc_project::rack::{self, Module};
 use plc_project::{Address as ProjectAddress, Project};
 use plc_vm::memory::{Area, DATA_START, INPUT_BYTES, OUTPUTS_START, OUTPUT_BYTES};
@@ -33,7 +31,13 @@ struct ParsedFile<'a> {
     parsed: Parsed,
 }
 
-pub fn check(project: &Project, files: &[SourceFile], artifact: &Artifact) -> Report {
+/// `writes` are those of the program, as the compiler found them.
+pub fn check(
+    project: &Project,
+    files: &[SourceFile],
+    artifact: &Artifact,
+    writes: &[OutputWrite],
+) -> Report {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
@@ -50,7 +54,7 @@ pub fn check(project: &Project, files: &[SourceFile], artifact: &Artifact) -> Re
         })
         .collect();
 
-    check_shared_outputs(&parsed_files, artifact, &mut warnings);
+    check_shared_outputs(writes, &mut warnings);
     check_rack_hardware(project, &parsed_files, artifact, &mut errors, &mut warnings);
 
     Report { errors, warnings }
@@ -639,100 +643,9 @@ fn format_lang_address(addr: LangAddress) -> String {
 // Outputs that several POUs write (W0004)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Default)]
-struct PouInOutInfo {
-    inout_names: HashSet<String>,
-    /// For `FUNCTION`s: whether each positional parameter (`VAR_INPUT` / `VAR_IN_OUT`) is `VAR_IN_OUT`.
-    positional_inouts: Vec<bool>,
-}
-
-struct OutputWrite {
-    pou_name: String,
-    file: String,
-    line: usize,
-    column: u32,
-    bytes: Vec<(u8, u8)>,
-}
-
 /// Only a warning: two blocks of which one runs at a time, such as hand and automatic, are right.
 /// What one POU writes several times is its own business.
-fn check_shared_outputs(
-    parsed_files: &[ParsedFile<'_>],
-    artifact: &Artifact,
-    warnings: &mut Vec<Diagnostic>,
-) {
-    // Pass 1: Collect global AT %Q bindings, global variable types, and POU VAR_IN_OUT signatures.
-    let mut global_at: HashMap<String, LangAddress> = HashMap::new();
-    let mut global_var_types: HashMap<String, String> = HashMap::new();
-    let mut pou_inouts: HashMap<String, PouInOutInfo> = HashMap::new();
-
-    for pf in parsed_files {
-        for part in &pf.parsed.parts {
-            match part {
-                Part::Section(section) if section.kind == SectionKind::Global => {
-                    collect_at_and_types(
-                        &section.declarations,
-                        &mut global_at,
-                        &mut global_var_types,
-                    );
-                }
-                Part::Pou(pou) => {
-                    let mut info = PouInOutInfo::default();
-                    for section in &pou.sections {
-                        match section.kind {
-                            SectionKind::InOut => {
-                                for decl in &section.declarations {
-                                    for name in &decl.names {
-                                        info.inout_names.insert(name.text.to_ascii_lowercase());
-                                        if pou.kind == PouKind::Function {
-                                            info.positional_inouts.push(true);
-                                        }
-                                    }
-                                }
-                            }
-                            SectionKind::Input if pou.kind == PouKind::Function => {
-                                for decl in &section.declarations {
-                                    for _ in &decl.names {
-                                        info.positional_inouts.push(false);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    pou_inouts.insert(pou.name.text.to_ascii_lowercase(), info);
-                }
-                Part::Section(_) | Part::Types(_) | Part::Interface(_) => {}
-            }
-        }
-    }
-
-    // Pass 2: Walk the bodies of the POUs that are in the program (R-12.1.8).
-    let is_compiled = |pou: &Pou| {
-        let mut functions = artifact.program.functions.iter();
-        functions.any(|f| f.name.eq_ignore_ascii_case(&pou.name.text))
-    };
-    let mut writes: Vec<OutputWrite> = Vec::new();
-    for pf in parsed_files {
-        for part in &pf.parsed.parts {
-            let Part::Pou(pou) = part else {
-                continue;
-            };
-            if !is_compiled(pou) {
-                continue;
-            }
-            collect_pou_writes(
-                pf,
-                pou,
-                &global_at,
-                &global_var_types,
-                &pou_inouts,
-                &mut writes,
-            );
-        }
-    }
-
-    // Pass 3: Detect conflicts per output bit.
+fn check_shared_outputs(writes: &[OutputWrite], warnings: &mut Vec<Diagnostic>) {
     let mut first_writer: [[Option<usize>; 8]; OUTPUT_BYTES] = [[None; 8]; OUTPUT_BYTES];
     let mut reported: HashSet<(&str, &str, String)> = HashSet::new();
 
@@ -750,23 +663,23 @@ fn check_shared_outputs(
                     None => first_writer[b][usize::from(bit)] = Some(idx),
                     Some(prev_idx) => {
                         let prev = &writes[prev_idx];
-                        if prev.pou_name == current.pou_name {
+                        if prev.pou == current.pou {
                             continue;
                         }
                         let address = format_overlap_address(prev, current, byte, bit);
-                        let pair = (&*prev.pou_name, &*current.pou_name, address.clone());
+                        let pair = (&*prev.pou, &*current.pou, address.clone());
                         if !reported.insert(pair) {
                             continue;
                         }
                         let message = format!(
                             "output {address} is written in both {} and {} (first at {}:{}); the \
                              last one in a scan wins",
-                            prev.pou_name, current.pou_name, prev.file, prev.line
+                            prev.pou, current.pou, prev.file, prev.line
                         );
                         warnings.push(Diagnostic {
                             severity: Severity::Warning,
                             file: current.file.clone(),
-                            line: Some(current.line),
+                            line: Some(current.line as usize),
                             column: Some(current.column),
                             code: SHARED_OUTPUT,
                             message,
@@ -775,316 +688,6 @@ fn check_shared_outputs(
                     }
                 }
             }
-        }
-    }
-}
-
-fn collect_at_and_types(
-    declarations: &[Declaration],
-    at_map: &mut HashMap<String, LangAddress>,
-    var_types: &mut HashMap<String, String>,
-) {
-    for decl in declarations {
-        let type_name = extract_named_type(&decl.ty.value);
-        for name in &decl.names {
-            let key = name.text.to_ascii_lowercase();
-            if let Some(ty_name) = &type_name {
-                var_types.insert(key.clone(), ty_name.clone());
-            }
-            if let Some(Node {
-                value: Ok(addr), ..
-            }) = &decl.at
-            {
-                if addr.area == Area::Output {
-                    at_map.insert(key, *addr);
-                }
-            }
-        }
-    }
-}
-
-fn extract_named_type(ty: &TypeExpr) -> Option<String> {
-    match ty {
-        TypeExpr::Name(name) => Some(name.text.to_ascii_lowercase()),
-        TypeExpr::Array { element, .. } => extract_named_type(&element.value),
-        _ => None,
-    }
-}
-
-struct PouWalker<'a> {
-    pf: &'a ParsedFile<'a>,
-    pou_name: String,
-    local_at: HashMap<String, LangAddress>,
-    shadowed: HashSet<String>,
-    local_var_types: HashMap<String, String>,
-    global_at: &'a HashMap<String, LangAddress>,
-    global_var_types: &'a HashMap<String, String>,
-    pou_inouts: &'a HashMap<String, PouInOutInfo>,
-    writes: &'a mut Vec<OutputWrite>,
-}
-
-fn collect_pou_writes(
-    pf: &ParsedFile<'_>,
-    pou: &Pou,
-    global_at: &HashMap<String, LangAddress>,
-    global_var_types: &HashMap<String, String>,
-    pou_inouts: &HashMap<String, PouInOutInfo>,
-    writes: &mut Vec<OutputWrite>,
-) {
-    let mut local_at = HashMap::new();
-    let mut shadowed = HashSet::new();
-    let mut local_var_types = HashMap::new();
-
-    for section in &pou.sections {
-        if section.kind == SectionKind::External {
-            continue;
-        }
-        collect_at_and_types(&section.declarations, &mut local_at, &mut local_var_types);
-        for decl in &section.declarations {
-            let is_output_at = matches!(
-                &decl.at,
-                Some(Node { value: Ok(addr), .. }) if addr.area == Area::Output
-            );
-            if !is_output_at {
-                for name in &decl.names {
-                    shadowed.insert(name.text.to_ascii_lowercase());
-                }
-            }
-        }
-    }
-
-    let mut walker = PouWalker {
-        pf,
-        pou_name: pou.name.text.to_string(),
-        local_at,
-        shadowed,
-        local_var_types,
-        global_at,
-        global_var_types,
-        pou_inouts,
-        writes,
-    };
-    walker.walk_stmts(&pou.body);
-}
-
-impl<'a> PouWalker<'a> {
-    fn walk_stmts(&mut self, stmts: &[Node<Stmt>]) {
-        for stmt in stmts {
-            match &stmt.value {
-                Stmt::Assign { target, value } | Stmt::Cast { target, value } => {
-                    self.record_write(target);
-                    self.walk_expr(value);
-                }
-                Stmt::Call(call) => self.walk_call(call),
-                Stmt::If {
-                    branches,
-                    otherwise,
-                } => {
-                    for (cond, body) in branches {
-                        self.walk_expr(cond);
-                        self.walk_stmts(body);
-                    }
-                    if let Some(body) = otherwise {
-                        self.walk_stmts(body);
-                    }
-                }
-                Stmt::Case {
-                    selector,
-                    branches,
-                    otherwise,
-                } => {
-                    self.walk_expr(selector);
-                    for branch in branches {
-                        self.walk_stmts(&branch.body);
-                    }
-                    if let Some(body) = otherwise {
-                        self.walk_stmts(body);
-                    }
-                }
-                Stmt::For {
-                    from, to, by, body, ..
-                } => {
-                    self.walk_expr(from);
-                    self.walk_expr(to);
-                    if let Some(step) = by {
-                        self.walk_expr(step);
-                    }
-                    self.walk_stmts(body);
-                }
-                Stmt::While { condition, body } => {
-                    self.walk_expr(condition);
-                    self.walk_stmts(body);
-                }
-                Stmt::Repeat { body, until } => {
-                    self.walk_stmts(body);
-                    self.walk_expr(until);
-                }
-                Stmt::Exit | Stmt::Continue | Stmt::Return | Stmt::Empty | Stmt::Bad(_) => {}
-            }
-        }
-    }
-
-    fn walk_expr(&mut self, expr: &Node<Expr>) {
-        match &expr.value {
-            Expr::Call(call) => self.walk_call(call),
-            Expr::Unary(_, inner) | Expr::Brackets(inner) => self.walk_expr(inner),
-            Expr::Chain { first, rest } => {
-                self.walk_expr(first);
-                for (_, rhs) in rest {
-                    self.walk_expr(rhs);
-                }
-            }
-            Expr::Variable(var) => {
-                for step in &var.steps {
-                    if let Step::Index(indices) = &step.value {
-                        for idx in indices {
-                            self.walk_expr(idx);
-                        }
-                    }
-                }
-            }
-            Expr::Literal(_)
-            | Expr::Null
-            | Expr::Address(_)
-            | Expr::EnumValue(_, _)
-            | Expr::Bad(_) => {}
-        }
-    }
-
-    fn walk_call(&mut self, call: &Call) {
-        for step in &call.target.steps {
-            if let Step::Index(indices) = &step.value {
-                for idx in indices {
-                    self.walk_expr(idx);
-                }
-            }
-        }
-        let callee_info = self.resolve_callee(call);
-        for (idx, arg) in call.arguments.iter().enumerate() {
-            if arg.is_output {
-                self.record_write(&arg.value);
-            } else if let Some(info) = callee_info {
-                let is_inout = match &arg.name {
-                    Some(name) => info.inout_names.contains(&name.text.to_ascii_lowercase()),
-                    None => info.positional_inouts.get(idx).copied().unwrap_or(false),
-                };
-                if is_inout {
-                    self.record_write(&arg.value);
-                }
-            }
-            self.walk_expr(&arg.value);
-        }
-    }
-
-    fn resolve_callee(&self, call: &Call) -> Option<&'a PouInOutInfo> {
-        let name_key = call.target.base.name()?.text.to_ascii_lowercase();
-        let all_indexes = call
-            .target
-            .steps
-            .iter()
-            .all(|s| matches!(s.value, Step::Index(_)));
-        if all_indexes {
-            if let Some(ty_name) = self.local_var_types.get(&name_key).or_else(|| {
-                (!self.shadowed.contains(&name_key))
-                    .then(|| self.global_var_types.get(&name_key))
-                    .flatten()
-            }) {
-                if let Some(info) = self.pou_inouts.get(ty_name) {
-                    return Some(info);
-                }
-            }
-        }
-        if call.target.steps.is_empty() {
-            return self.pou_inouts.get(&name_key);
-        }
-        None
-    }
-
-    fn record_write(&mut self, mut node: &Node<Expr>) {
-        while let Expr::Brackets(inner) = &node.value {
-            node = inner;
-        }
-        let (line, column) = self
-            .pf
-            .lines
-            .position(&self.pf.source.text, node.span.start);
-        match &node.value {
-            Expr::Address(addr) if addr.area == Area::Output => {
-                let bytes = output_bytes_of(*addr, None);
-                if bytes.is_empty() {
-                    return;
-                }
-                self.writes.push(OutputWrite {
-                    pou_name: self.pou_name.clone(),
-                    file: self.pf.source.path.clone(),
-                    line: line as usize,
-                    column,
-                    bytes,
-                });
-            }
-            Expr::Variable(var) => {
-                let bit_step = match var.steps.as_slice() {
-                    [] => None,
-                    [step] => match step.value {
-                        Step::Bit(bit) => Some(bit),
-                        _ => return,
-                    },
-                    _ => return,
-                };
-                let Some(base_name) = var.base.name() else {
-                    return;
-                };
-                let key = base_name.text.to_ascii_lowercase();
-                let binding = self.local_at.get(&key).or_else(|| {
-                    (!self.shadowed.contains(&key))
-                        .then(|| self.global_at.get(&key))
-                        .flatten()
-                });
-                let Some(binding) = binding else {
-                    return;
-                };
-                let bytes = output_bytes_of(*binding, bit_step);
-                if bytes.is_empty() {
-                    return;
-                }
-                self.writes.push(OutputWrite {
-                    pou_name: self.pou_name.clone(),
-                    file: self.pf.source.path.clone(),
-                    line: line as usize,
-                    column,
-                    bytes,
-                });
-            }
-            _ => {}
-        }
-    }
-}
-
-fn output_bytes_of(addr: LangAddress, bit_step: Option<u32>) -> Vec<(u8, u8)> {
-    if addr.area != Area::Output {
-        return Vec::new();
-    }
-    if let Some(bit) = bit_step {
-        let byte = addr.byte.saturating_add(bit / 8);
-        if (byte as usize) < OUTPUT_BYTES {
-            return vec![(byte as u8, 1u8 << (bit % 8))];
-        }
-        return Vec::new();
-    }
-    match addr.size {
-        AddressSize::Bit => {
-            if (addr.byte as usize) < OUTPUT_BYTES && addr.bit < 8 {
-                vec![(addr.byte as u8, 1u8 << addr.bit)]
-            } else {
-                Vec::new()
-            }
-        }
-        AddressSize::Byte | AddressSize::Word | AddressSize::Double => {
-            let len = addr.size.bytes();
-            (addr.byte..addr.byte + len)
-                .filter(|&b| (b as usize) < OUTPUT_BYTES)
-                .map(|b| (b as u8, 0xFF))
-                .collect()
         }
     }
 }

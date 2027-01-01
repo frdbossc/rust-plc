@@ -1,0 +1,266 @@
+//! Chapter 17 in a program that runs. Most cases stand in `tests/tables/objects.txt`.
+
+use plc_lang::{compile, compile_tasks, Limits, TaskSpec};
+use plc_vm::{IoBytes, Machine};
+
+use crate::run::*;
+use crate::support::source;
+
+const MOTOR: &str = "FUNCTION_BLOCK Motor
+VAR_OUTPUT Running : BOOL; END_VAR
+VAR Starts, Bodies : INT; Last : REAL; END_VAR
+METHOD Start : BOOL
+VAR_INPUT Speed : REAL := 50.0; Times : INT := 1; END_VAR
+    IF Speed <= 0.0 THEN RETURN; END_IF;
+    Running := TRUE; Starts := Starts + Times; Last := Speed; Start := TRUE;
+END_METHOD
+METHOD Twice Start(10.0, 1); THIS.Start(Speed := 20.0); END_METHOD
+METHOD Restart : BOOL Restart := Start(); END_METHOD
+    Bodies := Bodies + 1;
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Belt EXTENDS Motor
+METHOD OVERRIDE Start : BOOL
+VAR_INPUT Speed : REAL := 50.0; Times : INT := 1; END_VAR
+    Start := SUPER.Start(Speed := Speed * 0.5, Times := Times + 100);
+END_METHOD
+    SUPER();
+END_FUNCTION_BLOCK";
+
+// R-17.1.7
+#[test]
+fn ways_to_call_a_method() {
+    let mut plc = Plc::with(
+        MOTOR,
+        "m : Motor; a, b : BOOL;",
+        "a := m.Start(Speed := 30.0); m.Start(40.0, 2); b := m.Start(Speed := 0.0); m.Twice();",
+    );
+    plc.scan();
+    let paths = [
+        "Main.a",
+        "Main.b",
+        "Main.m.Starts",
+        "Main.m.Last",
+        "Main.m.Running",
+        "Main.m.Bodies",
+    ];
+    assert_eq!(plc.show_all(&paths), "TRUE FALSE 5 20.0 TRUE 0");
+}
+
+/// The index is evaluated once, before the arguments, and not again for the outputs.
+// R-17.1.8
+#[test]
+fn the_instance_is_found_once_and_first() {
+    let parts = "VAR_GLOBAL n : INT; END_VAR
+        FUNCTION Next : INT n := n + 1; Next := n; END_FUNCTION
+        FUNCTION_BLOCK B VAR_OUTPUT x : INT; END_VAR METHOD M VAR_INPUT i : INT; END_VAR VAR_OUTPUT o : INT; END_VAR x := i; n := n + 10; o := i * 2; END_METHOD END_FUNCTION_BLOCK";
+    let mut plc = Plc::with(
+        parts,
+        "b : ARRAY[1..3] OF B; o : INT;",
+        "b[Next()].M(i := Next(), o => o);",
+    );
+    plc.scan();
+    assert_eq!(
+        plc.show_all(&["Main.b[1].x", "Main.b[2].x", "Main.o", "n"]),
+        "2 0 4 12"
+    );
+}
+
+// R-17.2.1
+#[test]
+fn a_property_runs_code() {
+    let parts = "FUNCTION_BLOCK B VAR raw, gets, sets : INT; END_VAR PROPERTY P : INT
+        GET gets := gets + 1; P := raw + 1; END_GET SET sets := sets + 1; raw := P * 2; END_SET END_PROPERTY END_FUNCTION_BLOCK";
+    let mut plc = Plc::with(
+        parts,
+        "b : B; x : INT;",
+        "b.P := 5; x := b.P; b.P := b.P + x;",
+    );
+    plc.scan();
+    assert_eq!(
+        plc.show_all(&["Main.x", "Main.b.raw", "Main.b.gets", "Main.b.sets"]),
+        "11 44 2 2"
+    );
+}
+
+/// The table of the rule.
+// R-17.5.1
+#[test]
+fn the_instance_decides_which_version_runs() {
+    let parts = format!(
+        "{MOTOR} FUNCTION Via : BOOL VAR_IN_OUT m : Motor; END_VAR Via := m.Start(); END_FUNCTION"
+    );
+    for (statement, starts) in [
+        ("c.Start();", "101"),
+        ("Via(m := c);", "101"),
+        ("c.Restart();", "101"),
+        ("m.Start();", "1"),
+        ("Via(m);", "1"),
+        ("m.Restart();", "1"),
+    ] {
+        let mut plc = Plc::with(&parts, "m : Motor; c : Belt;", statement);
+        plc.scan();
+        let all = plc.show_all(&["Main.m.Starts", "Main.c.Starts"]);
+        let expected = match statement.contains('c') {
+            true => format!("0 {starts}"),
+            false => format!("{starts} 0"),
+        };
+        assert_eq!(all, expected, "{statement}");
+    }
+}
+
+/// What can run through a `VAR_IN_OUT` is in the program and counts for its outputs.
+// R-17.5.3
+#[test]
+fn only_versions_with_an_instance_are_in_the_program() {
+    let parts = "FUNCTION_BLOCK A METHOD M %QX0.0 := TRUE; END_METHOD END_FUNCTION_BLOCK
+        FUNCTION_BLOCK B EXTENDS A METHOD OVERRIDE M %QX0.1 := TRUE; END_METHOD END_FUNCTION_BLOCK
+        FUNCTION_BLOCK C EXTENDS A METHOD OVERRIDE M %QX0.2 := TRUE; END_METHOD END_FUNCTION_BLOCK
+        FUNCTION F VAR_IN_OUT a : A; END_VAR a.M(); END_FUNCTION";
+    let plc = Plc::with(parts, "a : A; b : B;", "F(a);");
+    let program = &plc.artifact.program;
+    assert_eq!(program.written[0], 0b011);
+    let names: Vec<_> = program.functions.iter().map(|f| f.name.as_str()).collect();
+    assert!(
+        names.contains(&"B.M") && !names.contains(&"C.M"),
+        "{names:?}"
+    );
+}
+
+/// `V` calls itself for the other node `left` times.
+fn nodes(variables: &str, left: u32) -> String {
+    format!(
+        "FUNCTION_BLOCK N VAR k : INT; END_VAR METHOD V VAR_INPUT left : INT; END_VAR VAR_IN_OUT o : N; END_VAR {variables}
+        k := k + 1; IF left > 1 THEN o.V(left - 1, THIS); END_IF; END_METHOD END_FUNCTION_BLOCK
+        PROGRAM Main VAR a, b : N; END_VAR a.V({left}, b); END_PROGRAM"
+    )
+}
+
+fn result(text: &str, limits: &Limits) -> Result<(), String> {
+    let output = compile(&[source("src/a.st", text)], limits);
+    let artifact = output
+        .artifact
+        .unwrap_or_else(|| panic!("{:?}", output.diagnostics));
+    let mut machine = Machine::new(artifact.program.clone());
+    // Again after a fault: nothing of the calls stays.
+    let mut last = Ok(());
+    for _ in 0..3 {
+        machine.drop_runs();
+        last = machine
+            .scan(1_000_000, &mut IoBytes::default())
+            .map_err(|f| f.message(&artifact.program, &artifact.symbols, &artifact.lines));
+    }
+    last
+}
+
+// R-17.6.2
+#[test]
+fn how_many_calls_and_how_much_memory() {
+    let limits = Limits::default();
+    let too_deep = |result: Result<(), String>| {
+        let message = result.expect_err("no fault");
+        assert!(
+            message.starts_with("F0007: too many calls are open, at src/a.st:2 in N.V (Main."),
+            "{message}"
+        );
+    };
+    assert_eq!(result(&nodes("", 127), &limits), Ok(()));
+    too_deep(result(&nodes("", 128), &limits));
+
+    // 1,000 bytes for each call: 64 KiB are for 60 and not for 70.
+    let large = "VAR t : ARRAY[1..1000] OF BYTE; END_VAR";
+    assert_eq!(result(&nodes(large, 60), &limits), Ok(()));
+    too_deep(result(&nodes(large, 70), &limits));
+    let more = Limits {
+        call_memory: 130 * 1024,
+        ..limits
+    };
+    assert_eq!(result(&nodes(large, 127), &more), Ok(()));
+    let less = Limits {
+        call_memory: 16 * 1024,
+        ..limits
+    };
+    too_deep(result(&nodes(large, 20), &less));
+
+    // It counts for the memory of the program, and only when something can come back.
+    let small = Limits {
+        memory: 64 * 1024,
+        ..limits
+    };
+    let codes = |text: &str| -> Vec<_> {
+        let output = compile(&[source("src/a.st", text)], &small);
+        output.diagnostics.iter().map(|d| d.code).collect()
+    };
+    assert_eq!(codes(&nodes("", 3)), ["E0603"]);
+    assert_eq!(
+        codes(&nodes("", 3).replace("o.V(left - 1, THIS);", ";")),
+        [""; 0]
+    );
+
+    // Each task that can reach it.
+    let text = nodes("", 3);
+    let program = &text[text.find("PROGRAM").unwrap()..];
+    let other = program.replace("Main", "P");
+    let two = format!("{text}\n{other}\nPROGRAM Small END_PROGRAM");
+    let task = |name: &str, every_scans| TaskSpec {
+        name: name.to_string(),
+        every_scans,
+        programs: vec![name.to_string()],
+    };
+    let tasks = [task("P", 1), task("Main", 5), task("Small", 10)];
+    let output = compile_tasks(&[source("src/a.st", &two)], &limits, &tasks);
+    let program = output
+        .artifact
+        .unwrap_or_else(|| panic!("{:?}", output.diagnostics))
+        .program
+        .clone();
+    let frames: Vec<_> = program.tasks.iter().map(|t| t.frames).collect();
+    assert_eq!(frames, [64 * 1024, 64 * 1024, 0]);
+}
+
+/// The text for the one who builds it.
+#[test]
+fn the_compiler_tells_which_call_can_come_back() {
+    let output = compile(&[source("src/a.st", &nodes("", 3))], &Limits::default());
+    assert_eq!(
+        output.comes_back,
+        ["src/a.st:2: this call in N.V can come back to N.V"]
+    );
+}
+
+/// Without a call through a VAR_IN_OUT a row has at most 32, also next to one that comes back.
+// R-12.1.4
+#[test]
+fn a_long_row_inside_a_ring() {
+    let row = |count: usize| {
+        let mut text = "FUNCTION_BLOCK B VAR k : INT; END_VAR METHOD M1 VAR_IN_OUT o : B; END_VAR k := k + 1; IF k < 3 THEN o.Last(o); END_IF; END_METHOD\n".to_string();
+        for i in 2..=count {
+            text += &format!(
+                "METHOD M{i} VAR_IN_OUT o : B; END_VAR M{}(o); END_METHOD\n",
+                i - 1
+            );
+        }
+        text + &format!("METHOD Last VAR_IN_OUT o : B; END_VAR M{count}(o); END_METHOD END_FUNCTION_BLOCK PROGRAM Main VAR a, b : B; END_VAR a.M1(b); END_PROGRAM")
+    };
+    assert_eq!(result(&row(30), &Limits::default()), Ok(()));
+    let output = compile(&[source("src/a.st", &row(40))], &Limits::default());
+    let codes: Vec<_> = output.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(codes, ["E0604"]);
+}
+
+// R-17.6.3
+#[test]
+fn each_open_call_has_its_own_variables() {
+    let parts = "FUNCTION_BLOCK N VAR depth, sum : INT; END_VAR
+        METHOD V : INT VAR_INPUT x : INT; END_VAR VAR_IN_OUT o : N; END_VAR VAR own : INT; END_VAR
+        own := x; depth := depth + 1;
+        IF x > 1 THEN V := o.V(x - 1, o); END_IF;
+        // `depth` is that of the instance: all calls have added to it.
+        sum := sum + own * depth; depth := depth - 1; V := V + own; END_METHOD END_FUNCTION_BLOCK";
+    let mut plc = Plc::with(parts, "a : N; r : INT;", "r := a.V(3, a);");
+    plc.scan();
+    // 1 * 3, 2 * 2 and 3 * 1.
+    assert_eq!(
+        plc.show_all(&["Main.r", "Main.a.sum", "Main.a.depth"]),
+        "6 10 0"
+    );
+}

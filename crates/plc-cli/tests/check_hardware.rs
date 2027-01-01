@@ -433,6 +433,55 @@ END_PROGRAM
 }
 
 #[test]
+fn outputs_in_methods_and_properties_count() {
+    let block = "FUNCTION_BLOCK A METHOD On Set(%QB0); END_METHOD METHOD PRIVATE Set VAR_IN_OUT q : BYTE; END_VAR q := 1; END_METHOD
+PROPERTY P : BOOL SET %QX0.1 := P; END_SET END_PROPERTY END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A PROPERTY OVERRIDE P : BOOL SET %QX0.1 := NOT P; END_SET END_PROPERTY END_FUNCTION_BLOCK\n";
+    for (statements, expected) in [
+        (
+            "b.On(); %QX0.0 := FALSE;",
+            vec!["%QX0.0 is written in both A.On and Main"],
+        ),
+        (
+            "b.P := TRUE; %QX0.1 := FALSE;",
+            vec!["%QX0.1 is written in both B.P.SET and Main"],
+        ),
+        (
+            "b.P := TRUE; a.P := TRUE;",
+            vec!["%QX0.1 is written in both A.P.SET and B.P.SET"],
+        ),
+        ("b.P := TRUE; b.On(); a.On();", vec![]),
+    ] {
+        let project = Folder::project();
+        let main = format!("PROGRAM Main VAR a : A; b : B; END_VAR {statements} END_PROGRAM");
+        project.write("src/main.st", &(block.to_string() + &main));
+        let run = plcctl(&["check", project.arg(), "--json"]);
+        assert_eq!(run.code, 0, "{}", run.stdout);
+        let problems = run.json()["problems"].as_array().unwrap().clone();
+        let shared = problems.iter().filter(|p| p["code"] == "W0004");
+        let messages: Vec<_> = shared.map(|p| p["message"].as_str().unwrap()).collect();
+        assert_eq!(messages.len(), expected.len(), "{statements}: {messages:?}");
+        for (message, expected) in messages.iter().zip(expected) {
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+}
+
+#[test]
+fn a_call_that_can_come_back_is_printed() {
+    let project = Folder::project();
+    let text =
+        "FUNCTION_BLOCK N METHOD V VAR_IN_OUT o : N; END_VAR o.V(o); END_METHOD END_FUNCTION_BLOCK
+PROGRAM Main VAR a, b : N; END_VAR IF FALSE THEN a.V(b); END_IF; END_PROGRAM";
+    project.write("src/main.st", text);
+    let run = plcctl(&["build", project.arg()]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let line = "note: src/main.st:1: this call in N.V can come back to N.V";
+    assert!(run.stderr.contains(line), "{}", run.stderr);
+    assert!(run.stderr.contains("64 KiB"), "{}", run.stderr);
+}
+
+#[test]
 fn all_examples_pass_check_with_zero_errors_and_zero_warnings() {
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let mut checked = 0;

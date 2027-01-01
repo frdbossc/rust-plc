@@ -1224,6 +1224,14 @@ fn tables() {
         (Reason::Blocks, Box::new(|p| p.blocks[0].size = 0)),
         (
             Reason::Blocks,
+            Box::new(|p| p.extends = Box::new([("B".to_string(), "a b".to_string())])),
+        ),
+        (
+            Reason::Blocks,
+            Box::new(|p| p.extends = vec![("B".into(), "A".into()); MAX_TABLE + 1].into()),
+        ),
+        (
+            Reason::Blocks,
             Box::new(move |p| p.blocks[0].size = memory + 1),
         ),
         (
@@ -1300,7 +1308,11 @@ fn tables() {
         "é",
         "a\n",
         "$IN",
-        "a.b",
+        "a.",
+        ".b",
+        "a..b",
+        "a.1",
+        "a.b.c.d",
         &"a".repeat(129),
     ] {
         let mut program = base();

@@ -1,0 +1,310 @@
+# Chapter 17: methods, properties and inheritance. Worked out by hand.
+
+=== the table of which version runs
+FUNCTION_BLOCK Motor VAR_OUTPUT Who : INT; END_VAR
+METHOD Start Who := Who * 10 + 1; END_METHOD
+METHOD Restart Start(); END_METHOD
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Belt EXTENDS Motor
+METHOD OVERRIDE Start Who := Who * 10 + 2; END_METHOD
+METHOD Old SUPER.Start(); END_METHOD
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Long EXTENDS Belt END_FUNCTION_BLOCK
+FUNCTION Via VAR_IN_OUT m : Motor; END_VAR m.Start(); m.Restart(); END_FUNCTION
+PROGRAM Main VAR m : Motor; c, d : Belt; l : Long; END_VAR
+c.Start(); Via(m := c); c.Restart(); c.Old(); // 2, 22, 2, 1
+Via(d); Via(m); l.Restart(); Via(l); l.Old(); // d 22, m 11, l 2 22 1
+END_PROGRAM
+@then Main.c.Who = 22221
+@then Main.d.Who = 22
+@then Main.m.Who = 11
+@then Main.l.Who = 2221
+
+=== a timer and an alarm in a base block of more instances
+FUNCTION_BLOCK Device VAR_INPUT On : BOOL; END_VAR VAR Late : TON := (PT := T#25ms); Bad : ALARM := (Text := 'Late'); n : INT; END_VAR
+METHOD Watch : BOOL Late(IN := On); Bad(Signal := Late.Q); n := n + 1; Watch := Late.Q; END_METHOD
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Valve EXTENDS Device VAR Open : BOOL; END_VAR Open := Watch(); END_FUNCTION_BLOCK
+PROGRAM Main VAR a, b : Valve; c : Device; w : BOOL; k : INT; END_VAR
+k := k + 1;
+a(On := TRUE); b(On := k > 2); c.On := TRUE; IF k < 3 THEN w := c.Watch(); END_IF;
+END_PROGRAM
+@scans 4
+@alarms 3
+@alarm Main.a.Bad Error Late
+@then Main.a.Late.ET = 25000000ns
+@then Main.a.Open = TRUE
+@then Main.a.Bad.Active = TRUE
+@then Main.b.Late.ET = 10000000ns
+@then Main.b.Open = FALSE
+@then Main.b.Bad.Active = FALSE
+@then Main.b.n = 4
+@then Main.c.Late.ET = 10000000ns
+@then Main.c.n = 2
+@then Main.w = FALSE
+
+=== properties
+FUNCTION_BLOCK Drive VAR Raw : REAL; Reads, Writes : INT; END_VAR
+PROPERTY Speed : REAL
+GET Reads := Reads + 1; Speed := Raw / 10.0; END_GET
+SET Writes := Writes + 1; Raw := LIMIT(0.0, Speed, 100.0) * 10.0; END_SET
+END_PROPERTY
+PROPERTY Half : REAL GET VAR d : REAL := 2.0; END_VAR Half := Speed / d; END_GET END_PROPERTY
+METHOD Faster Speed := Speed + 1.0; THIS.Speed := THIS^.Speed * 2.0; END_METHOD
+END_FUNCTION_BLOCK
+PROGRAM Main VAR d : Drive; x, y, z : REAL; END_VAR
+d.Speed := 150.0; x := d.Speed; d.Speed := 7; d.Faster(); y := d.Speed + d.Half; z := MAX(d.Speed, 20.0);
+END_PROGRAM
+@then Main.x = 100.0
+@then Main.y = 24.0
+@then Main.z = 20.0
+@then Main.d.Raw = 160.0
+@then Main.d.Reads = 6
+@then Main.d.Writes = 4
+
+=== an assignment to a property evaluates as one to a variable
+VAR_GLOBAL i : INT := 1; END_VAR
+FUNCTION F : INT i := i + 1; F := 40 + i; END_FUNCTION
+FUNCTION_BLOCK B VAR v : INT; END_VAR PROPERTY P : INT GET P := v; END_GET SET v := P; END_SET END_PROPERTY END_FUNCTION_BLOCK
+PROGRAM Main VAR b : ARRAY[1..3] OF B; a : ARRAY[1..3] OF INT; END_VAR
+a[i] := F(); i := 1; b[i].P := F(); i := 1; a[1] := b[i].P + F() + b[i].P;
+END_PROGRAM
+@then Main.a[2] = 42
+@then Main.b[2].v = 42
+@then Main.a[1] = 84
+
+=== the instance first and then the arguments
+VAR_GLOBAL n : INT; END_VAR
+FUNCTION Next : INT n := n + 1; Next := n; END_FUNCTION
+FUNCTION_BLOCK B VAR_OUTPUT p, q : INT; END_VAR
+METHOD M : INT VAR_INPUT x, y : INT; END_VAR p := x; q := y; M := Next(); END_METHOD
+END_FUNCTION_BLOCK
+PROGRAM Main VAR b : ARRAY[1..9] OF B; r : ARRAY[1..9] OF INT; END_VAR
+r[Next()] := b[Next()].M(y := Next(), x := Next());
+END_PROGRAM
+@then Main.b[1].q = 2
+@then Main.b[1].p = 3
+@then Main.r[5] = 4
+
+=== a method keeps nothing and its inputs start again
+FUNCTION_BLOCK B VAR Sum : INT; END_VAR
+METHOD Add : INT VAR_INPUT x : INT := 5; t : STRING[4] := 'abcd'; END_VAR VAR_OUTPUT o : INT := 2; s : STRING; END_VAR VAR k : INT := 3; m : ARRAY[0..2] OF INT := [1, 2]; END_VAR VAR_TEMP z : INT; END_VAR
+z := z + 1; k := k + z; m[2] := m[2] + 1; o := o + 1; Sum := Sum + x + k + m[2]; Add := Add + x; s := CONCAT(t, s, '!');
+END_METHOD
+END_FUNCTION_BLOCK
+PROGRAM Main VAR b : B; r, p, q : INT; s : STRING; END_VAR
+r := b.Add(x := 1, t := 'xy', o => p, s => s); r := r * 100 + b.Add(o => q); b.Add(x := 3);
+END_PROGRAM
+@then Main.b.Sum = 24
+@then Main.r = 105
+@then Main.p = 3
+@then Main.q = 3
+@then Main.s = 'xy!'
+
+=== SUPER runs the other body with the same inputs and VAR_IN_OUT
+FUNCTION_BLOCK A VAR_INPUT i : INT; END_VAR VAR_OUTPUT o : INT; END_VAR VAR_IN_OUT x : INT; y : STRING; END_VAR VAR_TEMP t : INT := 7; END_VAR VAR n : INT; END_VAR
+n := n + 1; o := i + t; t := 0; x := x + o; y := CONCAT(y, 'a'); END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A VAR_IN_OUT z : INT; END_VAR VAR_TEMP t : INT := 100; END_VAR
+y := CONCAT(y, 'b'); SUPER(); SUPER^(); z := o + t; x := x + 1; END_FUNCTION_BLOCK
+FUNCTION_BLOCK C EXTENDS B SUPER(); o := 5; END_FUNCTION_BLOCK
+PROGRAM Main VAR c : C; x, z : INT; y : STRING := '-'; o : INT; END_VAR
+c(i := 3, x := x, y := y, z := z, o => o); END_PROGRAM
+@then Main.x = 21
+@then Main.y = '-baa'
+@then Main.z = 110
+@then Main.o = 5
+@then Main.c.n = 2
+
+=== the body through a VAR_IN_OUT is that of the instance
+FUNCTION_BLOCK A VAR_INPUT i : INT := 1; END_VAR VAR_OUTPUT o : INT; END_VAR VAR_IN_OUT q : INT; END_VAR VAR_TEMP t : INT; END_VAR
+o := i; q := q + 1; END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A VAR_TEMP u : INT := 10; END_VAR VAR own : INT; END_VAR SUPER(); o := o + u; own := own + 1; q := q * 2; END_FUNCTION_BLOCK
+FUNCTION Run : INT VAR_IN_OUT a : A; n : INT; END_VAR a(i := a.i + 1, q := n, o => Run); END_FUNCTION
+PROGRAM Main VAR a : A; b : B; x, y, n : INT; END_VAR
+x := Run(a, n); y := Run(b, n); END_PROGRAM
+@scans 2
+@then Main.a.o = 3
+@then Main.b.o = 13
+@then Main.x = 3
+@then Main.y = 13
+@then Main.b.own = 2
+@then Main.n = 12
+
+=== THIS as an argument and the body through THIS
+FUNCTION_BLOCK A VAR v : INT := 1; END_VAR
+METHOD Visit VAR_IN_OUT o : A; END_VAR o.Take(v); END_METHOD
+METHOD Take VAR_INPUT x : INT; END_VAR v := v + x; END_METHOD
+METHOD Twice Visit(THIS); THIS(); END_METHOD
+v := v + 1; END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A METHOD OVERRIDE Take VAR_INPUT x : INT; END_VAR v := v + 10 * x; END_METHOD v := v + 100; SUPER(); END_FUNCTION_BLOCK
+PROGRAM Main VAR a : A; b : B; END_VAR a.Twice(); b.Twice(); a.Visit(b); END_PROGRAM
+@then Main.a.v = 3
+@then Main.b.v = 142
+
+=== parameters that are not the first variables
+FUNCTION_BLOCK A METHOD M : INT VAR_INPUT i : INT := 3; END_VAR VAR_OUTPUT o : INT; END_VAR VAR_IN_OUT x : INT; END_VAR M := 1; o := i; x := x + 1; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A METHOD OVERRIDE M : INT VAR l : LREAL; END_VAR VAR_INPUT i : INT := 3; END_VAR VAR CONSTANT K : INT := 2; END_VAR VAR_OUTPUT o : INT; END_VAR VAR_TEMP n : INT; END_VAR VAR_IN_OUT x : INT; END_VAR M := K; o := 2 * i; x := x + 10; END_METHOD END_FUNCTION_BLOCK
+FUNCTION F : INT VAR_IN_OUT a : A; x : INT; END_VAR VAR o : INT; END_VAR F := a.M(x := x, o => o) * 100; F := F + a.M(i := 4, x := x) * 10 + o; END_FUNCTION
+PROGRAM Main VAR a : A; b : B; x, p, q : INT; END_VAR p := F(a, x); q := F(b, x); END_PROGRAM
+@then Main.p = 113
+@then Main.q = 226
+@then Main.x = 22
+
+=== constants of a block in its methods
+FUNCTION_BLOCK A VAR CONSTANT K : ARRAY[0..2] OF INT := [5, 6, 7]; N : INT := 2; T : STRING := 'abc'; END_VAR VAR v : INT; END_VAR
+METHOD M : INT VAR_INPUT i : INT; END_VAR M := K[i] + THIS.K[N] + LEN(T); END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A METHOD L : INT VAR_INPUT i : INT; END_VAR L := K[i] * 10; END_METHOD v := K[v]; END_FUNCTION_BLOCK
+PROGRAM Main VAR b : B; x, y : INT; END_VAR x := b.M(1); y := b.L(0); b(); END_PROGRAM
+@then Main.x = 16
+@then Main.y = 50
+@then Main.b.v = 5
+
+=== a private method runs in a block that extends its own
+FUNCTION_BLOCK A VAR v : INT; END_VAR METHOD PRIVATE S v := v + 1; END_METHOD METHOD R S(); T(); END_METHOD METHOD PROTECTED T v := v + 10; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A METHOD PROTECTED OVERRIDE T v := v + 100; END_METHOD END_FUNCTION_BLOCK
+FUNCTION F VAR_IN_OUT a : A; END_VAR a.R(); END_FUNCTION
+PROGRAM Main VAR a : A; b : B; END_VAR b.R(); F(b); F(a); END_PROGRAM
+@then Main.a.v = 11
+@then Main.b.v = 202
+
+=== an abstract block with a method of each
+FUNCTION_BLOCK ABSTRACT Shape VAR_INPUT f : REAL := 1.0; END_VAR METHOD ABSTRACT Area : REAL END_METHOD METHOD Scaled : REAL Scaled := f * Area(); END_METHOD PROPERTY ABSTRACT Name : STRING[8] GET END_GET END_PROPERTY END_FUNCTION_BLOCK
+FUNCTION_BLOCK Square EXTENDS Shape VAR_INPUT a : REAL; END_VAR METHOD OVERRIDE Area : REAL Area := a * a; END_METHOD PROPERTY OVERRIDE Name : STRING[8] GET Name := 'square'; END_GET END_PROPERTY END_FUNCTION_BLOCK
+FUNCTION_BLOCK Bar EXTENDS Square VAR_INPUT b : REAL; END_VAR METHOD OVERRIDE Area : REAL Area := a * b; END_METHOD PROPERTY OVERRIDE Name : STRING[8] GET Name := CONCAT('no ', SUPER.Name); END_GET END_PROPERTY END_FUNCTION_BLOCK
+FUNCTION Add VAR_IN_OUT s : Shape; sum : REAL; t : STRING; END_VAR sum := sum + s.Scaled() + s.Area(); t := CONCAT(t, s.Name, ';'); END_FUNCTION
+PROGRAM Main VAR q : Square := (a := 3.0); r : Bar := (a := 2.0, b := 5.0, f := 0.5); sum : REAL; t : STRING; END_VAR Add(q, sum, t); Add(r, sum, t); END_PROGRAM
+@then Main.sum = 33.0
+@then Main.t = 'square;no squar;'
+
+=== an instance at the same address as its first variable
+FUNCTION_BLOCK In METHOD Who : INT Who := 1; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK In2 EXTENDS In METHOD OVERRIDE Who : INT Who := 2; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK Out VAR i : In2; END_VAR METHOD Who : INT Who := 10 + F(i) + i.Who(); END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK Out2 EXTENDS Out METHOD OVERRIDE Who : INT Who := 100 + SUPER.Who() + F(i); END_METHOD END_FUNCTION_BLOCK
+FUNCTION F : INT VAR_IN_OUT x : In; END_VAR F := 20 + x.Who(); END_FUNCTION
+FUNCTION G : INT VAR_IN_OUT x : Out; END_VAR G := x.Who(); END_FUNCTION
+PROGRAM Main VAR o : Out2; x : INT; END_VAR x := G(o); END_PROGRAM
+@then Main.x = 156
+
+=== an instance behind a variable index goes to a method with its block
+FUNCTION_BLOCK A VAR v : INT; END_VAR METHOD M v := v + 1; END_METHOD METHOD R M(); END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A METHOD OVERRIDE M v := v + 10; END_METHOD END_FUNCTION_BLOCK
+FUNCTION F VAR_IN_OUT a : A; END_VAR a.R(); END_FUNCTION
+FUNCTION_BLOCK H VAR bs : ARRAY[1..3] OF B; END_VAR METHOD Act VAR_INPUT i : INT; END_VAR bs[i].R(); F(bs[i]); END_METHOD END_FUNCTION_BLOCK
+PROGRAM Main VAR h : ARRAY[1..2] OF H; i : INT := 2; END_VAR h[i].Act(i + 1); F(h[i].bs[1]); END_PROGRAM
+@errors E0412
+
+=== an instance behind a variable index inside its block
+FUNCTION_BLOCK A VAR v : INT; END_VAR METHOD M v := v + 1; END_METHOD METHOD R M(); END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A METHOD OVERRIDE M v := v + 10; END_METHOD END_FUNCTION_BLOCK
+FUNCTION F VAR_IN_OUT a : A; END_VAR a.R(); END_FUNCTION
+FUNCTION_BLOCK H VAR bs : ARRAY[1..3] OF B; END_VAR METHOD Act VAR_INPUT i : INT; END_VAR bs[i].R(); F(bs[i]); END_METHOD END_FUNCTION_BLOCK
+PROGRAM Main VAR h : ARRAY[1..2] OF H; i : INT := 2; END_VAR h[i].Act(i + 1); END_PROGRAM
+@then Main.h[2].bs[3].v = 20
+@then Main.h[1].bs[3].v = 0
+
+=== a fault in a method names the version and the instance
+FUNCTION_BLOCK A VAR v : ARRAY[1..3] OF INT; END_VAR
+METHOD M VAR_INPUT i : INT; END_VAR
+v[i] := 1; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A END_FUNCTION_BLOCK
+PROGRAM Main VAR b : ARRAY[0..4] OF B; END_VAR b[2].M(3); b[2].M(4); END_PROGRAM
+@stops F0001: index 4 is outside 1..3, at src/a.st:3 in A.M (Main.b[2])
+
+=== a fault in a property and in the version of the block
+FUNCTION_BLOCK A VAR z : INT; END_VAR PROPERTY P : INT GET P := 1; END_GET END_PROPERTY END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A
+PROPERTY OVERRIDE P : INT GET P := 1 / z; END_GET END_PROPERTY END_FUNCTION_BLOCK
+FUNCTION F : INT VAR_IN_OUT a : A; END_VAR F := a.P; END_FUNCTION
+PROGRAM Main VAR b : B; x : INT; END_VAR x := F(b); END_PROGRAM
+@stops F0002: division by zero, at src/a.st:3 in B.P.GET (Main.b)
+
+=== 127 calls behind the PROGRAM
+FUNCTION_BLOCK N VAR k : INT; END_VAR METHOD V VAR_INPUT left : INT; END_VAR VAR_IN_OUT o : N; END_VAR k := k + 1; IF left > 1 THEN o.V(left - 1, THIS); END_IF; k := k + 1000 * BOOL_TO_INT(left = 1); END_METHOD END_FUNCTION_BLOCK
+PROGRAM Main VAR a, b : N; END_VAR a.V(127, b); END_PROGRAM
+@then Main.a.k = 1064
+@then Main.b.k = 63
+
+=== 128 calls behind the PROGRAM are one too many
+FUNCTION_BLOCK N VAR k : INT; END_VAR METHOD V VAR_INPUT left : INT; END_VAR VAR_IN_OUT o : N; END_VAR k := k + 1; IF left > 1 THEN o.V(left - 1, THIS); END_IF; END_METHOD END_FUNCTION_BLOCK
+PROGRAM Main VAR a, b : N; END_VAR a.V(128, b); END_PROGRAM
+@stops F0007: too many calls are open, at src/a.st:1 in N.V (Main.a)
+
+=== a body that comes back to itself
+FUNCTION_BLOCK N VAR_INPUT d : INT; END_VAR VAR_IN_OUT o : N; END_VAR VAR k : INT; END_VAR VAR_TEMP t : INT; END_VAR
+t := d; k := k + 1; IF d > 0 THEN o(d := d - 1, o := o); END_IF; k := k + 100 * t; END_FUNCTION_BLOCK
+PROGRAM Main VAR a, b : N; END_VAR a(d := 3, o := b); END_PROGRAM
+@then Main.a.k = 301
+@then Main.b.k = 303
+
+=== each open call has its own variables and sees those of the block
+FUNCTION_BLOCK N VAR depth, most, sum : INT; END_VAR
+METHOD V : INT VAR_INPUT x : INT; END_VAR VAR_IN_OUT o : N; END_VAR VAR own : INT; END_VAR VAR_TEMP t : ARRAY[1..3] OF INT; END_VAR
+own := x; t[2] := 2 * x; depth := depth + 1; most := MAX(most, depth);
+IF x > 1 THEN V := o.V(x - 1, o); END_IF;
+sum := sum + own + t[2]; depth := depth - 1; V := V + own; END_METHOD END_FUNCTION_BLOCK
+PROGRAM Main VAR a : N; r : INT; END_VAR r := a.V(4, a); END_PROGRAM
+@then Main.r = 10
+@then Main.a.most = 4
+@then Main.a.depth = 0
+@then Main.a.sum = 30
+
+=== a list of devices that hand the call on
+FUNCTION_BLOCK D VAR_INPUT w : INT; END_VAR VAR seen : INT; END_VAR
+METHOD Go VAR_IN_OUT l : ARRAY[1..4] OF D; log : DINT; END_VAR VAR_INPUT pos : INT; END_VAR seen := seen + 1; log := log * 10 + w; IF pos < 4 THEN l[pos + 1].Go(l := l, log := log, pos := pos + 1); END_IF; log := log * 10 + w; END_METHOD END_FUNCTION_BLOCK
+PROGRAM Main VAR l : ARRAY[1..4] OF D := [(w := 1), (w := 2), (w := 3), (w := 4)]; log : DINT; END_VAR l[1].Go(l := l, log := log, pos := 1); END_PROGRAM
+@then Main.log = 12344321
+
+=== an input that is another name for a variable of the instance
+FUNCTION_BLOCK T VAR_INPUT a, b : STRING; END_VAR VAR_OUTPUT p, q : STRING; END_VAR p := a; q := b; END_FUNCTION_BLOCK
+FUNCTION_BLOCK B VAR_OUTPUT r, s : STRING; END_VAR VAR t, u : T := (a := 'A', b := 'B'); END_VAR
+METHOD M VAR_IN_OUT o : T; END_VAR u(a := o.b, b := o.a); s := CONCAT(THIS.u.p, u.q); END_METHOD
+t(a := THIS.t.b, b := t.a); r := CONCAT(t.p, t.q); M(u); END_FUNCTION_BLOCK
+PROGRAM Main VAR g : B; END_VAR g(); END_PROGRAM
+@then Main.g.r = 'BA'
+@then Main.g.s = 'BA'
+
+=== methods from two tasks
+VAR_GLOBAL n : DINT; END_VAR
+FUNCTION_BLOCK A VAR v, w : DINT; END_VAR METHOD Run VAR_INPUT k : DINT; END_VAR VAR i : DINT; END_VAR FOR i := 1 TO k DO Step(i); END_FOR; END_METHOD METHOD Step VAR_INPUT i : DINT; END_VAR v := v + i; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A METHOD OVERRIDE Step VAR_INPUT i : DINT; END_VAR w := w + 2 * i; SUPER.Step(i); END_METHOD END_FUNCTION_BLOCK
+PROGRAM Fast VAR a : B; END_VAR a.Run(2); END_PROGRAM
+PROGRAM Slow VAR b : B; c : A; END_VAR b.Run(3); c.Run(1); END_PROGRAM
+@task fast 1 Fast
+@task slow 200 Slow
+@all_slices
+@scans 200
+@then Fast.a.v = 600
+@then Fast.a.w = 1200
+@then Slow.b.v = 6
+@then Slow.b.w = 12
+@then Slow.c.v = 1
+
+=== each task writes outputs with its own version
+FUNCTION_BLOCK Base METHOD Run Work(); END_METHOD METHOD Work END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK One EXTENDS Base METHOD OVERRIDE Work %QX0.0 := TRUE; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK Two EXTENDS Base METHOD OVERRIDE Work %QX0.1 := TRUE; END_METHOD END_FUNCTION_BLOCK
+PROGRAM P VAR o : One; END_VAR o.Run(); END_PROGRAM
+PROGRAM Q VAR t : Two; END_VAR t.Run(); END_PROGRAM
+@task p 1 P
+@task q 2 Q
+@scans 3
+@output 0 3
+
+=== a variable that moves to the other block keeps its value
+FUNCTION_BLOCK A VAR x : INT; END_VAR METHOD I x := x + 1; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A VAR y : INT; t : TON := (PT := T#1s); END_VAR METHOD J y := y + 10; t(IN := TRUE); END_METHOD END_FUNCTION_BLOCK
+PROGRAM Main VAR b : B; END_VAR b.I(); b.J(); END_PROGRAM
+@scans 3
+@then Main.b.x = 3
+@then Main.b.y = 30
+@then Main.b.t.ET = 20000000ns
+@change
+FUNCTION_BLOCK A VAR z : DINT := 7; y : INT; t : TON := (PT := T#1s); x : INT; END_VAR METHOD I x := x + 1; END_METHOD END_FUNCTION_BLOCK
+FUNCTION_BLOCK B EXTENDS A METHOD J y := y + 100; t(IN := TRUE); END_METHOD METHOD OVERRIDE I x := x + 1000; END_METHOD END_FUNCTION_BLOCK
+PROGRAM Main VAR b : B; END_VAR b.I(); b.J(); END_PROGRAM
+@scans 1
+@then Main.b.x = 1003
+@then Main.b.y = 130
+@then Main.b.z = 7
+@then Main.b.t.ET = 30000000ns

@@ -782,6 +782,31 @@ impl<'a> Interpreter<'a> {
 
     /// Runs a call, and gives the result of a FUNCTION or method.
     fn call(&mut self, call: &'a Call) -> Result<Option<V>> {
+        // An assignment to a property: first the value and then the instance (R-17.2.1).
+        if let Target::Method {
+            declared, place, ..
+        } = &call.target
+        {
+            let role = self.checked.pous[declared.0 as usize].role;
+            if let (PouRole::PropertySet { .. }, [Argument::Input { value, .. }]) =
+                (role, call.arguments.as_slice())
+            {
+                let value = self.value(value)?;
+                let this = self.place(place)?;
+                let real = this.block.expect("an instance");
+                let pou = match call.target {
+                    Target::Method {
+                        version: Some(version),
+                        ..
+                    } => version.0 as usize,
+                    _ => self.version(real, declared.0 as usize),
+                };
+                self.saw("SET");
+                self.calls += 1;
+                self.run(pou, Some(this), BTreeMap::new(), vec![(0, value)])?;
+                return Ok(None);
+            }
+        }
         let instance = match &call.target {
             Target::Function(_) => None,
             Target::SuperBody(base) => {
@@ -849,7 +874,6 @@ impl<'a> Interpreter<'a> {
                 }
                 self.saw(match self.checked.pous[pou].role {
                     PouRole::PropertyGet { .. } => "GET",
-                    PouRole::PropertySet { .. } => "SET",
                     _ => "a method",
                 });
                 if self.is_open(place)

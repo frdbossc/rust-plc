@@ -6,6 +6,7 @@ mod chapter10;
 mod chapter16;
 mod chapter17;
 mod chapter17_project;
+mod chapter17_run;
 mod chapter2;
 mod chapter3;
 mod chapter4;

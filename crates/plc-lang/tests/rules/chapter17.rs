@@ -1,7 +1,7 @@
 //! Chapter 17: methods, properties, inheritance, THIS/SUPER, and calls that come back.
 
 use plc_lang::tree::{Base, Class, ExpressionKind, PouRole, StatementKind, Target};
-use plc_lang::{analyze, compile, Limits, Severity};
+use plc_lang::{analyze, Severity};
 
 use crate::support::*;
 
@@ -2478,7 +2478,7 @@ fn static_recursion_refused_per_block_while_var_in_out_recursion_allowed() {
 }
 
 #[test]
-fn chapter_17_doc_examples_analyze_cleanly_and_compile_returns_e0204() {
+fn chapter_17_doc_examples_are_right_and_run() {
     // Exact Motor (17.1), Speed property (17.2), and Belt (17.3) examples from docs/language.md.
     let doc_example = "
         FUNCTION_BLOCK Motor
@@ -2574,18 +2574,11 @@ fn chapter_17_doc_examples_analyze_cleanly_and_compile_returns_e0204() {
         } if matches!(&value.kind, ExpressionKind::Call(c) if matches!(c.target, Target::Method { .. }))
     )));
 
-    // Until Step 2.3 (emitter), compile() on a valid Chapter 17 program returns clean E0204
-    // (never E0901 or panic).
-    let output = compile(&files, &Limits::default());
-    assert!(output.artifact.is_none());
-    assert!(
-        output.diagnostics.iter().all(|d| d.code != "E0901"),
-        "unexpected E0901: {:#?}",
-        output.diagnostics
-    );
-    assert!(
-        output.diagnostics.iter().any(|d| d.code == "E0204"),
-        "expected E0204 from compile() until Step 2.3, got: {:#?}",
-        output.diagnostics
-    );
+    let mut plc = crate::run::Plc::of(&files);
+    plc.scan();
+    // `d.Speed` is 25.0, `Start` of Belt with half of 50.0, and the body of Motor that SUPER runs.
+    assert_eq!(plc.show("Main.s"), "25.0");
+    assert_eq!(plc.show("Main.ok"), "TRUE");
+    assert_eq!(plc.show("Main.b.Starts"), "1");
+    assert_eq!(plc.show("Main.m.Starts"), "1");
 }

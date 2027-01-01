@@ -10,7 +10,9 @@ use super::versions::{self, callee};
 use super::Emitter;
 use crate::ast::PouKind;
 use crate::layout::Home;
-use crate::tree::{Argument, Base, Call, Class, Expression, Output, Place, PouId, Step, Target};
+use crate::tree::{
+    Argument, Base, Call, Class, Expression, Output, Place, PouId, PouRole, Step, Target,
+};
 use crate::types::{Layout, Type, TypeId};
 
 /// Where the parameters of a call are.
@@ -55,7 +57,11 @@ impl<'a> Emitter<'a> {
                 declared, place, ..
             } => {
                 let pou = declared.0 as usize;
-                method = Some(self.instance(place));
+                // An assignment to a property has its value first (R-17.2.1).
+                let is_set = matches!(self.checked.pous[pou].role, PouRole::PropertySet { .. });
+                if !is_set {
+                    method = Some(self.instance(place));
+                }
                 let start = self.frame_start(self.homes.frames[pou].parameters);
                 (Callee::Function(pou, start), None)
             }
@@ -77,6 +83,9 @@ impl<'a> Emitter<'a> {
             }
         };
         let in_outs = self.arguments_of(&call.arguments, callee, instance);
+        if let (Target::Method { place, .. }, None) = (&call.target, method) {
+            method = Some(self.instance(place));
+        }
         match (callee, &call.target) {
             (Callee::Function(pou, by), _) => {
                 self.missing_inputs(pou, by, &call.arguments);
@@ -374,9 +383,7 @@ impl<'a> Emitter<'a> {
         let Some(instance) = instance else {
             return false;
         };
-        // What a name can be another name for: a VAR_IN_OUT, and in a block its own variables,
-        // because its instance can be a global one.
-        let is_open = |base| self.is_ref(base) || self.is_in_this(base);
+        let instance_is_ref = self.is_ref(instance.base);
         reads(value, &mut |place| {
             if place.base == instance.base {
                 return true;
@@ -395,7 +402,7 @@ impl<'a> Emitter<'a> {
                 _ if self.is_in_this(place.base) && self.is_in_this(instance.base) => {
                     matches!(place.base, Base::This) || matches!(instance.base, Base::This)
                 }
-                _ => is_open(instance.base) || is_open(place.base),
+                _ => instance_is_ref || self.is_ref(place.base),
             }
         })
     }

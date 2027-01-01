@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use plc_lang::tree::{Checked, PouId, PouRole, StatementKind, Target};
-use plc_lang::{analyze, analyze_tasks, compile, Limits, Severity, SourceFile, TaskSpec};
+use plc_lang::{analyze, analyze_tasks, Severity, SourceFile, TaskSpec};
 
 use crate::support::*;
 
@@ -332,29 +332,6 @@ fn a_deep_row_next_to_a_call_that_comes_back() {
         found.iter().map(|(code, _)| *code).collect::<Vec<_>>(),
         ["E0604"]
     );
-}
-
-/// Until they can run, each right program gives one error, which says what is missing.
-#[test]
-fn what_cannot_run_yet_gives_one_error() {
-    for (text, line, part) in [
-        ("FUNCTION_BLOCK B\nMETHOD M END_METHOD END_FUNCTION_BLOCK\nPROGRAM P VAR b : B; END_VAR b.M(); END_PROGRAM", 2, "methods"),
-        ("FUNCTION_BLOCK B END_FUNCTION_BLOCK\nFUNCTION_BLOCK C EXTENDS B END_FUNCTION_BLOCK\nPROGRAM P VAR c : C; END_VAR c(); END_PROGRAM", 2, "inheritance"),
-        ("FUNCTION_BLOCK B VAR_IN_OUT o : B; END_VAR\n\no(o := o);\nEND_FUNCTION_BLOCK\nPROGRAM P VAR a, b : B; END_VAR a(o := b); END_PROGRAM", 3, "come back"),
-        ("FUNCTION_BLOCK B VAR_INPUT n : INT; END_VAR\nVAR x : INT; END_VAR\nx := THIS.n;\nEND_FUNCTION_BLOCK\nPROGRAM P VAR b : B; END_VAR b(); END_PROGRAM", 3, ""),
-    ] {
-        let output = compile(&[source("src/a.st", text)], &Limits::default());
-        let found: Vec<_> = output.diagnostics.iter().filter(|d| d.severity() == Severity::Error).collect();
-        if part.is_empty() {
-            // `THIS.n` is `n` in the body, and that runs already.
-            assert!(found.is_empty() && output.artifact.is_some(), "{found:?}");
-            continue;
-        }
-        assert!(output.artifact.is_none());
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!((found[0].code, found[0].line), ("E0204", line), "{found:?}");
-        assert!(found[0].message.contains(part), "{found:?}");
-    }
 }
 
 /// What people write who come from TwinCAT or TIA: the error, and a word of the help or message.

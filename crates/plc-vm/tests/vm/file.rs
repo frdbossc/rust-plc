@@ -117,14 +117,14 @@ fn a_file_goes_out_and_in_unchanged() {
 }
 
 /// A file of which one list has `count` times these bytes. The lists have the order of the file:
-/// code, marks, functions, tasks, numbers, indexes, cases, blocks, families, image, types, roots,
+/// code, marks, functions, tasks, numbers, indexes, cases, blocks, families, extends, image, types, roots,
 /// files, lines and alarms.
 fn file_with(list: usize, count: usize, item: &[u8]) -> Vec<u8> {
-    let mut file = b"PLCB\x06\x00".to_vec();
+    let mut file = b"PLCB\x07\x00".to_vec();
     // The hash of the source, scan_us, steps_per_scan, steps_per_slice, memory_len, data_end, frames.
     file.extend([0; 32 + 6 * 4]);
-    for i in 0..15 {
-        if i == 10 {
+    for i in 0..16 {
+        if i == 11 {
             file.extend([0; 80]);
         }
         let count = if i == list { count } else { 0 };
@@ -159,7 +159,7 @@ fn the_memory_for_a_file_is_a_few_times_its_length() {
     let mut big_family_funcs = vec![0; 6];
     big_family_funcs.extend((LEN as u32 / 2).to_le_bytes());
     big_family_funcs.resize(LEN + 10, 0);
-    let cases: [(usize, &[u8], bool); 21] = [
+    let cases: [(usize, &[u8], bool); 22] = [
         (0, &[0], false),
         (1, &[0], false),
         (2, &[0; 28], false),
@@ -172,15 +172,16 @@ fn the_memory_for_a_file_is_a_few_times_its_length() {
         (7, &big_block_is, false),
         (8, &[0; 10], false),
         (8, &big_family_funcs, false),
-        (9, &[0], true),
-        (10, &[0, 0], false),
-        (10, &[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], false),
-        (10, &many, false),
-        (10, &one, false),
-        (11, &[0; 14], false),
-        (12, &[0; 4], false),
-        (13, &[0; 10], true),
-        (14, &[0; 10], false),
+        (9, &[0; 8], false),
+        (10, &[0], true),
+        (11, &[0, 0], false),
+        (11, &[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], false),
+        (11, &many, false),
+        (11, &one, false),
+        (12, &[0; 14], false),
+        (13, &[0; 4], false),
+        (14, &[0; 10], true),
+        (15, &[0; 10], false),
     ];
     for (list, item, is_read) in cases {
         let file = file_with(list, (LEN / item.len()).max(1), item);
@@ -205,16 +206,17 @@ fn the_memory_for_a_file_is_a_few_times_its_length() {
     // A global variable, of class 0, with a text of 254 characters.
     let mut alarm = vec![0, 0, 0, 0, 0, 0, 254, 0, 0, 0];
     alarm.extend([b'a'; 254]);
-    let most: [(usize, usize, &[u8]); 9] = [
+    let most: [(usize, usize, &[u8]); 10] = [
         (0, 1_000_000, &[0]),
         (2, 65_536, &[0; 28]),
         (6, 65_536, &[0; 9]),
         (7, 65_536, &[0; 8]),
         (8, 65_536, &[0; 10]),
-        (10, 65_536, &[0, 0]),
-        (10, 1, &enumeration(249_999)),
-        (11, 250_000, &[0; 14]),
-        (14, 5_000, &alarm),
+        (9, 65_536, &[0; 8]),
+        (11, 65_536, &[0, 0]),
+        (11, 1, &enumeration(249_999)),
+        (12, 250_000, &[0; 14]),
+        (15, 5_000, &alarm),
     ];
     for (list, count, item) in most {
         let file = file_with(list, count, item);
@@ -226,9 +228,9 @@ fn the_memory_for_a_file_is_a_few_times_its_length() {
         );
     }
     // A number of items that aren't there.
-    for list in 0..15 {
+    for list in 0..16 {
         let mut file = without_crc(&file_with(list, 0, &[]));
-        let at = 6 + 32 + 6 * 4 + 4 * list + if list >= 10 { 80 } else { 0 };
+        let at = 6 + 32 + 6 * 4 + 4 * list + if list >= 11 { 80 } else { 0 };
         file[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         let file = sealed(file);
         let used = measure(|| assert!(Artifact::decode(&file).is_err()));
@@ -256,7 +258,7 @@ fn the_bytes_of_a_small_file() {
         }),
         source_hash: [5; 32],
     };
-    let mut expected = b"PLCB\x06\x00".to_vec();
+    let mut expected = b"PLCB\x07\x00".to_vec();
     expected.extend([5; 32]);
     let name = [4, 0, 0, 0, b'M', b'a', b'i', b'n'];
     // scan_us, steps_per_scan, steps_per_slice, memory_len, data_end, frames, code.len
@@ -275,7 +277,7 @@ fn the_bytes_of_a_small_file() {
     expected.extend([1, 0, 0, 0, 0, 0]); // programs = [0u16]
     expected.extend([7; 80]); // task.written
     expected.extend([104, 0, 0, 0, 0, 0, 0, 0]); // frames = 104, refs = 0
-    expected.extend([0; 6 * 4]); // numbers, indexes, cases, blocks, families and image
+    expected.extend([0; 7 * 4]); // numbers, indexes, cases, blocks, families, extends and image
     expected.extend([7; 80]); // program.written
     expected.extend([1, 0, 0, 0, 3]); // one type, a structure
     expected.extend(name);
@@ -346,11 +348,11 @@ fn other_files_are_refused() {
     assert_eq!(error(b""), ArtifactError::NotPlcb);
     assert_eq!(error(b"PK\x03\x04 and so on"), ArtifactError::NotPlcb);
     let mut old = file.clone();
-    for version in [1, 2, 3, 4, 5, 7] {
+    for version in [1, 2, 3, 4, 5, 6, 8] {
         old[4] = version;
         assert_eq!(error(&old), ArtifactError::Version(version.into()));
         let text = format!(
-            "the file has format {version} and this PLC needs 6: build the project again with the \
+            "the file has format {version} and this PLC needs 7: build the project again with the \
              plcctl of this PLC"
         );
         assert_eq!(error(&old).to_string(), text);
@@ -512,7 +514,7 @@ fn use_symbols(changed: &Artifact, original: &Artifact) {
 fn random_bytes_are_refused() {
     let mut rng = Rng(6);
     for _ in 0..20_000 {
-        let mut bytes = b"PLCB\x06\x00".to_vec();
+        let mut bytes = b"PLCB\x07\x00".to_vec();
         bytes.resize(6 + 32 + rng.below(300), 0);
         rng.fill(&mut bytes[6..]);
         if rng.one_in(2) {

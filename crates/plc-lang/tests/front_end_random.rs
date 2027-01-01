@@ -9,9 +9,7 @@ mod printer;
 use std::time::Instant;
 
 use plc_lang::lexer::{tokenize, TokenKind};
-use plc_lang::{
-    analyze, compile, parse, Diagnostic, FileId, Limits, Severity, SourceFile, MAX_FILE_BYTES,
-};
+use plc_lang::{analyze, compile, parse, FileId, Limits, Severity, SourceFile, MAX_FILE_BYTES};
 
 /// SplitMix64. The same seed gives the same sequence.
 struct Rng(u64);
@@ -260,10 +258,7 @@ fn compiles(files: &[SourceFile]) -> Option<&'static str> {
         .diagnostics
         .iter()
         .find(|d| d.severity() == Severity::Error);
-    // Until step 2.3, methods can be checked and not compiled.
-    let is_later = |e: &Diagnostic| e.code == "E0204" && e.message.ends_with("compiled yet");
-    let is_size =
-        error.is_none_or(|e| ["E0601", "E0602", "E0603"].contains(&e.code) || is_later(e));
+    let is_size = error.is_none_or(|e| ["E0601", "E0602", "E0603"].contains(&e.code));
     assert!(
         is_size,
         "{error:?}\n{}",

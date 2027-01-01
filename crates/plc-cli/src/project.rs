@@ -23,6 +23,8 @@ pub struct Checked {
     /// The `.plcb` file.
     pub bytes: Vec<u8>,
     pub warnings: Vec<Diagnostic>,
+    /// Each call that can come back to its own POU (R-17.6.2).
+    pub comes_back: Vec<String>,
 }
 
 /// Loads and compiles. `Err` is the finished outcome of the command.
@@ -56,6 +58,7 @@ pub fn load(dir: &Path) -> Result<Checked, Vec<Diagnostic>> {
         steps_per_scan: project.config.limits.steps_per_scan,
         steps_per_slice: project.config.limits.steps_per_slice,
         scan_us: project.config.plc.scan_period_us as u32,
+        call_memory: project.config.limits.call_memory_kib * 1024,
     };
     let output = if project.config.tasks.is_empty() {
         compile(&files, &limits)
@@ -94,7 +97,7 @@ pub fn load(dir: &Path) -> Result<Checked, Vec<Diagnostic>> {
     })?;
     let mut warnings = found;
     warnings.extend(tags::check(&project, &artifact.symbols));
-    let hw = hardware::check(&project, &files, &artifact);
+    let hw = hardware::check(&project, &files, &artifact, &output.output_writes);
     if !hw.errors.is_empty() {
         return Err(hw.errors);
     }
@@ -104,6 +107,7 @@ pub fn load(dir: &Path) -> Result<Checked, Vec<Diagnostic>> {
         artifact,
         bytes,
         warnings,
+        comes_back: output.comes_back,
     })
 }
 
@@ -137,6 +141,24 @@ pub fn report(mut outcome: Outcome, problems: &[Diagnostic]) -> Outcome {
     outcome.field("problems", problems)
 }
 
+/// The warnings of a right program, and which calls can come back. That is no mistake, but people
+/// want to know it: such a program can stop with F0007.
+fn with_warnings(checked: &Checked) -> Outcome {
+    let mut outcome = report(Outcome::ok(), &checked.warnings);
+    if checked.comes_back.is_empty() {
+        return outcome;
+    }
+    for call in &checked.comes_back {
+        outcome.note(&format!("note: {call}"));
+    }
+    outcome.note(&format!(
+        "note: at most 128 calls can be open in a task, with {} KiB for their variables \
+         (call_memory_kib)",
+        checked.project.config.limits.call_memory_kib
+    ));
+    outcome.field("comes_back", &checked.comes_back)
+}
+
 pub fn check_command(dir: &Path) -> Outcome {
     let checked = match check(dir) {
         Ok(checked) => checked,
@@ -149,7 +171,7 @@ pub fn check_command(dir: &Path) -> Outcome {
         checked.artifact.symbols.count(""),
         checked.warnings.len(),
     );
-    report(Outcome::ok(), &checked.warnings).text(line)
+    with_warnings(&checked).text(line)
 }
 
 pub fn build_command(dir: &Path) -> Outcome {
@@ -157,7 +179,7 @@ pub fn build_command(dir: &Path) -> Outcome {
         Ok(checked) => checked,
         Err(outcome) => return outcome,
     };
-    let outcome = report(Outcome::ok(), &checked.warnings);
+    let outcome = with_warnings(&checked);
     let path = checked.project.artifact_path();
     let bytes = &checked.bytes;
     if let Err(e) = write_atomically(&path, bytes) {
