@@ -920,7 +920,15 @@ impl<'a> Checker<'a, '_> {
         span: Span,
     ) -> Outcome<Call> {
         self.mark_used(&place);
-        self.record_method_call_site(family, pou, receiver_block, &place, is_super, name.span);
+        self.record_method_call_site(
+            family,
+            pou,
+            version,
+            receiver_block,
+            &place,
+            is_super,
+            name.span,
+        );
         let (arguments, outputs) = self.arguments(call, Some(pou), None, true, &name.text)?;
         Ok(Call {
             target: tree::Target::Method {
@@ -973,11 +981,13 @@ impl<'a> Checker<'a, '_> {
                         if place.base == Base::This {
                             self.record_call_site(CallSite::ViaThis {
                                 family,
+                                known: None,
                                 span: call_span,
                             });
                         } else {
                             self.record_call_site(CallSite::ViaInOut {
                                 target: InOutTarget::Family(family),
+                                known: None,
                                 receiver_block: a_pou,
                                 span: call_span,
                             });
@@ -998,6 +1008,7 @@ impl<'a> Checker<'a, '_> {
                 if self.is_in_out_receiver(&place) {
                     self.record_call_site(CallSite::ViaInOut {
                         target: InOutTarget::Direct(a_pou),
+                        known: Some(a_pou),
                         receiver_block: a_pou,
                         span: call_span,
                     });

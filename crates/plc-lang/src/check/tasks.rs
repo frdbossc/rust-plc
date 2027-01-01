@@ -110,13 +110,10 @@ fn resolve<'a>(checked: &Checked, tasks: &'a [TaskSpec]) -> Vec<ResolvedTask<'a>
                 .iter()
                 .filter_map(|name| prog_by_name.get(&name.to_ascii_lowercase()).copied())
                 .collect();
-            let mut reachable = HashSet::new();
-            let mut open = programs.clone();
-            while let Some(pou) = open.pop() {
-                if reachable.insert(pou) {
-                    open.extend(checked.pous[pou].calls.iter().map(|id| id.0 as usize));
-                }
-            }
+            let reached = programs
+                .iter()
+                .flat_map(|program| &checked.reached[*program]);
+            let reachable = reached.map(|id| id.0 as usize).collect();
             ResolvedTask {
                 index,
                 spec,
@@ -131,11 +128,8 @@ fn resolve<'a>(checked: &Checked, tasks: &'a [TaskSpec]) -> Vec<ResolvedTask<'a>
 /// (directly or by forwarding to another POU that writes it).
 fn written_in_outs(checked: &Checked) -> Vec<HashSet<u32>> {
     let mut written = vec![HashSet::new(); checked.pous.len()];
-    let max_passes = if checked.has_dynamic_recursion {
-        checked.pous.len().max(1)
-    } else {
-        1
-    };
+    // The versions of a method can stand behind the POU that calls them, and calls can come back.
+    let max_passes = checked.pous.len().max(1);
     for _ in 0..max_passes {
         let mut changed = false;
         for &PouId(id) in &checked.order {
@@ -282,6 +276,27 @@ fn collect_expr_in_out_writes(
     }
 }
 
+/// The POUs that the call can run: all versions when it isn't known which one. None for a
+/// standard block.
+fn callees(call: &Call, checked: &Checked) -> Vec<usize> {
+    match &call.target {
+        Target::Function(id) | Target::Block(id, _) | Target::SuperBody(id) => vec![id.0 as usize],
+        Target::Standard(..) => Vec::new(),
+        Target::Method {
+            version: Some(id), ..
+        } => vec![id.0 as usize],
+        Target::VirtualBlock { family, .. } | Target::Method { family, .. } => {
+            let versions = checked.families[family.0 as usize].versions.iter();
+            versions.map(|(_, callee)| callee.0 as usize).collect()
+        }
+    }
+}
+
+/// Whether one of them writes this `VAR_IN_OUT`. All versions have the same parameters.
+fn writes_in_out(callees: &[usize], variable: u32, written: &[HashSet<u32>]) -> bool {
+    callees.iter().any(|c| written[*c].contains(&variable))
+}
+
 fn collect_call_in_out_writes(
     call: &Call,
     pou_idx: usize,
@@ -290,46 +305,16 @@ fn collect_call_in_out_writes(
     out: &mut HashSet<u32>,
 ) {
     let pou = &checked.pous[pou_idx];
-    let mut callees: Vec<usize> = Vec::new();
-    let conservative_all = match &call.target {
-        Target::Function(id) => {
-            callees.push(id.0 as usize);
-            false
-        }
-        Target::Block(id, place) => {
+    match &call.target {
+        Target::Function(_) | Target::SuperBody(_) => {}
+        Target::Block(_, place)
+        | Target::Standard(_, place)
+        | Target::VirtualBlock { place, .. }
+        | Target::Method { place, .. } => {
             collect_place_expr_in_out_writes(place, pou_idx, checked, callee_written, out);
-            callees.push(id.0 as usize);
-            false
         }
-        Target::Standard(_, place) => {
-            collect_place_expr_in_out_writes(place, pou_idx, checked, callee_written, out);
-            true
-        }
-        Target::VirtualBlock { family, place, .. } => {
-            collect_place_expr_in_out_writes(place, pou_idx, checked, callee_written, out);
-            if let Some(fam) = checked.families.get(family.0 as usize) {
-                callees.extend(fam.versions.iter().map(|(_, c)| c.0 as usize));
-            }
-            callees.is_empty()
-        }
-        Target::Method {
-            family,
-            version,
-            place,
-        } => {
-            collect_place_expr_in_out_writes(place, pou_idx, checked, callee_written, out);
-            if let Some(id) = version {
-                callees.push(id.0 as usize);
-            } else if let Some(fam) = checked.families.get(family.0 as usize) {
-                callees.extend(fam.versions.iter().map(|(_, c)| c.0 as usize));
-            }
-            callees.is_empty()
-        }
-        Target::SuperBody(id) => {
-            callees.push(id.0 as usize);
-            false
-        }
-    };
+    }
+    let callees = callees(call, checked);
     for arg in &call.arguments {
         match arg {
             Argument::Input { value, .. } => {
@@ -337,10 +322,7 @@ fn collect_call_in_out_writes(
             }
             Argument::InOut { variable, place } => {
                 collect_place_expr_in_out_writes(place, pou_idx, checked, callee_written, out);
-                let written = conservative_all
-                    || callees
-                        .iter()
-                        .any(|&c| callee_written[c].contains(variable));
+                let written = writes_in_out(&callees, *variable, callee_written);
                 if written {
                     if let Base::Local(i) = place.base {
                         if pou.variables.get(i as usize).map(|v| v.class) == Some(Class::InOut) {
@@ -593,9 +575,12 @@ fn walk_call(
     on_write: &mut impl FnMut(&Place, Span, bool, bool),
     on_instance: &mut impl FnMut(&Place, Span),
 ) {
-    let callee_pou = match &call.target {
-        Target::Function(id) => Some(id.0 as usize),
-        Target::Block(id, place) => {
+    match &call.target {
+        Target::Function(_) | Target::SuperBody(_) => {}
+        Target::Block(_, place)
+        | Target::Standard(_, place)
+        | Target::VirtualBlock { place, .. }
+        | Target::Method { place, .. } => {
             on_instance(place, call.span);
             on_write(place, call.span, false, false);
             walk_place_exprs(
@@ -606,59 +591,11 @@ fn walk_call(
                 on_write,
                 on_instance,
             );
-            Some(id.0 as usize)
         }
-        Target::Standard(_, place) => {
-            on_instance(place, call.span);
-            on_write(place, call.span, false, false);
-            walk_place_exprs(
-                place,
-                pou_idx,
-                checked,
-                in_out_writes,
-                on_write,
-                on_instance,
-            );
-            None
-        }
-        Target::VirtualBlock { place, .. }
-        | Target::Method {
-            version: None,
-            place,
-            ..
-        } => {
-            on_instance(place, call.span);
-            on_write(place, call.span, false, false);
-            walk_place_exprs(
-                place,
-                pou_idx,
-                checked,
-                in_out_writes,
-                on_write,
-                on_instance,
-            );
-            None
-        }
-        Target::Method {
-            version: Some(id),
-            place,
-            ..
-        } => {
-            on_instance(place, call.span);
-            on_write(place, call.span, false, false);
-            walk_place_exprs(
-                place,
-                pou_idx,
-                checked,
-                in_out_writes,
-                on_write,
-                on_instance,
-            );
-            Some(id.0 as usize)
-        }
-        Target::SuperBody(id) => Some(id.0 as usize),
-    };
-    let is_block_call = !matches!(call.target, Target::Function(_));
+    }
+    let callees = callees(call, checked);
+    // A method is like a FUNCTION here: it has its VAR_IN_OUT only during the call (R-16.3.3).
+    let is_block_call = !matches!(call.target, Target::Function(_) | Target::Method { .. });
     for arg in &call.arguments {
         match arg {
             Argument::Input { value, .. } => {
@@ -684,8 +621,7 @@ fn walk_call(
                     on_instance(place, call.span);
                 }
                 let is_output = output_bits(place, pou_idx, checked).is_some();
-                let writes =
-                    is_output || callee_pou.is_none_or(|c| in_out_writes[c].contains(variable));
+                let writes = is_output || writes_in_out(&callees, *variable, in_out_writes);
                 if writes {
                     let is_whole = place.steps.is_empty() && place.bit.is_none();
                     on_write(place, call.span, is_whole, is_block_call);
@@ -1049,11 +985,8 @@ fn check_torn_reads(checked: &Checked, tasks: &[ResolvedTask<'_>], problems: &mu
 
     // Step 2: for each whole-written variable, count part-read places per POU bottom-up
     // (iterating to a fixpoint when dynamic recursion cycles exist).
-    let max_passes = if checked.has_dynamic_recursion {
-        checked.pous.len().max(1)
-    } else {
-        1
-    };
+    // The versions of a method can stand behind the POU that calls them, and calls can come back.
+    let max_passes = checked.pous.len().max(1);
     for (var, writers) in whole_writers {
         let mut pou_reads: Vec<(u8, Option<(FileId, Span)>)> = vec![(0, None); checked.pous.len()];
         for _ in 0..max_passes {

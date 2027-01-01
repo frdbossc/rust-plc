@@ -70,6 +70,12 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
                         format!("EXTENDS of '{}' is missing or unexpected", pou.name.text),
                     ));
                 }
+                let has = |word| pou.modifiers.iter().any(|m| m.value == word);
+                let words = (has(Modifier::Abstract), has(Modifier::Final));
+                if words != (made.is_abstract, made.is_final) {
+                    let what = format!("ABSTRACT or FINAL of '{}' is missing", pou.name.text);
+                    return Some((file, pou.name.span, what));
+                }
                 if let Some(err) =
                     check_pou(file, pou.name.span, &pou.name.text, source, made, checked)
                 {
@@ -96,6 +102,10 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
                         .any(|m| m.value == Modifier::Private)
                     {
                         private_families.insert(family);
+                    }
+                    if let Some(what) = lost_words(&method.modifiers, made_m, family, checked) {
+                        let what = format!("{what} of METHOD '{}' is missing", method.name.text);
+                        return Some((file, method.name.span, what));
                     }
                     if let Some(err) = check_pou(
                         file,
@@ -142,6 +152,17 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
                         {
                             private_families.insert(family);
                         }
+                        // An accessor that the base block doesn't have is new also with OVERRIDE.
+                        let words = prop.modifiers.iter();
+                        let words: Vec<_> = words
+                            .filter(|m| m.value != Modifier::Override)
+                            .cloned()
+                            .collect();
+                        if let Some(what) = lost_words(&words, made_a, family, checked) {
+                            let what =
+                                format!("{what} of PROPERTY '{}' is missing", prop.name.text);
+                            return Some((file, acc.keyword, what));
+                        }
                         if let Some(err) = check_pou(
                             file,
                             acc.keyword,
@@ -164,6 +185,10 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
             format!("unexpected extra POU '{}'", extra.name),
         ));
     }
+    let all = checked.pous.iter().enumerate();
+    let concrete: Vec<(usize, &Pou)> = all
+        .filter(|(_, pou)| pou.role == PouRole::TopLevel && pou.block.is_some() && !pou.is_abstract)
+        .collect();
     for (fam_idx, family) in checked.families.iter().enumerate() {
         let fam_id = FamilyId(fam_idx as u32);
         let root = family.root.0 as usize;
@@ -196,10 +221,7 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
         // Every concrete block that is or extends `family.root` must have a function in the
         // family (for a PRIVATE family, only `root` itself when concrete).
         let is_private = private_families.contains(&fam_id);
-        for (idx, pou) in checked.pous.iter().enumerate() {
-            if pou.role != PouRole::TopLevel || pou.block.is_none() || pou.is_abstract {
-                continue;
-            }
+        for &(idx, pou) in &concrete {
             let fits = if is_private {
                 idx == root
             } else {
@@ -222,6 +244,34 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
     let unknown = checked.globals.iter().any(|v| is_incomplete(v, checked));
     (checked.globals.len() != globals || unknown)
         .then(|| (file, span, "a global variable is missing".to_string()))
+}
+
+/// A word of the source that isn't in the checked member.
+fn lost_words(
+    words: &[Node<Modifier>],
+    made: &Pou,
+    family: FamilyId,
+    checked: &Checked,
+) -> Option<&'static str> {
+    let has = |word| words.iter().any(|m| m.value == word);
+    let (PouRole::Method { owner, .. }
+    | PouRole::PropertyGet { owner, .. }
+    | PouRole::PropertySet { owner, .. }) = made.role
+    else {
+        return Some("the block");
+    };
+    // What replaces another one belongs to the family of a block behind EXTENDS.
+    let Some(all) = checked.families.get(family.0 as usize) else {
+        return Some("the family");
+    };
+    let is_own = all.root == owner;
+    if has(Modifier::Override) && is_own {
+        return Some("OVERRIDE");
+    }
+    if has(Modifier::Abstract) != made.is_abstract {
+        return Some("ABSTRACT");
+    }
+    (has(Modifier::Final) != made.is_final).then_some("FINAL")
 }
 
 fn block_extends(checked: &Checked, mut derived: usize, base: usize) -> bool {
@@ -554,6 +604,47 @@ mod tests {
                 StatementKind::Assign { value, .. } => value.ty = unknown,
                 other => panic!("{other:?}"),
             },
+        ];
+        for (i, change) in lost.into_iter().enumerate() {
+            assert!(after(change).is_some(), "{i}");
+        }
+    }
+
+    /// The same for methods, properties and what stands in front of them.
+    #[test]
+    fn what_the_checker_loses_of_a_block_is_found() {
+        let text = "
+            FUNCTION_BLOCK ABSTRACT A METHOD ABSTRACT M END_METHOD
+            PROPERTY R : INT GET R := 1; END_GET SET END_SET END_PROPERTY END_FUNCTION_BLOCK
+            FUNCTION_BLOCK FINAL B EXTENDS A METHOD FINAL OVERRIDE M VAR n : INT; END_VAR n := 1; END_METHOD END_FUNCTION_BLOCK
+            PROGRAM P VAR b : B; END_VAR b.M(); b.R := 2; END_PROGRAM";
+        let files = [SourceFile {
+            path: "src/a.st".to_string(),
+            text: text.into(),
+        }];
+        let sources = Sources::new(&files);
+        let parsed = sources.parse();
+        let after = |change: fn(&mut Checked)| {
+            let mut checked = analyze(&files).checked;
+            change(&mut checked);
+            missing(&parsed, &checked).map(|(_, _, what)| what)
+        };
+        assert_eq!(after(|_| {}), None);
+        // A, A.M, R.GET, R.SET, B, B.M, P
+        let lost: [fn(&mut Checked); 13] = [
+            |c| c.pous[0].is_abstract = false,
+            |c| c.pous[1].is_abstract = false,
+            |c| drop(c.pous.remove(3)),
+            |c| c.pous[2].body.clear(),
+            |c| c.pous[4].extends = None,
+            |c| c.pous[4].is_final = false,
+            |c| c.pous[5].is_final = false,
+            |c| c.pous[5].body.clear(),
+            |c| drop(c.pous[5].variables.pop()),
+            |c| c.pous[5].role = PouRole::TopLevel,
+            |c| drop(c.pous[6].body.pop()),
+            |c| drop(c.families.pop()),
+            |c| c.families.iter_mut().for_each(|f| f.versions.clear()),
         ];
         for (i, change) in lost.into_iter().enumerate() {
             assert!(after(change).is_some(), "{i}");

@@ -50,8 +50,15 @@ pub struct Checked {
     pub pous: Vec<Pou>,
     /// Virtual dispatch families (methods, property accessors, polymorphic bodies).
     pub families: Vec<FamilyInfo>,
-    /// All POUs, each behind those that it calls statically. The PROGRAMs are last.
+    /// All POUs, each behind those that it calls with one known version. A call of a POU that
+    /// doesn't stand before the caller goes through a table. The PROGRAMs are last.
     pub order: Vec<PouId>,
+    /// For each PROGRAM, by its position: itself and all POUs that it calls, directly or through
+    /// others, with the versions of the blocks that it uses (R-17.5.3). Empty for other POUs.
+    pub reached: Vec<Vec<PouId>>,
+    /// The calls through a `VAR_IN_OUT` that can come back to their own POU (R-17.6.2): the first
+    /// one of each POU to each method or body.
+    pub comes_back: Vec<(PouId, Span)>,
     /// Whether any call path can recurse dynamically through `VAR_IN_OUT` / interfaces (R-17.6.2).
     pub has_dynamic_recursion: bool,
 }
@@ -77,8 +84,6 @@ pub struct Pou {
     /// In the order of declaration. The result of a FUNCTION/METHOD/GET is the first; for a
     /// derived FUNCTION_BLOCK, inherited variables of ancestors come first.
     pub variables: Vec<Variable>,
-    /// The POUs that it calls, each once.
-    pub calls: Vec<PouId>,
     pub body: Vec<Statement>,
 }
 

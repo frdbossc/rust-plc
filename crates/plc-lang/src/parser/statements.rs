@@ -88,9 +88,34 @@ impl Parser<'_> {
                 });
                 continue;
             }
+            // A section that isn't supported, such as VAR_INST of TwinCAT, with all that is in it.
+            if let Some(Keyword::Unsupported(feature)) = token.keyword {
+                let word = self.slice(token.span).to_ascii_uppercase();
+                // `VAR_INST := 5;` is a wrong name.
+                let next = self.tokens.get(self.pos + 1).copied();
+                let is_name = next.is_some_and(is_stmt_continuation);
+                if word.starts_with("VAR_") && !is_name {
+                    self.advance();
+                    let reported = self.unsupported(feature, token.span);
+                    if word == "VAR_INST" {
+                        self.help("a method keeps nothing between two calls: use VAR of its block");
+                    }
+                    self.skip_to_end_of("VAR");
+                    statements.push(Node {
+                        value: Stmt::Bad(reported),
+                        span: token.span.to(self.last().span),
+                    });
+                    continue;
+                }
+            }
             if let Some(keyword) = token.keyword.filter(|k| section_kind(*k).is_some()) {
-                let message = format!("{} must stand above the first statement", keyword.text());
-                self.report(codes::SYNTAX, token.span, message);
+                // Behind such a section it is at the right place.
+                let is_first = statements.iter().all(|s| matches!(s.value, Stmt::Bad(_)));
+                if statements.is_empty() || !is_first {
+                    let message =
+                        format!("{} must stand above the first statement", keyword.text());
+                    self.report(codes::SYNTAX, token.span, message);
+                }
                 let section = self.section();
                 self.late_sections.push(section);
                 continue;

@@ -9,7 +9,9 @@ mod printer;
 use std::time::Instant;
 
 use plc_lang::lexer::{tokenize, TokenKind};
-use plc_lang::{analyze, compile, parse, FileId, Limits, Severity, SourceFile, MAX_FILE_BYTES};
+use plc_lang::{
+    analyze, compile, parse, Diagnostic, FileId, Limits, Severity, SourceFile, MAX_FILE_BYTES,
+};
 
 /// SplitMix64. The same seed gives the same sequence.
 struct Rng(u64);
@@ -258,7 +260,10 @@ fn compiles(files: &[SourceFile]) -> Option<&'static str> {
         .diagnostics
         .iter()
         .find(|d| d.severity() == Severity::Error);
-    let is_size = error.is_none_or(|e| ["E0601", "E0602", "E0603"].contains(&e.code));
+    // Until step 2.3, methods can be checked and not compiled.
+    let is_later = |e: &Diagnostic| e.code == "E0204" && e.message.ends_with("compiled yet");
+    let is_size =
+        error.is_none_or(|e| ["E0601", "E0602", "E0603"].contains(&e.code) || is_later(e));
     assert!(
         is_size,
         "{error:?}\n{}",
@@ -270,9 +275,10 @@ fn compiles(files: &[SourceFile]) -> Option<&'static str> {
 
 /// Valid programs: with every kind of part and statement, and with constants and types that need
 /// each other.
-const VALID: [&str; 2] = [
+const VALID: [&str; 3] = [
     include_str!("programs/all_statements.st"),
     include_str!("programs/constants.st"),
+    include_str!("programs/objects.st"),
 ];
 
 /// Valid syntax covering Chapters 17 & 18 (methods, properties, inheritance, interfaces,
@@ -763,6 +769,35 @@ fn a_file_at_its_limit_is_checked_in_bounded_time() {
                 end,
             ),
         ),
+        ("many methods", {
+            let methods = lines(
+                "FUNCTION_BLOCK B\n",
+                &|i| match i % 30 {
+                    0 => format!("METHOD M{i} END_METHOD\n"),
+                    _ => format!("METHOD M{i} M{}(); END_METHOD\n", i - 1),
+                },
+                "",
+            );
+            format!("{methods}END_FUNCTION_BLOCK PROGRAM P VAR b : B; END_VAR b.M9(); END_PROGRAM")
+        }),
+        (
+            "many blocks that extend one",
+            lines(
+                "FUNCTION F VAR_IN_OUT a : A; END_VAR a.M(); END_FUNCTION FUNCTION_BLOCK A METHOD M END_METHOD METHOD N M(); END_METHOD END_FUNCTION_BLOCK\n",
+                &|i| format!("FUNCTION_BLOCK B{i} EXTENDS A METHOD OVERRIDE M N2(); END_METHOD METHOD N2 END_METHOD END_FUNCTION_BLOCK VAR_GLOBAL g{i} : B{i}; END_VAR\n"),
+                "PROGRAM P F(g1); END_PROGRAM",
+            ),
+        ),
+        ("many calls through a VAR_IN_OUT", {
+            let blocks: String = (0..1_500)
+                .map(|i| format!("FUNCTION_BLOCK B{i} EXTENDS A METHOD OVERRIDE M END_METHOD END_FUNCTION_BLOCK VAR_GLOBAL g{i} : B{i}; END_VAR\n"))
+                .collect();
+            lines(
+                &format!("FUNCTION_BLOCK A METHOD M END_METHOD END_FUNCTION_BLOCK {blocks}PROGRAM P F(g1); END_PROGRAM FUNCTION F VAR_IN_OUT a : A; END_VAR\n"),
+                &|_| "a.M();\n".into(),
+                "END_FUNCTION",
+            )
+        }),
         ("blocks of many sizes", {
             let all = |part: &dyn Fn(usize) -> String| (1..4_000).map(part).collect::<String>();
             let blocks = all(&|i| {

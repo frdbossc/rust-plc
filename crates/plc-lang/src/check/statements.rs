@@ -219,6 +219,7 @@ impl<'a> Checker<'a, '_> {
         self.record_method_call_site(
             set.family,
             set.pou,
+            version,
             prop.receiver_block,
             &prop.receiver,
             prop.is_super,
@@ -239,25 +240,34 @@ impl<'a> Checker<'a, '_> {
         }))
     }
 
+    /// `version` is the known one, if there is one.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_method_call_site(
         &mut self,
         family: FamilyId,
         static_pou: usize,
+        version: Option<PouId>,
         receiver_block: usize,
         receiver: &tree::Place,
         is_super: bool,
         span: Span,
     ) {
+        let known = version.map(|pou| pou.0 as usize);
         if is_super {
             self.record_call_site(CallSite::DirectSuper {
                 callee: static_pou,
                 span,
             });
         } else if receiver.base == Base::This && receiver.steps.is_empty() {
-            self.record_call_site(CallSite::ViaThis { family, span });
+            self.record_call_site(CallSite::ViaThis {
+                family,
+                known,
+                span,
+            });
         } else if self.is_in_out_receiver(receiver) {
             self.record_call_site(CallSite::ViaInOut {
                 target: InOutTarget::Family(family),
+                known,
                 receiver_block,
                 span,
             });

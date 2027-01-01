@@ -144,12 +144,17 @@ pub fn emit(
     // Step 2.2 checks Chapter 17 (methods, properties, inheritance, dynamic recursion);
     // Step 2.3 emits them.
     if let Some((file, span)) = unsupported_ch17_feature(&checked) {
+        let is_back =
+            |(pou, at): &(PouId, Span)| checked.pous[pou.0 as usize].file == file && *at == span;
+        let message = match checked.comes_back.iter().any(is_back) {
+            true => "a call that can come back to its own POU can't be compiled yet",
+            false => "methods, properties and inheritance can't be compiled yet",
+        };
         return Err(vec![Problem {
             code: codes::NOT_SUPPORTED,
             file,
             span,
-            message: "methods, properties and inheritance cannot be compiled to bytecode yet"
-                .to_string(),
+            message: message.to_string(),
             help: None,
         }]);
     }
@@ -473,17 +478,8 @@ pub fn emit(
 /// program at all: a block without an instance can be larger than the memory.
 fn used(checked: &Checked) -> Vec<bool> {
     let mut is_used = vec![false; checked.pous.len()];
-    let mut open: Vec<PouId> = checked
-        .pous
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.kind == PouKind::Program)
-        .map(|(i, _)| PouId(i as u32))
-        .collect();
-    while let Some(pou) = open.pop() {
-        if !std::mem::replace(&mut is_used[pou.0 as usize], true) {
-            open.extend(&checked.pous[pou.0 as usize].calls);
-        }
+    for pou in checked.reached.iter().flatten() {
+        is_used[pou.0 as usize] = true;
     }
     is_used
 }
@@ -942,13 +938,8 @@ fn unsupported_ch17_feature(checked: &Checked) -> Option<(super::source::FileId,
     }) {
         return Some((pou.file, pou.span));
     }
-    if !checked.families.is_empty() || checked.has_dynamic_recursion {
-        let first = checked.pous.first();
-        return Some(
-            first.map_or((super::source::FileId(0), Span::default()), |p| {
-                (p.file, p.span)
-            }),
-        );
+    if let Some((pou, span)) = checked.comes_back.first() {
+        return Some((checked.pous[pou.0 as usize].file, *span));
     }
 
     fn has_in_place(place: &Place) -> bool {

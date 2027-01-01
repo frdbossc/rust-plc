@@ -368,6 +368,7 @@ impl<'a> Checker<'a, '_> {
         self.record_method_call_site(
             get.family,
             get.pou,
+            version,
             prop.receiver_block,
             &prop.receiver,
             prop.is_super,

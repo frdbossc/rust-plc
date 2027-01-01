@@ -230,6 +230,8 @@ pub(super) enum MemberEntry {
 pub(super) struct BlockMembers<'a> {
     /// Own declared members in declaration order.
     pub declared: Vec<DeclaredMember<'a>>,
+    /// Where the first one with each name stands in `declared`.
+    at: HashMap<NoCase<'a>, usize>,
     /// Lookup of effective members by name (case-insensitive).
     pub by_name: HashMap<NoCase<'a>, MemberEntry>,
     /// Effective member names in deterministic declaration order (inherited first, then own).
@@ -237,7 +239,7 @@ pub(super) struct BlockMembers<'a> {
 }
 
 /// What a `VAR_IN_OUT` call targets in the full call graph.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum InOutTarget {
     Family(FamilyId),
     Direct(usize),
@@ -255,11 +257,17 @@ pub(super) enum CallSite {
     /// `SUPER()` or `SUPER.M()` or `SUPER.Prop`: calls `callee` keeping the caller's `THIS` block.
     DirectSuper { callee: usize, span: Span },
     /// Call on `THIS` (`M()`, `THIS.M()`, `THIS.Prop`, `THIS()`): resolves `family` on `THIS`'s block.
-    ViaThis { family: FamilyId, span: Span },
+    /// `known` is the version, when all blocks have the same one.
+    ViaThis {
+        family: FamilyId,
+        known: Option<usize>,
+        span: Span,
+    },
     /// Call through a `VAR_IN_OUT` parameter: excluded from static-only recursion (R-17.6.1),
     /// expanded to instantiated concrete subtypes in the full call graph (R-17.5.3, R-17.6.2).
     ViaInOut {
         target: InOutTarget,
+        known: Option<usize>,
         receiver_block: usize,
         span: Span,
     },
@@ -461,6 +469,15 @@ impl<'a> Checker<'a, '_> {
                     ),
                 );
             }
+            let called_in_twincat = ["FB_init", "FB_exit", "FB_reinit"];
+            if let Some(name) = called_in_twincat
+                .iter()
+                .find(|name| name.eq_ignore_ascii_case(&method.name.text))
+            {
+                let message = format!("'{name}' isn't called by the PLC, as it is in TwinCAT");
+                self.report(codes::NOT_SUPPORTED, method.name.span, message);
+                self.help("use start values, or a method with another name that the program calls");
+            }
             let mut duplicate = false;
             if !method.name.text.is_empty() {
                 if method.name.text.eq_ignore_ascii_case(&pou.name.text) {
@@ -506,7 +523,6 @@ impl<'a> Checker<'a, '_> {
                 in_outs: Vec::new(),
                 inputs: Vec::new(),
                 wrong_parameters: None,
-                calls: Vec::new(),
                 call_sites: Vec::new(),
                 body: Vec::new(),
             });
@@ -617,7 +633,6 @@ impl<'a> Checker<'a, '_> {
                             in_outs: Vec::new(),
                             inputs: Vec::new(),
                             wrong_parameters: None,
-                            calls: Vec::new(),
                             call_sites: Vec::new(),
                             body: Vec::new(),
                         });
@@ -659,7 +674,6 @@ impl<'a> Checker<'a, '_> {
                             in_outs: Vec::new(),
                             inputs: Vec::new(),
                             wrong_parameters: None,
-                            calls: Vec::new(),
                             call_sites: Vec::new(),
                             body: Vec::new(),
                         });
@@ -681,9 +695,15 @@ impl<'a> Checker<'a, '_> {
             });
         }
 
+        let mut at = HashMap::new();
+        for (i, member) in declared.iter().enumerate() {
+            let member: &DeclaredMember<'a> = member;
+            at.entry(NoCase(&member.name().text)).or_insert(i);
+        }
         self.block_members.insert(
             owner_block,
             BlockMembers {
+                at,
                 declared,
                 by_name: HashMap::new(),
                 order: Vec::new(),
@@ -903,6 +923,11 @@ impl<'a> Checker<'a, '_> {
 
     /// Checks whether `name` matches any method or property declared on `block` or any ancestor
     /// (R-17.1.5, R-17.3.3). Returns `(file, span)` of the colliding member if found.
+    fn declared_member(&self, block: usize, name: &str) -> Option<&DeclaredMember<'a>> {
+        let members = self.block_members.get(&block)?;
+        members.declared.get(*members.at.get(&NoCase(name))?)
+    }
+
     pub(super) fn find_declared_member_in_hierarchy(
         &self,
         block: usize,
@@ -910,12 +935,8 @@ impl<'a> Checker<'a, '_> {
     ) -> Option<(FileId, Span)> {
         let mut cur = Some(block);
         while let Some(b) = cur {
-            if let Some(members) = self.block_members.get(&b) {
-                for m in &members.declared {
-                    if m.name().text.eq_ignore_ascii_case(name) {
-                        return Some((self.pous[b].file, m.name().span));
-                    }
-                }
+            if let Some(m) = self.declared_member(b, name) {
+                return Some((self.pous[b].file, m.name().span));
             }
             cur = self.pous[b].extends;
         }
@@ -962,6 +983,12 @@ impl<'a> Checker<'a, '_> {
                 Some(Local::Wrong(_, span)) => Some((self.pous[block].file, *span)),
                 _ => None,
             };
+            if let (None, Ok(Some(Item::Global(global)))) = (collision, self.item(&name.text)) {
+                let global = &self.globals[global];
+                let place = self.place_text(global.file, global.name.span);
+                let message = format!("'{}' hides the global variable on {place}", name.text);
+                self.warn(codes::HIDES_GLOBAL, name.span, message);
+            }
             if let Some((file, span)) = collision {
                 let place = self.place_text(file, span);
                 let message = format!(
@@ -999,22 +1026,16 @@ impl<'a> Checker<'a, '_> {
         let mut cur = Some(owner_block);
         while let Some(b) = cur {
             let is_own = b == owner_block;
-            if let Some(members) = self.block_members.get(&b) {
-                for m in &members.declared {
-                    if !is_own && m.is_private() {
-                        continue;
-                    }
-                    if m.name().text.eq_ignore_ascii_case(&name.text) {
-                        let place = self.place_text(self.pous[b].file, m.name().span);
-                        let message = format!(
-                            "'{}' hides the member of '{}' declared on {place}",
-                            name.text,
-                            self.pous[owner_block].name().text
-                        );
-                        self.warn(codes::HIDES_MEMBER, name.span, message);
-                        return true;
-                    }
-                }
+            let found = self.declared_member(b, &name.text);
+            if let Some(m) = found.filter(|m| is_own || !m.is_private()) {
+                let place = self.place_text(self.pous[b].file, m.name().span);
+                let message = format!(
+                    "'{}' hides the member of '{}' declared on {place}",
+                    name.text,
+                    self.pous[owner_block].name().text
+                );
+                self.warn(codes::HIDES_MEMBER, name.span, message);
+                return true;
             }
             cur = self.pous[b].extends;
         }
@@ -1975,14 +1996,9 @@ impl<'a> Checker<'a, '_> {
         let caller = self.current_owner_block();
         let mut cur = Some(receiver_block);
         while let Some(b) = cur {
-            if let Some(members) = self.block_members.get(&b) {
-                for m in &members.declared {
-                    if m.name().text.eq_ignore_ascii_case(name)
-                        && (!m.is_private() || caller == Some(b))
-                    {
-                        return true;
-                    }
-                }
+            let found = self.declared_member(b, name);
+            if found.is_some_and(|m| !m.is_private() || caller == Some(b)) {
+                return true;
             }
             cur = self.pous[b].extends;
         }
@@ -2015,12 +2031,11 @@ impl<'a> Checker<'a, '_> {
     pub(super) fn find_ancestor_private(&self, block: usize, name: &str) -> Option<usize> {
         let mut cur = self.pous[block].extends;
         while let Some(b) = cur {
-            if let Some(members) = self.block_members.get(&b) {
-                for m in &members.declared {
-                    if m.is_private() && m.name().text.eq_ignore_ascii_case(name) {
-                        return Some(b);
-                    }
-                }
+            if self
+                .declared_member(b, name)
+                .is_some_and(DeclaredMember::is_private)
+            {
+                return Some(b);
             }
             cur = self.pous[b].extends;
         }
@@ -2184,25 +2199,24 @@ impl<'a> Checker<'a, '_> {
         if self.pous[root].body_family == Some(family) {
             return Some(block);
         }
-        if let Some(members) = self.block_members.get(&block) {
-            for &entry in members.by_name.values() {
-                match entry {
-                    MemberEntry::Method(m) if m.family == family => {
-                        return (!m.is_abstract).then_some(m.pou);
-                    }
-                    MemberEntry::Property(p) => {
-                        if let Some(g) = p.get.filter(|g| g.family == family) {
-                            return (!g.is_abstract).then_some(g.pou);
-                        }
-                        if let Some(s) = p.set.filter(|s| s.family == family) {
-                            return (!s.is_abstract).then_some(s.pou);
-                        }
-                    }
-                    _ => {}
-                }
+        // `Name`, or `Name.GET` and `Name.SET` of a property.
+        let name = self.families[family.0 as usize].name.split('.').next();
+        let found = match self.lookup_member(block, name.unwrap_or_default()) {
+            Some(MemberEntry::Method(m)) => (m.family == family).then_some((m.pou, m.is_abstract)),
+            Some(MemberEntry::Property(p)) => {
+                let mut parts = [p.get, p.set].into_iter().flatten();
+                let part = parts.find(|part| part.family == family);
+                part.map(|part| (part.pou, part.is_abstract))
             }
+            None => None,
+        };
+        if let Some((pou, is_abstract)) = found {
+            return (!is_abstract).then_some(pou);
         }
-        None
+        // A block that extends `root` has its PRIVATE members too, but can't name them.
+        (block != root && self.is_subtype(block, root))
+            .then(|| self.resolve_family_on_block(root, family))
+            .flatten()
     }
 
     /// Returns the set of concrete `FUNCTION_BLOCK` POUs that have at least one instance in the
@@ -2313,7 +2327,7 @@ impl<'a> Checker<'a, '_> {
                             edge_meta[u].push((callee, span));
                         }
                     }
-                    CallSite::ViaThis { family, span } => {
+                    CallSite::ViaThis { family, span, .. } => {
                         if let Some(block) = ctx_block {
                             if let Some(callee) = self.resolve_family_on_block(block, family) {
                                 if let Some(&v) = node_id.get(&(Some(block), callee)) {
@@ -2443,137 +2457,128 @@ impl<'a> Checker<'a, '_> {
             }
         }
 
-        // --- 2. Full call graph (R-17.5.3, R-17.6.2) ---
-        let instantiated = self.instantiated_blocks();
-        let mut full_edges: Vec<Vec<(usize, Span)>> = vec![Vec::new(); self.pous.len()];
-
-        for pou_idx in 0..self.pous.len() {
-            let owner_block = match self.pous[pou_idx].role {
-                PouRole::TopLevel if self.pous[pou_idx].block.is_some() => Some(pou_idx),
-                PouRole::Method { owner, .. }
-                | PouRole::PropertyGet { owner, .. }
-                | PouRole::PropertySet { owner, .. } => Some(owner.0 as usize),
-                PouRole::TopLevel => None,
-            };
-            let mut seen_targets: HashSet<usize> = HashSet::new();
-            let sites = self.pous[pou_idx].call_sites.clone();
-            let mut push_edge = |target: usize, span: Span, edges: &mut Vec<(usize, Span)>| {
-                if seen_targets.insert(target) {
-                    edges.push((target, span));
-                }
-            };
-            for site in sites {
-                match site {
-                    CallSite::Direct { callee, span, .. }
-                    | CallSite::DirectSuper { callee, span } => {
-                        push_edge(callee, span, &mut full_edges[pou_idx]);
-                    }
-                    CallSite::ViaThis { family, span } => {
-                        let Some(owner) = owner_block else { continue };
-                        let mut any_instantiated = false;
-                        let versions = self.families[family.0 as usize].versions.clone();
-                        for (sub, ver) in &versions {
-                            let sub_idx = sub.0 as usize;
-                            if self.is_subtype(sub_idx, owner) && instantiated.contains(&sub_idx) {
-                                any_instantiated = true;
-                                push_edge(ver.0 as usize, span, &mut full_edges[pou_idx]);
-                            }
-                        }
-                        if !any_instantiated {
-                            // Standalone/uninstantiated block: keep own concrete version for depth check.
-                            if let Some(own) = self.resolve_family_on_block(owner, family) {
-                                push_edge(own, span, &mut full_edges[pou_idx]);
-                            }
-                        }
-                    }
-                    CallSite::ViaInOut {
-                        target,
-                        receiver_block,
-                        span,
-                    } => match target {
-                        InOutTarget::Family(family) => {
-                            let versions = self.families[family.0 as usize].versions.clone();
-                            let mut matched = false;
-                            for (sub, ver) in versions {
-                                let sub_idx = sub.0 as usize;
-                                if self.is_subtype(sub_idx, receiver_block)
-                                    && instantiated.contains(&sub_idx)
-                                {
-                                    matched = true;
-                                    push_edge(ver.0 as usize, span, &mut full_edges[pou_idx]);
-                                }
-                            }
-                            if !matched
-                                && instantiated
-                                    .iter()
-                                    .any(|&sub| self.is_subtype(sub, receiver_block))
-                            {
-                                // Private member of an ancestor called via a derived VAR_IN_OUT.
-                                let root = self.families[family.0 as usize].root.0 as usize;
-                                if self.is_subtype(receiver_block, root) {
-                                    if let Some(callee) = self.resolve_family_on_block(root, family)
-                                    {
-                                        push_edge(callee, span, &mut full_edges[pou_idx]);
-                                    }
-                                }
-                            }
-                        }
-                        InOutTarget::Direct(callee) => {
-                            if instantiated.contains(&receiver_block) {
-                                push_edge(callee, span, &mut full_edges[pou_idx]);
-                            }
-                        }
-                    },
-                }
-            }
-            self.pous[pou_idx].calls = full_edges[pou_idx].clone();
-        }
-
-        let adj: Vec<Vec<usize>> = full_edges
+        // --- 2. The same with the calls through a VAR_IN_OUT (R-17.5.3, R-17.6.2) ---
+        // Each node knows which block THIS is, so a method of a base block only reaches the
+        // versions of that block, and not those of every other one.
+        let mut instantiated: Vec<usize> = self.instantiated_blocks().into_iter().collect();
+        instantiated.sort_unstable();
+        let mut edges: Vec<Vec<(usize, Span)>> = static_edges
             .iter()
-            .map(|list| list.iter().map(|(callee, _)| *callee).collect())
+            .zip(&edge_meta)
+            .map(|(to, meta)| {
+                to.iter()
+                    .zip(meta)
+                    .map(|(v, (_, span))| (*v, *span))
+                    .collect()
+            })
             .collect();
-        let components = graph::components(&adj);
+        for (u, &(_, pou)) in nodes.iter().enumerate() {
+            // The same call again adds nothing.
+            let mut seen = HashSet::new();
+            for &site in &self.pous[pou].call_sites {
+                let CallSite::ViaInOut {
+                    target,
+                    receiver_block,
+                    span,
+                    ..
+                } = site
+                else {
+                    continue;
+                };
+                if !seen.insert((target, receiver_block)) {
+                    continue;
+                }
+                let fits = |block: &&usize| self.is_subtype(**block, receiver_block);
+                for &block in instantiated.iter().filter(fits) {
+                    let callee = match target {
+                        InOutTarget::Family(family) => self.resolve_family_on_block(block, family),
+                        InOutTarget::Direct(callee) => Some(callee),
+                    };
+                    let node = callee.and_then(|callee| node_id.get(&(Some(block), callee)));
+                    edges[u].extend(node.map(|v| (*v, span)));
+                }
+            }
+        }
+        let targets: Vec<Vec<usize>> = edges
+            .iter()
+            .map(|to| to.iter().map(|(v, _)| *v).collect())
+            .collect();
+        let components = graph::components(&targets);
 
-        // Check if any cycle exists in the full graph.
-        let mut full_has_cycle = false;
-        for (u, targets) in adj.iter().enumerate() {
-            for &v in targets {
+        // What can come back, and how deep the rest goes (R-12.1.4).
+        let mut back: HashSet<(usize, usize)> = HashSet::new();
+        let mut comes_back: Vec<(PouId, Span)> = Vec::new();
+        let mut depth = vec![1; nodes.len()];
+        let mut too_deep = false;
+        for &u in &components.order {
+            let pou = nodes[u].1;
+            for &(v, span) in &edges[u] {
                 if components.of[u] == components.of[v] {
-                    full_has_cycle = true;
-                    break;
-                }
-            }
-            if full_has_cycle {
-                break;
-            }
-        }
-
-        if full_has_cycle && !had_static_recursion {
-            self.has_dynamic_recursion = true;
-        } else if !full_has_cycle {
-            let mut depth = vec![1; self.pous.len()];
-            let mut too_deep = false;
-            for &pou in &components.order {
-                self.file = self.pous[pou].file;
-                for &(callee, span) in &full_edges[pou] {
-                    let below = depth[callee] + 1;
-                    if below > MAX_CALLS && !std::mem::replace(&mut too_deep, true) {
-                        let message = format!(
-                            "this is a row of more than {MAX_CALLS} POUs that call each other"
-                        );
-                        self.report(codes::CALLS_TOO_DEEP, span, message);
+                    back.insert((pou, nodes[v].1));
+                    let is_in_out = !static_edges[u].contains(&v);
+                    if active[u] && is_in_out && !comes_back.contains(&(PouId(pou as u32), span)) {
+                        comes_back.push((PouId(pou as u32), span));
                     }
-                    depth[pou] = depth[pou].max(below);
+                    continue;
                 }
+                let below = depth[v] + 1;
+                if below > MAX_CALLS && !std::mem::replace(&mut too_deep, true) {
+                    self.file = self.pous[pou].file;
+                    let message =
+                        format!("this is a row of more than {MAX_CALLS} POUs that call each other");
+                    self.report(codes::CALLS_TOO_DEEP, span, message);
+                }
+                depth[u] = depth[u].max(below);
             }
         }
+        comes_back.sort_unstable();
+        self.has_dynamic_recursion = !had_static_recursion && !comes_back.is_empty();
+        self.comes_back = comes_back;
 
+        // What each PROGRAM reaches.
         let is_program = |i: &usize| {
             self.pous[*i].source.is_top_level() && self.pous[*i].source.kind() == PouKind::Program
         };
-        let (last, first): (Vec<usize>, Vec<usize>) =
-            components.order.iter().partition(|i| is_program(i));
+        let mut reached = vec![Vec::new(); self.pous.len()];
+        for program in (0..self.pous.len()).filter(is_program) {
+            let mut seen = vec![false; nodes.len()];
+            let mut open: Vec<usize> = node_id.get(&(None, program)).copied().into_iter().collect();
+            let mut pous = vec![false; self.pous.len()];
+            while let Some(u) = open.pop() {
+                if !std::mem::replace(&mut seen[u], true) {
+                    pous[nodes[u].1] = true;
+                    open.extend(&targets[u]);
+                }
+            }
+            let all = pous
+                .iter()
+                .enumerate()
+                .filter(|(_, is_reached)| **is_reached);
+            reached[program] = all.map(|(i, _)| PouId(i as u32)).collect();
+        }
+        self.reached = reached;
+
+        // An instruction that calls a known function needs it to stand before. The others go
+        // through a table: those with more than one version, and those that can come back.
+        let known: Vec<Vec<usize>> = self
+            .pous
+            .iter()
+            .enumerate()
+            .map(|(pou, info)| {
+                let callees = info.call_sites.iter().filter_map(|site| match *site {
+                    CallSite::Direct { callee, .. } | CallSite::DirectSuper { callee, .. } => {
+                        Some(callee)
+                    }
+                    CallSite::ViaThis { known, .. } => known,
+                    CallSite::ViaInOut { known, .. } => {
+                        known.filter(|callee| !back.contains(&(pou, *callee)))
+                    }
+                });
+                callees.collect()
+            })
+            .collect();
+        let order = graph::components(&known).order;
+        let (last, first): (Vec<usize>, Vec<usize>) = order.iter().partition(|i| is_program(i));
         self.order = first
             .into_iter()
             .chain(last)
@@ -2585,11 +2590,18 @@ impl<'a> Checker<'a, '_> {
 #[cfg(test)]
 mod verify_findings {
     use crate::check::check;
-    use crate::{compile_project, parse, Sources};
+    use crate::{SourceFile, Sources};
 
     fn check_src(src: &str) -> (crate::tree::Checked, Vec<crate::source::Problem>) {
-        let sources = Sources::one("test.st", src);
-        let parsed = vec![parse(&sources, crate::source::FileId(0))];
+        let files = [SourceFile {
+            path: "src/test.st".to_string(),
+            text: src.into(),
+        }];
+        let sources = Sources::new(&files);
+        let parsed = sources.parse();
+        for file in &parsed {
+            assert!(file.problems.is_empty(), "{:?}", file.problems);
+        }
         check(&sources, &parsed)
     }
 
@@ -2665,7 +2677,6 @@ mod verify_findings {
             END_PROGRAM
         ";
         assert_eq!(err_codes(ok), Vec::<&str>::new());
-        assert!(compile_project(&Sources::one("test.st", ok), &[]).is_ok());
 
         // Outside caller still rejected for PROTECTED and PRIVATE
         let bad = "
@@ -2899,8 +2910,6 @@ mod verify_findings {
         let src = "
             FUNCTION_BLOCK Base
             VAR CONSTANT K : INT := 5; END_VAR
-            PROPERTY P : INT GET P := 3; END_GET END_PROPERTY
-            METHOD M : INT M := 4; END_METHOD
             VAR
                 ok1 : INT := THIS.K;
                 arr1 : ARRAY[1..P] OF INT;
@@ -2910,6 +2919,8 @@ mod verify_findings {
                 v4 : INT := THIS.P;
                 v5 : INT := THIS.M;
             END_VAR
+            PROPERTY P : INT GET P := 3; END_GET END_PROPERTY
+            METHOD M : INT M := 4; END_METHOD
             END_FUNCTION_BLOCK
             FUNCTION_BLOCK Derived EXTENDS Base
             VAR

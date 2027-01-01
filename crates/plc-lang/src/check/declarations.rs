@@ -214,7 +214,6 @@ impl<'a> Checker<'a, '_> {
             in_outs: Vec::new(),
             inputs: Vec::new(),
             wrong_parameters: None,
-            calls: Vec::new(),
             call_sites: Vec::new(),
             body: Vec::new(),
         });

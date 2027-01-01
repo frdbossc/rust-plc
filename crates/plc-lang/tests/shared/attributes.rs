@@ -1,7 +1,7 @@
 //! Compares each declaration of the source with its variable in the checked program: name, kind,
 //! RETAIN, address, type, whether it has a start value, and the properties of an `ALARM`.
 
-use plc_lang::ast::{self, Declaration, Expr, Part, Section, SectionKind, TypeExpr};
+use plc_lang::ast::{self, AccessorKind, Declaration, Expr, Part, Section, SectionKind, TypeExpr};
 use plc_lang::literal::{Literal, Value};
 use plc_lang::tree::{Alarm, Class, Variable};
 use plc_lang::types::{Start, TypeTable};
@@ -18,15 +18,38 @@ pub fn difference(files: &[SourceFile]) -> Option<String> {
                 Part::Types(_) | Part::Interface(_) => None,
                 Part::Section(section) => in_section(section, &mut globals, &checked.types),
                 Part::Pou(pou) => {
-                    let mut variables = pous.next()?.variables.iter();
-                    // The result stands first.
-                    let has_result = pou.result.is_none()
-                        || variables.next().is_some_and(|v| v.class == Class::Result);
-                    let sections = pou.sections.iter();
-                    let mut all =
-                        sections.map(|section| in_section(section, &mut variables, &checked.types));
-                    let different = all.find_map(|different| different);
-                    different.or((!has_result).then(|| format!("{}: no result", pou.name.text)))
+                    let mut in_pou = |name: &str, first: Option<Class>, sections: &[Section]| {
+                        let made = pous.next()?;
+                        // Those of the block behind EXTENDS stand first, or else the result.
+                        let mut variables = made.variables[made.inherited_vars..].iter();
+                        let has_first = first
+                            .is_none_or(|class| variables.next().is_some_and(|v| v.class == class));
+                        let sections = sections.iter();
+                        let mut all = sections
+                            .map(|section| in_section(section, &mut variables, &checked.types));
+                        let different = all.find_map(|different| different);
+                        different.or((!has_first).then(|| format!("{name}: no result")))
+                    };
+                    let result = |ty: bool| ty.then_some(Class::Result);
+                    let mut all = vec![in_pou(
+                        &pou.name.text,
+                        result(pou.result.is_some()),
+                        &pou.sections,
+                    )];
+                    for method in &pou.methods {
+                        let first = result(method.result.is_some());
+                        all.push(in_pou(&method.name.text, first, &method.sections));
+                    }
+                    for property in &pou.properties {
+                        for part in &property.accessors {
+                            let first = match part.kind {
+                                AccessorKind::Get => Class::Result,
+                                AccessorKind::Set => Class::Input,
+                            };
+                            all.push(in_pou(&property.name.text, Some(first), &part.sections));
+                        }
+                    }
+                    all.into_iter().flatten().next()
                 }
             };
             if different.is_some() {

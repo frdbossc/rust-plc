@@ -134,7 +134,7 @@ END_PROGRAM
 - **R-2.4.4** The result may have any type except a block (E0305).
 - **R-2.4.5** A function keeps nothing between two calls.
 - **R-2.4.6** Functions and blocks may read and write global variables.
-- **R-2.4.7** A POU may not call itself, directly or through others. This is refused at the call (E0312).
+- **R-2.4.7** A POU may not call itself, directly or through others. This is refused at the call (E0312). Only a call through a `VAR_IN_OUT` of a block may come back (R-17.6.1).
 - **R-2.4.8** A POU without statements is fine. It does nothing.
 
 ### 2.5 TYPE
@@ -177,7 +177,7 @@ END_TYPE
 - **R-3.1.4** `a, b : INT := 5;` declares two variables, each with start value 5.
 - **R-3.1.5** A name occurs once in a POU, over all its sections (E0302). The name of the POU itself also counts.
 - **R-3.1.6** A global variable is visible in every POU without `VAR_EXTERNAL`. `VAR_EXTERNAL` is accepted for code from elsewhere. The global variable must exist, with the same type and the same CONSTANT, otherwise E0310.
-- **R-3.1.7** A local variable, parameter or constant with the name of a global variable hides it in that POU. This gives the warning W0101.
+- **R-3.1.7** A local variable, parameter or constant with the name of a global variable hides it in that POU. This gives the warning W0101. A method or property with such a name does so in its block, also with W0101.
 - **R-3.1.8** A local variable may have the name of a type or of another POU. Where a type is needed the name is the type, before `(` R-8.1.1 decides, and elsewhere it is the variable.
 
 ### 3.2 Constants
@@ -1274,7 +1274,7 @@ END_METHOD
 END_FUNCTION_BLOCK
 ```
 
-- **R-17.1.1** `METHOD Name : Type ... END_METHOD` stands in a FUNCTION_BLOCK, behind its sections and before its first statement (E0201). A block has any number of methods, and may have methods, a body or both. A PROGRAM and a FUNCTION have no methods (E0204).
+- **R-17.1.1** `METHOD Name : Type ... END_METHOD` stands in a FUNCTION_BLOCK, behind its sections and before its first statement (E0201). A block has any number of methods, and may have methods, a body or both. A PROGRAM and a FUNCTION have no methods (E0204). A method can't be named `FB_init`, `FB_exit` or `FB_reinit` (E0204): TwinCAT calls those by itself, and here nothing would.
 - **R-17.1.2** A method has a result or none, as a FUNCTION (R-2.4.2, R-2.4.3). Inside, its name is the variable with the result.
 - **R-17.1.3** It can have `VAR_INPUT`, `VAR_OUTPUT`, `VAR_IN_OUT`, `VAR`, `VAR_TEMP`, `VAR CONSTANT` and `VAR_EXTERNAL`. All of them get their start value in each call, except `VAR_IN_OUT`: a method keeps nothing between two calls. What must stay belongs in `VAR` of the block. `RETAIN` is refused (E0309), and `VAR_INST` too (E0204). An instance can't be one of its variables (E0305), as in a FUNCTION (R-3.4.2).
 - **R-17.1.4** A method can use the inputs, outputs, `VAR`, constants, methods and properties of its block without a prefix. The inputs can only be read there, as in the body (R-7.2.4). The `VAR_TEMP` and `VAR_IN_OUT` of the block only exist while its body runs, so a method can't use them (E0412).
@@ -1309,7 +1309,7 @@ END_SET
 END_PROPERTY
 ```
 
-- **R-17.2.1** A property looks like a variable from outside, and runs code. `x := inst.Speed;` runs `GET`, and `inst.Speed := 5.0;` runs `SET`. It stands where a method can.
+- **R-17.2.1** A property looks like a variable from outside, and runs code. `x := inst.Speed;` runs `GET`, and `inst.Speed := 5.0;` runs `SET`. The order is that of an assignment to a variable (R-6.9.3). It stands where a method can.
 - **R-17.2.2** In both parts the name of the property is a variable of its type. `GET` gives what is in it at the end, and it starts with the start value of the type. In `SET` it is the new value, and can only be read (E0402).
 - **R-17.2.3** `GET` or `SET` may be missing, but not both (E0201). Then the property can only be written, or only be read (E0412, E0402).
 - **R-17.2.4** Each part can have `VAR`, `VAR_TEMP` and `VAR CONSTANT` before its first statement. The words of R-17.1.6 stand behind `PROPERTY`, and may stand behind `GET` or `SET` to allow less for that part: `SET PRIVATE`.
@@ -1338,8 +1338,8 @@ END_FUNCTION_BLOCK
 - **R-17.3.1** `FUNCTION_BLOCK B EXTENDS A` gives `B` all variables, methods and properties of `A`. There is one block behind `EXTENDS`, and it isn't a standard block (E0305). A block can't extend itself, directly or through others (E0308), and the row has at most 16 blocks (E0203).
 - **R-17.3.2** `B` can use the inputs, outputs, `VAR` and constants of `A`, but not its `VAR_TEMP` (E0412). The inputs, outputs and `VAR_IN_OUT` of `A` are also those of `B`: a call of the body of `B` gives them all. The timers, alarms and other instances in `A` are in each instance of `B`.
 - **R-17.3.3** A variable of `B` can't have a name that `A` has, and a method or property of `B` not that of a variable of `A` (E0302). A method or property of the same name is another version, see below.
-- **R-17.3.4** The body of `A` isn't inherited. `SUPER();` runs it, with the inputs and `VAR_IN_OUT` as they are. It takes no arguments (E0507). When `A` has statements and no statement of `B` calls `SUPER()`, that gives the warning W0104. TwinCAT is silent about this.
-- **R-17.3.5** `METHOD OVERRIDE Start` replaces a method of `A`. Its inputs, outputs, `VAR_IN_OUT` and result must be the same: names, types, order and start values (E0316). The word that tells who can use it is the same too, or left out. Without `OVERRIDE` it is refused (E0315), and also with `OVERRIDE` when `A` has no such method, or when it is `PRIVATE` there. A property works in the same way, and a part that isn't there comes from `A`.
+- **R-17.3.4** The body of `A` isn't inherited. `SUPER();` runs it, with the inputs and `VAR_IN_OUT` as they are. It takes no arguments (E0507), and stands only in the body of `B`, not in a method or property (E0501). When `A` has statements and no statement of `B` calls `SUPER()`, that gives the warning W0104. TwinCAT is silent about this.
+- **R-17.3.5** `METHOD OVERRIDE Start` replaces a method of `A`. Its inputs, outputs, `VAR_IN_OUT` and result must be the same: names, types, order and start values (E0316). The word that tells who can use it is the same too, or left out; another one is refused (E0315). Without `OVERRIDE` it is refused (E0315), and also with `OVERRIDE` when `A` has no such method, or when it is `PRIVATE` there. A property works in the same way, and a part that isn't there comes from `A`.
 - **R-17.3.6** `FINAL` in front of a method or property, or behind `FUNCTION_BLOCK`, forbids to replace or extend it (E0315). It doesn't go together with `ABSTRACT`, and `ABSTRACT` not with `PRIVATE` (E0315). `ABSTRACT` in front of a method or property gives it no statements (E0315), and each block that isn't abstract must have one of its own or from a block in between (E0316).
 - **R-17.3.7** A block with an abstract method is written `FUNCTION_BLOCK ABSTRACT Name` (E0315). A variable can't have it as its type (E0305). It can be the type of a `VAR_IN_OUT` or behind `REF_TO`.
 - **R-17.3.8** An instance of `B` can stand for a `VAR_IN_OUT` of type `A`, and `REF_TO A` can point to it. Arrays of them don't fit, because their elements have other sizes (E0509, E0401).

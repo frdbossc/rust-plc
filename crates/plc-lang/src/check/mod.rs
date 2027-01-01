@@ -153,8 +153,6 @@ struct PouInfo<'a> {
     inputs: Vec<usize>,
     /// A parameter is declared twice, so nobody knows how many there are.
     wrong_parameters: Option<Reported>,
-    /// The POUs it calls, with the place of the first call of each.
-    calls: Vec<(usize, Span)>,
     /// Classified call sites for per-block recursion and dynamic dispatch (chapter 17).
     call_sites: Vec<CallSite>,
     body: Vec<tree::Statement>,
@@ -184,6 +182,8 @@ struct Checker<'a, 's> {
     families: Vec<FamilyInfo>,
     /// Whether any call path can recurse dynamically (R-17.6.2).
     has_dynamic_recursion: bool,
+    comes_back: Vec<(PouId, Span)>,
+    reached: Vec<Vec<PouId>>,
 
     // Where the checker is
     file: FileId,
@@ -225,6 +225,8 @@ impl<'a, 's> Checker<'a, 's> {
             fb_order: Vec::new(),
             families: Vec::new(),
             has_dynamic_recursion: false,
+            comes_back: Vec::new(),
+            reached: Vec::new(),
             file: FileId(0),
             pou: None,
             in_constant: false,
@@ -540,7 +542,6 @@ impl<'a, 's> Checker<'a, 's> {
             body_family: pou.body_family,
             inherited_vars: pou.inherited_vars,
             variables: variables(pou.variables),
-            calls: pou.calls.iter().map(|(i, _)| PouId(*i as u32)).collect(),
             body: pou.body,
         });
         let checked = Checked {
@@ -550,6 +551,8 @@ impl<'a, 's> Checker<'a, 's> {
             families: self.families,
             order: self.order,
             has_dynamic_recursion: self.has_dynamic_recursion,
+            comes_back: self.comes_back,
+            reached: self.reached,
         };
         let mut problems = self.problems.into_vec();
         if !has_errors && tasks.len() > 1 {
@@ -573,14 +576,8 @@ impl<'a, 's> Checker<'a, 's> {
     /// The POUs that the PROGRAM calls, directly or through others, and itself (R-12.1.8).
     fn running_pous(&self) -> Vec<bool> {
         let mut runs = vec![false; self.pous.len()];
-        let is_program = |i: &usize| {
-            self.pous[*i].source.is_top_level() && self.pous[*i].source.kind() == PouKind::Program
-        };
-        let mut open: Vec<usize> = (0..self.pous.len()).filter(is_program).collect();
-        while let Some(pou) = open.pop() {
-            if !std::mem::replace(&mut runs[pou], true) {
-                open.extend(self.pous[pou].calls.iter().map(|(callee, _)| *callee));
-            }
+        for pou in self.reached.iter().flatten() {
+            runs[pou.0 as usize] = true;
         }
         runs
     }
