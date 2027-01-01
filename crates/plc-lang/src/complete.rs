@@ -631,7 +631,7 @@ mod tests {
         };
         assert_eq!(after(|_| {}), None);
         // A, A.M, R.GET, R.SET, B, B.M, P
-        let lost: [fn(&mut Checked); 13] = [
+        let lost: [fn(&mut Checked); 14] = [
             |c| c.pous[0].is_abstract = false,
             |c| c.pous[1].is_abstract = false,
             |c| drop(c.pous.remove(3)),
@@ -644,6 +644,8 @@ mod tests {
             |c| c.pous[5].role = PouRole::TopLevel,
             |c| drop(c.pous[6].body.pop()),
             |c| drop(c.families.pop()),
+            // B.M as a method of its own.
+            |c| c.families.iter_mut().for_each(|f| f.root = PouId(4)),
             |c| c.families.iter_mut().for_each(|f| f.versions.clear()),
         ];
         for (i, change) in lost.into_iter().enumerate() {

@@ -2189,6 +2189,7 @@ impl<'a> Checker<'a, '_> {
                     "FUNCTION_BLOCK '{derived}' extends '{base}', whose body is never called with SUPER()"
                 ),
             );
+            self.help("write SUPER(); in its body, where the body of the other block must run");
         }
     }
 

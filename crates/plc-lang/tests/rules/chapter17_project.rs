@@ -149,6 +149,58 @@ fn one_instance_in_two_tasks() {
     assert_eq!(codes("x := v;"), [""; 0]);
 }
 
+/// Only the last of the versions writes, and it stands behind the method that calls it.
+// R-16.3.3
+#[test]
+fn every_version_counts_for_what_a_call_writes() {
+    let text = "VAR_GLOBAL g : INT; END_VAR
+        FUNCTION_BLOCK C METHOD M VAR_IN_OUT v : INT; END_VAR END_METHOD METHOD Go VAR_IN_OUT w : INT; END_VAR M(w); END_METHOD END_FUNCTION_BLOCK
+        FUNCTION_BLOCK D EXTENDS C METHOD OVERRIDE M VAR_IN_OUT v : INT; END_VAR v := 1; END_METHOD END_FUNCTION_BLOCK
+        PROGRAM P VAR d : D; END_VAR d.Go(g); END_PROGRAM
+        PROGRAM Q g := 2; END_PROGRAM";
+    let codes = |text: &str| {
+        in_tasks(text)
+            .iter()
+            .map(|(code, _)| *code)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(codes(text), ["W0106"]);
+    assert_eq!(codes(&text.replace("v := 1;", "")), [""; 0]);
+}
+
+/// A call is direct when only one version can run: through SUPER, and through a VAR_IN_OUT of
+/// which the method has one version. What is called stands first, in any order of the source.
+// R-17.4.2
+#[test]
+fn a_known_version_is_called_directly() {
+    let text = "FUNCTION Use VAR_IN_OUT a : A; END_VAR a.M(); a.N(); END_FUNCTION
+        FUNCTION_BLOCK B EXTENDS A VAR x : INT; END_VAR METHOD OVERRIDE N SUPER.N(); END_METHOD
+        PROPERTY OVERRIDE Q : INT SET SUPER.Q := Q; END_SET END_PROPERTY END_FUNCTION_BLOCK
+        FUNCTION_BLOCK A METHOD M END_METHOD METHOD N END_METHOD PROPERTY Q : INT SET END_SET END_PROPERTY END_FUNCTION_BLOCK
+        PROGRAM P VAR b : B; END_VAR Use(b); END_PROGRAM";
+    let result = checked(text);
+    check_order(&result);
+    let versions = |caller: &str| -> Vec<Option<String>> {
+        let at = (0..result.pous.len()).find(|i| name(&result, PouId(*i as u32)) == caller);
+        let calls = result.pous[at.unwrap()]
+            .body
+            .iter()
+            .filter_map(|s| match &s.kind {
+                StatementKind::Call(call) => Some(&call.target),
+                _ => None,
+            });
+        calls
+            .map(|target| match target {
+                Target::Method { version, .. } => version.map(|pou| name(&result, pou)),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    assert_eq!(versions("Use"), [Some("A.M".to_string()), None]);
+    assert_eq!(versions("B.N"), [Some("A.N".to_string())]);
+    assert_eq!(versions("B.Q.SET"), [Some("A.Q.SET".to_string())]);
+}
+
 /// Each call with a known version goes to a POU that stands before the caller. The others go
 /// through a table.
 fn check_order(checked: &Checked) {
