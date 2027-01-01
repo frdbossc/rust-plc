@@ -276,3 +276,44 @@ fn each_open_call_has_its_own_variables() {
         "6 10 0"
     );
 }
+
+/// A FUNCTION can't go through a table, so in a ring it stands before who calls it, whatever the
+/// order of the source is.
+// R-17.6.1
+#[test]
+fn a_function_in_a_ring() {
+    let parts = [
+        "FUNCTION Use VAR_IN_OUT a : A; n : INT; END_VAR n := n - 1; IF n > 0 THEN a.M(a, n); END_IF; END_FUNCTION",
+        "FUNCTION_BLOCK A VAR k : INT; END_VAR METHOD M VAR_IN_OUT o : A; n : INT; END_VAR k := k + 1; Use(o, n); END_METHOD METHOD L VAR_IN_OUT o : A; n : INT; END_VAR Use(o, n); END_METHOD END_FUNCTION_BLOCK",
+        "FUNCTION First VAR_IN_OUT a : A; n : INT; END_VAR a.L(a, n); END_FUNCTION",
+        "PROGRAM Main VAR a : A; n : INT := 5; END_VAR First(a, n); END_PROGRAM",
+    ];
+    for order in [
+        [0, 1, 2, 3],
+        [1, 0, 2, 3],
+        [2, 1, 0, 3],
+        [3, 2, 0, 1],
+        [2, 0, 1, 3],
+    ] {
+        let text: Vec<_> = order.iter().map(|i| parts[*i]).collect();
+        let mut plc = Plc::new(&text.join("\n"));
+        plc.scan();
+        assert_eq!(plc.show_all(&["Main.a.k", "Main.n"]), "4 0", "{order:?}");
+    }
+}
+
+/// An output counts only when a way leads to the call, also behind a method.
+// R-14.2.6
+#[test]
+fn a_call_that_no_way_leads_to_writes_nothing() {
+    let parts = "FUNCTION_BLOCK A METHOD M : BOOL %QX0.0 := TRUE; M := TRUE; END_METHOD METHOD N : BOOL N := M(); END_METHOD METHOD L : BOOL L := M(); END_METHOD END_FUNCTION_BLOCK";
+    let written = |statements: &str| {
+        let plc = Plc::with(parts, "a : A;", statements);
+        plc.artifact.program.written[0]
+    };
+    assert_eq!(written("REPEAT a.N(); UNTIL TRUE END_REPEAT;"), 1);
+    assert_eq!(written("REPEAT RETURN; UNTIL a.N() END_REPEAT;"), 0);
+    // One way is enough, whichever is looked at first.
+    assert_eq!(written("a.N(); REPEAT RETURN; UNTIL a.L() END_REPEAT;"), 1);
+    assert_eq!(written("a.L(); REPEAT RETURN; UNTIL a.N() END_REPEAT;"), 1);
+}

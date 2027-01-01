@@ -168,6 +168,42 @@ fn every_version_counts_for_what_a_call_writes() {
     assert_eq!(codes(&text.replace("v := 1;", "")), [""; 0]);
 }
 
+/// A VAR_IN_OUT is the same one in each version, wherever it stands among the variables, and in
+/// the body that SUPER() runs.
+// R-16.3.3
+#[test]
+fn a_var_in_out_is_found_by_its_name() {
+    let codes = |blocks: &str, call: &str| {
+        let text = format!(
+            "VAR_GLOBAL g : INT; END_VAR {blocks} PROGRAM P {call} END_PROGRAM PROGRAM Q g := 2; END_PROGRAM"
+        );
+        in_tasks(&text)
+            .iter()
+            .map(|(code, _)| *code)
+            .collect::<Vec<_>>()
+    };
+    // The VAR in front shifts the positions of the second version.
+    let blocks = |body: &str| {
+        format!(
+            "FUNCTION_BLOCK C METHOD M VAR_IN_OUT v : INT; END_VAR END_METHOD METHOD Go VAR_IN_OUT w : INT; END_VAR M(w); END_METHOD END_FUNCTION_BLOCK
+            FUNCTION_BLOCK D EXTENDS C METHOD OVERRIDE M VAR x, y : INT; END_VAR VAR_IN_OUT v : INT; END_VAR {body} END_METHOD END_FUNCTION_BLOCK"
+        )
+    };
+    let call = "VAR d : D; END_VAR d.Go(g);";
+    assert_eq!(codes(&blocks("v := 1;"), call), ["W0106"]);
+    assert_eq!(codes(&blocks("x := v;"), call), [""; 0]);
+    let blocks = |body: &str| {
+        format!(
+            "FUNCTION F VAR_IN_OUT b : B; i : INT; END_VAR b(v := i); END_FUNCTION
+            FUNCTION_BLOCK A VAR_TEMP t : INT; END_VAR VAR_IN_OUT v : INT; END_VAR {body} END_FUNCTION_BLOCK
+            FUNCTION_BLOCK B EXTENDS A SUPER(); END_FUNCTION_BLOCK"
+        )
+    };
+    let call = "VAR b : B; END_VAR F(b, g);";
+    assert_eq!(codes(&blocks("v := 1;"), call), ["W0106"]);
+    assert_eq!(codes(&blocks("t := v;"), call), [""; 0]);
+}
+
 /// A call is direct when only one version can run: through SUPER, and through a VAR_IN_OUT of
 /// which the method has one version. What is called stands first, in any order of the source.
 // R-17.4.2

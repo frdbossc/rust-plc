@@ -4,7 +4,6 @@ use plc_vm::memory::{DATA_START, OUTPUTS_START};
 use plc_vm::{Elementary, IndexTable, IntType, MemType, Op};
 
 use super::Emitter;
-use crate::ast::PouKind;
 use crate::consts::{evaluate, integer_value};
 use crate::layout::Home;
 use crate::literal::{AddressSize, Value};
@@ -384,18 +383,6 @@ impl<'a> Emitter<'a> {
         let types = &self.checked.types;
         let value = evaluate(types, value).ok()?;
         (!matches!(value, Value::Text(_))).then_some(value)
-    }
-
-    /// Whether it is in the instance of this POU.
-    pub fn is_in_this(&self, base: Base) -> bool {
-        match base {
-            Base::This => true,
-            Base::Local(i) => {
-                let variable = &self.current().variables[i as usize];
-                self.current().kind == PouKind::FunctionBlock && crate::layout::is_member(variable)
-            }
-            Base::Global(_) | Base::Program(..) | Base::Io(_) => false,
-        }
     }
 
     /// Whether something with this base lies behind a reference.

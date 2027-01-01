@@ -399,9 +399,6 @@ impl<'a> Emitter<'a> {
                 {
                     false
                 }
-                _ if self.is_in_this(place.base) && self.is_in_this(instance.base) => {
-                    matches!(place.base, Base::This) || matches!(instance.base, Base::This)
-                }
                 _ => instance_is_ref || self.is_ref(place.base),
             }
         })
