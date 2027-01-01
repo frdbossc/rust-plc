@@ -3,21 +3,32 @@
 use plc_vm::{Block, Elementary};
 
 use super::expressions::Operand;
-use super::places::Target;
+use super::oop::{CallSite, InOutTarget, MemberEntry};
+use super::places::{Reason, ResolvedPlace, Target};
 use super::*;
-use crate::ast::Expr;
+use crate::ast::{Expr, VarBase};
 use crate::consts::Number;
 use crate::literal::range;
 use crate::stdlib::{
     conversion_exists, conversion_sides, split_conversion, Allowed, ParameterType, ResultType,
     Side, Signature,
 };
-use crate::tree::{Argument, Call, Expression, ExpressionKind, Output, Place};
+use crate::tree::{Argument, Base, Call, Expression, ExpressionKind, Output, Place};
 use crate::types::{as_real, common_of, is_bits, is_number, is_real, Type};
 
 /// What stands in front of the brackets (R-8.1.1).
-enum Callee {
+enum Callee<'a> {
     Instance(Place),
+    SuperBody(usize),
+    Method {
+        family: FamilyId,
+        version: Option<PouId>,
+        pou: usize,
+        place: Place,
+        receiver_block: usize,
+        is_super: bool,
+        name: &'a ast::Name,
+    },
     Function(usize),
     Standard(&'static Signature),
     Conversion(Side, Side),
@@ -90,6 +101,32 @@ impl<'a> Checker<'a, '_> {
                     span,
                 }))
             }
+            Callee::SuperBody(base_block) => {
+                let call = self.super_body_call(call, base_block, span)?;
+                Ok(tree::StatementKind::Call(call))
+            }
+            Callee::Method {
+                family,
+                version,
+                pou,
+                place,
+                receiver_block,
+                is_super,
+                name,
+            } => {
+                let call = self.method_call(
+                    call,
+                    family,
+                    version,
+                    pou,
+                    place,
+                    receiver_block,
+                    is_super,
+                    name,
+                    span,
+                )?;
+                Ok(tree::StatementKind::Call(call))
+            }
             Callee::Function(pou) => {
                 let call = self.function_call(call, pou, span)?;
                 Ok(tree::StatementKind::Call(call))
@@ -117,11 +154,53 @@ impl<'a> Checker<'a, '_> {
                 self.mark_used(&place);
                 Operand::Bad(reported)
             }
+            Callee::SuperBody(_) => {
+                let message = "'SUPER()' has no value";
+                let reported = self.report(codes::TYPE_MISMATCH, span, message);
+                self.help("call SUPER(); as a statement of its own");
+                Operand::Bad(reported)
+            }
+            Callee::Method {
+                family,
+                version,
+                pou,
+                place,
+                receiver_block,
+                is_super,
+                name,
+            } => {
+                let has_result = self.pous[pou].source.result_type_expr().is_some();
+                let checked = self.method_call(
+                    call,
+                    family,
+                    version,
+                    pou,
+                    place,
+                    receiver_block,
+                    is_super,
+                    name,
+                    span,
+                );
+                if !has_result {
+                    let method_name = &self.pous[pou].name().text;
+                    let message =
+                        format!("'{method_name}' has no result, so it can't be used as a value");
+                    return Operand::Bad(self.report(codes::TYPE_MISMATCH, span, message));
+                }
+                let ty = self.variable_type(VarRef::Local(pou, 0), span);
+                Operand::of(checked.and_then(|call| {
+                    Ok(Expression {
+                        ty: ty?,
+                        kind: ExpressionKind::Call(Box::new(call)),
+                        span,
+                    })
+                }))
+            }
             Callee::Function(pou) => {
-                let has_result = self.pous[pou].ast.result.is_some();
+                let has_result = self.pous[pou].source.result_type_expr().is_some();
                 let checked = self.function_call(call, pou, span);
                 if !has_result {
-                    let name = &self.pous[pou].ast.name.text;
+                    let name = &self.pous[pou].name().text;
                     let message = format!("'{name}' has no result, so it can't be used as a value");
                     return Operand::Bad(self.report(codes::TYPE_MISMATCH, span, message));
                 }
@@ -139,60 +218,237 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
-    fn callee(&mut self, call: &'a ast::Call) -> Outcome<Callee> {
+    fn callee(&mut self, call: &'a ast::Call) -> Outcome<Callee<'a>> {
         let target = &call.target;
-        let name = match &target.base {
-            ast::VarBase::Name(name) => name,
-            ast::VarBase::This(span) => {
-                return Err(self.report(
-                    codes::NOT_SUPPORTED,
-                    *span,
-                    "'THIS' is not supported yet",
-                ));
-            }
-            ast::VarBase::Super(span) => {
-                return Err(self.report(
-                    codes::NOT_SUPPORTED,
-                    *span,
-                    "'SUPER' is not supported yet",
-                ));
-            }
-        };
-        let var = self.find_variable(&name.text)?;
-        let ty = match var {
-            Some(var) => Some(self.variable_type(var, name.span)?),
-            None => None,
-        };
-        let is_block = |ty| matches!(self.types.get(ty), Type::Block(..) | Type::StandardBlock(_));
-        // Something with members or an index can only be an instance.
-        if ty.is_some_and(is_block) || !target.steps.is_empty() {
-            if let Some(ty) = ty {
-                self.no_method(call, ty)?;
-            }
-            let found = self.place(target)?;
-            if matches!(
-                self.types.get(found.place.ty),
-                Type::Block(..) | Type::StandardBlock(_)
-            ) {
-                if found.read_only == Some(super::places::Reason::OtherProgram) {
-                    let message = format!(
-                        "only its own PROGRAM can call '{}'",
-                        self.source_text(name.span)
-                    );
-                    return Err(self.report(codes::NO_SUCH_MEMBER, name.span, message));
+        let mut steps = &target.steps[..];
+        if matches!(target.base, VarBase::This(_) | VarBase::Super(_))
+            && matches!(steps.first().map(|s| &s.value), Some(ast::Step::Deref))
+        {
+            steps = &steps[1..];
+        }
+        if let Some(deref) = steps.iter().find(|s| matches!(s.value, ast::Step::Deref)) {
+            return Err(self.report(
+                codes::NOT_SUPPORTED,
+                deref.span,
+                "^ is not supported: there are no pointers; use VAR_IN_OUT",
+            ));
+        }
+
+        match &target.base {
+            VarBase::Super(span) => self.callee_super(call, *span, steps),
+            VarBase::This(span) => {
+                let Some(owner) = self.current_owner_block() else {
+                    return Err(self.report(
+                        codes::UNDECLARED,
+                        *span,
+                        "'THIS' can only be used inside a FUNCTION_BLOCK",
+                    ));
+                };
+                if steps.is_empty() {
+                    let Some(owner_ty) = self.pous[owner].block else {
+                        return Err(self.bug(*span, "owner block without a block type"));
+                    };
+                    return Ok(Callee::Instance(Place {
+                        base: Base::This,
+                        steps: Vec::new(),
+                        bit: None,
+                        ty: owner_ty,
+                    }));
                 }
+                self.callee_with_steps(call, &target.base, steps)
+            }
+            VarBase::Name(_) if !steps.is_empty() => {
+                self.callee_with_steps(call, &target.base, steps)
+            }
+            VarBase::Name(name) => self.callee_bare_name(name),
+        }
+    }
+
+    fn callee_super(
+        &mut self,
+        call: &'a ast::Call,
+        span: Span,
+        steps: &'a [Node<ast::Step>],
+    ) -> Outcome<Callee<'a>> {
+        let Some(owner) = self.current_owner_block() else {
+            return Err(self.report(
+                codes::UNDECLARED,
+                span,
+                "'SUPER' can only be used inside a FUNCTION_BLOCK that has EXTENDS",
+            ));
+        };
+        let base_block = match self.pous[owner].extends {
+            Some(b) => b,
+            None => {
+                if let Some(reported) = self.pous[owner].extends_error {
+                    return Err(reported);
+                }
+                let owner_name = self.pous[owner].name().text.clone();
+                let message = format!(
+                    "FUNCTION_BLOCK '{owner_name}' has no EXTENDS, so 'SUPER' cannot be used"
+                );
+                return Err(self.report(codes::UNDECLARED, span, message));
+            }
+        };
+        let Some(owner_ty) = self.pous[owner].block else {
+            return Err(self.bug(span, "owner block without a block type"));
+        };
+        if steps.is_empty() {
+            if self.pou != Some(owner) {
+                return Err(self.report(
+                    codes::NOT_CALLABLE,
+                    span,
+                    "'SUPER()' can only be called in the body of the FUNCTION_BLOCK, not in a method or property",
+                ));
+            }
+            return Ok(Callee::SuperBody(base_block));
+        }
+        if let [first] = steps {
+            if let ast::Step::Member(member_name) = &first.value {
+                if let Some(entry) = self.lookup_member(base_block, &member_name.text) {
+                    return match entry {
+                        MemberEntry::Method(m) => {
+                            if !self.can_access_member(m.visibility_block, m.visibility) {
+                                let decl = self.pous[m.visibility_block].name().text.clone();
+                                let message = format!(
+                                    "method '{}' is {} in '{decl}' and cannot be called from here",
+                                    member_name.text,
+                                    m.visibility.text()
+                                );
+                                return Err(self.report(
+                                    codes::NO_SUCH_MEMBER,
+                                    member_name.span,
+                                    message,
+                                ));
+                            }
+                            if m.is_abstract {
+                                let message = format!(
+                                    "cannot call ABSTRACT method '{}' through SUPER",
+                                    member_name.text
+                                );
+                                return Err(self.report(
+                                    codes::NOT_CALLABLE,
+                                    member_name.span,
+                                    message,
+                                ));
+                            }
+                            Ok(Callee::Method {
+                                family: m.family,
+                                version: Some(PouId(m.pou as u32)),
+                                pou: m.pou,
+                                place: Place {
+                                    base: Base::This,
+                                    steps: Vec::new(),
+                                    bit: None,
+                                    ty: owner_ty,
+                                },
+                                receiver_block: base_block,
+                                is_super: true,
+                                name: member_name,
+                            })
+                        }
+                        MemberEntry::Property(_) => {
+                            let message =
+                                format!("'{}' is a PROPERTY, not a METHOD", member_name.text);
+                            Err(self.report(codes::NOT_CALLABLE, member_name.span, message))
+                        }
+                    };
+                }
+                if matches!(
+                    self.pous[base_block].names.get(&NoCase(&member_name.text)),
+                    Some(Local::Variable(_))
+                ) || self
+                    .find_ancestor_temp(base_block, &member_name.text)
+                    .is_some()
+                {
+                    let message = format!(
+                        "SUPER.{} cannot be used for a variable; there is only one instance of it",
+                        member_name.text
+                    );
+                    return Err(self.report(codes::NO_SUCH_MEMBER, member_name.span, message));
+                }
+                if let Some(priv_block) = self.find_ancestor_private(base_block, &member_name.text)
+                {
+                    let priv_name = self.pous[priv_block].name().text.clone();
+                    let message = format!(
+                        "'{}' is PRIVATE in '{priv_name}' and cannot be used here",
+                        member_name.text
+                    );
+                    return Err(self.report(codes::NO_SUCH_MEMBER, member_name.span, message));
+                }
+                let Some(base_ty) = self.pous[base_block].block else {
+                    return Err(self.bug(span, "base block without a block type"));
+                };
+                return Err(self.no_member(member_name, base_ty));
+            }
+        }
+        // Multi-step or invalid step on SUPER: delegate to resolve_variable for diagnostics.
+        match self.resolve_variable(&call.target.base, steps)? {
+            ResolvedPlace::Property(prop) => {
+                let message = format!("'{}' is a PROPERTY, not a METHOD", prop.prop_name.text);
+                Err(self.report(codes::NOT_CALLABLE, prop.prop_name.span, message))
+            }
+            _ => Err(self.report(
+                codes::NOT_CALLABLE,
+                span,
+                "only a method or the base body can be called through SUPER",
+            )),
+        }
+    }
+
+    /// Bare `Name(...)` lookup following R-8.1.1:
+    /// 1. Local/block instance variable
+    /// 2. Method of owning FUNCTION_BLOCK
+    /// 3. Global instance variable
+    /// 4. Top-level FUNCTION / standard function / conversion
+    fn callee_bare_name(&mut self, name: &'a ast::Name) -> Outcome<Callee<'a>> {
+        let is_block =
+            |c: &Self, ty| matches!(c.types.get(ty), Type::Block(..) | Type::StandardBlock(_));
+        let mut var_ty = None;
+        if let Some(var) = self.find_local_or_block_variable(&name.text)? {
+            let ty = self.variable_type(var, name.span)?;
+            var_ty = Some(ty);
+            if is_block(self, ty) {
+                let found = self.base(var, name)?;
                 return Ok(Callee::Instance(found.place));
             }
-            let text = self.types.name(found.place.ty);
-            let message = format!("{text} can't be called; only an instance or function can");
-            let reported = self.report(codes::NOT_CALLABLE, name.span, message);
-            if self.types.has_block(found.place.ty) {
-                self.help(format!("call one element: {}[i](...)", name.text));
+        }
+        if let Some(owner) = self.current_owner_block() {
+            if let Some(MemberEntry::Method(m)) = self.lookup_member(owner, &name.text) {
+                let Some(owner_ty) = self.pous[owner].block else {
+                    return Err(self.bug(name.span, "owner block without a block type"));
+                };
+                let place = Place {
+                    base: Base::This,
+                    steps: Vec::new(),
+                    bit: None,
+                    ty: owner_ty,
+                };
+                let version = self.dispatch_version(m.family, m.pou, owner, &place, false);
+                return Ok(Callee::Method {
+                    family: m.family,
+                    version,
+                    pou: m.pou,
+                    place,
+                    receiver_block: owner,
+                    is_super: false,
+                    name,
+                });
             }
-            return Err(reported);
+        }
+        if let Some(Item::Global(i)) = self.item(&name.text)? {
+            let var = VarRef::Global(i);
+            let ty = self.variable_type(var, name.span)?;
+            if var_ty.is_none() {
+                var_ty = Some(ty);
+            }
+            if is_block(self, ty) {
+                let found = self.base(var, name)?;
+                return Ok(Callee::Instance(found.place));
+            }
         }
         if let Some(Item::Pou(pou)) = self.item(&name.text)? {
-            let (message, help) = match self.pous[pou].ast.kind {
+            let (message, help) = match self.pous[pou].source.kind() {
                 PouKind::Function => return Ok(Callee::Function(pou)),
                 PouKind::Program => (
                     format!(
@@ -238,20 +494,247 @@ impl<'a> Checker<'a, '_> {
                 }
             }
         }
-        Err(self.not_callable(name, ty))
+        if let Some(owner) = self.current_owner_block() {
+            if let Some(priv_block) = self.find_ancestor_private(owner, &name.text) {
+                let priv_name = self.pous[priv_block].name().text.clone();
+                let message = format!(
+                    "'{}' is PRIVATE in '{priv_name}' and cannot be called from here",
+                    name.text
+                );
+                return Err(self.report(codes::NO_SUCH_MEMBER, name.span, message));
+            }
+            if let Some(MemberEntry::Property(_)) = self.lookup_member(owner, &name.text) {
+                let message = format!("'{}' is a PROPERTY, not a METHOD", name.text);
+                return Err(self.report(codes::NOT_CALLABLE, name.span, message));
+            }
+        }
+        Err(self.not_callable(name, var_ty))
+    }
+
+    /// Calls with at least one step (`inst.M(...)`, `m[i].M(...)`, `THIS.M(...)`, `a[i](...)`).
+    fn callee_with_steps(
+        &mut self,
+        call: &'a ast::Call,
+        base: &'a VarBase,
+        steps: &'a [Node<ast::Step>],
+    ) -> Outcome<Callee<'a>> {
+        let is_prog_prefix = if steps.len() == 1 {
+            matches!(base, VarBase::Name(n) if !self.has_value_name(&n.text)
+                && matches!(self.item(&n.text), Ok(Some(Item::Pou(p))) if self.pous[p].source.is_top_level() && self.pous[p].source.kind() == PouKind::Program))
+        } else {
+            false
+        };
+
+        if !is_prog_prefix {
+            if let Some((last, prefix)) = steps.split_last() {
+                if let ast::Step::Member(member_name) = &last.value {
+                    match self.resolve_variable(base, prefix)? {
+                        ResolvedPlace::Property(prop) => {
+                            return Err(self.property_chaining_error(prop.prop_name, last.span));
+                        }
+                        ResolvedPlace::BareSuper(s) => {
+                            return Err(self.bug(s, "unexpected SUPER in callee_with_steps"));
+                        }
+                        ResolvedPlace::Place(prefix_found) => {
+                            match self.types.get(prefix_found.place.ty) {
+                                Type::StandardBlock(block) => {
+                                    let block = *block;
+                                    return Err(self.no_method_on_block(call, block, member_name));
+                                }
+                                Type::Block(pou_id, _) => {
+                                    let block_pou = pou_id.0 as usize;
+                                    let has_var = self.pous[block_pou]
+                                        .names
+                                        .contains_key(&NoCase(&member_name.text));
+                                    if !has_var {
+                                        if let Some(entry) =
+                                            self.lookup_member(block_pou, &member_name.text)
+                                        {
+                                            return match entry {
+                                                MemberEntry::Method(m) => {
+                                                    if prefix_found.read_only
+                                                        == Some(Reason::OtherProgram)
+                                                    {
+                                                        let message = format!(
+                                                            "only its own PROGRAM can call '{}'",
+                                                            member_name.text
+                                                        );
+                                                        return Err(self.report(
+                                                            codes::NO_SUCH_MEMBER,
+                                                            member_name.span,
+                                                            message,
+                                                        ));
+                                                    }
+                                                    if !self.can_access_member(
+                                                        m.visibility_block,
+                                                        m.visibility,
+                                                    ) {
+                                                        let decl = self.pous[m.visibility_block]
+                                                            .name()
+                                                            .text
+                                                            .clone();
+                                                        let message = format!(
+                                                            "method '{}' is {} in '{decl}' and cannot be called from here",
+                                                            member_name.text,
+                                                            m.visibility.text()
+                                                        );
+                                                        return Err(self.report(
+                                                            codes::NO_SUCH_MEMBER,
+                                                            member_name.span,
+                                                            message,
+                                                        ));
+                                                    }
+                                                    let version = self.dispatch_version(
+                                                        m.family,
+                                                        m.pou,
+                                                        block_pou,
+                                                        &prefix_found.place,
+                                                        false,
+                                                    );
+                                                    Ok(Callee::Method {
+                                                        family: m.family,
+                                                        version,
+                                                        pou: m.pou,
+                                                        place: prefix_found.place,
+                                                        receiver_block: block_pou,
+                                                        is_super: false,
+                                                        name: member_name,
+                                                    })
+                                                }
+                                                MemberEntry::Property(_) => {
+                                                    let message = format!(
+                                                        "'{}' is a PROPERTY, not a METHOD",
+                                                        member_name.text
+                                                    );
+                                                    Err(self.report(
+                                                        codes::NOT_CALLABLE,
+                                                        member_name.span,
+                                                        message,
+                                                    ))
+                                                }
+                                            };
+                                        }
+                                        if let Some(priv_block) =
+                                            self.find_ancestor_private(block_pou, &member_name.text)
+                                        {
+                                            if self.current_owner_block() == Some(priv_block) {
+                                                if let Some(entry) = self
+                                                    .lookup_member(priv_block, &member_name.text)
+                                                {
+                                                    return match entry {
+                                                        MemberEntry::Method(m) => {
+                                                            if prefix_found.read_only
+                                                                == Some(Reason::OtherProgram)
+                                                            {
+                                                                let message = format!(
+                                                                    "only its own PROGRAM can call '{}'",
+                                                                    member_name.text
+                                                                );
+                                                                return Err(self.report(
+                                                                    codes::NO_SUCH_MEMBER,
+                                                                    member_name.span,
+                                                                    message,
+                                                                ));
+                                                            }
+                                                            let version = self.dispatch_version(
+                                                                m.family,
+                                                                m.pou,
+                                                                block_pou,
+                                                                &prefix_found.place,
+                                                                false,
+                                                            );
+                                                            Ok(Callee::Method {
+                                                                family: m.family,
+                                                                version,
+                                                                pou: m.pou,
+                                                                place: prefix_found.place,
+                                                                receiver_block: block_pou,
+                                                                is_super: false,
+                                                                name: member_name,
+                                                            })
+                                                        }
+                                                        MemberEntry::Property(_) => {
+                                                            let message = format!(
+                                                                "'{}' is a PROPERTY, not a METHOD",
+                                                                member_name.text
+                                                            );
+                                                            Err(self.report(
+                                                                codes::NOT_CALLABLE,
+                                                                member_name.span,
+                                                                message,
+                                                            ))
+                                                        }
+                                                    };
+                                                }
+                                            }
+                                            let priv_name =
+                                                self.pous[priv_block].name().text.clone();
+                                            let message = format!(
+                                                "'{}' is PRIVATE in '{priv_name}' and cannot be called from here",
+                                                member_name.text
+                                            );
+                                            return Err(self.report(
+                                                codes::NO_SUCH_MEMBER,
+                                                member_name.span,
+                                                message,
+                                            ));
+                                        }
+                                        return Err(
+                                            self.no_member(member_name, prefix_found.place.ty)
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fall back to resolving the full variable path as an instance call.
+        match self.resolve_variable(base, steps)? {
+            ResolvedPlace::Place(found) => {
+                if matches!(
+                    self.types.get(found.place.ty),
+                    Type::Block(..) | Type::StandardBlock(_)
+                ) {
+                    if found.read_only == Some(Reason::OtherProgram) {
+                        let message = format!(
+                            "only its own PROGRAM can call '{}'",
+                            self.source_text(base.span())
+                        );
+                        return Err(self.report(codes::NO_SUCH_MEMBER, base.span(), message));
+                    }
+                    return Ok(Callee::Instance(found.place));
+                }
+                let text = self.types.name(found.place.ty);
+                let message = format!("{text} can't be called; only an instance or function can");
+                let reported = self.report(codes::NOT_CALLABLE, base.span(), message);
+                if self.types.has_block(found.place.ty) {
+                    if let Some(name) = base.name() {
+                        self.help(format!("call one element: {}[i](...)", name.text));
+                    }
+                }
+                Err(reported)
+            }
+            ResolvedPlace::Property(prop) => {
+                let message = format!("'{}' is a PROPERTY, not a METHOD", prop.prop_name.text);
+                Err(self.report(codes::NOT_CALLABLE, prop.prop_name.span, message))
+            }
+            ResolvedPlace::BareSuper(s) => {
+                Err(self.report(codes::NOT_CALLABLE, s, "'SUPER' cannot be called here"))
+            }
+        }
     }
 
     /// Reports `t.TON(...)` and `t.IN()`, which TIA has for its own blocks.
-    fn no_method(&mut self, call: &'a ast::Call, ty: TypeId) -> Outcome<()> {
-        let [first] = &call.target.steps[..] else {
-            return Ok(());
-        };
-        let (ast::Step::Member(member), Type::StandardBlock(block)) =
-            (&first.value, self.types.get(ty))
-        else {
-            return Ok(());
-        };
-        let block = *block;
+    fn no_method_on_block(
+        &mut self,
+        call: &'a ast::Call,
+        block: Block,
+        member: &'a ast::Name,
+    ) -> Reported {
         let name = call.target.base.name().map_or("", |n| &*n.text);
         let inputs: Vec<_> = self
             .parameter_names(None, Some(block), false)
@@ -264,11 +747,13 @@ impl<'a> Checker<'a, '_> {
             member.text
         );
         let reported = self.report(codes::NOT_CALLABLE, member.span, message);
-        self.help(format!("call it as {name}({})", inputs.join(", ")));
+        if !name.is_empty() {
+            self.help(format!("call it as {name}({})", inputs.join(", ")));
+        }
         for argument in &call.arguments {
             self.check_only(&argument.value);
         }
-        Err(reported)
+        reported
     }
 
     fn missing_conversion_help(&mut self, from: Side, to: Side) {
@@ -334,9 +819,11 @@ impl<'a> Checker<'a, '_> {
         }
         let mut functions: Vec<&'a str> = Vec::new();
         if self.suggestions > 0 {
-            let all = self.pous.iter().map(|pou| pou.ast);
-            let all = all.filter(|pou| pou.kind == PouKind::Function);
-            functions.extend(all.map(|pou| &*pou.name.text));
+            let all = self
+                .pous
+                .iter()
+                .filter(|pou| pou.source.is_top_level() && pou.source.kind() == PouKind::Function);
+            functions.extend(all.map(|pou| &*pou.name().text));
             functions.extend(crate::stdlib::FUNCTIONS.iter().map(|f| f.name));
         }
         if let Some(like) = self.suggestion(&name.text, &functions) {
@@ -345,25 +832,27 @@ impl<'a> Checker<'a, '_> {
         reported
     }
 
-    fn mark_used(&mut self, place: &Place) {
+    pub(super) fn mark_used(&mut self, place: &Place) {
         let var = match place.base {
             tree::Base::Global(i) => VarRef::Global(i as usize),
             tree::Base::Local(i) => VarRef::Local(self.pou.unwrap_or(0), i as usize),
             tree::Base::Program(pou, i) => VarRef::Local(pou.0 as usize, i as usize),
+            tree::Base::This => match (self.current_owner_block(), place.steps.first()) {
+                (Some(owner), Some(tree::Step::Member(i))) => VarRef::Local(owner, *i as usize),
+                _ => return,
+            },
             tree::Base::Io(_) => return,
         };
         let caller = self.pou.unwrap_or(0);
+        let origin = self.variable(var).origin;
         let used_in = &mut self.variable_mut(var).used_in;
         if used_in.last() != Some(&caller) {
             used_in.push(caller);
         }
-    }
-
-    /// Remembers that this POU calls another one.
-    fn calls(&mut self, callee: usize, span: Span) {
-        if let Some(pou) = self.pou {
-            if self.called.insert((pou, callee)) {
-                self.pous[pou].calls.push((callee, span));
+        if let Some((orig_pou, orig_i)) = origin {
+            let orig_used = &mut self.pous[orig_pou].variables[orig_i].used_in;
+            if orig_used.last() != Some(&caller) {
+                orig_used.push(caller);
             }
         }
     }
@@ -371,10 +860,74 @@ impl<'a> Checker<'a, '_> {
     // POUs
 
     fn function_call(&mut self, call: &'a ast::Call, pou: usize, span: Span) -> Outcome<Call> {
-        self.calls(pou, call.target.base.span());
-        let (arguments, outputs) = self.arguments(call, Some(pou), None, true)?;
+        self.record_call_site(CallSite::Direct {
+            callee: pou,
+            receiver_block: None,
+            span: call.target.base.span(),
+        });
+        let callee_name = self.pous[pou].name().text.clone();
+        let (arguments, outputs) = self.arguments(call, Some(pou), None, true, &callee_name)?;
         Ok(Call {
             target: tree::Target::Function(PouId(pou as u32)),
+            arguments,
+            outputs,
+            span,
+        })
+    }
+
+    fn super_body_call(
+        &mut self,
+        call: &'a ast::Call,
+        base_block: usize,
+        span: Span,
+    ) -> Outcome<Call> {
+        if !call.arguments.is_empty() {
+            for arg in &call.arguments {
+                self.check_only(&arg.value);
+            }
+            return Err(self.report(
+                codes::TOO_MANY_PARAMETERS,
+                call.arguments[0].span,
+                "'SUPER()' takes no arguments",
+            ));
+        }
+        if let Some(cur) = self.pou {
+            self.pous[cur].called_super = true;
+        }
+        self.record_call_site(CallSite::DirectSuper {
+            callee: base_block,
+            span: call.target.base.span(),
+        });
+        Ok(Call {
+            target: tree::Target::SuperBody(PouId(base_block as u32)),
+            arguments: Vec::new(),
+            outputs: Vec::new(),
+            span,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn method_call(
+        &mut self,
+        call: &'a ast::Call,
+        family: FamilyId,
+        version: Option<PouId>,
+        pou: usize,
+        place: Place,
+        receiver_block: usize,
+        is_super: bool,
+        name: &'a ast::Name,
+        span: Span,
+    ) -> Outcome<Call> {
+        self.mark_used(&place);
+        self.record_method_call_site(family, pou, receiver_block, &place, is_super, name.span);
+        let (arguments, outputs) = self.arguments(call, Some(pou), None, true, &name.text)?;
+        Ok(Call {
+            target: tree::Target::Method {
+                family,
+                version,
+                place,
+            },
             arguments,
             outputs,
             span,
@@ -387,20 +940,96 @@ impl<'a> Checker<'a, '_> {
         place: Place,
     ) -> Outcome<(tree::Target, Vec<Argument>, Vec<Output>)> {
         self.mark_used(&place);
+        let call_span = call.target.base.span();
         match self.types.get(place.ty) {
             Type::Block(pou, _) => {
                 let id = *pou;
-                let pou = id.0 as usize;
-                self.calls(pou, call.target.base.span());
-                let (arguments, outputs) = self.arguments(call, Some(pou), None, false)?;
+                let a_pou = id.0 as usize;
+                let callee_name = call.target.base.name().map_or_else(
+                    || self.pous[a_pou].name().text.to_string(),
+                    |n| n.text.to_string(),
+                );
+                if self.is_polymorphic_receiver(&place) {
+                    // Refuse polymorphic body call if any subclass of A adds a VAR_IN_OUT (R-17.5.2).
+                    let base_in_outs = self.pous[a_pou].in_outs.len();
+                    let offending = self.fb_order.iter().copied().find(|&b| {
+                        b != a_pou
+                            && self.is_subtype(b, a_pou)
+                            && self.pous[b].in_outs.len() > base_in_outs
+                    });
+                    if let Some(sub) = offending {
+                        let base_name = self.pous[a_pou].name().text.clone();
+                        let sub_name = self.pous[sub].name().text.clone();
+                        for arg in &call.arguments {
+                            self.check_only(&arg.value);
+                        }
+                        let message = format!(
+                            "the body of '{base_name}' cannot be called through a VAR_IN_OUT because '{sub_name}' adds a VAR_IN_OUT"
+                        );
+                        return Err(self.report(codes::NOT_CALLABLE, call_span, message));
+                    }
+                    if self.pous[a_pou].is_abstract || self.has_subclass(a_pou) {
+                        let family = self.ensure_body_family(a_pou);
+                        if place.base == Base::This {
+                            self.record_call_site(CallSite::ViaThis {
+                                family,
+                                span: call_span,
+                            });
+                        } else {
+                            self.record_call_site(CallSite::ViaInOut {
+                                target: InOutTarget::Family(family),
+                                receiver_block: a_pou,
+                                span: call_span,
+                            });
+                        }
+                        let (arguments, outputs) =
+                            self.arguments(call, Some(a_pou), None, false, &callee_name)?;
+                        return Ok((
+                            tree::Target::VirtualBlock {
+                                family,
+                                block: id,
+                                place,
+                            },
+                            arguments,
+                            outputs,
+                        ));
+                    }
+                }
+                if self.is_in_out_receiver(&place) {
+                    self.record_call_site(CallSite::ViaInOut {
+                        target: InOutTarget::Direct(a_pou),
+                        receiver_block: a_pou,
+                        span: call_span,
+                    });
+                } else if place.base == Base::This && place.steps.is_empty() {
+                    self.record_call_site(CallSite::DirectSuper {
+                        callee: a_pou,
+                        span: call_span,
+                    });
+                } else {
+                    self.record_call_site(CallSite::Direct {
+                        callee: a_pou,
+                        receiver_block: Some(a_pou),
+                        span: call_span,
+                    });
+                }
+                let (arguments, outputs) =
+                    self.arguments(call, Some(a_pou), None, false, &callee_name)?;
                 Ok((tree::Target::Block(id, place), arguments, outputs))
             }
             Type::StandardBlock(block) => {
                 let block = *block;
-                let (arguments, outputs) = self.arguments(call, None, Some(block), false)?;
+                let callee_name = call
+                    .target
+                    .base
+                    .name()
+                    .map_or(block.name(), |n| &*n.text)
+                    .to_string();
+                let (arguments, outputs) =
+                    self.arguments(call, None, Some(block), false, &callee_name)?;
                 Ok((tree::Target::Standard(block, place), arguments, outputs))
             }
-            _ => Err(self.bug(call.target.base.span(), "a call of something else")),
+            _ => Err(self.bug(call_span, "a call of something else")),
         }
     }
 
@@ -528,8 +1157,8 @@ impl<'a> Checker<'a, '_> {
         pou: Option<usize>,
         block: Option<Block>,
         is_function: bool,
+        callee: &str,
     ) -> Outcome<(Vec<Argument>, Vec<Output>)> {
-        let callee = call.target.base.name().map_or("", |n| &*n.text);
         let named = self.has_names(call)?;
         if !named && !call.arguments.is_empty() && !is_function {
             // A block can have many, and there can be many calls.
@@ -606,12 +1235,12 @@ impl<'a> Checker<'a, '_> {
                 }
             }
         } else if let Some(pou) = pou {
-            self.positional(call, pou, &mut arguments, &mut seen)?;
+            self.positional(call, pou, callee, &mut arguments, &mut seen)?;
         }
         if let Some(reported) = unknown {
             return Err(reported);
         }
-        self.missing_in_outs(call, pou, &seen)?;
+        self.missing_in_outs(call, pou, callee, &seen)?;
         complete.map(|()| (arguments, outputs))
     }
 
@@ -620,6 +1249,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         call: &'a ast::Call,
         pou: usize,
+        callee: &str,
         arguments: &mut Vec<Argument>,
         seen: &mut HashSet<usize>,
     ) -> Outcome<()> {
@@ -648,7 +1278,6 @@ impl<'a> Checker<'a, '_> {
         if given == needed {
             return complete;
         }
-        let callee = call.target.base.name().map_or("", |n| &*n.text);
         let name = |c: &Self, i: usize| {
             let position = c.pous[pou].inputs.get(i);
             position.map_or("", |i| &c.pous[pou].variables[*i].name.text)
@@ -684,6 +1313,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         call: &'a ast::Call,
         pou: Option<usize>,
+        callee: &str,
         seen: &HashSet<usize>,
     ) -> Outcome<()> {
         let Some(pou) = pou.map(|pou| &self.pous[pou]) else {
@@ -704,8 +1334,7 @@ impl<'a> Checker<'a, '_> {
             ""
         };
         let message = format!(
-            "{} needs a variable for its VAR_IN_OUT {}{more}",
-            call.target.base.name().map_or("", |n| &*n.text),
+            "{callee} needs a variable for its VAR_IN_OUT {}{more}",
             names.join(", ")
         );
         Err(self.report(codes::MISSING_PARAMETER, call.close, message))
@@ -755,10 +1384,21 @@ impl<'a> Checker<'a, '_> {
         Ok(Argument::Input { variable, value })
     }
 
-    /// The variable for a `VAR_IN_OUT` (R-8.2.3, R-8.2.4).
+    /// The variable for a `VAR_IN_OUT` (R-8.2.3, R-8.2.4, R-17.3.8).
     fn in_out(&mut self, node: &'a Node<Expr>, ty: TypeId, name: &str) -> Outcome<Place> {
         let found = match self.target(node) {
             Target::Found(found) => found,
+            Target::Property(prop) => {
+                let message = format!(
+                    "property '{}' is not a variable and cannot be passed to VAR_IN_OUT '{name}'",
+                    prop.prop_name.text
+                );
+                return Err(self.report(codes::BAD_IN_OUT, node.span, message));
+            }
+            Target::BareSuper(span) => {
+                let message = format!("'SUPER' cannot be passed to VAR_IN_OUT '{name}'");
+                return Err(self.report(codes::BAD_IN_OUT, span, message));
+            }
             Target::Bad(reported) => return Err(reported),
             Target::NoPlace => {
                 let message = format!("'{name}' is a VAR_IN_OUT and needs a variable, not a value");
@@ -784,7 +1424,14 @@ impl<'a> Checker<'a, '_> {
             return Err(self.report(codes::BAD_IN_OUT, node.span, message));
         }
         let ty = ty.known()?;
-        if found.place.ty != ty {
+        let fits = found.place.ty == ty
+            || match (self.types.get(found.place.ty), self.types.get(ty)) {
+                (Type::Block(arg_pou, _), Type::Block(param_pou, _)) => {
+                    self.is_subtype(arg_pou.0 as usize, param_pou.0 as usize)
+                }
+                _ => false,
+            };
+        if !fits {
             let (its, needed) = (self.types.name(found.place.ty), self.types.name(ty));
             let message =
                 format!("'{name}' is a VAR_IN_OUT of type {needed}; {its} is another type");
@@ -797,12 +1444,33 @@ impl<'a> Checker<'a, '_> {
     fn output(&mut self, node: &'a Node<Expr>, parameter: &Parameter) -> Outcome<Output> {
         let found = match self.target(node) {
             Target::Found(found) => found,
+            Target::Property(prop) => {
+                let message = format!(
+                    "property '{}' is not a variable and cannot receive an output with =>",
+                    prop.prop_name.text
+                );
+                return Err(self.report(codes::NOT_WRITABLE, node.span, message));
+            }
+            Target::BareSuper(span) => {
+                return Err(self.report(
+                    codes::NOT_WRITABLE,
+                    span,
+                    "'SUPER' cannot receive an output with =>",
+                ));
+            }
             Target::Bad(reported) => return Err(reported),
             Target::NoPlace => {
                 let message = "a variable must follow =>, not a value";
                 return Err(self.report(codes::NOT_WRITABLE, node.span, message));
             }
         };
+        if found.place.base == Base::This && found.place.steps.is_empty() {
+            return Err(self.report(
+                codes::NOT_WRITABLE,
+                node.span,
+                "'THIS' cannot receive an output with =>",
+            ));
+        }
         self.check_writable(&found, node.span)?;
         parameter.ty.known()?;
         let to = Self::place_type(&found.place);
@@ -823,7 +1491,7 @@ impl<'a> Checker<'a, '_> {
 
     // The standard library
 
-    fn standard_value(&mut self, call: &'a ast::Call, callee: Callee, span: Span) -> Operand {
+    fn standard_value(&mut self, call: &'a ast::Call, callee: Callee<'a>, span: Span) -> Operand {
         match callee {
             Callee::Standard(signature) => self.standard_function(call, signature, span),
             Callee::Conversion(from, to) => {
@@ -839,7 +1507,10 @@ impl<'a> Checker<'a, '_> {
                 self.conversion_call(call, from, to, span)
             }
             Callee::Enumeration(ty) => self.conversion_call(call, Some(ty), TypeId::INT, span),
-            Callee::Instance(_) | Callee::Function(_) => {
+            Callee::Instance(_)
+            | Callee::SuperBody(_)
+            | Callee::Method { .. }
+            | Callee::Function(_) => {
                 Operand::Bad(self.bug(span, "a call of the standard library that is none"))
             }
         }

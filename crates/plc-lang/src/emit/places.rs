@@ -131,6 +131,12 @@ impl<'a> Emitter<'a> {
                 let home = self.homes.pous[p][i];
                 (home, Some(p), &self.checked.pous[p].variables[i])
             }
+            Base::This => {
+                return Spot {
+                    location: Location::This(0),
+                    bit: None,
+                }
+            }
         };
         match home {
             Home::Memory(at) => Spot::at(at),
@@ -176,7 +182,7 @@ impl<'a> Emitter<'a> {
             Base::Global(i) => checked.globals[i as usize].ty,
             Base::Local(i) => self.current().variables[i as usize].ty,
             Base::Program(pou, i) => checked.pous[pou.0 as usize].variables[i as usize].ty,
-            Base::Io(_) => place.ty,
+            Base::Io(_) | Base::This => place.ty,
         };
         for step in &place.steps {
             match (step, types.get(ty)) {
@@ -347,7 +353,7 @@ impl<'a> Emitter<'a> {
     pub fn is_ref(&self, base: Base) -> bool {
         match base {
             Base::Local(i) => self.current().variables[i as usize].class == Class::InOut,
-            Base::Global(_) | Base::Program(..) | Base::Io(_) => false,
+            Base::Global(_) | Base::Program(..) | Base::Io(_) | Base::This => false,
         }
     }
 }

@@ -1,10 +1,11 @@
 //! Statements (chapter 7).
 
-use super::places::{Found, Target};
+use super::oop::{CallSite, InOutTarget};
+use super::places::{Found, PropertyAccess, Reason, Target};
 use super::*;
 use crate::ast::{Expr, Label, Stmt};
 use crate::consts::integer_value;
-use crate::tree::{Base, CaseBranch, Statement, StatementKind};
+use crate::tree::{Argument, Base, Call, CaseBranch, Statement, StatementKind};
 use crate::types::{is_bits, is_integer, Type};
 
 impl<'a> Checker<'a, '_> {
@@ -14,7 +15,7 @@ impl<'a> Checker<'a, '_> {
         for index in 0..self.pous.len() {
             let pou = &self.pous[index];
             (self.file, self.pou) = (pou.file, Some(index));
-            let body = &self.pous[index].ast.body;
+            let body = self.pous[index].source.body();
             self.pous[index].body = self.block(body);
         }
         self.pou = None;
@@ -39,7 +40,7 @@ impl<'a> Checker<'a, '_> {
         let kind = match &node.value {
             Stmt::Empty => return Ok(None),
             Stmt::Bad(reported) => Err(*reported),
-            Stmt::Assign { target, value } => self.assignment(target, value),
+            Stmt::Assign { target, value } => self.assignment(target, value, node.span),
             Stmt::Cast { .. } => {
                 Err(self.report(codes::NOT_SUPPORTED, node.span, "'?=' is not supported yet"))
             }
@@ -114,9 +115,14 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         target: &'a Node<Expr>,
         value: &'a Node<Expr>,
+        stmt_span: Span,
     ) -> Outcome<StatementKind> {
         let found = match self.target(target) {
             Target::Found(found) => Ok(found),
+            Target::Property(prop) => return self.property_assignment(prop, value, stmt_span),
+            Target::BareSuper(span) => {
+                return Err(self.report(codes::NOT_WRITABLE, span, "'SUPER' cannot be assigned"));
+            }
             Target::Bad(reported) => Err(reported),
             Target::NoPlace => {
                 let message = "a value can only be assigned to a variable or an output %Q";
@@ -124,6 +130,13 @@ impl<'a> Checker<'a, '_> {
             }
         };
         if let Ok(found) = &found {
+            if found.place.base == Base::This && found.place.steps.is_empty() {
+                return Err(self.report(
+                    codes::NOT_WRITABLE,
+                    target.span,
+                    "'THIS' cannot be assigned",
+                ));
+            }
             if self.types.has_block(found.place.ty) && !found.is_bit {
                 let name = self.types.name(found.place.ty);
                 let message =
@@ -146,6 +159,115 @@ impl<'a> Checker<'a, '_> {
             to: found.place,
             value,
         })
+    }
+
+    fn property_assignment(
+        &mut self,
+        prop: PropertyAccess<'a>,
+        value: &'a Node<Expr>,
+        stmt_span: Span,
+    ) -> Outcome<StatementKind> {
+        let operand = self.wanting(prop.entry.ty, |c| c.expression(value));
+        if prop.receiver_read_only == Some(Reason::OtherProgram) {
+            let message = format!(
+                "property '{}' belongs to another PROGRAM; only that PROGRAM can write it",
+                prop.prop_name.text
+            );
+            return Err(self.report(codes::NOT_WRITABLE, prop.prop_name.span, message));
+        }
+        if !self.can_access_member(prop.entry.declaring_block, prop.entry.visibility) {
+            let owner = self.pous[prop.entry.declaring_block].name().text.clone();
+            let message = format!(
+                "property '{}' is {} in '{owner}' and cannot be used from here",
+                prop.prop_name.text,
+                prop.entry.visibility.text()
+            );
+            return Err(self.report(codes::NO_SUCH_MEMBER, prop.prop_name.span, message));
+        }
+        let Some(set) = prop.entry.set else {
+            let message = format!(
+                "property '{}' has no SET and cannot be written",
+                prop.prop_name.text
+            );
+            return Err(self.report(codes::NOT_WRITABLE, prop.prop_name.span, message));
+        };
+        if !self.can_access_member(set.declaring_block, set.visibility) {
+            let owner = self.pous[set.declaring_block].name().text.clone();
+            let message = format!(
+                "SET of property '{}' is {} in '{owner}' and cannot be used from here",
+                prop.prop_name.text,
+                set.visibility.text()
+            );
+            return Err(self.report(codes::NO_SUCH_MEMBER, prop.prop_name.span, message));
+        }
+        if prop.is_super && set.is_abstract {
+            let message = format!(
+                "cannot write ABSTRACT property '{}' through SUPER",
+                prop.prop_name.text
+            );
+            return Err(self.report(codes::NOT_CALLABLE, prop.prop_name.span, message));
+        }
+        let val = self.assigned(operand, prop.entry.ty, value.span)?;
+        self.mark_used(&prop.receiver);
+        let version = self.dispatch_version(
+            set.family,
+            set.pou,
+            prop.receiver_block,
+            &prop.receiver,
+            prop.is_super,
+        );
+        self.record_method_call_site(
+            set.family,
+            set.pou,
+            prop.receiver_block,
+            &prop.receiver,
+            prop.is_super,
+            prop.prop_name.span,
+        );
+        Ok(StatementKind::Call(Call {
+            target: tree::Target::Method {
+                family: set.family,
+                version,
+                place: prop.receiver,
+            },
+            arguments: vec![Argument::Input {
+                variable: 0,
+                value: val,
+            }],
+            outputs: Vec::new(),
+            span: stmt_span,
+        }))
+    }
+
+    pub(super) fn record_method_call_site(
+        &mut self,
+        family: FamilyId,
+        static_pou: usize,
+        receiver_block: usize,
+        receiver: &tree::Place,
+        is_super: bool,
+        span: Span,
+    ) {
+        if is_super {
+            self.record_call_site(CallSite::DirectSuper {
+                callee: static_pou,
+                span,
+            });
+        } else if receiver.base == Base::This && receiver.steps.is_empty() {
+            self.record_call_site(CallSite::ViaThis { family, span });
+        } else if self.is_in_out_receiver(receiver) {
+            self.record_call_site(CallSite::ViaInOut {
+                target: InOutTarget::Family(family),
+                receiver_block,
+                span,
+            });
+        } else {
+            self.record_call_site(CallSite::Direct {
+                callee: static_pou,
+                receiver_block: Some(receiver_block),
+                span,
+            });
+        }
     }
 
     // CASE
@@ -316,6 +438,20 @@ impl<'a> Checker<'a, '_> {
     fn loop_variable(&mut self, node: &'a Node<Expr>) -> Outcome<usize> {
         let found = match self.target(node) {
             Target::Found(found) => found,
+            Target::Property(prop) => {
+                let message = format!(
+                    "property '{}' is not a variable and cannot be a FOR variable",
+                    prop.prop_name.text
+                );
+                return Err(self.report(codes::BAD_LOOP_VARIABLE, node.span, message));
+            }
+            Target::BareSuper(span) => {
+                return Err(self.report(
+                    codes::BAD_LOOP_VARIABLE,
+                    span,
+                    "'SUPER' cannot be a FOR variable",
+                ));
+            }
             Target::Bad(reported) => return Err(reported),
             Target::NoPlace => {
                 let message = "FOR needs a variable";

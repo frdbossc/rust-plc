@@ -984,6 +984,8 @@ Codes never change their meaning. A retired code isn't used again.
 | E0312 | a POU that calls itself |
 | E0313 | a property or start value of an `ALARM` that is missing, or in the wrong place |
 | E0314 | an output or an instance that two tasks use |
+| E0315 | `OVERRIDE`, `FINAL` or `ABSTRACT` is missing, or doesn't fit |
+| E0316 | a method or property that a block must have is missing, or has other parameters |
 | E0401 | a value of the wrong type |
 | E0402 | something that can't be written |
 | E0403 | a constant is needed here |
@@ -1014,6 +1016,8 @@ Codes never change their meaning. A retired code isn't used again.
 | W0101 | a local name hides a global variable |
 | W0102 | an instance that is never called |
 | W0103 | a start value that is too long for its STRING |
+| W0104 | the body of the block behind `EXTENDS` is never run |
+| W0105 | a name in a method hides one of the block |
 | W0106 | a variable that two tasks write |
 | W0107 | parts of a variable are read one after the other, while a faster task can replace it |
 
@@ -1213,6 +1217,8 @@ Mine := LastStroke; FOR i := 1 TO 200 DO Sum := Sum + Mine.Force[i]; END_FOR;   
 | New code | Meaning |
 |---|---|
 | E0314 | an output or an instance that two tasks use |
+| E0315 | `OVERRIDE`, `FINAL` or `ABSTRACT` is missing, or doesn't fit |
+| E0316 | a method or property that a block must have is missing, or has other parameters |
 | W0106 | a variable that two tasks write |
 | W0107 | parts of a variable are read one after the other, while a faster task can replace it |
 | F0008 | a run of a task took ten times its time, and at least 100 ms |

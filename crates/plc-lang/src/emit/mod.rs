@@ -141,6 +141,18 @@ pub fn emit(
     tasks: &[TaskSpec],
     source_hash: [u8; 32],
 ) -> Result<Artifact, Vec<Problem>> {
+    // Step 2.2 checks Chapter 17 (methods, properties, inheritance, dynamic recursion);
+    // Step 2.3 emits them.
+    if let Some((file, span)) = unsupported_ch17_feature(&checked) {
+        return Err(vec![Problem {
+            code: codes::NOT_SUPPORTED,
+            file,
+            span,
+            message: "methods, properties and inheritance cannot be compiled to bytecode yet"
+                .to_string(),
+            help: None,
+        }]);
+    }
     let layouts = Layouts::new(&mut checked);
     let checked = &checked;
     let Some(main) = checked.order.last().map(|id| &checked.pous[id.0 as usize]) else {
@@ -914,6 +926,152 @@ impl<'a> Emitter<'a> {
 enum LoopPart {
     Constant(Value),
     Temp(Spot, TypeId),
+}
+
+/// Returns the place of the first Chapter 17 feature that Step 2.2 checks but Step 2.3 will emit
+/// (methods, properties, inheritance, `THIS`, `SUPER`, or dynamic recursion).
+fn unsupported_ch17_feature(checked: &Checked) -> Option<(super::source::FileId, Span)> {
+    use super::tree::{Argument, Base, Call, ExpressionKind, Place, PouRole, Step, Target};
+
+    if let Some(pou) = checked.pous.iter().find(|p| {
+        p.role != PouRole::TopLevel
+            || p.extends.is_some()
+            || p.is_abstract
+            || p.is_final
+            || p.body_family.is_some()
+    }) {
+        return Some((pou.file, pou.span));
+    }
+    if !checked.families.is_empty() || checked.has_dynamic_recursion {
+        let first = checked.pous.first();
+        return Some(
+            first.map_or((super::source::FileId(0), Span::default()), |p| {
+                (p.file, p.span)
+            }),
+        );
+    }
+
+    fn has_in_place(place: &Place) -> bool {
+        if matches!(place.base, Base::This) {
+            return true;
+        }
+        place.steps.iter().any(|s| match s {
+            Step::Member(_) => false,
+            Step::Index(idxs) => idxs.iter().any(has_in_expr),
+        })
+    }
+    fn has_in_call(call: &Call) -> bool {
+        match &call.target {
+            Target::VirtualBlock { .. } | Target::SuperBody(_) | Target::Method { .. } => {
+                return true;
+            }
+            Target::Block(_, place) | Target::Standard(_, place) if has_in_place(place) => {
+                return true;
+            }
+            _ => {}
+        }
+        call.arguments.iter().any(|a| match a {
+            Argument::Input { value, .. } => has_in_expr(value),
+            Argument::InOut { place, .. } => has_in_place(place),
+        }) || call.outputs.iter().any(|o| has_in_place(&o.to))
+    }
+    fn has_in_expr(expr: &Expression) -> bool {
+        match &expr.kind {
+            ExpressionKind::Const(_) => false,
+            ExpressionKind::Load(place) => has_in_place(place),
+            ExpressionKind::Negate(e)
+            | ExpressionKind::Not(e)
+            | ExpressionKind::Convert(e)
+            | ExpressionKind::ConvertTo(e) => has_in_expr(e),
+            ExpressionKind::Chain { first, rest } => {
+                has_in_expr(first) || rest.iter().any(|l| has_in_expr(&l.right))
+            }
+            ExpressionKind::Call(call) => has_in_call(call),
+            ExpressionKind::Standard { arguments, .. } => arguments.iter().any(has_in_expr),
+        }
+    }
+    fn has_in_stmts(stmts: &[Statement]) -> Option<Span> {
+        for s in stmts {
+            let found = match &s.kind {
+                StatementKind::Assign { to, value } => has_in_place(to) || has_in_expr(value),
+                StatementKind::Call(call) => has_in_call(call),
+                StatementKind::Evaluate(e) => has_in_expr(e),
+                StatementKind::If {
+                    branches,
+                    otherwise,
+                } => {
+                    for (c, b) in branches {
+                        if has_in_expr(c) {
+                            return Some(c.span);
+                        }
+                        if let Some(sp) = has_in_stmts(b) {
+                            return Some(sp);
+                        }
+                    }
+                    if let Some(sp) = has_in_stmts(otherwise) {
+                        return Some(sp);
+                    }
+                    false
+                }
+                StatementKind::Case {
+                    selector,
+                    branches,
+                    otherwise,
+                } => {
+                    if has_in_expr(selector) {
+                        return Some(selector.span);
+                    }
+                    for br in branches {
+                        if let Some(sp) = has_in_stmts(&br.body) {
+                            return Some(sp);
+                        }
+                    }
+                    if let Some(sp) = has_in_stmts(otherwise) {
+                        return Some(sp);
+                    }
+                    false
+                }
+                StatementKind::For {
+                    from, to, by, body, ..
+                } => {
+                    if has_in_expr(from) || has_in_expr(to) || has_in_expr(by) {
+                        return Some(s.span);
+                    }
+                    if let Some(sp) = has_in_stmts(body) {
+                        return Some(sp);
+                    }
+                    false
+                }
+                StatementKind::While { condition, body } => {
+                    if has_in_expr(condition) {
+                        return Some(condition.span);
+                    }
+                    if let Some(sp) = has_in_stmts(body) {
+                        return Some(sp);
+                    }
+                    false
+                }
+                StatementKind::Repeat { body, until } => {
+                    if let Some(sp) = has_in_stmts(body) {
+                        return Some(sp);
+                    }
+                    has_in_expr(until)
+                }
+                StatementKind::Exit | StatementKind::Continue | StatementKind::Return => false,
+            };
+            if found {
+                return Some(s.span);
+            }
+        }
+        None
+    }
+
+    for pou in &checked.pous {
+        if let Some(span) = has_in_stmts(&pou.body) {
+            return Some((pou.file, span));
+        }
+    }
+    None
 }
 
 /// Whether the program and its table of variables belong together. The verifier looks at the

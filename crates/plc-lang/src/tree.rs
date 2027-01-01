@@ -13,6 +13,33 @@ use super::types::{Start, TypeId, TypeTable};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PouId(pub u32);
 
+/// Position in [`Checked::families`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FamilyId(pub u32);
+
+/// A virtual dispatch family: one for each method, `GET`, `SET`, or polymorphic body.
+#[derive(Clone, Debug)]
+pub struct FamilyInfo {
+    /// Block POU where this family was introduced.
+    pub root: PouId,
+    pub name: String,
+    /// Concrete versions belonging to this family: `(block_pou, callable_pou)`.
+    pub versions: Vec<(PouId, PouId)>,
+}
+
+/// What kind of callable a [`Pou`] represents.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PouRole {
+    /// A top-level PROGRAM, FUNCTION, or FUNCTION_BLOCK body.
+    TopLevel,
+    /// A `METHOD` of `owner`.
+    Method { owner: PouId, family: FamilyId },
+    /// The `GET` accessor of a `PROPERTY` of `owner`.
+    PropertyGet { owner: PouId, family: FamilyId },
+    /// The `SET` accessor of a `PROPERTY` of `owner`.
+    PropertySet { owner: PouId, family: FamilyId },
+}
+
 /// The result of the checker. When there were errors, it isn't complete and can't be used for
 /// instructions.
 #[derive(Clone, Debug)]
@@ -21,20 +48,34 @@ pub struct Checked {
     /// In the order of the files and declarations, with the constants.
     pub globals: Vec<Variable>,
     pub pous: Vec<Pou>,
-    /// All POUs, each behind those that it calls. The PROGRAM is the last.
+    /// Virtual dispatch families (methods, property accessors, polymorphic bodies).
+    pub families: Vec<FamilyInfo>,
+    /// All POUs, each behind those that it calls statically. The PROGRAMs are last.
     pub order: Vec<PouId>,
+    /// Whether any call path can recurse dynamically through `VAR_IN_OUT` / interfaces (R-17.6.2).
+    pub has_dynamic_recursion: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct Pou {
     pub kind: PouKind,
+    pub role: PouRole,
     pub name: String,
     pub file: FileId,
     /// The name in the source.
     pub span: Span,
     /// The type of an instance, for a FUNCTION_BLOCK.
     pub block: Option<TypeId>,
-    /// In the order of declaration. The result of a FUNCTION is the first.
+    /// The base block POU, for a FUNCTION_BLOCK with `EXTENDS`.
+    pub extends: Option<PouId>,
+    pub is_abstract: bool,
+    pub is_final: bool,
+    /// Virtual dispatch family for the body of a FUNCTION_BLOCK, if called polymorphically.
+    pub body_family: Option<FamilyId>,
+    /// Number of leading entries in `variables` inherited from base blocks (for a derived FB).
+    pub inherited_vars: usize,
+    /// In the order of declaration. The result of a FUNCTION/METHOD/GET is the first; for a
+    /// derived FUNCTION_BLOCK, inherited variables of ancestors come first.
     pub variables: Vec<Variable>,
     /// The POUs that it calls, each once.
     pub calls: Vec<PouId>,
@@ -174,6 +215,9 @@ pub enum Base {
     Program(PouId, u32),
     /// An address without a name. For a bit, [`Place::bit`] is `None` and the type BOOL.
     Io(Address),
+    /// The current block instance (`THIS`), used inside methods/properties to reach block
+    /// members (`steps = [Member(i), ...]`) or pass `THIS` as a `VAR_IN_OUT` / call target.
+    This,
 }
 
 #[derive(Clone, Debug)]
@@ -198,8 +242,23 @@ pub struct Call {
 #[derive(Clone, Debug)]
 pub enum Target {
     Function(PouId),
-    /// A block of the program, with its instance.
+    /// A block of the program, with its instance (statically dispatched).
     Block(PouId, Place),
+    /// A block body called polymorphically through a `VAR_IN_OUT` (R-17.5.1).
+    VirtualBlock {
+        family: FamilyId,
+        block: PouId,
+        place: Place,
+    },
+    /// `SUPER()` in a derived block's body: calls `base`'s body on `THIS` (R-17.3.4).
+    SuperBody(PouId),
+    /// A method or property `GET`/`SET` call (section 18 of `docs/design/language.md`).
+    /// `version` is `Some(pou)` when statically known, and `None` for virtual dispatch.
+    Method {
+        family: FamilyId,
+        version: Option<PouId>,
+        place: Place,
+    },
     Standard(Block, Place),
 }
 

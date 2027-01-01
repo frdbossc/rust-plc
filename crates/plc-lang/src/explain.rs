@@ -372,6 +372,38 @@ const EXPLANATIONS: &[Explanation] = &[
          See docs/language.md: R-16.3.4, R-16.4.4."
     ),
     entry!(
+        codes::BAD_MODIFIER,
+        Error,
+        "`OVERRIDE`, `FINAL` or `ABSTRACT` is missing, or doesn't fit",
+        "A modifier on a FUNCTION_BLOCK, METHOD, PROPERTY, GET or SET is missing, repeated,\n\
+         or incompatible with the declaration or its base block:\n\
+         - Duplicate modifiers or more than one visibility modifier (`PUBLIC`, `PROTECTED`,\n\
+           `PRIVATE`, `INTERNAL`).\n\
+         - `OVERRIDE` missing when replacing a base method or property, or present when no\n\
+           non-`PRIVATE` base member exists.\n\
+         - Replacing a `FINAL` member, extending a `FINAL` block, or combining `FINAL` with\n\
+           `ABSTRACT` or `ABSTRACT` with `PRIVATE`.\n\
+         - An `ABSTRACT` method/property with statements, or inside a non-`ABSTRACT` block.\n\
+         - A `GET`/`SET` accessor that widens visibility beyond its `PROPERTY`, or an `OVERRIDE`\n\
+           that changes visibility.\n\n\
+         Fix: add or adjust the modifiers to match the base declaration and chapter 17 rules.\n\
+         See docs/language.md: R-17.1.10, R-17.2.4, R-17.3.5, R-17.3.6, R-17.3.7."
+    ),
+    entry!(
+        codes::OVERRIDE_MISMATCH,
+        Error,
+        "a method or property that a block must have is missing, or has other parameters",
+        "A derived FUNCTION_BLOCK either:\n\
+         - Overrides a method or property with a different result type, property type, or\n\
+           different `VAR_INPUT`, `VAR_OUTPUT`, or `VAR_IN_OUT` parameter names, types, order,\n\
+           or start values.\n\
+         - Is concrete (not `ABSTRACT`), yet does not implement every `ABSTRACT` method and\n\
+           property accessor inherited from its base blocks.\n\n\
+         Fix: match the base signature exactly, or implement all inherited abstract members\n\
+         (or mark the derived block `ABSTRACT`).\n\
+         See docs/language.md: R-17.3.5, R-17.3.6."
+    ),
+    entry!(
         codes::TYPE_MISMATCH,
         Error,
         "a value of the wrong type",
@@ -721,6 +753,28 @@ const EXPLANATIONS: &[Explanation] = &[
          compiler keeps the first `n` bytes and truncates the rest.\n\n\
          Fix: shorten the string literal or increase the declared `STRING[n]` length (up to 254).\n\
          See docs/language.md: R-3.3.10."
+    ),
+    entry!(
+        codes::SUPER_NOT_CALLED,
+        Warning,
+        "the body of the block behind `EXTENDS` is never run",
+        "A FUNCTION_BLOCK extends a base block whose body has statements, yet no statement in\n\
+         the derived block's body calls `SUPER()`.\n\n\
+         Because the base block's body is not run automatically, timers, alarms, or state updates\n\
+         in the base body would never execute.\n\n\
+         Fix: call `SUPER();` in the derived block's body if the base body should run.\n\
+         See docs/language.md: R-17.3.4."
+    ),
+    entry!(
+        codes::HIDES_MEMBER,
+        Warning,
+        "a name in a method hides one of the block",
+        "A variable declared inside a METHOD or PROPERTY accessor has the same name (ignoring\n\
+         case) as a variable, method, or property of its owning FUNCTION_BLOCK.\n\n\
+         Inside the method, the bare name refers to the local variable; use `THIS.Name` to reach\n\
+         the hidden member of the block.\n\n\
+         Fix: rename the local variable if hiding the block member was not intended.\n\
+         See docs/language.md: R-17.1.5."
     ),
     entry!(
         codes::SHARED_TASK_WRITE,

@@ -364,15 +364,16 @@ fn no_pou_calls_itself() {
         "FUNCTION A\nB();\nEND_FUNCTION FUNCTION B\nC();\nEND_FUNCTION FUNCTION C\nA();\nEND_FUNCTION {program}"
     );
     assert_eq!(errors(&circle), [("E0312", 2), ("E0312", 4), ("E0312", 6)]);
-    // Through an instance that comes from outside.
+    // Through global instances (static calls still form a cycle under R-17.6.1).
     let block = format!(
-        "FUNCTION_BLOCK A VAR_IN_OUT other : A; END_VAR\nother(other := other);\nEND_FUNCTION_BLOCK {program}"
+        "FUNCTION_BLOCK A\nx();\nEND_FUNCTION_BLOCK
+        VAR_GLOBAL x : A; END_VAR {program}"
     );
     assert_eq!(errors(&block), [("E0312", 2)]);
     let two = format!(
-        "FUNCTION_BLOCK A VAR_IN_OUT b : B; END_VAR\nb(a := x);\nEND_FUNCTION_BLOCK
+        "FUNCTION_BLOCK A\ny();\nEND_FUNCTION_BLOCK
         VAR_GLOBAL x : A; END_VAR
-        FUNCTION_BLOCK B VAR_IN_OUT a : A; END_VAR\na(b := y);\nEND_FUNCTION_BLOCK
+        FUNCTION_BLOCK B\nx();\nEND_FUNCTION_BLOCK
         VAR_GLOBAL y : B; END_VAR {program}"
     );
     assert_eq!(errors(&two), [("E0312", 2), ("E0312", 6)]);

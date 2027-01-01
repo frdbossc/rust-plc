@@ -26,13 +26,16 @@ const FOREIGN_TYPES: &[(&str, &str)] = &[
     ("S5TIME", "use TIME"),
 ];
 
-/// R-3.1.1.
-fn is_allowed(section: SectionKind, pou: Option<PouKind>) -> bool {
+/// R-3.1.1, R-17.1.3, R-17.2.4.
+fn is_allowed(section: SectionKind, source: Option<PouSource<'_>>) -> bool {
     use SectionKind::*;
-    match pou {
+    match source {
         None => section == Global,
-        Some(PouKind::Program) => matches!(section, Var | Temp | External),
-        Some(PouKind::FunctionBlock | PouKind::Function) => section != Global,
+        Some(src) if src.is_accessor() => matches!(section, Var | Temp),
+        Some(src) => match src.kind() {
+            PouKind::Program => matches!(section, Var | Temp | External),
+            PouKind::FunctionBlock | PouKind::Function => section != Global,
+        },
     }
 }
 
@@ -83,7 +86,11 @@ impl<'a> Checker<'a, '_> {
 
     /// `Mode_TO_INT` belongs to the enumeration `Mode`, and to every other name of it (R-1.3.6).
     fn reserve_conversions(&mut self) {
-        let pous = self.pous.iter().map(|pou| (pou.file, &pou.ast.name));
+        let pous = self
+            .pous
+            .iter()
+            .filter(|pou| pou.source.is_top_level())
+            .map(|pou| (pou.file, pou.name()));
         let types = self
             .type_infos
             .iter()
@@ -153,7 +160,7 @@ impl<'a> Checker<'a, '_> {
                 return;
             }
             let (file, span) = match *first {
-                Item::Pou(i) => (self.pous[i].file, self.pous[i].ast.name.span),
+                Item::Pou(i) => (self.pous[i].file, self.pous[i].name().span),
                 Item::Type(i) => {
                     let info = &self.type_infos[i];
                     (info.file, info.declaration.name.span)
@@ -176,49 +183,12 @@ impl<'a> Checker<'a, '_> {
     }
 
     fn declare_pou(&mut self, pou: &'a ast::Pou) {
-        if let Some(modifier) = pou.modifiers.first() {
-            self.report(
-                codes::NOT_SUPPORTED,
-                modifier.span,
-                format!(
-                    "'{}' on {} is not supported yet",
-                    modifier.value.text(),
-                    pou.kind.text()
-                ),
-            );
-        }
-        if let Some(base) = &pou.extends {
-            self.report(
-                codes::NOT_SUPPORTED,
-                base.span,
-                "EXTENDS is not supported yet",
-            );
-        }
+        let (is_abstract, is_final) = self.check_pou_modifiers(pou);
         if let Some(first) = pou.implements.first() {
             self.report(
                 codes::NOT_SUPPORTED,
                 first.span,
                 "IMPLEMENTS is not supported yet",
-            );
-        }
-        for method in &pou.methods {
-            self.report(
-                codes::NOT_SUPPORTED,
-                method.name.span,
-                format!(
-                    "METHOD '{}': methods are not supported yet",
-                    method.name.text
-                ),
-            );
-        }
-        for prop in &pou.properties {
-            self.report(
-                codes::NOT_SUPPORTED,
-                prop.name.span,
-                format!(
-                    "PROPERTY '{}': properties are not supported yet",
-                    prop.name.text
-                ),
             );
         }
         let index = self.pous.len();
@@ -229,16 +199,28 @@ impl<'a> Checker<'a, '_> {
         });
         self.pous.push(PouInfo {
             file: self.file,
-            ast: pou,
+            source: PouSource::TopLevel(pou),
+            role: PouRole::TopLevel,
             block,
+            extends: None,
+            extends_error: None,
+            is_abstract,
+            is_final,
+            body_family: None,
+            inherited_vars: 0,
+            called_super: false,
             names: HashMap::new(),
             variables: Vec::new(),
             in_outs: Vec::new(),
             inputs: Vec::new(),
             wrong_parameters: None,
             calls: Vec::new(),
+            call_sites: Vec::new(),
             body: Vec::new(),
         });
+        if pou.kind == PouKind::FunctionBlock {
+            self.declare_block_members(index, pou);
+        }
     }
 
     fn declare_globals(&mut self, section: &'a Section) {
@@ -279,16 +261,17 @@ impl<'a> Checker<'a, '_> {
             value: Lazy::NotYet,
             depth: 0,
             used_in: Vec::new(),
+            origin: None,
         }
     }
 
-    /// Whether the section may stand here, with these words (R-3.1.1, R-3.1.2), and what
-    /// counts for all its declarations.
-    fn check_section(&mut self, section: &'a Section, pou: Option<PouKind>) {
+    /// Whether the section may stand here, with these words (R-3.1.1, R-3.1.2, R-17.1.3, R-17.2.4),
+    /// and what counts for all its declarations.
+    fn check_section(&mut self, section: &'a Section, source: Option<PouSource<'_>>) {
         use SectionKind::*;
         let keyword = section.kind.text();
-        if !is_allowed(section.kind, pou) {
-            match pou {
+        if !is_allowed(section.kind, source) {
+            match source {
                 None => {
                     let message = format!("{keyword} stands outside a POU; only VAR_GLOBAL can");
                     self.report(codes::BAD_SECTION, section.keyword, message);
@@ -296,8 +279,22 @@ impl<'a> Checker<'a, '_> {
                         "variables of the program stand between PROGRAM Main and its statements",
                     );
                 }
-                Some(kind) => {
-                    let message = format!("{keyword} can't stand in a {}", kind.text());
+                Some(PouSource::PropertyGet(..)) => {
+                    let message =
+                        format!("{keyword} can't stand in GET; use VAR, VAR_TEMP or VAR CONSTANT");
+                    self.report(codes::BAD_SECTION, section.keyword, message);
+                }
+                Some(PouSource::PropertySet(..)) => {
+                    let message =
+                        format!("{keyword} can't stand in SET; use VAR, VAR_TEMP or VAR CONSTANT");
+                    self.report(codes::BAD_SECTION, section.keyword, message);
+                }
+                Some(PouSource::Method(_)) => {
+                    let message = format!("{keyword} can't stand in a METHOD");
+                    self.report(codes::BAD_SECTION, section.keyword, message);
+                }
+                Some(PouSource::TopLevel(pou)) => {
+                    let message = format!("{keyword} can't stand in a {}", pou.kind.text());
                     self.report(codes::BAD_SECTION, section.keyword, message);
                 }
             }
@@ -311,7 +308,10 @@ impl<'a> Checker<'a, '_> {
         if let Some(span) = section.retain {
             let place = match section.kind {
                 Global => true,
-                Var => pou != Some(PouKind::Function),
+                Var => matches!(
+                    source,
+                    Some(PouSource::TopLevel(p)) if p.kind != PouKind::Function
+                ),
                 _ => false,
             };
             if section.constant.is_some() {
@@ -327,7 +327,7 @@ impl<'a> Checker<'a, '_> {
                 self.no_start_value(keyword, start.span);
             }
             if let Some(at) = &declaration.at {
-                self.check_at(section, declaration, at.span, pou);
+                self.check_at(section, declaration, at.span, source);
             }
         }
     }
@@ -343,11 +343,13 @@ impl<'a> Checker<'a, '_> {
         section: &Section,
         declaration: &Declaration,
         span: Span,
-        pou: Option<PouKind>,
+        source: Option<PouSource<'_>>,
     ) {
         let place = match section.kind {
             SectionKind::Global => true,
-            SectionKind::Var => pou == Some(PouKind::Program),
+            SectionKind::Var => {
+                matches!(source, Some(PouSource::TopLevel(p)) if p.kind == PouKind::Program)
+            }
             _ => false,
         };
         let message = if !place {
@@ -374,8 +376,26 @@ impl<'a> Checker<'a, '_> {
             let _ = self.named_type(ty);
         }
         self.global_types();
+        // 1. PROGRAMs and top-level FUNCTIONs.
         for pou in 0..self.pous.len() {
-            self.elsewhere(self.pous[pou].file, Some(pou), |c| c.pou_variables(pou));
+            if self.pous[pou].source.is_top_level() && self.pous[pou].block.is_none() {
+                self.elsewhere(self.pous[pou].file, Some(pou), |c| c.pou_variables(pou));
+            }
+        }
+        // 2. FUNCTION_BLOCKs in base-before-derived order so derived blocks inherit variables.
+        let fb_order = self.fb_order.clone();
+        for fb in fb_order {
+            self.inherit_block_variables(fb);
+            self.elsewhere(self.pous[fb].file, Some(fb), |c| c.pou_variables(fb));
+            self.check_member_variable_collisions(fb);
+        }
+        // 3. Property types (once per property, initializing variable 0 of GET and SET).
+        self.declare_property_types();
+        // 4. Member POUs (METHOD, GET, SET).
+        for pou in 0..self.pous.len() {
+            if !self.pous[pou].source.is_top_level() {
+                self.elsewhere(self.pous[pou].file, Some(pou), |c| c.pou_variables(pou));
+            }
         }
         self.block_layouts();
         // Now all sizes are known.
@@ -383,7 +403,8 @@ impl<'a> Checker<'a, '_> {
             self.check_size(VarRef::Global(global));
         }
         for pou in 0..self.pous.len() {
-            for variable in 0..self.pous[pou].variables.len() {
+            let start = self.pous[pou].inherited_vars;
+            for variable in start..self.pous[pou].variables.len() {
                 self.check_size(VarRef::Local(pou, variable));
             }
         }
@@ -433,7 +454,7 @@ impl<'a> Checker<'a, '_> {
         let before = std::mem::take(&mut self.met);
         let ty = self.elsewhere(file, pou, |c| match declaration {
             Some(declaration) => c.declared_type(declaration),
-            None => match pou.and_then(|pou| c.pous[pou].ast.result.as_ref()) {
+            None => match pou.and_then(|pou| c.pous[pou].source.result_type_expr()) {
                 Some(result) => c.type_of(result),
                 None => TypeId::unknown(c.bug(name.span, "a variable without a declaration")),
             },
@@ -454,9 +475,13 @@ impl<'a> Checker<'a, '_> {
             return;
         };
         let (file, class, pou) = (info.file, info.class, self.pou_of(var));
-        let result = || pou.and_then(|pou| self.pous[pou].ast.result.as_ref());
+        let source = pou.map(|pou| self.pous[pou].source);
+        if info.declaration.is_none() && source.is_some_and(|s| s.is_accessor()) {
+            // Checked once per PROPERTY in `declare_property_types`.
+            return;
+        }
+        let result = || pou.and_then(|pou| self.pous[pou].source.result_type_expr());
         let node = info.declaration.map(|d| &d.ty).or_else(result);
-        let kind = pou.map(|pou| self.pous[pou].ast.kind);
         // An ALARM can't stand here at all, so its start value is no second mistake.
         let start = info
             .declaration
@@ -470,7 +495,7 @@ impl<'a> Checker<'a, '_> {
             return;
         };
         let is_right = self.elsewhere(file, pou, |c| {
-            c.check_block_place(ty, class, kind, node.span)
+            c.check_block_place(ty, class, source, node.span)
         });
         if let Err(reported) = is_right {
             self.variable_mut(var).ty = Lazy::Done(TypeId::unknown(reported));
@@ -507,36 +532,36 @@ impl<'a> Checker<'a, '_> {
 
     /// Names, types and classes of all variables of a POU.
     fn pou_variables(&mut self, index: usize) {
-        let ast = self.pous[index].ast;
-        let kind = ast.kind;
-        if kind == PouKind::Function {
-            let ty = ast.result.as_ref();
-            // Without a type there is no variable with the name of the function.
-            if ty.is_some() {
-                let info = VarInfo {
-                    file: self.file,
-                    name: &ast.name,
-                    declaration: None,
-                    ty: Lazy::NotYet,
-                    type_depth: 0,
-                    class: Class::Result,
-                    retain: false,
-                    start: Start::Default,
-                    alarm: None,
-                    value: Lazy::NotYet,
-                    depth: 0,
-                    used_in: Vec::new(),
-                };
-                self.pous[index].variables.push(info);
-                self.pous[index]
-                    .names
-                    .insert(NoCase(&ast.name.text), Local::Variable(0));
-            }
+        let source = self.pous[index].source;
+        let is_accessor = source.is_accessor();
+        let own_start = self.pous[index].variables.len();
+        if !is_accessor && source.kind() == PouKind::Function && source.result_type_expr().is_some()
+        {
+            let name = source.name();
+            let info = VarInfo {
+                file: self.file,
+                name,
+                declaration: None,
+                ty: Lazy::NotYet,
+                type_depth: 0,
+                class: Class::Result,
+                retain: false,
+                start: Start::Default,
+                alarm: None,
+                value: Lazy::NotYet,
+                depth: 0,
+                used_in: Vec::new(),
+                origin: None,
+            };
+            self.pous[index].variables.push(info);
+            self.pous[index]
+                .names
+                .insert(NoCase(&name.text), Local::Variable(own_start));
         }
         // First all names: a length of an array may be a constant that stands below it.
         let mut externals = Vec::new();
-        for section in &ast.sections {
-            self.check_section(section, Some(kind));
+        for section in source.sections() {
+            self.check_section(section, Some(source));
             for declaration in &section.declarations {
                 for name in &declaration.names {
                     self.local_name(index, section, declaration, name);
@@ -546,18 +571,20 @@ impl<'a> Checker<'a, '_> {
                 }
             }
         }
-        for i in 0..self.pous[index].variables.len() {
+        for i in own_start..self.pous[index].variables.len() {
             let var = VarRef::Local(index, i);
             if matches!(self.variable(var).ty, Lazy::NotYet) {
                 self.work_out_type(var);
             }
             self.check_variable_type(var);
-            let class = self.variable(var).class;
-            if class == Class::InOut {
-                self.pous[index].in_outs.push(i);
-            }
-            if matches!(class, Class::Input | Class::InOut) {
-                self.pous[index].inputs.push(i);
+            if !is_accessor {
+                let class = self.variable(var).class;
+                if class == Class::InOut {
+                    self.pous[index].in_outs.push(i);
+                }
+                if matches!(class, Class::Input | Class::InOut) {
+                    self.pous[index].inputs.push(i);
+                }
             }
         }
         for (section, declaration) in externals {
@@ -566,7 +593,7 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
-    /// Adds a name of a POU (R-3.1.5, R-3.1.7).
+    /// Adds a name of a POU (R-3.1.5, R-3.1.7, R-17.1.5, R-17.3.3).
     fn local_name(
         &mut self,
         index: usize,
@@ -581,14 +608,22 @@ impl<'a> Checker<'a, '_> {
             _ => None,
         };
         let pou = &self.pous[index];
-        let is_pou = pou.ast.name.text.eq_ignore_ascii_case(&name.text);
-        if is_pou || pou.names.contains_key(&NoCase(&name.text)) {
-            let first = match pou.names.get(&NoCase(&name.text)) {
-                Some(Local::Variable(i)) if !is_pou => pou.variables[*i].name.span,
-                Some(Local::Wrong(_, first)) => *first,
-                _ => pou.ast.name.span,
+        let is_pou = pou.name().text.eq_ignore_ascii_case(&name.text);
+        let ancestor_member = pou
+            .extends
+            .and_then(|base| self.find_declared_member_in_hierarchy(base, &name.text));
+        let pou = &self.pous[index];
+        if is_pou || pou.names.contains_key(&NoCase(&name.text)) || ancestor_member.is_some() {
+            let (first_file, first_span) = match pou.names.get(&NoCase(&name.text)) {
+                Some(Local::Variable(i)) if !is_pou => {
+                    let v = &pou.variables[*i];
+                    (v.file, v.name.span)
+                }
+                Some(Local::Wrong(_, first)) => (pou.file, *first),
+                _ if is_pou => (pou.file, pou.name().span),
+                _ => ancestor_member.unwrap_or((pou.file, pou.name().span)),
             };
-            let place = self.place_text(self.file, first);
+            let place = self.place_text(first_file, first_span);
             let message = format!(
                 "'{}' is already declared on {place} (upper and lower case are the same)",
                 name.text
@@ -600,7 +635,7 @@ impl<'a> Checker<'a, '_> {
                 self.pous[index].variables.push(info);
             }
             let pou = &mut self.pous[index];
-            let wrong = Local::Wrong(reported, first);
+            let wrong = Local::Wrong(reported, first_span);
             let before = pou.names.insert(NoCase(&name.text), wrong);
             let is_parameter = |i: usize| {
                 let class = pou.variables[i].class;
@@ -620,11 +655,21 @@ impl<'a> Checker<'a, '_> {
                 Err(reported)
             }))
         } else {
-            if let Some(Ok(global)) = global {
-                let (file, span) = (self.globals[global].file, self.globals[global].name.span);
-                let place = self.place_text(file, span);
-                let message = format!("'{}' hides the global variable on {place}", name.text);
-                self.warn(codes::HIDES_GLOBAL, name.span, message);
+            let hides_member = match self.pous[index].role {
+                PouRole::Method { owner, .. }
+                | PouRole::PropertyGet { owner, .. }
+                | PouRole::PropertySet { owner, .. } => {
+                    self.check_hides_member(owner.0 as usize, name)
+                }
+                PouRole::TopLevel => false,
+            };
+            if !hides_member {
+                if let Some(Ok(global)) = global {
+                    let (file, span) = (self.globals[global].file, self.globals[global].name.span);
+                    let place = self.place_text(file, span);
+                    let message = format!("'{}' hides the global variable on {place}", name.text);
+                    self.warn(codes::HIDES_GLOBAL, name.span, message);
+                }
             }
             let info = self.new_variable(section, declaration, name);
             self.pous[index].variables.push(info);
@@ -669,28 +714,49 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
-    /// R-4.6.3.
+    /// R-4.6.3, R-17.1.3, R-17.3.7.
     fn check_block_place(
         &mut self,
         ty: TypeId,
         class: Class,
-        pou: Option<PouKind>,
+        source: Option<PouSource<'_>>,
         span: Span,
     ) -> Outcome<()> {
         if !self.types.has_block(ty) {
             return Ok(());
         }
+        if self.has_abstract_block(ty) {
+            let is_direct_abstract_in_out = class == Class::InOut
+                && matches!(
+                    self.types.get(ty),
+                    Type::Block(pou, _) if self.pous[pou.0 as usize].is_abstract
+                );
+            if !is_direct_abstract_in_out {
+                let name = self.types.name(ty);
+                let message = format!("cannot instantiate ABSTRACT FUNCTION_BLOCK {name}");
+                return Err(self.report(codes::BAD_TYPE, span, message));
+            }
+        }
+        let is_function_like = source.is_some_and(|s| s.kind() == PouKind::Function);
         let what = match class {
             Class::InOut if self.is_alarm(ty) => {
                 "an ALARM can't be a VAR_IN_OUT, because its text stands where it is declared"
             }
             Class::InOut => return Ok(()),
-            Class::Var if pou != Some(PouKind::Function) => return Ok(()),
-            Class::Var => "a FUNCTION keeps nothing between calls, so it can't have an instance",
+            Class::Var if !is_function_like => return Ok(()),
+            Class::Var => match source {
+                Some(PouSource::Method(_)) => {
+                    "a METHOD keeps nothing between calls, so it can't have an instance"
+                }
+                Some(PouSource::PropertyGet(..) | PouSource::PropertySet(..)) => {
+                    "a PROPERTY keeps nothing between calls, so it can't have an instance"
+                }
+                _ => "a FUNCTION keeps nothing between calls, so it can't have an instance",
+            },
             Class::Temp => "an instance must keep its values, so it can't be in VAR_TEMP",
             Class::Input => "an instance can't be copied; pass it as VAR_IN_OUT",
             Class::Output => "an instance can't be an output; its caller can read its members",
-            Class::Result => "an instance can't be the result of a FUNCTION",
+            Class::Result => "an instance can't be the result of a FUNCTION or METHOD",
             Class::Constant => "an instance can't be a constant",
         };
         Err(self.report(codes::BAD_TYPE, span, what))
@@ -757,6 +823,12 @@ impl<'a> Checker<'a, '_> {
             self.help("put the ALARM in a FUNCTION_BLOCK, and make an array of that");
             return Err(reported);
         }
+        if self.has_abstract_block(element) {
+            let name = self.types.name(element);
+            let message =
+                format!("an array cannot have ABSTRACT FUNCTION_BLOCK {name} as elements");
+            return Err(self.report(codes::BAD_TYPE, place, message));
+        }
         Ok(self.types.array(values, element))
     }
 
@@ -798,7 +870,7 @@ impl<'a> Checker<'a, '_> {
                 if let Some(block) = self.pous[i].block {
                     return Ok(block);
                 }
-                format!("'{}' is a {}", name.text, self.pous[i].ast.kind.text())
+                format!("'{}' is a {}", name.text, self.pous[i].source.kind().text())
             }
             Some(Item::Global(_)) => format!("'{}' is a variable", name.text),
             Some(Item::Wrong(reported, ..)) => return Err(reported),
@@ -1035,9 +1107,10 @@ impl<'a> Checker<'a, '_> {
                 };
                 let inner = self.block_in(ty);
                 if inner.is_some_and(|inner| of[inner] == of[index]) {
+                    self.file = self.pous[index].variables[i].file;
                     let message = format!(
                         "'{}' would contain itself: an instance can't be inside its own block",
-                        self.pous[index].ast.name.text
+                        self.pous[index].name().text
                     );
                     let reported = self.report(codes::NEEDS_ITSELF, place, message);
                     self.pous[index].variables[i].ty = Lazy::Done(TypeId::unknown(reported));
@@ -1063,7 +1136,8 @@ impl<'a> Checker<'a, '_> {
             let mut layout = packer.finish();
             if layout.depth as usize > MAX_TYPE_DEPTH {
                 // Once: what contains this one starts to count again.
-                self.too_deep(self.pous[index].ast.name.span);
+                self.file = self.pous[index].file;
+                self.too_deep(self.pous[index].name().span);
                 layout.depth = 0;
             }
             layout.size = layout.size.max(1);
@@ -1072,7 +1146,7 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// The block of the program in a type.
-    fn block_in(&self, ty: TypeId) -> Option<usize> {
+    pub(super) fn block_in(&self, ty: TypeId) -> Option<usize> {
         match self.types.get(ty) {
             Type::Block(pou, _) => Some(pou.0 as usize),
             Type::Array { element, .. } => self.block_in(*element),
@@ -1120,7 +1194,17 @@ impl<'a> Checker<'a, '_> {
         for global in 0..self.globals.len() {
             self.variable_start(VarRef::Global(global));
         }
+        // FUNCTION_BLOCKs in base-before-derived order so inherited variables copy from base.
+        let fb_order = self.fb_order.clone();
+        for fb in fb_order {
+            for variable in 0..self.pous[fb].variables.len() {
+                self.variable_start(VarRef::Local(fb, variable));
+            }
+        }
         for pou in 0..self.pous.len() {
+            if self.pous[pou].block.is_some() {
+                continue;
+            }
             for variable in 0..self.pous[pou].variables.len() {
                 self.variable_start(VarRef::Local(pou, variable));
             }
@@ -1170,6 +1254,21 @@ impl<'a> Checker<'a, '_> {
     }
 
     fn variable_start(&mut self, var: VarRef) {
+        if let Some((orig_pou, orig_i)) = self.variable(var).origin {
+            let orig = &self.pous[orig_pou].variables[orig_i];
+            let (start, alarm, value, depth) = (
+                orig.start.clone(),
+                orig.alarm.clone(),
+                orig.value.clone(),
+                orig.depth,
+            );
+            let variable = self.variable_mut(var);
+            variable.start = start;
+            variable.alarm = alarm;
+            variable.value = value;
+            variable.depth = depth;
+            return;
+        }
         let info = self.variable(var);
         let (file, name, class) = (info.file, info.name.span, info.class);
         if class == Class::Constant {
@@ -1183,8 +1282,8 @@ impl<'a> Checker<'a, '_> {
             return;
         };
         let Some(declaration) = declaration else {
-            // The result of a FUNCTION.
-            if let Some(result) = pou.and_then(|pou| self.pous[pou].ast.result.as_ref()) {
+            // The result of a FUNCTION/METHOD or implicit variable of GET/SET.
+            if let Some(result) = pou.and_then(|pou| self.pous[pou].source.result_type_expr()) {
                 let start = self.elsewhere(file, pou, |c| c.default_start(result, ty));
                 self.variable_mut(var).start = start.unwrap_or_default();
             }

@@ -51,6 +51,10 @@ impl<'a> Emitter<'a> {
                 let spot = self.instance(place);
                 (Callee::Instance(spot, place.ty, None), Some(place))
             }
+            Target::VirtualBlock { .. } | Target::SuperBody(_) | Target::Method { .. } => {
+                self.broken();
+                return None;
+            }
         };
         let in_outs = self.arguments_of(&call.arguments, callee, instance);
         match (callee, &call.target) {
@@ -83,7 +87,7 @@ impl<'a> Emitter<'a> {
                         .pous
                         .get(pou.0 as usize)
                         .and_then(|pou| pou.variables.get(i as usize)),
-                    Base::Io(_) => None,
+                    Base::Io(_) | Base::This => None,
                 };
                 match variable.and_then(|variable| variable.alarm.as_ref()) {
                     Some(alarm) if place.steps.is_empty() => {

@@ -7,7 +7,7 @@ mod printer;
 use plc_lang::ast::{AccessorKind, Expr, Modifier, Part, PouKind, Step, Stmt, VarBase};
 use plc_lang::lexer::{tokenize, Sym, TokenKind};
 use plc_lang::names::Keyword;
-use plc_lang::{analyze, format, parse, FileId, LineIndex, Severity, SourceFile};
+use plc_lang::{analyze, compile, format, parse, FileId, Limits, LineIndex, Severity, SourceFile};
 
 fn parse_ok(text: &str) -> Vec<Part> {
     let parsed = parse(FileId(0), text);
@@ -712,26 +712,66 @@ fn syntax_errors_and_recovery() {
 
 #[test]
 fn checker_refuses_all_ch17_18_constructs_with_e0204() {
-    let cases = [
+    // Chapter 18 & 19 constructs are still refused by analyze() with E0204 until Steps 3.1 / 4.1.
+    let ch18_19_cases = [
         "INTERFACE I\nEND_INTERFACE\nPROGRAM P\nEND_PROGRAM\n",
-        "FUNCTION_BLOCK ABSTRACT B\nEND_FUNCTION_BLOCK\nPROGRAM P\nEND_PROGRAM\n",
-        "FUNCTION_BLOCK A\nEND_FUNCTION_BLOCK\nFUNCTION_BLOCK B EXTENDS A\nEND_FUNCTION_BLOCK\nPROGRAM P\nEND_PROGRAM\n",
         "FUNCTION_BLOCK B IMPLEMENTS I\nEND_FUNCTION_BLOCK\nPROGRAM P\nEND_PROGRAM\n",
-        "FUNCTION_BLOCK B\nMETHOD M\nEND_METHOD\nEND_FUNCTION_BLOCK\nPROGRAM P\nEND_PROGRAM\n",
-        "FUNCTION_BLOCK B\nPROPERTY P : INT\nGET\n    P := 1;\nEND_GET\nEND_PROPERTY\nEND_FUNCTION_BLOCK\nPROGRAM Main\nEND_PROGRAM\n",
-        "PROGRAM P\nVAR x : INT; END_VAR\n    x := THIS;\nEND_PROGRAM\n",
-        "PROGRAM P\n    SUPER();\nEND_PROGRAM\n",
         "PROGRAM P\nVAR p, x : INT; END_VAR\n    x := p^;\nEND_PROGRAM\n",
         "PROGRAM P\nVAR x : INT; END_VAR\n    x := NULL;\nEND_PROGRAM\n",
         "PROGRAM P\nVAR a, b : INT; END_VAR\n    a ?= b;\nEND_PROGRAM\n",
     ];
-    for src in cases {
+    for src in ch18_19_cases {
         let codes = check_codes(src);
         assert!(
             codes.contains(&"E0204"),
             "expected E0204, got {codes:?} for:\n{src}"
         );
     }
+
+    // Chapter 17 constructs pass analyze() with 0 errors and return clean E0204 from compile()
+    // until Step 2.3 (emitter).
+    let ch17_cases = [
+        "FUNCTION_BLOCK ABSTRACT B\nEND_FUNCTION_BLOCK\nPROGRAM P\nEND_PROGRAM\n",
+        "FUNCTION_BLOCK A\nEND_FUNCTION_BLOCK\nFUNCTION_BLOCK B EXTENDS A\nEND_FUNCTION_BLOCK\nPROGRAM P\nEND_PROGRAM\n",
+        "FUNCTION_BLOCK B\nMETHOD M\nEND_METHOD\nEND_FUNCTION_BLOCK\nPROGRAM P\nEND_PROGRAM\n",
+        "FUNCTION_BLOCK B\nPROPERTY P : INT\nGET\n    P := 1;\nEND_GET\nEND_PROPERTY\nEND_FUNCTION_BLOCK\nPROGRAM Main\nEND_PROGRAM\n",
+    ];
+    for src in ch17_cases {
+        assert_eq!(
+            check_codes(src),
+            Vec::<&str>::new(),
+            "expected analyze() to accept Chapter 17 construct:\n{src}"
+        );
+        let files = [SourceFile {
+            path: "src/a.st".to_string(),
+            text: src.as_bytes().to_vec(),
+        }];
+        let out = compile(&files, &Limits::default());
+        assert!(
+            out.artifact.is_none(),
+            "expected compile() to refuse Chapter 17 until Step 2.3:\n{src}"
+        );
+        assert!(
+            out.diagnostics.iter().all(|d| d.code != "E0901"),
+            "unexpected E0901: {:#?}\n{src}",
+            out.diagnostics
+        );
+        assert!(
+            out.diagnostics.iter().any(|d| d.code == "E0204"),
+            "expected E0204 from compile(), got {:?} for:\n{src}",
+            out.diagnostics
+        );
+    }
+
+    // THIS and SUPER outside a FUNCTION_BLOCK are now checked as E0301 (R-17.4.1, R-17.4.2).
+    assert_eq!(
+        check_codes("PROGRAM P\nVAR x : INT; END_VAR\n    x := THIS;\nEND_PROGRAM\n"),
+        ["E0301"]
+    );
+    assert_eq!(
+        check_codes("PROGRAM P\n    SUPER();\nEND_PROGRAM\n"),
+        ["E0301"]
+    );
 
     // Referencing an unsupported INTERFACE as a type emits only E0204, not a cascading E0305.
     let iface_use = "\

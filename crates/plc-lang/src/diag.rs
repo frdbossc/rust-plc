@@ -45,6 +45,8 @@ codes! {
     RECURSION = "E0312", "a POU that calls itself";
     BAD_PROPERTY = "E0313", "a property or start value of an `ALARM` that is missing, or in the wrong place";
     SHARED_TASK_RESOURCE = "E0314", "an output or an instance that two tasks use";
+    BAD_MODIFIER = "E0315", "`OVERRIDE`, `FINAL` or `ABSTRACT` is missing, or doesn't fit";
+    OVERRIDE_MISMATCH = "E0316", "a method or property that a block must have is missing, or has other parameters";
     TYPE_MISMATCH = "E0401", "a value of the wrong type";
     NOT_WRITABLE = "E0402", "something that can't be written";
     NOT_CONSTANT = "E0403", "a constant is needed here";
@@ -73,6 +75,8 @@ codes! {
     HIDES_GLOBAL = "W0101", "a local name hides a global variable";
     NEVER_CALLED = "W0102", "an instance that is never called";
     TEXT_IS_CUT = "W0103", "a start value that is too long for its STRING";
+    SUPER_NOT_CALLED = "W0104", "the body of the block behind `EXTENDS` is never run";
+    HIDES_MEMBER = "W0105", "a name in a method hides one of the block";
     SHARED_TASK_WRITE = "W0106", "a variable that two tasks write";
     TORN_TASK_READ = "W0107", "parts of a variable are read one after the other, while a faster task can replace it";
 }

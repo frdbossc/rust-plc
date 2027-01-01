@@ -3,8 +3,9 @@
 use plc_vm::memory::Area;
 
 use super::expressions::{constant, Operand};
+use super::oop::{MemberEntry, PropertyEntry};
 use super::*;
-use crate::ast::{Expr, Step};
+use crate::ast::{Expr, Step, VarBase};
 use crate::literal::{Address, AddressSize};
 use crate::tree::{self, Base, Place};
 use crate::types::{is_bits, is_integer, Type};
@@ -48,65 +49,431 @@ impl Found {
     }
 }
 
+/// A resolved property access (read or write, checked at its use site).
+#[derive(Clone, Debug)]
+pub(super) struct PropertyAccess<'a> {
+    pub receiver: Place,
+    pub receiver_block: usize,
+    pub receiver_read_only: Option<Reason>,
+    pub prop_name: &'a ast::Name,
+    pub entry: PropertyEntry,
+    pub is_super: bool,
+}
+
+/// The result of resolving a variable path (`ast::Variable`).
+#[derive(Clone, Debug)]
+pub(super) enum ResolvedPlace<'a> {
+    Place(Found),
+    Property(PropertyAccess<'a>),
+    BareSuper(Span),
+}
+
 impl<'a> Checker<'a, '_> {
-    /// The place of a variable. Reports what is wrong.
-    pub(super) fn place(&mut self, variable: &'a ast::Variable) -> Outcome<Found> {
-        let name = match &variable.base {
-            ast::VarBase::Name(name) => name,
-            ast::VarBase::This(span) => {
-                return Err(self.report(
-                    codes::NOT_SUPPORTED,
-                    *span,
-                    "'THIS' is not supported yet",
-                ));
-            }
-            ast::VarBase::Super(span) => {
-                return Err(self.report(
-                    codes::NOT_SUPPORTED,
-                    *span,
-                    "'SUPER' is not supported yet",
-                ));
-            }
-        };
-        if let Some(deref) = variable
-            .steps
-            .iter()
-            .find(|s| matches!(s.value, Step::Deref))
+    /// Resolves a variable path into a memory place, property access, or bare `SUPER`.
+    pub(super) fn resolve_variable(
+        &mut self,
+        base: &'a VarBase,
+        mut steps: &'a [Node<Step>],
+    ) -> Outcome<ResolvedPlace<'a>> {
+        // `THIS^` and `SUPER^` mean the same as `THIS` and `SUPER` (R-17.4.3).
+        if matches!(base, VarBase::This(_) | VarBase::Super(_))
+            && matches!(steps.first().map(|s| &s.value), Some(Step::Deref))
         {
+            steps = &steps[1..];
+        }
+        if let Some(deref) = steps.iter().find(|s| matches!(s.value, Step::Deref)) {
             return Err(self.report(
                 codes::NOT_SUPPORTED,
                 deref.span,
                 "^ is not supported: there are no pointers; use VAR_IN_OUT",
             ));
         }
-        let (mut found, rest) = match self.find_variable(&name.text)? {
-            Some(var) => {
-                let found = self.base(var, name).inspect_err(|_| {
-                    self.check_step_indexes(&variable.steps);
-                })?;
-                (found, &variable.steps[..])
-            }
-            None => match self.item(&name.text)? {
-                Some(Item::Pou(prog))
-                    if self.pous[prog].ast.kind == PouKind::Program
-                        && !variable.steps.is_empty() =>
-                {
-                    let (first, rest) = (&variable.steps[0], &variable.steps[1..]);
-                    let found = self.program_member(prog, first).inspect_err(|_| {
+
+        match base {
+            VarBase::This(span) => self.resolve_this(*span, steps),
+            VarBase::Super(span) => self.resolve_super(*span, steps),
+            VarBase::Name(name) => self.resolve_named(name, steps),
+        }
+    }
+
+    fn resolve_this(&mut self, span: Span, steps: &'a [Node<Step>]) -> Outcome<ResolvedPlace<'a>> {
+        let Some(owner) = self.current_owner_block() else {
+            return Err(self.report(
+                codes::UNDECLARED,
+                span,
+                "'THIS' can only be used inside a FUNCTION_BLOCK",
+            ));
+        };
+        let Some(owner_ty) = self.pous[owner].block else {
+            return Err(self.bug(span, "owner block without a block type"));
+        };
+        let this_found = Found {
+            place: Place {
+                base: Base::This,
+                steps: Vec::new(),
+                bit: None,
+                ty: owner_ty,
+            },
+            read_only: None,
+            is_loop_variable: false,
+            is_bit: false,
+        };
+        let Some((first, rest)) = steps.split_first() else {
+            return Ok(ResolvedPlace::Place(this_found));
+        };
+        let Step::Member(member_name) = &first.value else {
+            return self.apply_steps(this_found, steps, None);
+        };
+        // `THIS.Name` bypasses method/accessor locals and looks directly on `owner`.
+        match self.pous[owner].names.get(&NoCase(&member_name.text)) {
+            Some(Local::Variable(pos)) => {
+                let pos = *pos;
+                let found = self
+                    .base(VarRef::Local(owner, pos), member_name)
+                    .inspect_err(|_| {
                         self.check_step_indexes(rest);
                     })?;
-                    (found, rest)
+                return self.apply_steps(found, rest, Some(member_name));
+            }
+            Some(Local::Wrong(reported, _)) => return Err(*reported),
+            Some(Local::External(_)) | None => {}
+        }
+        if let Some(entry) = self.lookup_member(owner, &member_name.text) {
+            return match entry {
+                MemberEntry::Property(entry) => {
+                    if let Some(extra) = rest.first() {
+                        return Err(self.property_chaining_error(member_name, extra.span));
+                    }
+                    Ok(ResolvedPlace::Property(PropertyAccess {
+                        receiver: this_found.place,
+                        receiver_block: owner,
+                        receiver_read_only: None,
+                        prop_name: member_name,
+                        entry: entry.with_visibility_owner(),
+                        is_super: false,
+                    }))
                 }
-                _ => return Err(self.undeclared(name)),
-            },
+                MemberEntry::Method(_) => Err(self.method_needs_brackets(member_name)),
+            };
+        }
+        if let Some(anc) = self.find_ancestor_temp(owner, &member_name.text) {
+            let anc_name = self.pous[anc].name().text.clone();
+            let message = format!(
+                "'{}' is VAR_TEMP of '{anc_name}' and cannot be used here",
+                member_name.text
+            );
+            return Err(self.report(codes::NO_SUCH_MEMBER, member_name.span, message));
+        }
+        if let Some(priv_block) = self.find_ancestor_private(owner, &member_name.text) {
+            let priv_name = self.pous[priv_block].name().text.clone();
+            let message = format!(
+                "'{}' is PRIVATE in '{priv_name}' and cannot be used here",
+                member_name.text
+            );
+            return Err(self.report(codes::NO_SUCH_MEMBER, member_name.span, message));
+        }
+        Err(self.no_member(member_name, owner_ty))
+    }
+
+    fn resolve_super(&mut self, span: Span, steps: &'a [Node<Step>]) -> Outcome<ResolvedPlace<'a>> {
+        let Some(owner) = self.current_owner_block() else {
+            return Err(self.report(
+                codes::UNDECLARED,
+                span,
+                "'SUPER' can only be used inside a FUNCTION_BLOCK that has EXTENDS",
+            ));
         };
-        for step in rest {
-            // A member or element can have an error in its type.
+        let base_block = match self.pous[owner].extends {
+            Some(b) => b,
+            None => {
+                if let Some(reported) = self.pous[owner].extends_error {
+                    return Err(reported);
+                }
+                let owner_name = self.pous[owner].name().text.clone();
+                let message = format!(
+                    "FUNCTION_BLOCK '{owner_name}' has no EXTENDS, so 'SUPER' cannot be used"
+                );
+                return Err(self.report(codes::UNDECLARED, span, message));
+            }
+        };
+        let Some(owner_ty) = self.pous[owner].block else {
+            return Err(self.bug(span, "owner block without a block type"));
+        };
+        let Some((first, rest)) = steps.split_first() else {
+            return Ok(ResolvedPlace::BareSuper(span));
+        };
+        let Step::Member(member_name) = &first.value else {
+            return Err(self.report(
+                codes::NO_SUCH_MEMBER,
+                first.span,
+                "SUPER expects a method or property name after '.'",
+            ));
+        };
+        if let Some(entry) = self.lookup_member(base_block, &member_name.text) {
+            return match entry {
+                MemberEntry::Property(entry) => {
+                    if let Some(extra) = rest.first() {
+                        return Err(self.property_chaining_error(member_name, extra.span));
+                    }
+                    Ok(ResolvedPlace::Property(PropertyAccess {
+                        receiver: Place {
+                            base: Base::This,
+                            steps: Vec::new(),
+                            bit: None,
+                            ty: owner_ty,
+                        },
+                        receiver_block: base_block,
+                        receiver_read_only: None,
+                        prop_name: member_name,
+                        entry: entry.with_visibility_owner(),
+                        is_super: true,
+                    }))
+                }
+                MemberEntry::Method(_) => Err(self.method_needs_brackets(member_name)),
+            };
+        }
+        if matches!(
+            self.pous[base_block].names.get(&NoCase(&member_name.text)),
+            Some(Local::Variable(_))
+        ) || self
+            .find_ancestor_temp(base_block, &member_name.text)
+            .is_some()
+        {
+            let message = format!(
+                "SUPER.{} cannot be used for a variable; there is only one instance of it",
+                member_name.text
+            );
+            let reported = self.report(codes::NO_SUCH_MEMBER, member_name.span, message);
+            self.help(format!(
+                "write '{}' or 'THIS.{}'",
+                member_name.text, member_name.text
+            ));
+            return Err(reported);
+        }
+        if let Some(priv_block) = self.find_ancestor_private(base_block, &member_name.text) {
+            let priv_name = self.pous[priv_block].name().text.clone();
+            let message = format!(
+                "'{}' is PRIVATE in '{priv_name}' and cannot be used here",
+                member_name.text
+            );
+            return Err(self.report(codes::NO_SUCH_MEMBER, member_name.span, message));
+        }
+        let Some(base_ty) = self.pous[base_block].block else {
+            return Err(self.bug(span, "base block without a block type"));
+        };
+        Err(self.no_member(member_name, base_ty))
+    }
+
+    fn resolve_named(
+        &mut self,
+        name: &'a ast::Name,
+        steps: &'a [Node<Step>],
+    ) -> Outcome<ResolvedPlace<'a>> {
+        // 1. Local variable of current POU or variable of owning FUNCTION_BLOCK.
+        if let Some(var) = self.find_local_or_block_variable(&name.text)? {
+            let found = self.base(var, name).inspect_err(|_| {
+                self.check_step_indexes(steps);
+            })?;
+            return self.apply_steps(found, steps, Some(name));
+        }
+        // 2. Own/inherited member of owning FUNCTION_BLOCK.
+        if let Some(owner) = self.current_owner_block() {
+            if let Some(entry) = self.lookup_member(owner, &name.text) {
+                let Some(owner_ty) = self.pous[owner].block else {
+                    return Err(self.bug(name.span, "owner block without a block type"));
+                };
+                return match entry {
+                    MemberEntry::Property(entry) => {
+                        if let Some(extra) = steps.first() {
+                            return Err(self.property_chaining_error(name, extra.span));
+                        }
+                        Ok(ResolvedPlace::Property(PropertyAccess {
+                            receiver: Place {
+                                base: Base::This,
+                                steps: Vec::new(),
+                                bit: None,
+                                ty: owner_ty,
+                            },
+                            receiver_block: owner,
+                            receiver_read_only: None,
+                            prop_name: name,
+                            entry: entry.with_visibility_owner(),
+                            is_super: false,
+                        }))
+                    }
+                    MemberEntry::Method(_) => Err(self.method_needs_brackets(name)),
+                };
+            }
+        }
+        // 3. Global variable or `ProgramName.Var`.
+        match self.item(&name.text)? {
+            Some(Item::Global(i)) => {
+                let found = self.base(VarRef::Global(i), name).inspect_err(|_| {
+                    self.check_step_indexes(steps);
+                })?;
+                return self.apply_steps(found, steps, Some(name));
+            }
+            Some(Item::Pou(prog))
+                if self.pous[prog].source.is_top_level()
+                    && self.pous[prog].source.kind() == PouKind::Program
+                    && !steps.is_empty() =>
+            {
+                let (first, rest) = (&steps[0], &steps[1..]);
+                let found = self.program_member(prog, first).inspect_err(|_| {
+                    self.check_step_indexes(rest);
+                })?;
+                return self.apply_steps(found, rest, Some(name));
+            }
+            _ => {}
+        }
+        // 4. Ancestor VAR_TEMP or PRIVATE method/property (better error than E0301).
+        if let Some(owner) = self.current_owner_block() {
+            if let Some(anc) = self.find_ancestor_temp(owner, &name.text) {
+                let anc_name = self.pous[anc].name().text.clone();
+                let message = format!(
+                    "'{}' is VAR_TEMP of '{anc_name}' and cannot be used here",
+                    name.text
+                );
+                return Err(self.report(codes::NO_SUCH_MEMBER, name.span, message));
+            }
+            if let Some(priv_block) = self.find_ancestor_private(owner, &name.text) {
+                let priv_name = self.pous[priv_block].name().text.clone();
+                let message = format!(
+                    "'{}' is PRIVATE in '{priv_name}' and cannot be used here",
+                    name.text
+                );
+                return Err(self.report(codes::NO_SUCH_MEMBER, name.span, message));
+            }
+        }
+        Err(self.undeclared(name))
+    }
+
+    /// Applies `steps` onto `found`, stopping if a property step is reached (R-17.2.5).
+    fn apply_steps(
+        &mut self,
+        mut found: Found,
+        steps: &'a [Node<Step>],
+        name_hint: Option<&'a ast::Name>,
+    ) -> Outcome<ResolvedPlace<'a>> {
+        for (idx, step) in steps.iter().enumerate() {
             found.place.ty.known()?;
-            self.step(&mut found, step, name)?;
+            if found.place.bit.is_some() {
+                return Err(self.report(
+                    codes::NO_SUCH_MEMBER,
+                    step.span,
+                    "a single bit has no members",
+                ));
+            }
+            if let Step::Member(member_name) = &step.value {
+                if let Type::Block(pou_id, _) = self.types.get(found.place.ty) {
+                    let block_pou = pou_id.0 as usize;
+                    let has_var = self.pous[block_pou]
+                        .names
+                        .contains_key(&NoCase(&member_name.text));
+                    if !has_var {
+                        if let Some(entry) = self.lookup_member(block_pou, &member_name.text) {
+                            return match entry {
+                                MemberEntry::Property(entry) => {
+                                    if let Some(extra) = steps.get(idx + 1) {
+                                        return Err(
+                                            self.property_chaining_error(member_name, extra.span)
+                                        );
+                                    }
+                                    Ok(ResolvedPlace::Property(PropertyAccess {
+                                        receiver: found.place,
+                                        receiver_block: block_pou,
+                                        receiver_read_only: found.read_only,
+                                        prop_name: member_name,
+                                        entry: entry.with_visibility_owner(),
+                                        is_super: false,
+                                    }))
+                                }
+                                MemberEntry::Method(_) => {
+                                    Err(self.method_needs_brackets(member_name))
+                                }
+                            };
+                        }
+                        if let Some(priv_block) =
+                            self.find_ancestor_private(block_pou, &member_name.text)
+                        {
+                            if self.current_owner_block() == Some(priv_block) {
+                                if let Some(entry) =
+                                    self.lookup_member(priv_block, &member_name.text)
+                                {
+                                    return match entry {
+                                        MemberEntry::Property(entry) => {
+                                            if let Some(extra) = steps.get(idx + 1) {
+                                                return Err(self.property_chaining_error(
+                                                    member_name,
+                                                    extra.span,
+                                                ));
+                                            }
+                                            Ok(ResolvedPlace::Property(PropertyAccess {
+                                                receiver: found.place,
+                                                receiver_block: block_pou,
+                                                receiver_read_only: found.read_only,
+                                                prop_name: member_name,
+                                                entry: entry.with_visibility_owner(),
+                                                is_super: false,
+                                            }))
+                                        }
+                                        MemberEntry::Method(_) => {
+                                            Err(self.method_needs_brackets(member_name))
+                                        }
+                                    };
+                                }
+                            }
+                            let priv_name = self.pous[priv_block].name().text.clone();
+                            let message = format!(
+                                "'{}' is PRIVATE in '{priv_name}' and cannot be used here",
+                                member_name.text
+                            );
+                            return Err(self.report(
+                                codes::NO_SUCH_MEMBER,
+                                member_name.span,
+                                message,
+                            ));
+                        }
+                    }
+                }
+            }
+            self.step(&mut found, step, name_hint)?;
         }
         found.place.ty.known()?;
-        Ok(found)
+        Ok(ResolvedPlace::Place(found))
+    }
+
+    pub(super) fn property_chaining_error(
+        &mut self,
+        prop_name: &ast::Name,
+        span: Span,
+    ) -> Reported {
+        let message = format!(
+            "a member, element or bit of property '{}' cannot be accessed directly",
+            prop_name.text
+        );
+        let reported = self.report(codes::SYNTAX, span, message);
+        self.help("assign the property to a variable first");
+        reported
+    }
+
+    fn method_needs_brackets(&mut self, name: &ast::Name) -> Reported {
+        let message = format!("'{}' is a METHOD and needs brackets", name.text);
+        let reported = self.report(codes::TYPE_MISMATCH, name.span, message);
+        self.help(format!("call it: {}(...)", name.text));
+        reported
+    }
+
+    /// Whether `name` resolves to a local/block variable, block member, or global variable
+    /// (used to distinguish `Mode.Auto` from a variable or property access).
+    pub(super) fn has_value_name(&self, name: &str) -> bool {
+        if !matches!(self.find_variable(name), Ok(None)) {
+            return true;
+        }
+        self.current_owner_block().is_some_and(|owner| {
+            self.lookup_member(owner, name).is_some()
+                || self.has_visible_declared_member(owner, name)
+        })
     }
 
     fn check_step_indexes(&mut self, steps: &'a [Node<Step>]) {
@@ -119,7 +486,7 @@ impl<'a> Checker<'a, '_> {
 
     /// `ProgramName.VarName` (R-16.1.5).
     fn program_member(&mut self, prog: usize, step: &'a Node<Step>) -> Outcome<Found> {
-        let owner = self.pous[prog].ast.name.text.clone();
+        let owner = self.pous[prog].name().text.clone();
         let Step::Member(member) = &step.value else {
             let message = format!("PROGRAM '{owner}' expects a variable name after '.'");
             return Err(self.report(codes::NO_SUCH_MEMBER, step.span, message));
@@ -149,7 +516,25 @@ impl<'a> Checker<'a, '_> {
         Ok(found)
     }
 
-    fn base(&mut self, var: VarRef, name: &'a ast::Name) -> Outcome<Found> {
+    pub(super) fn base(&mut self, var: VarRef, name: &'a ast::Name) -> Outcome<Found> {
+        // A method or property cannot use VAR_TEMP or VAR_IN_OUT of its block (R-17.1.4).
+        if let VarRef::Local(var_pou, i) = var {
+            if self.pou != Some(var_pou) && self.pous[var_pou].block.is_some() {
+                let class = self.pous[var_pou].variables[i].class;
+                if matches!(class, Class::Temp | Class::InOut) {
+                    let owner = self.pous[var_pou].name().text.clone();
+                    let what = match class {
+                        Class::Temp => "VAR_TEMP",
+                        _ => "VAR_IN_OUT",
+                    };
+                    let message = format!(
+                        "'{}' is {what} of '{owner}', which only exists while its body runs",
+                        name.text
+                    );
+                    return Err(self.report(codes::NO_SUCH_MEMBER, name.span, message));
+                }
+            }
+        }
         // The type may have an error, or need itself.
         let ty = self.variable_type(var, name.span)?;
         let info = self.variable(var);
@@ -164,14 +549,23 @@ impl<'a> Checker<'a, '_> {
             (_, Some(address)) if address.area == Area::Input => Some(Reason::Input),
             _ => None,
         };
-        let (base, is_loop_variable) = match var {
-            VarRef::Global(i) => (Base::Global(i as u32), false),
-            VarRef::Local(_, i) => (Base::Local(i as u32), self.loop_variables.contains(&i)),
+        let (base, steps, is_loop_variable) = match var {
+            VarRef::Global(i) => (Base::Global(i as u32), Vec::new(), false),
+            VarRef::Local(var_pou, i)
+                if self.pou != Some(var_pou) && self.pous[var_pou].block.is_some() =>
+            {
+                (Base::This, vec![tree::Step::Member(i as u32)], false)
+            }
+            VarRef::Local(_, i) => (
+                Base::Local(i as u32),
+                Vec::new(),
+                self.loop_variables.contains(&i),
+            ),
         };
         Ok(Found {
             place: Place {
                 base,
-                steps: Vec::new(),
+                steps,
                 bit: None,
                 ty,
             },
@@ -185,7 +579,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         found: &mut Found,
         step: &'a Node<Step>,
-        name: &'a ast::Name,
+        name: Option<&'a ast::Name>,
     ) -> Outcome<()> {
         if found.place.bit.is_some() {
             return Err(self.report(
@@ -227,7 +621,9 @@ impl<'a> Checker<'a, '_> {
                     let is_text = matches!(self.types.get(ty), Type::Text(_));
                     let reported = self.report(codes::BAD_INDEX, step.span, message);
                     if is_text {
-                        self.help(format!("MID({}, 1, n) gives character n", name.text));
+                        if let Some(name) = name {
+                            self.help(format!("MID({}, 1, n) gives character n", name.text));
+                        }
                     }
                     return Err(reported);
                 };
@@ -349,9 +745,24 @@ impl<'a> Checker<'a, '_> {
                 seen.map(|m| m.name.to_string()).collect()
             }
             Type::Block(pou, _) => {
-                let variables = self.pous[pou.0 as usize].variables.iter();
+                let pou = pou.0 as usize;
+                let variables = self.pous[pou].variables.iter();
                 let seen = variables.filter(|v| matches!(v.class, Class::Input | Class::Output));
-                seen.map(|v| v.name.text.to_string()).collect()
+                let mut list: Vec<String> = seen.map(|v| v.name.text.to_string()).collect();
+                if let Some(members) = self.block_members.get(&pou) {
+                    for &m_name in &members.order {
+                        if let Some(&entry) = members.by_name.get(&NoCase(m_name)) {
+                            let (vis_block, vis) = match entry {
+                                MemberEntry::Method(m) => (m.visibility_block, m.visibility),
+                                MemberEntry::Property(p) => (p.visibility_block, p.visibility),
+                            };
+                            if self.can_access_member(vis_block, vis) {
+                                list.push(m_name.to_string());
+                            }
+                        }
+                    }
+                }
+                list
             }
             _ => Vec::new(),
         };
@@ -385,7 +796,7 @@ impl<'a> Checker<'a, '_> {
     fn report_undeclared(&mut self, name: &'a ast::Name) -> Reported {
         let what = match self.names.get(&NoCase(&name.text)) {
             Some(Item::Pou(i)) => {
-                let (code, message, help) = match self.pous[*i].ast.kind {
+                let (code, message, help) = match self.pous[*i].source.kind() {
                     PouKind::Function => (
                         codes::TYPE_MISMATCH,
                         format!("'{}' is a FUNCTION and needs brackets", name.text),
@@ -444,8 +855,8 @@ impl<'a> Checker<'a, '_> {
         })
     }
 
-    /// The target of an assignment, `=>` or `VAR_IN_OUT`: a variable or an address.
-    pub(super) fn target(&mut self, node: &'a Node<Expr>) -> Target {
+    /// The target of an assignment, `=>` or `VAR_IN_OUT`: a variable, property or address.
+    pub(super) fn target(&mut self, node: &'a Node<Expr>) -> Target<'a> {
         match &node.value {
             Expr::Bad(reported) => Target::Bad(*reported),
             Expr::Address(address) => {
@@ -453,13 +864,18 @@ impl<'a> Checker<'a, '_> {
             }
             Expr::Variable(variable) => {
                 if let ast::VarBase::Name(name) = &variable.base {
-                    let is_enum = matches!(self.find_variable(&name.text), Ok(None))
+                    let is_enum = !self.has_value_name(&name.text)
                         && matches!(self.names.get(&NoCase(&name.text)), Some(Item::Type(_)));
                     if is_enum && !variable.steps.is_empty() {
                         return Target::NoPlace;
                     }
                 }
-                self.place(variable).map_or_else(Target::Bad, Target::Found)
+                match self.resolve_variable(&variable.base, &variable.steps) {
+                    Ok(ResolvedPlace::Place(found)) => Target::Found(found),
+                    Ok(ResolvedPlace::Property(prop)) => Target::Property(prop),
+                    Ok(ResolvedPlace::BareSuper(span)) => Target::BareSuper(span),
+                    Err(reported) => Target::Bad(reported),
+                }
             }
             Expr::Null => Target::Bad(self.report(
                 codes::NOT_SUPPORTED,
@@ -507,8 +923,10 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
-pub(super) enum Target {
+pub(super) enum Target<'a> {
     Found(Found),
+    Property(PropertyAccess<'a>),
+    BareSuper(Span),
     /// A value without a place, such as `a + b`.
     NoPlace,
     Bad(Reported),

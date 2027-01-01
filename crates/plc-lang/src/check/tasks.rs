@@ -131,12 +131,26 @@ fn resolve<'a>(checked: &Checked, tasks: &'a [TaskSpec]) -> Vec<ResolvedTask<'a>
 /// (directly or by forwarding to another POU that writes it).
 fn written_in_outs(checked: &Checked) -> Vec<HashSet<u32>> {
     let mut written = vec![HashSet::new(); checked.pous.len()];
-    for &PouId(id) in &checked.order {
-        let pou_idx = id as usize;
-        let pou = &checked.pous[pou_idx];
-        let mut set = HashSet::new();
-        collect_local_in_out_writes(&pou.body, pou_idx, checked, &written, &mut set);
-        written[pou_idx] = set;
+    let max_passes = if checked.has_dynamic_recursion {
+        checked.pous.len().max(1)
+    } else {
+        1
+    };
+    for _ in 0..max_passes {
+        let mut changed = false;
+        for &PouId(id) in &checked.order {
+            let pou_idx = id as usize;
+            let pou = &checked.pous[pou_idx];
+            let mut set = HashSet::new();
+            collect_local_in_out_writes(&pou.body, pou_idx, checked, &written, &mut set);
+            if set != written[pou_idx] {
+                written[pou_idx] = set;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
     }
     written
 }
@@ -276,15 +290,44 @@ fn collect_call_in_out_writes(
     out: &mut HashSet<u32>,
 ) {
     let pou = &checked.pous[pou_idx];
-    let callee_pou = match &call.target {
-        Target::Function(id) => Some(id.0 as usize),
+    let mut callees: Vec<usize> = Vec::new();
+    let conservative_all = match &call.target {
+        Target::Function(id) => {
+            callees.push(id.0 as usize);
+            false
+        }
         Target::Block(id, place) => {
             collect_place_expr_in_out_writes(place, pou_idx, checked, callee_written, out);
-            Some(id.0 as usize)
+            callees.push(id.0 as usize);
+            false
         }
         Target::Standard(_, place) => {
             collect_place_expr_in_out_writes(place, pou_idx, checked, callee_written, out);
-            None
+            true
+        }
+        Target::VirtualBlock { family, place, .. } => {
+            collect_place_expr_in_out_writes(place, pou_idx, checked, callee_written, out);
+            if let Some(fam) = checked.families.get(family.0 as usize) {
+                callees.extend(fam.versions.iter().map(|(_, c)| c.0 as usize));
+            }
+            callees.is_empty()
+        }
+        Target::Method {
+            family,
+            version,
+            place,
+        } => {
+            collect_place_expr_in_out_writes(place, pou_idx, checked, callee_written, out);
+            if let Some(id) = version {
+                callees.push(id.0 as usize);
+            } else if let Some(fam) = checked.families.get(family.0 as usize) {
+                callees.extend(fam.versions.iter().map(|(_, c)| c.0 as usize));
+            }
+            callees.is_empty()
+        }
+        Target::SuperBody(id) => {
+            callees.push(id.0 as usize);
+            false
         }
     };
     for arg in &call.arguments {
@@ -294,7 +337,10 @@ fn collect_call_in_out_writes(
             }
             Argument::InOut { variable, place } => {
                 collect_place_expr_in_out_writes(place, pou_idx, checked, callee_written, out);
-                let written = callee_pou.is_none_or(|c| callee_written[c].contains(variable));
+                let written = conservative_all
+                    || callees
+                        .iter()
+                        .any(|&c| callee_written[c].contains(variable));
                 if written {
                     if let Base::Local(i) = place.base {
                         if pou.variables.get(i as usize).map(|v| v.class) == Some(Class::InOut) {
@@ -575,6 +621,42 @@ fn walk_call(
             );
             None
         }
+        Target::VirtualBlock { place, .. }
+        | Target::Method {
+            version: None,
+            place,
+            ..
+        } => {
+            on_instance(place, call.span);
+            on_write(place, call.span, false, false);
+            walk_place_exprs(
+                place,
+                pou_idx,
+                checked,
+                in_out_writes,
+                on_write,
+                on_instance,
+            );
+            None
+        }
+        Target::Method {
+            version: Some(id),
+            place,
+            ..
+        } => {
+            on_instance(place, call.span);
+            on_write(place, call.span, false, false);
+            walk_place_exprs(
+                place,
+                pou_idx,
+                checked,
+                in_out_writes,
+                on_write,
+                on_instance,
+            );
+            Some(id.0 as usize)
+        }
+        Target::SuperBody(id) => Some(id.0 as usize),
     };
     let is_block_call = !matches!(call.target, Target::Function(_));
     for arg in &call.arguments {
@@ -632,6 +714,7 @@ fn output_bits(place: &Place, pou_idx: usize, checked: &Checked) -> Option<(u32,
         Base::Global(i) => checked.globals[i as usize].at?,
         Base::Local(i) => checked.pous[pou_idx].variables[i as usize].at?,
         Base::Program(pou, i) => checked.pous[pou.0 as usize].variables[i as usize].at?,
+        Base::This => return None,
     };
     if address.area != Area::Output {
         return None;
@@ -964,15 +1047,40 @@ fn check_torn_reads(checked: &Checked, tasks: &[ResolvedTask<'_>], problems: &mu
 
     let priority = |t: &ResolvedTask<'_>| (t.spec.every_scans, t.index);
 
-    // Step 2: for each whole-written variable, count part-read places per POU bottom-up.
+    // Step 2: for each whole-written variable, count part-read places per POU bottom-up
+    // (iterating to a fixpoint when dynamic recursion cycles exist).
+    let max_passes = if checked.has_dynamic_recursion {
+        checked.pous.len().max(1)
+    } else {
+        1
+    };
     for (var, writers) in whole_writers {
         let mut pou_reads: Vec<(u8, Option<(FileId, Span)>)> = vec![(0, None); checked.pous.len()];
-        for &PouId(id) in &checked.order {
-            let pou_idx = id as usize;
-            let file = checked.pous[pou_idx].file;
-            let res =
-                count_block_part_reads(&checked.pous[pou_idx].body, pou_idx, file, var, &pou_reads);
-            pou_reads[pou_idx] = res;
+        for _ in 0..max_passes {
+            let mut changed = false;
+            for &PouId(id) in &checked.order {
+                let pou_idx = id as usize;
+                let file = checked.pous[pou_idx].file;
+                let res = count_block_part_reads(
+                    &checked.pous[pou_idx].body,
+                    pou_idx,
+                    file,
+                    var,
+                    checked,
+                    &pou_reads,
+                );
+                if res.0 > pou_reads[pou_idx].0
+                    || (res.0 == pou_reads[pou_idx].0
+                        && pou_reads[pou_idx].1.is_none()
+                        && res.1.is_some())
+                {
+                    pou_reads[pou_idx] = res;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
         }
 
         for reader in tasks {
@@ -1057,11 +1165,12 @@ fn count_block_part_reads(
     pou_idx: usize,
     file: FileId,
     var: SharedVar,
+    checked: &Checked,
     pou_reads: &[(u8, Option<(FileId, Span)>)],
 ) -> (u8, Option<(FileId, Span)>) {
     let mut total = (0, None);
     for stmt in stmts {
-        let one = count_stmt_part_reads(stmt, pou_idx, file, var, pou_reads);
+        let one = count_stmt_part_reads(stmt, pou_idx, file, var, checked, pou_reads);
         total = add_reads(total, one);
         if total.0 >= 2 {
             break;
@@ -1075,14 +1184,31 @@ fn count_stmt_part_reads(
     pou_idx: usize,
     file: FileId,
     var: SharedVar,
+    checked: &Checked,
     pou_reads: &[(u8, Option<(FileId, Span)>)],
 ) -> (u8, Option<(FileId, Span)>) {
     match &stmt.kind {
         StatementKind::Assign { to, value } => {
             let mut direct = false;
             let mut calls = (0, None);
-            scan_place_indexes(to, pou_idx, var, pou_reads, &mut direct, &mut calls);
-            scan_expr_part_reads(value, pou_idx, var, pou_reads, &mut direct, &mut calls);
+            scan_place_indexes(
+                to,
+                pou_idx,
+                var,
+                checked,
+                pou_reads,
+                &mut direct,
+                &mut calls,
+            );
+            scan_expr_part_reads(
+                value,
+                pou_idx,
+                var,
+                checked,
+                pou_reads,
+                &mut direct,
+                &mut calls,
+            );
             let self_read = if direct {
                 (1, Some((file, stmt.span)))
             } else {
@@ -1093,7 +1219,15 @@ fn count_stmt_part_reads(
         StatementKind::Call(call) => {
             let mut direct = false;
             let mut calls = (0, None);
-            scan_call_part_reads(call, pou_idx, var, pou_reads, &mut direct, &mut calls);
+            scan_call_part_reads(
+                call,
+                pou_idx,
+                var,
+                checked,
+                pou_reads,
+                &mut direct,
+                &mut calls,
+            );
             let self_read = if direct {
                 (1, Some((file, stmt.span)))
             } else {
@@ -1104,7 +1238,15 @@ fn count_stmt_part_reads(
         StatementKind::Evaluate(expr) => {
             let mut direct = false;
             let mut calls = (0, None);
-            scan_expr_part_reads(expr, pou_idx, var, pou_reads, &mut direct, &mut calls);
+            scan_expr_part_reads(
+                expr,
+                pou_idx,
+                var,
+                checked,
+                pou_reads,
+                &mut direct,
+                &mut calls,
+            );
             let self_read = if direct {
                 (1, Some((file, stmt.span)))
             } else {
@@ -1119,12 +1261,12 @@ fn count_stmt_part_reads(
             let mut conds = (0, None);
             let mut best = (0, None);
             for (cond, body) in branches {
-                let c = count_expr_place(cond, pou_idx, file, var, pou_reads);
+                let c = count_expr_place(cond, pou_idx, file, var, checked, pou_reads);
                 conds = add_reads(conds, c);
-                let b = count_block_part_reads(body, pou_idx, file, var, pou_reads);
+                let b = count_block_part_reads(body, pou_idx, file, var, checked, pou_reads);
                 best = max_reads(best, add_reads(conds, b));
             }
-            let other = count_block_part_reads(otherwise, pou_idx, file, var, pou_reads);
+            let other = count_block_part_reads(otherwise, pou_idx, file, var, checked, pou_reads);
             max_reads(best, add_reads(conds, other))
         }
         StatementKind::Case {
@@ -1132,10 +1274,12 @@ fn count_stmt_part_reads(
             branches,
             otherwise,
         } => {
-            let sel = count_expr_place(selector, pou_idx, file, var, pou_reads);
-            let mut best = count_block_part_reads(otherwise, pou_idx, file, var, pou_reads);
+            let sel = count_expr_place(selector, pou_idx, file, var, checked, pou_reads);
+            let mut best =
+                count_block_part_reads(otherwise, pou_idx, file, var, checked, pou_reads);
             for branch in branches {
-                let b = count_block_part_reads(&branch.body, pou_idx, file, var, pou_reads);
+                let b =
+                    count_block_part_reads(&branch.body, pou_idx, file, var, checked, pou_reads);
                 best = max_reads(best, b);
             }
             add_reads(sel, best)
@@ -1145,9 +1289,33 @@ fn count_stmt_part_reads(
         } => {
             let mut direct = false;
             let mut calls = (0, None);
-            scan_expr_part_reads(from, pou_idx, var, pou_reads, &mut direct, &mut calls);
-            scan_expr_part_reads(to, pou_idx, var, pou_reads, &mut direct, &mut calls);
-            scan_expr_part_reads(by, pou_idx, var, pou_reads, &mut direct, &mut calls);
+            scan_expr_part_reads(
+                from,
+                pou_idx,
+                var,
+                checked,
+                pou_reads,
+                &mut direct,
+                &mut calls,
+            );
+            scan_expr_part_reads(
+                to,
+                pou_idx,
+                var,
+                checked,
+                pou_reads,
+                &mut direct,
+                &mut calls,
+            );
+            scan_expr_part_reads(
+                by,
+                pou_idx,
+                var,
+                checked,
+                pou_reads,
+                &mut direct,
+                &mut calls,
+            );
             let header = add_reads(
                 if direct {
                     (1, Some((file, stmt.span)))
@@ -1156,7 +1324,7 @@ fn count_stmt_part_reads(
                 },
                 calls,
             );
-            let body_reads = count_block_part_reads(body, pou_idx, file, var, pou_reads);
+            let body_reads = count_block_part_reads(body, pou_idx, file, var, checked, pou_reads);
             let in_loop = if body_reads.0 >= 1 {
                 (2, body_reads.1)
             } else {
@@ -1165,8 +1333,8 @@ fn count_stmt_part_reads(
             add_reads(header, in_loop)
         }
         StatementKind::While { condition, body } => {
-            let cond = count_expr_place(condition, pou_idx, file, var, pou_reads);
-            let body_reads = count_block_part_reads(body, pou_idx, file, var, pou_reads);
+            let cond = count_expr_place(condition, pou_idx, file, var, checked, pou_reads);
+            let body_reads = count_block_part_reads(body, pou_idx, file, var, checked, pou_reads);
             let both = add_reads(cond, body_reads);
             if both.0 >= 1 {
                 (2, both.1)
@@ -1175,8 +1343,8 @@ fn count_stmt_part_reads(
             }
         }
         StatementKind::Repeat { body, until } => {
-            let body_reads = count_block_part_reads(body, pou_idx, file, var, pou_reads);
-            let cond = count_expr_place(until, pou_idx, file, var, pou_reads);
+            let body_reads = count_block_part_reads(body, pou_idx, file, var, checked, pou_reads);
+            let cond = count_expr_place(until, pou_idx, file, var, checked, pou_reads);
             let both = add_reads(body_reads, cond);
             if both.0 >= 1 {
                 (2, both.1)
@@ -1193,11 +1361,20 @@ fn count_expr_place(
     pou_idx: usize,
     file: FileId,
     var: SharedVar,
+    checked: &Checked,
     pou_reads: &[(u8, Option<(FileId, Span)>)],
 ) -> (u8, Option<(FileId, Span)>) {
     let mut direct = false;
     let mut calls = (0, None);
-    scan_expr_part_reads(expr, pou_idx, var, pou_reads, &mut direct, &mut calls);
+    scan_expr_part_reads(
+        expr,
+        pou_idx,
+        var,
+        checked,
+        pou_reads,
+        &mut direct,
+        &mut calls,
+    );
     let self_read = if direct {
         (1, Some((file, expr.span)))
     } else {
@@ -1210,6 +1387,7 @@ fn scan_place_indexes(
     place: &Place,
     pou_idx: usize,
     var: SharedVar,
+    checked: &Checked,
     pou_reads: &[(u8, Option<(FileId, Span)>)],
     direct: &mut bool,
     calls: &mut (u8, Option<(FileId, Span)>),
@@ -1217,7 +1395,7 @@ fn scan_place_indexes(
     for step in &place.steps {
         if let Step::Index(indexes) = step {
             for idx in indexes {
-                scan_expr_part_reads(idx, pou_idx, var, pou_reads, direct, calls);
+                scan_expr_part_reads(idx, pou_idx, var, checked, pou_reads, direct, calls);
             }
         }
     }
@@ -1227,6 +1405,7 @@ fn scan_expr_part_reads(
     expr: &Expression,
     pou_idx: usize,
     var: SharedVar,
+    checked: &Checked,
     pou_reads: &[(u8, Option<(FileId, Span)>)],
     direct: &mut bool,
     calls: &mut (u8, Option<(FileId, Span)>),
@@ -1237,26 +1416,26 @@ fn scan_expr_part_reads(
             if place_matches_part(place, pou_idx, var) {
                 *direct = true;
             }
-            scan_place_indexes(place, pou_idx, var, pou_reads, direct, calls);
+            scan_place_indexes(place, pou_idx, var, checked, pou_reads, direct, calls);
         }
         ExpressionKind::Negate(inner)
         | ExpressionKind::Not(inner)
         | ExpressionKind::Convert(inner)
         | ExpressionKind::ConvertTo(inner) => {
-            scan_expr_part_reads(inner, pou_idx, var, pou_reads, direct, calls);
+            scan_expr_part_reads(inner, pou_idx, var, checked, pou_reads, direct, calls);
         }
         ExpressionKind::Chain { first, rest } => {
-            scan_expr_part_reads(first, pou_idx, var, pou_reads, direct, calls);
+            scan_expr_part_reads(first, pou_idx, var, checked, pou_reads, direct, calls);
             for link in rest {
-                scan_expr_part_reads(&link.right, pou_idx, var, pou_reads, direct, calls);
+                scan_expr_part_reads(&link.right, pou_idx, var, checked, pou_reads, direct, calls);
             }
         }
         ExpressionKind::Call(call) => {
-            scan_call_part_reads(call, pou_idx, var, pou_reads, direct, calls);
+            scan_call_part_reads(call, pou_idx, var, checked, pou_reads, direct, calls);
         }
         ExpressionKind::Standard { arguments, .. } => {
             for arg in arguments {
-                scan_expr_part_reads(arg, pou_idx, var, pou_reads, direct, calls);
+                scan_expr_part_reads(arg, pou_idx, var, checked, pou_reads, direct, calls);
             }
         }
     }
@@ -1266,36 +1445,65 @@ fn scan_call_part_reads(
     call: &Call,
     pou_idx: usize,
     var: SharedVar,
+    checked: &Checked,
     pou_reads: &[(u8, Option<(FileId, Span)>)],
     direct: &mut bool,
     calls: &mut (u8, Option<(FileId, Span)>),
 ) {
+    let family_reads = |family: super::super::tree::FamilyId| {
+        let mut worst = (0, None);
+        if let Some(fam) = checked.families.get(family.0 as usize) {
+            for &(_, callable) in &fam.versions {
+                worst = max_reads(worst, pou_reads[callable.0 as usize]);
+            }
+        }
+        worst
+    };
     match &call.target {
         Target::Function(id) => {
             *calls = add_reads(*calls, pou_reads[id.0 as usize]);
         }
         Target::Block(id, place) => {
-            scan_place_indexes(place, pou_idx, var, pou_reads, direct, calls);
+            scan_place_indexes(place, pou_idx, var, checked, pou_reads, direct, calls);
             *calls = add_reads(*calls, pou_reads[id.0 as usize]);
         }
         Target::Standard(_, place) => {
-            scan_place_indexes(place, pou_idx, var, pou_reads, direct, calls);
+            scan_place_indexes(place, pou_idx, var, checked, pou_reads, direct, calls);
+        }
+        Target::VirtualBlock { family, place, .. } => {
+            scan_place_indexes(place, pou_idx, var, checked, pou_reads, direct, calls);
+            *calls = add_reads(*calls, family_reads(*family));
+        }
+        Target::Method {
+            family,
+            version,
+            place,
+        } => {
+            scan_place_indexes(place, pou_idx, var, checked, pou_reads, direct, calls);
+            if let Some(id) = version {
+                *calls = add_reads(*calls, pou_reads[id.0 as usize]);
+            } else {
+                *calls = add_reads(*calls, family_reads(*family));
+            }
+        }
+        Target::SuperBody(id) => {
+            *calls = add_reads(*calls, pou_reads[id.0 as usize]);
         }
     }
     for arg in &call.arguments {
         match arg {
             Argument::Input { value, .. } => {
-                scan_expr_part_reads(value, pou_idx, var, pou_reads, direct, calls);
+                scan_expr_part_reads(value, pou_idx, var, checked, pou_reads, direct, calls);
             }
             Argument::InOut { place, .. } => {
                 if place_matches_part(place, pou_idx, var) {
                     *direct = true;
                 }
-                scan_place_indexes(place, pou_idx, var, pou_reads, direct, calls);
+                scan_place_indexes(place, pou_idx, var, checked, pou_reads, direct, calls);
             }
         }
     }
     for output in &call.outputs {
-        scan_place_indexes(&output.to, pou_idx, var, pou_reads, direct, calls);
+        scan_place_indexes(&output.to, pou_idx, var, checked, pou_reads, direct, calls);
     }
 }

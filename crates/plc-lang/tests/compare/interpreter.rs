@@ -340,6 +340,7 @@ impl<'a> Interpreter<'a> {
                 };
                 (found, place.ty)
             }
+            Base::This => panic!("THIS is not supported in compare interpreter until step 2.3"),
         };
         for step in &place.steps {
             match (step, types.get(ty)) {
@@ -434,6 +435,7 @@ impl<'a> Interpreter<'a> {
                 format!("{class:?} of a {:?}", pou.kind)
             }
             Base::Program(..) => "a variable of a PROGRAM".to_string(),
+            Base::This => "THIS".to_string(),
         };
         self.saw(&format!("{what} {base}"));
         self.saw(&format!("{what} type {}", self.type_name(place.ty)));
@@ -672,7 +674,7 @@ impl<'a> Interpreter<'a> {
                 &self.checked.pous[self.frames.last().expect("a frame").pou].variables[i as usize]
             }
             Base::Program(pou, i) => &self.checked.pous[pou.0 as usize].variables[i as usize],
-            Base::Io(_) => panic!("an alarm with an address"),
+            Base::Io(_) | Base::This => panic!("an alarm with an address"),
         };
         variable.alarm.as_ref().expect("its properties").needs_ack
     }
@@ -682,6 +684,11 @@ impl<'a> Interpreter<'a> {
             Target::Function(_) => None,
             Target::Block(_, place) | Target::Standard(_, place) => {
                 Some((self.place(place)?, place.ty))
+            }
+            Target::VirtualBlock { .. } | Target::SuperBody(_) | Target::Method { .. } => {
+                panic!(
+                    "virtual/method calls are not supported in compare interpreter until step 2.3"
+                )
             }
         };
         let mut inputs = Vec::new();

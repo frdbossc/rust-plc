@@ -466,6 +466,7 @@ impl<'a> TaskWorker<'a> {
                 },
                 place.ty,
             ),
+            Base::This => panic!("THIS is not supported in compare/tasks until step 2.3"),
         };
         for step in &place.steps {
             match (step, types.get(ty)) {
@@ -705,6 +706,9 @@ impl<'a> TaskWorker<'a> {
             Target::Block(_, place) | Target::Standard(_, place) => {
                 Some((self.place(place)?, place.ty))
             }
+            Target::VirtualBlock { .. } | Target::SuperBody(_) | Target::Method { .. } => {
+                panic!("virtual/method calls are not supported in compare/tasks until step 2.3")
+            }
         };
         let mut inputs = Vec::new();
         let mut in_outs = BTreeMap::new();
@@ -740,7 +744,7 @@ impl<'a> TaskWorker<'a> {
                             Base::Program(pou, i) => {
                                 &self.checked.pous[pou.0 as usize].variables[i as usize]
                             }
-                            Base::Io(_) => panic!("alarm at IO"),
+                            Base::Io(_) | Base::This => panic!("alarm at IO"),
                         };
                         let needs_ack = variable.alarm.as_ref().expect("alarm props").needs_ack;
                         blocks::alarm(&mut members, self.now, needs_ack);

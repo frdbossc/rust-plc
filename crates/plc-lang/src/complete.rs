@@ -4,13 +4,15 @@
 //! [`reported`](super::reported) already makes sure that nothing is left out without an error.
 //! This finds what that can't see, and it knows nothing of how the checker works: it counts.
 
+use std::collections::HashSet;
+
 use plc_vm::Block;
 
-use super::ast::{self, Node, Part, SectionKind, Stmt};
+use super::ast::{self, AccessorKind, Modifier, Node, Part, SectionKind, Stmt};
 use super::source::{FileId, Span};
 use super::tree::{
-    Argument, Call, Checked, Expression, ExpressionKind, Place, Statement, StatementKind, Step,
-    Target, Variable,
+    Argument, Call, Checked, Expression, ExpressionKind, FamilyId, Place, Pou, PouId, PouRole,
+    Statement, StatementKind, Step, Target, Variable,
 };
 use super::types::{Type, TypeId};
 use super::Parsed;
@@ -34,6 +36,7 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
         .flat_map(|file| file.parts.iter().map(|part| (file.file, part)));
     let mut globals = 0;
     let mut pous = checked.pous.iter();
+    let mut private_families: HashSet<FamilyId> = HashSet::new();
     for (file, part) in parts {
         match part {
             Part::Section(section) => globals += names(section),
@@ -42,35 +45,175 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
                 return Some((file, iface.name.span, "an INTERFACE is missing".to_string()));
             }
             Part::Pou(pou) => {
-                if !pou.modifiers.is_empty()
-                    || pou.extends.is_some()
-                    || !pou.implements.is_empty()
-                    || !pou.methods.is_empty()
-                    || !pou.properties.is_empty()
-                {
+                if !pou.implements.is_empty() {
                     return Some((
                         file,
                         pou.name.span,
-                        format!("members or inheritance of '{}' are missing", pou.name.text),
+                        format!("IMPLEMENTS of '{}' is missing", pou.name.text),
                     ));
                 }
                 let source = in_source(pou);
                 let Some(made) = pous.next() else {
                     return Some((file, pou.name.span, "a POU is missing".to_string()));
                 };
-                let mut seen = Seen::default();
-                seen.statements(&made.body);
-                seen.count.variables = made.variables.len();
-                // Everything has a type, or else it was left out somewhere.
-                let is_unknown = |v: &Variable| is_incomplete(v, checked);
-                seen.unknown |= made.variables.iter().any(is_unknown);
-                if seen.count != source || seen.unknown {
-                    let what = format!(
-                        "a part of '{}' is missing ({source:?}, {:?}, unknown: {})",
-                        pou.name.text, seen.count, seen.unknown
-                    );
-                    return Some((file, pou.name.span, what));
+                if made.role != PouRole::TopLevel {
+                    return Some((
+                        file,
+                        pou.name.span,
+                        format!("POU '{}' has the wrong role", pou.name.text),
+                    ));
                 }
+                if pou.extends.is_some() != made.extends.is_some() {
+                    return Some((
+                        file,
+                        pou.name.span,
+                        format!("EXTENDS of '{}' is missing or unexpected", pou.name.text),
+                    ));
+                }
+                if let Some(err) =
+                    check_pou(file, pou.name.span, &pou.name.text, source, made, checked)
+                {
+                    return Some(err);
+                }
+                for method in &pou.methods {
+                    let Some(made_m) = pous.next() else {
+                        return Some((
+                            file,
+                            method.name.span,
+                            format!("METHOD '{}' is missing", method.name.text),
+                        ));
+                    };
+                    let PouRole::Method { family, .. } = made_m.role else {
+                        return Some((
+                            file,
+                            method.name.span,
+                            format!("METHOD '{}' has the wrong role", method.name.text),
+                        ));
+                    };
+                    if method
+                        .modifiers
+                        .iter()
+                        .any(|m| m.value == Modifier::Private)
+                    {
+                        private_families.insert(family);
+                    }
+                    if let Some(err) = check_pou(
+                        file,
+                        method.name.span,
+                        &method.name.text,
+                        in_method(method),
+                        made_m,
+                        checked,
+                    ) {
+                        return Some(err);
+                    }
+                }
+                for prop in &pou.properties {
+                    let prop_private = prop.modifiers.iter().any(|m| m.value == Modifier::Private);
+                    for acc in &prop.accessors {
+                        let Some(made_a) = pous.next() else {
+                            return Some((
+                                file,
+                                acc.keyword,
+                                format!(
+                                    "{} of PROPERTY '{}' is missing",
+                                    acc.kind.text(),
+                                    prop.name.text
+                                ),
+                            ));
+                        };
+                        let family = match (acc.kind, made_a.role) {
+                            (AccessorKind::Get, PouRole::PropertyGet { family, .. })
+                            | (AccessorKind::Set, PouRole::PropertySet { family, .. }) => family,
+                            _ => {
+                                return Some((
+                                    file,
+                                    acc.keyword,
+                                    format!(
+                                        "{} of PROPERTY '{}' has the wrong role",
+                                        acc.kind.text(),
+                                        prop.name.text
+                                    ),
+                                ));
+                            }
+                        };
+                        if prop_private
+                            || acc.modifiers.iter().any(|m| m.value == Modifier::Private)
+                        {
+                            private_families.insert(family);
+                        }
+                        if let Some(err) = check_pou(
+                            file,
+                            acc.keyword,
+                            &prop.name.text,
+                            in_accessor(acc),
+                            made_a,
+                            checked,
+                        ) {
+                            return Some(err);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(extra) = pous.next() {
+        return Some((
+            extra.file,
+            extra.span,
+            format!("unexpected extra POU '{}'", extra.name),
+        ));
+    }
+    for (fam_idx, family) in checked.families.iter().enumerate() {
+        let fam_id = FamilyId(fam_idx as u32);
+        let root = family.root.0 as usize;
+        if root >= checked.pous.len() {
+            return Some((
+                FileId(0),
+                Span::default(),
+                format!("family '{}' has an invalid root", family.name),
+            ));
+        }
+        let mut covered: HashSet<PouId> = HashSet::new();
+        for &(block, callable) in &family.versions {
+            let (b, c) = (block.0 as usize, callable.0 as usize);
+            if b >= checked.pous.len()
+                || c >= checked.pous.len()
+                || checked.pous[b].is_abstract
+                || checked.pous[c].is_abstract
+            {
+                return Some((
+                    checked.pous[root].file,
+                    checked.pous[root].span,
+                    format!(
+                        "family '{}' has an invalid or abstract version",
+                        family.name
+                    ),
+                ));
+            }
+            covered.insert(block);
+        }
+        // Every concrete block that is or extends `family.root` must have a function in the
+        // family (for a PRIVATE family, only `root` itself when concrete).
+        let is_private = private_families.contains(&fam_id);
+        for (idx, pou) in checked.pous.iter().enumerate() {
+            if pou.role != PouRole::TopLevel || pou.block.is_none() || pou.is_abstract {
+                continue;
+            }
+            let fits = if is_private {
+                idx == root
+            } else {
+                block_extends(checked, idx, root)
+            };
+            if fits && !covered.contains(&PouId(idx as u32)) {
+                return Some((
+                    pou.file,
+                    pou.span,
+                    format!(
+                        "concrete block '{}' has no function in family '{}'",
+                        pou.name, family.name
+                    ),
+                ));
             }
         }
     }
@@ -79,6 +222,53 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
     let unknown = checked.globals.iter().any(|v| is_incomplete(v, checked));
     (checked.globals.len() != globals || unknown)
         .then(|| (file, span, "a global variable is missing".to_string()))
+}
+
+fn block_extends(checked: &Checked, mut derived: usize, base: usize) -> bool {
+    let mut steps = 0;
+    loop {
+        if derived == base {
+            return true;
+        }
+        steps += 1;
+        if steps > checked.pous.len() {
+            return false;
+        }
+        match checked.pous[derived].extends {
+            Some(parent) => derived = parent.0 as usize,
+            None => return false,
+        }
+    }
+}
+
+fn check_pou(
+    file: FileId,
+    span: Span,
+    name: &str,
+    source: Count,
+    made: &Pou,
+    checked: &Checked,
+) -> Option<Missing> {
+    if made.variables.len() < made.inherited_vars {
+        return Some((
+            file,
+            span,
+            format!("'{name}' has fewer variables than inherited_vars"),
+        ));
+    }
+    let mut seen = Seen::default();
+    seen.statements(&made.body, checked.families.len());
+    seen.count.variables = made.variables.len() - made.inherited_vars;
+    let is_unknown = |v: &Variable| is_incomplete(v, checked);
+    seen.unknown |= made.variables.iter().any(is_unknown);
+    if seen.count != source || seen.unknown {
+        let what = format!(
+            "a part of '{name}' is missing ({source:?}, {:?}, unknown: {})",
+            seen.count, seen.unknown
+        );
+        return Some((file, span, what));
+    }
+    None
 }
 
 /// Without a type, or an `ALARM` without its text.
@@ -106,6 +296,27 @@ fn in_source(pou: &ast::Pou) -> Count {
         ..Count::default()
     };
     count_statements(&pou.body, &mut count);
+    count
+}
+
+fn in_method(method: &ast::Method) -> Count {
+    let sections: usize = method.sections.iter().map(names).sum();
+    let mut count = Count {
+        variables: sections + usize::from(method.result.is_some()),
+        ..Count::default()
+    };
+    count_statements(&method.body, &mut count);
+    count
+}
+
+fn in_accessor(accessor: &ast::Accessor) -> Count {
+    let sections: usize = accessor.sections.iter().map(names).sum();
+    let mut count = Count {
+        // GET has implicit Result variable 0; SET has implicit Input variable 0.
+        variables: sections + 1,
+        ..Count::default()
+    };
+    count_statements(&accessor.body, &mut count);
     count
 }
 
@@ -161,51 +372,53 @@ struct Seen {
 }
 
 impl Seen {
-    fn statements(&mut self, statements: &[Statement]) {
+    fn statements(&mut self, statements: &[Statement], family_count: usize) {
         for statement in statements {
             self.count.statements += 1;
             match &statement.kind {
                 StatementKind::Assign { to, value } => {
-                    self.place(to);
-                    self.expression(value);
+                    self.place(to, family_count);
+                    self.expression(value, family_count);
                 }
-                StatementKind::Call(call) => self.call(call),
-                StatementKind::Evaluate(value) => self.expression(value),
+                StatementKind::Call(call) => self.call(call, family_count),
+                StatementKind::Evaluate(value) => self.expression(value, family_count),
                 StatementKind::If {
                     branches,
                     otherwise,
                 } => {
                     for (condition, body) in branches {
-                        self.expression(condition);
-                        self.statements(body);
+                        self.expression(condition, family_count);
+                        self.statements(body, family_count);
                     }
-                    self.statements(otherwise);
+                    self.statements(otherwise, family_count);
                 }
                 StatementKind::Case {
                     selector,
                     branches,
                     otherwise,
                 } => {
-                    self.expression(selector);
+                    self.expression(selector, family_count);
                     for branch in branches {
                         self.count.labels += branch.ranges.len();
-                        self.statements(&branch.body);
+                        self.statements(&branch.body, family_count);
                     }
-                    self.statements(otherwise);
+                    self.statements(otherwise, family_count);
                 }
                 StatementKind::For {
                     from, to, by, body, ..
                 } => {
-                    [from, to, by].into_iter().for_each(|e| self.expression(e));
-                    self.statements(body);
+                    [from, to, by]
+                        .into_iter()
+                        .for_each(|e| self.expression(e, family_count));
+                    self.statements(body, family_count);
                 }
                 StatementKind::While { condition, body } => {
-                    self.expression(condition);
-                    self.statements(body);
+                    self.expression(condition, family_count);
+                    self.statements(body, family_count);
                 }
                 StatementKind::Repeat { body, until } => {
-                    self.statements(body);
-                    self.expression(until);
+                    self.statements(body, family_count);
+                    self.expression(until, family_count);
                 }
                 StatementKind::Exit | StatementKind::Continue | StatementKind::Return => {}
             }
@@ -216,51 +429,61 @@ impl Seen {
         self.unknown |= ty.is_unknown();
     }
 
-    fn place(&mut self, place: &Place) {
+    fn place(&mut self, place: &Place, family_count: usize) {
         self.ty(place.ty);
         for step in &place.steps {
             if let Step::Index(indexes) = step {
-                indexes.iter().for_each(|index| self.expression(index));
+                indexes
+                    .iter()
+                    .for_each(|index| self.expression(index, family_count));
             }
         }
     }
 
-    fn call(&mut self, call: &Call) {
+    fn call(&mut self, call: &Call, family_count: usize) {
         match &call.target {
-            Target::Function(_) => {}
-            Target::Block(_, place) | Target::Standard(_, place) => self.place(place),
+            Target::Function(_) | Target::SuperBody(_) => {}
+            Target::Block(_, place) | Target::Standard(_, place) => {
+                self.place(place, family_count);
+            }
+            Target::VirtualBlock { family, place, .. } | Target::Method { family, place, .. } => {
+                self.unknown |= (family.0 as usize) >= family_count;
+                self.place(place, family_count);
+            }
         }
         for argument in &call.arguments {
             match argument {
-                Argument::Input { value, .. } => self.expression(value),
-                Argument::InOut { place, .. } => self.place(place),
+                Argument::Input { value, .. } => self.expression(value, family_count),
+                Argument::InOut { place, .. } => self.place(place, family_count),
             }
         }
         for output in &call.outputs {
             self.ty(output.ty);
-            self.place(&output.to);
+            self.place(&output.to, family_count);
         }
     }
 
-    fn expression(&mut self, e: &Expression) {
+    fn expression(&mut self, e: &Expression, family_count: usize) {
         self.ty(e.ty);
         match &e.kind {
             ExpressionKind::Const(_) => {}
-            ExpressionKind::Load(place) => self.place(place),
+            ExpressionKind::Load(place) => self.place(place, family_count),
             ExpressionKind::Negate(inner)
             | ExpressionKind::Not(inner)
             | ExpressionKind::Convert(inner)
-            | ExpressionKind::ConvertTo(inner) => self.expression(inner),
+            | ExpressionKind::ConvertTo(inner) => self.expression(inner, family_count),
             ExpressionKind::Chain { first, rest } => {
-                self.expression(first);
+                self.expression(first, family_count);
                 for link in rest {
                     self.ty(link.ty);
-                    self.expression(&link.right);
+                    self.expression(&link.right, family_count);
                 }
             }
-            ExpressionKind::Call(call) => self.call(call),
+            ExpressionKind::Call(call) => self.call(call, family_count),
             ExpressionKind::Standard { arguments, .. } => {
-                arguments.iter().for_each(|a| self.expression(a));
+                arguments
+                    .iter()
+                    .for_each(|a| self.expression(a, family_count));
             }
         }
     }

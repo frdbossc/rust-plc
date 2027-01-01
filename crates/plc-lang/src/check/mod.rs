@@ -14,15 +14,17 @@ mod constants;
 mod declarations;
 mod expressions;
 mod graph;
+mod oop;
 mod places;
 mod statements;
 mod tasks;
 
 use std::collections::{HashMap, HashSet};
 
-use plc_vm::memory::{MAX_CALLS, MAX_TYPE_DEPTH};
+use plc_vm::memory::MAX_TYPE_DEPTH;
 
 use alarms::ALARM_CLASS_INDEX;
+use oop::{BlockMembers, CallSite, PouSource};
 
 use super::ast::{self, Node, PouKind, SectionKind};
 use super::codes;
@@ -31,7 +33,7 @@ use super::literal::Value;
 use super::names::{similar, NoCase};
 use super::reported::{Outcome, Reported, Reports};
 use super::source::{FileId, Problem, Span};
-use super::tree::{self, Checked, Class, PouId};
+use super::tree::{self, Checked, Class, FamilyId, FamilyInfo, PouId, PouRole};
 use super::types::{Start, TypeId, TypeTable};
 use super::{Parsed, Sources, TaskSpec};
 
@@ -48,8 +50,10 @@ pub fn check_with_tasks(
 ) -> (Checked, Vec<Problem>) {
     let mut checker = Checker::new(sources);
     checker.declare(parsed);
+    checker.resolve_extends();
     checker.declare_variables();
     checker.start_values();
+    checker.resolve_members_and_families();
     checker.statements();
     checker.call_order(parsed, tasks);
     checker.finish(tasks)
@@ -126,12 +130,22 @@ struct VarInfo<'a> {
     depth: usize,
     /// The POUs that call this instance or pass it on.
     used_in: Vec<usize>,
+    /// For an inherited variable on a derived `FUNCTION_BLOCK`, the original `(block_pou, var_index)`.
+    origin: Option<(usize, usize)>,
 }
 
 struct PouInfo<'a> {
     file: FileId,
-    ast: &'a ast::Pou,
+    source: PouSource<'a>,
+    role: PouRole,
     block: Option<TypeId>,
+    extends: Option<usize>,
+    extends_error: Option<Reported>,
+    is_abstract: bool,
+    is_final: bool,
+    body_family: Option<FamilyId>,
+    inherited_vars: usize,
+    called_super: bool,
     names: HashMap<NoCase<'a>, Local>,
     variables: Vec<VarInfo<'a>>,
     /// Positions of the `VAR_IN_OUT`, and of these and the inputs.
@@ -141,7 +155,15 @@ struct PouInfo<'a> {
     wrong_parameters: Option<Reported>,
     /// The POUs it calls, with the place of the first call of each.
     calls: Vec<(usize, Span)>,
+    /// Classified call sites for per-block recursion and dynamic dispatch (chapter 17).
+    call_sites: Vec<CallSite>,
     body: Vec<tree::Statement>,
+}
+
+impl<'a> PouInfo<'a> {
+    pub(super) fn name(&self) -> &'a ast::Name {
+        self.source.name()
+    }
 }
 
 struct Checker<'a, 's> {
@@ -154,6 +176,14 @@ struct Checker<'a, 's> {
     type_infos: Vec<TypeInfo<'a>>,
     globals: Vec<VarInfo<'a>>,
     pous: Vec<PouInfo<'a>>,
+    /// Effective method & property tables per `FUNCTION_BLOCK` POU index.
+    block_members: HashMap<usize, BlockMembers<'a>>,
+    /// All `FUNCTION_BLOCK` POU indices in base-before-derived topological order.
+    fb_order: Vec<usize>,
+    /// Virtual dispatch families (methods, property accessors, polymorphic bodies).
+    families: Vec<FamilyInfo>,
+    /// Whether any call path can recurse dynamically (R-17.6.2).
+    has_dynamic_recursion: bool,
 
     // Where the checker is
     file: FileId,
@@ -168,8 +198,6 @@ struct Checker<'a, 's> {
     loop_variables: Vec<usize>,
     loops: usize,
 
-    /// Which POU calls which, to have each pair once.
-    called: HashSet<(usize, usize)>,
     /// Names without a declaration that have an error already, by POU.
     undeclared: HashMap<(Option<usize>, NoCase<'a>), Reported>,
     /// The type that the value at this place gets, when that is known.
@@ -193,6 +221,10 @@ impl<'a, 's> Checker<'a, 's> {
             type_infos: Vec::new(),
             globals: Vec::new(),
             pous: Vec::new(),
+            block_members: HashMap::new(),
+            fb_order: Vec::new(),
+            families: Vec::new(),
+            has_dynamic_recursion: false,
             file: FileId(0),
             pou: None,
             in_constant: false,
@@ -200,7 +232,6 @@ impl<'a, 's> Checker<'a, 's> {
             met: 0,
             loop_variables: Vec::new(),
             loops: 0,
-            called: HashSet::new(),
             undeclared: HashMap::new(),
             wanted: None,
             order: Vec::new(),
@@ -279,9 +310,9 @@ impl<'a, 's> Checker<'a, 's> {
         }
     }
 
-    /// The local variable with this name, or else the global one. An error when it is a wrong
-    /// `VAR_EXTERNAL`.
-    fn find_variable(&self, name: &str) -> Outcome<Option<VarRef>> {
+    /// The local variable of the current POU, or else of its owning `FUNCTION_BLOCK`.
+    /// Does NOT search globals (so block properties/methods can take precedence over globals).
+    fn find_local_or_block_variable(&self, name: &str) -> Outcome<Option<VarRef>> {
         if let Some(pou) = self.pou {
             match self.pous[pou].names.get(&NoCase(name)) {
                 Some(Local::Variable(i)) => return Ok(Some(VarRef::Local(pou, *i))),
@@ -289,6 +320,23 @@ impl<'a, 's> Checker<'a, 's> {
                 Some(Local::Wrong(reported, _)) => return Err(*reported),
                 None => {}
             }
+            if let Some(owner) = self.current_owner_block().filter(|&o| o != pou) {
+                match self.pous[owner].names.get(&NoCase(name)) {
+                    Some(Local::Variable(i)) => return Ok(Some(VarRef::Local(owner, *i))),
+                    Some(Local::External(global)) => return Ok(Some(VarRef::Global((*global)?))),
+                    Some(Local::Wrong(reported, _)) => return Err(*reported),
+                    None => {}
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The local/block variable with this name, or else the global one. An error when it is a
+    /// wrong `VAR_EXTERNAL`.
+    fn find_variable(&self, name: &str) -> Outcome<Option<VarRef>> {
+        if let Some(var) = self.find_local_or_block_variable(name)? {
+            return Ok(Some(var));
         }
         Ok(match self.item(name)? {
             Some(Item::Global(i)) => Some(VarRef::Global(i)),
@@ -373,7 +421,10 @@ impl<'a, 's> Checker<'a, 's> {
     /// Which POU calls which: recursion, depth and order.
     fn call_order(&mut self, parsed: &[Parsed], tasks: &[TaskSpec]) {
         let programs: Vec<usize> = (0..self.pous.len())
-            .filter(|i| self.pous[*i].ast.kind == PouKind::Program)
+            .filter(|i| {
+                self.pous[*i].source.is_top_level()
+                    && self.pous[*i].source.kind() == PouKind::Program
+            })
             .collect();
         if programs.is_empty() && parsed.iter().all(|file| file.problems.is_empty()) {
             self.file = FileId(0);
@@ -385,13 +436,13 @@ impl<'a, 's> Checker<'a, 's> {
             for extra in programs.iter().skip(1) {
                 let (first, extra) = (&self.pous[programs[0]], &self.pous[*extra]);
                 self.file = extra.file;
-                let place = self.place_text(first.file, first.ast.name.span);
+                let place = self.place_text(first.file, first.name().span);
                 let message = format!(
                     "there is already a PROGRAM: '{}' on {place}. Make this a FUNCTION_BLOCK or \
                      put each PROGRAM in [[tasks]] in machine.toml",
-                    first.ast.name.text
+                    first.name().text
                 );
-                self.report(codes::NOT_ONE_PROGRAM, extra.ast.name.span, message);
+                self.report(codes::NOT_ONE_PROGRAM, extra.name().span, message);
             }
         } else {
             for extra in programs.iter().skip(plc_vm::memory::MAX_PROGRAMS) {
@@ -399,15 +450,15 @@ impl<'a, 's> Checker<'a, 's> {
                 self.file = extra.file;
                 let message = format!(
                     "PROGRAM '{}' is one too many; a project has at most {} PROGRAMs",
-                    extra.ast.name.text,
+                    extra.name().text,
                     plc_vm::memory::MAX_PROGRAMS
                 );
-                self.report(codes::NOT_ONE_PROGRAM, extra.ast.name.span, message);
+                self.report(codes::NOT_ONE_PROGRAM, extra.name().span, message);
             }
             let mut in_tasks: HashSet<String> = HashSet::new();
             let prog_names: HashSet<String> = programs
                 .iter()
-                .map(|&i| self.pous[i].ast.name.text.to_ascii_lowercase())
+                .map(|&i| self.pous[i].name().text.to_ascii_lowercase())
                 .collect();
             for task in tasks {
                 for name in &task.programs {
@@ -428,57 +479,18 @@ impl<'a, 's> Checker<'a, 's> {
             }
             for &prog in &programs {
                 let p = &self.pous[prog];
-                if !in_tasks.contains(&p.ast.name.text.to_ascii_lowercase()) {
+                if !in_tasks.contains(&p.name().text.to_ascii_lowercase()) {
                     self.file = p.file;
                     let message = format!(
                         "PROGRAM '{}' stands in no task, so it would never run",
-                        p.ast.name.text
+                        p.name().text
                     );
-                    self.report(codes::NOT_ONE_PROGRAM, p.ast.name.span, message);
+                    self.report(codes::NOT_ONE_PROGRAM, p.name().span, message);
                 }
             }
         }
 
-        let edges: Vec<Vec<usize>> = self
-            .pous
-            .iter()
-            .map(|pou| pou.calls.iter().map(|(callee, _)| *callee).collect())
-            .collect();
-        let components = graph::components(&edges);
-        let mut depth = vec![1; self.pous.len()];
-        let mut too_deep = false;
-        for &pou in &components.order {
-            self.file = self.pous[pou].file;
-            for (callee, span) in self.pous[pou].calls.clone() {
-                let name = self.pous[callee].ast.name.text.clone();
-                if components.of[callee] == components.of[pou] {
-                    let message = if callee == pou {
-                        format!("'{name}' calls itself")
-                    } else {
-                        let caller = &self.pous[pou].ast.name.text;
-                        format!("'{name}' calls '{caller}' again, directly or through others")
-                    };
-                    self.report(codes::RECURSION, span, message);
-                    self.help("a loop can do this work: FOR or WHILE");
-                    continue;
-                }
-                let below = depth[callee] + 1;
-                if below > MAX_CALLS && !std::mem::replace(&mut too_deep, true) {
-                    let message =
-                        format!("this is a row of more than {MAX_CALLS} POUs that call each other");
-                    self.report(codes::CALLS_TOO_DEEP, span, message);
-                }
-                depth[pou] = depth[pou].max(below);
-            }
-        }
-        let is_program = |i: &usize| self.pous[*i].ast.kind == PouKind::Program;
-        let (last, first): (Vec<usize>, Vec<usize>) =
-            components.order.iter().partition(|i| is_program(i));
-        self.order = first
-            .into_iter()
-            .chain(last)
-            .map(|i| PouId(i as u32))
-            .collect();
+        self.check_call_graphs();
     }
 
     fn finish(mut self, tasks: &[TaskSpec]) -> (Checked, Vec<Problem>) {
@@ -488,6 +500,7 @@ impl<'a, 's> Checker<'a, 's> {
             .any(|p| severity(p.code) == Severity::Error);
         if !has_errors {
             self.unused_instances();
+            self.check_super_not_called();
         }
         self.check_types();
         let variables = |infos: Vec<VarInfo<'_>>| -> Vec<tree::Variable> {
@@ -515,11 +528,17 @@ impl<'a, 's> Checker<'a, 's> {
                 .collect()
         };
         let pous = self.pous.into_iter().map(|pou| tree::Pou {
-            kind: pou.ast.kind,
-            name: pou.ast.name.text.to_string(),
+            kind: pou.source.kind(),
+            role: pou.role,
+            name: pou.source.name().text.to_string(),
             file: pou.file,
-            span: pou.ast.name.span,
+            span: pou.source.span(),
             block: pou.block,
+            extends: pou.extends.map(|i| PouId(i as u32)),
+            is_abstract: pou.is_abstract,
+            is_final: pou.is_final,
+            body_family: pou.body_family,
+            inherited_vars: pou.inherited_vars,
             variables: variables(pou.variables),
             calls: pou.calls.iter().map(|(i, _)| PouId(*i as u32)).collect(),
             body: pou.body,
@@ -528,7 +547,9 @@ impl<'a, 's> Checker<'a, 's> {
             pous: pous.collect(),
             globals: variables(self.globals),
             types: self.types,
+            families: self.families,
             order: self.order,
+            has_dynamic_recursion: self.has_dynamic_recursion,
         };
         let mut problems = self.problems.into_vec();
         if !has_errors && tasks.len() > 1 {
@@ -552,7 +573,9 @@ impl<'a, 's> Checker<'a, 's> {
     /// The POUs that the PROGRAM calls, directly or through others, and itself (R-12.1.8).
     fn running_pous(&self) -> Vec<bool> {
         let mut runs = vec![false; self.pous.len()];
-        let is_program = |i: &usize| self.pous[*i].ast.kind == PouKind::Program;
+        let is_program = |i: &usize| {
+            self.pous[*i].source.is_top_level() && self.pous[*i].source.kind() == PouKind::Program
+        };
         let mut open: Vec<usize> = (0..self.pous.len()).filter(is_program).collect();
         while let Some(pou) = open.pop() {
             if !std::mem::replace(&mut runs[pou], true) {
@@ -566,8 +589,11 @@ impl<'a, 's> Checker<'a, 's> {
     /// statement that could not be read.
     fn unused_instances(&mut self) {
         let runs = self.running_pous();
-        // Only its own POU can call a local one, so it counts whether that runs or not.
-        let locals = self.pous.iter().flat_map(|pou| &pou.variables);
+        // Skip inherited copies on derived FUNCTION_BLOCKs so each declaration is checked once.
+        let locals = self
+            .pous
+            .iter()
+            .flat_map(|pou| &pou.variables[pou.inherited_vars..]);
         let locals = locals.filter(|v| v.used_in.is_empty());
         let globals = self.globals.iter();
         let globals = globals.filter(|v| !v.used_in.iter().any(|pou| runs[*pou]));

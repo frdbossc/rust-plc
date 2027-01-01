@@ -3,13 +3,13 @@
 use plc_vm::Elementary;
 
 use super::calls::OpenCall;
-use super::places::{Found, Reason};
+use super::places::{Found, PropertyAccess, Reason, ResolvedPlace};
 use super::*;
 use crate::ast::{BinaryOp, Expr, Literal, UnaryOp};
 use crate::consts::{integer_value, Number, Why, UNTYPED};
 use crate::literal::range;
 use crate::stdlib::{conversion_exists, Side};
-use crate::tree::{Base, Expression, ExpressionKind, Link, Operation, Place};
+use crate::tree::{Base, Call, Expression, ExpressionKind, Link, Operation, Place};
 use crate::types::{as_real, common, converts, is_bits, is_integer, is_number, is_real, Type};
 
 /// The result of checking an expression.
@@ -137,46 +137,147 @@ impl<'a> Checker<'a, '_> {
             return value;
         }
         if self.in_constant {
-            if let ast::VarBase::Name(name) = &variable.base {
-                // Its type may not be known yet, so this can't wait for it.
-                if let Ok(Some(var)) = self.find_variable(&name.text) {
-                    if self.variable(var).class != Class::Constant {
-                        return self
-                            .not_constant(span, "a variable changes while the program runs");
-                    }
-                } else if let Ok(Some(Item::Pou(prog))) = self.item(&name.text) {
-                    if self.pous[prog].ast.kind == PouKind::Program {
-                        if let Some(ast::Step::Member(member)) =
-                            variable.steps.first().map(|s| &s.value)
+            match &variable.base {
+                ast::VarBase::Name(name) => {
+                    // Its type may not be known yet, so this can't wait for it.
+                    if let Ok(Some(var)) = self.find_local_or_block_variable(&name.text) {
+                        if self.variable(var).class != Class::Constant {
+                            return self
+                                .not_constant(span, "a variable changes while the program runs");
+                        }
+                    } else if self
+                        .current_owner_block()
+                        .is_some_and(|owner| self.has_visible_declared_member(owner, &name.text))
+                    {
+                        return self.not_constant(
+                            span,
+                            "a method or property changes while the program runs",
+                        );
+                    } else if let Ok(Some(Item::Global(i))) = self.item(&name.text) {
+                        if self.globals[i].class != Class::Constant {
+                            return self
+                                .not_constant(span, "a variable changes while the program runs");
+                        }
+                    } else if let Ok(Some(Item::Pou(prog))) = self.item(&name.text) {
+                        if self.pous[prog].source.is_top_level()
+                            && self.pous[prog].source.kind() == PouKind::Program
                         {
-                            if let Some(Local::Variable(pos)) =
-                                self.pous[prog].names.get(&NoCase(&member.text))
+                            if let Some(ast::Step::Member(member)) =
+                                variable.steps.first().map(|s| &s.value)
                             {
-                                if self.pous[prog].variables[*pos].class != Class::Constant {
+                                if let Some(Local::Variable(pos)) =
+                                    self.pous[prog].names.get(&NoCase(&member.text))
+                                {
+                                    if self.pous[prog].variables[*pos].class != Class::Constant {
+                                        return self.not_constant(
+                                            span,
+                                            "a variable changes while the program runs",
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ast::VarBase::This(_) => {
+                    if let Some(owner) = self.current_owner_block() {
+                        let steps = match variable.steps.first().map(|s| &s.value) {
+                            Some(ast::Step::Deref) => &variable.steps[1..],
+                            _ => &variable.steps[..],
+                        };
+                        if steps.is_empty() {
+                            return self.not_constant(span, "'THIS' can't be used here");
+                        }
+                        if let Some(ast::Step::Member(member)) = steps.first().map(|s| &s.value) {
+                            if let Some(Local::Variable(pos)) =
+                                self.pous[owner].names.get(&NoCase(&member.text))
+                            {
+                                if self.pous[owner].variables[*pos].class != Class::Constant {
                                     return self.not_constant(
                                         span,
                                         "a variable changes while the program runs",
                                     );
                                 }
+                            } else if self.has_visible_declared_member(owner, &member.text) {
+                                return self.not_constant(
+                                    span,
+                                    "a method or property changes while the program runs",
+                                );
+                            }
+                        }
+                    }
+                }
+                ast::VarBase::Super(_) => {
+                    if let Some(base_block) = self
+                        .current_owner_block()
+                        .and_then(|owner| self.pous[owner].extends)
+                    {
+                        let steps = match variable.steps.first().map(|s| &s.value) {
+                            Some(ast::Step::Deref) => &variable.steps[1..],
+                            _ => &variable.steps[..],
+                        };
+                        if steps.is_empty() {
+                            return self.not_constant(span, "'SUPER' can't be used here");
+                        }
+                        if let Some(ast::Step::Member(member)) = steps.first().map(|s| &s.value) {
+                            if self.has_visible_declared_member(base_block, &member.text) {
+                                return self.not_constant(
+                                    span,
+                                    "a method or property changes while the program runs",
+                                );
                             }
                         }
                     }
                 }
             }
         }
-        let found = match self.place(variable) {
-            Ok(found) => found,
+        let resolved = match self.resolve_variable(&variable.base, &variable.steps) {
+            Ok(resolved) => resolved,
             Err(reported) => return Operand::Bad(reported),
+        };
+        let found = match resolved {
+            ResolvedPlace::Place(found) => found,
+            ResolvedPlace::Property(prop) => {
+                if self.in_constant {
+                    return self.not_constant(span, "a property cannot be used here");
+                }
+                return self.property_read(prop, span);
+            }
+            ResolvedPlace::BareSuper(s) => {
+                return Operand::Bad(self.report(
+                    codes::TYPE_MISMATCH,
+                    s,
+                    "'SUPER' cannot be used as a value",
+                ));
+            }
         };
         if self.types.has_block(found.place.ty) && found.place.bit.is_none() {
             let name = self.types.name(found.place.ty);
             let message = format!("an instance of {name} is not a value; use one of its outputs");
             return Operand::Bad(self.report(codes::TYPE_MISMATCH, span, message));
         }
-        let var = match found.place.base {
-            Base::Global(i) => VarRef::Global(i as usize),
-            Base::Local(i) => VarRef::Local(self.pou.unwrap_or(0), i as usize),
-            Base::Program(pou, i) => VarRef::Local(pou.0 as usize, i as usize),
+        let (var, is_direct) = match found.place.base {
+            Base::Global(i) => (VarRef::Global(i as usize), found.place.steps.is_empty()),
+            Base::Local(i) => (
+                VarRef::Local(self.pou.unwrap_or(0), i as usize),
+                found.place.steps.is_empty(),
+            ),
+            Base::Program(pou, i) => (
+                VarRef::Local(pou.0 as usize, i as usize),
+                found.place.steps.is_empty(),
+            ),
+            Base::This => match (self.current_owner_block(), found.place.steps.first()) {
+                (Some(owner), Some(tree::Step::Member(i))) => (
+                    VarRef::Local(owner, *i as usize),
+                    found.place.steps.len() == 1,
+                ),
+                _ => {
+                    if self.in_constant {
+                        return self.not_constant(span, "'THIS' cannot be used here");
+                    }
+                    return self.load(found, span);
+                }
+            },
             Base::Io(_) => return self.load(found, span),
         };
         let is_constant = self.variable(var).class == Class::Constant;
@@ -184,7 +285,7 @@ impl<'a> Checker<'a, '_> {
             self.types.get(found.place.ty),
             Type::Elementary(_) | Type::Text(_) | Type::Enumeration(_)
         );
-        if is_constant && is_single && found.place.steps.is_empty() {
+        if is_constant && is_single && is_direct {
             let value = match self.constant(var, variable.base.span()) {
                 Ok(Constant::Single(value)) => value,
                 Ok(Constant::Whole) => {
@@ -203,10 +304,89 @@ impl<'a> Checker<'a, '_> {
             };
         }
         if self.in_constant {
-            let why = "an element or member of a constant can't be used here";
+            let why = if is_constant {
+                "an element or member of a constant can't be used here"
+            } else {
+                "a variable changes while the program runs"
+            };
             return self.not_constant(span, why);
         }
         self.load(found, span)
+    }
+
+    fn property_read(&mut self, prop: PropertyAccess<'a>, span: Span) -> Operand {
+        if prop.receiver_read_only == Some(Reason::OtherProgram) {
+            let message = format!(
+                "only its own PROGRAM can use property '{}'",
+                prop.prop_name.text
+            );
+            return Operand::Bad(self.report(codes::NO_SUCH_MEMBER, prop.prop_name.span, message));
+        }
+        if !self.can_access_member(prop.entry.visibility_block, prop.entry.visibility) {
+            let owner = self.pous[prop.entry.visibility_block].name().text.clone();
+            let message = format!(
+                "property '{}' is {} in '{owner}' and cannot be used from here",
+                prop.prop_name.text,
+                prop.entry.visibility.text()
+            );
+            return Operand::Bad(self.report(codes::NO_SUCH_MEMBER, prop.prop_name.span, message));
+        }
+        let Some(get) = prop.entry.get else {
+            let message = format!(
+                "property '{}' has no GET and cannot be read",
+                prop.prop_name.text
+            );
+            return Operand::Bad(self.report(codes::NO_SUCH_MEMBER, prop.prop_name.span, message));
+        };
+        if !self.can_access_member(get.visibility_block, get.visibility) {
+            let owner = self.pous[get.visibility_block].name().text.clone();
+            let message = format!(
+                "GET of property '{}' is {} in '{owner}' and cannot be used from here",
+                prop.prop_name.text,
+                get.visibility.text()
+            );
+            return Operand::Bad(self.report(codes::NO_SUCH_MEMBER, prop.prop_name.span, message));
+        }
+        if prop.is_super && get.is_abstract {
+            let message = format!(
+                "cannot read ABSTRACT property '{}' through SUPER",
+                prop.prop_name.text
+            );
+            return Operand::Bad(self.report(codes::NOT_CALLABLE, prop.prop_name.span, message));
+        }
+        if let Err(reported) = prop.entry.ty.known() {
+            return Operand::Bad(reported);
+        }
+        self.mark_used(&prop.receiver);
+        let version = self.dispatch_version(
+            get.family,
+            get.pou,
+            prop.receiver_block,
+            &prop.receiver,
+            prop.is_super,
+        );
+        self.record_method_call_site(
+            get.family,
+            get.pou,
+            prop.receiver_block,
+            &prop.receiver,
+            prop.is_super,
+            prop.prop_name.span,
+        );
+        Operand::Typed(Expression {
+            ty: prop.entry.ty,
+            kind: ExpressionKind::Call(Box::new(Call {
+                target: tree::Target::Method {
+                    family: get.family,
+                    version,
+                    place: prop.receiver,
+                },
+                arguments: Vec::new(),
+                outputs: Vec::new(),
+                span,
+            })),
+            span,
+        })
     }
 
     // Enumerations
@@ -216,7 +396,7 @@ impl<'a> Checker<'a, '_> {
         let ast::VarBase::Name(base_name) = &variable.base else {
             return None;
         };
-        if !matches!(self.find_variable(&base_name.text), Ok(None)) {
+        if self.has_value_name(&base_name.text) {
             return None;
         }
         let Some(Item::Type(_)) = self.names.get(&NoCase(&base_name.text)) else {

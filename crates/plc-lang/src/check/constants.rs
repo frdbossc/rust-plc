@@ -16,6 +16,19 @@ impl<'a> Checker<'a, '_> {
     /// The value of a constant. Reports its errors when it is needed for the first time.
     /// `span` is the place where it is needed.
     pub(super) fn constant(&mut self, var: VarRef, span: Span) -> Outcome<Constant> {
+        if let Some((orig_pou, orig_i)) = self.variable(var).origin {
+            let orig = VarRef::Local(orig_pou, orig_i);
+            let value = self.constant(orig, span);
+            let (start, depth) = {
+                let o = self.variable(orig);
+                (o.start.clone(), o.depth)
+            };
+            let info = self.variable_mut(var);
+            info.start = start;
+            info.depth = depth;
+            info.value = Lazy::Done(value.clone());
+            return value;
+        }
         let info = self.variable(var);
         let (file, name) = (info.file, info.name);
         match &info.value {
