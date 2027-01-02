@@ -1129,3 +1129,18 @@ fn max_links_limit_is_4096() {
         too_many.diagnostics
     );
 }
+
+#[test]
+fn link_with_variable_index_is_not_plain_for_short_circuit() {
+    // Trap 9: Link(Pumps[i]) with a runtime index can fault F0001, so AND/OR must short-circuit
+    // instead of evaluating eagerly.
+    let mut plc = Plc::with(
+        "INTERFACE Device END_INTERFACE
+        FUNCTION_BLOCK Pump IMPLEMENTS Device END_FUNCTION_BLOCK",
+        "Pumps : ARRAY[1..2] OF Pump; d : Device := Main.Pumps[1]; i : INT := 99; ok1 : BOOL; ok2 : BOOL;",
+        "ok1 := (i >= 1 AND i <= 2) AND (d = Pumps[i]);
+         ok2 := (i > 2) OR (d = Pumps[i]);",
+    );
+    plc.scan();
+    assert_eq!(plc.show_all(&["Main.ok1", "Main.ok2"]), "FALSE TRUE");
+}
