@@ -192,6 +192,7 @@ impl<'a> Interpreter<'a> {
                 list.resize_with(count, || self.start(*element, &Start::Default));
                 V::List(list)
             }
+            (Type::Interface(_), _) => V::Int(0),
             (Type::Unknown, _) => panic!("a type with an error"),
         }
     }
@@ -1010,6 +1011,9 @@ impl<'a> Interpreter<'a> {
                 single(value)
             }
             ExpressionKind::Load(place) => self.read(place)?,
+            ExpressionKind::Link(_) | ExpressionKind::Cast(_) => {
+                todo!("interface values in compare interpreter")
+            }
             ExpressionKind::Negate(inner) => {
                 let value = self.value(inner)?;
                 self.saw(&format!("negate {}", self.type_name(e.ty)));

@@ -77,6 +77,9 @@ pub struct Pou {
     pub block: Option<TypeId>,
     /// The base block POU, for a FUNCTION_BLOCK with `EXTENDS`.
     pub extends: Option<PouId>,
+    /// All interfaces implemented by this FUNCTION_BLOCK (or extended by this INTERFACE),
+    /// including through `EXTENDS` of blocks and interfaces.
+    pub implements: Vec<PouId>,
     pub is_abstract: bool,
     pub is_final: bool,
     /// Virtual dispatch family for the body of a FUNCTION_BLOCK, if called polymorphically.
@@ -112,8 +115,11 @@ impl Checked {
         }
     }
 
-    /// Whether `block` is `base` or extends it, directly or through others.
+    /// Whether `block` is `base`, extends it, or implements it (directly or through others).
     pub fn is_a(&self, block: PouId, base: PouId) -> bool {
+        if self.pous[block.0 as usize].implements.contains(&base) {
+            return true;
+        }
         let mut next = Some(block);
         while let Some(block) = next {
             if block == base {
@@ -219,11 +225,12 @@ fn calls_in_call<'a>(call: &'a Call, found: &mut dyn FnMut(&'a Call)) {
 fn calls_in<'a>(e: &'a Expression, found: &mut dyn FnMut(&'a Call)) {
     match &e.kind {
         ExpressionKind::Const(_) => {}
-        ExpressionKind::Load(place) => calls_in_place(place, found),
+        ExpressionKind::Load(place) | ExpressionKind::Link(place) => calls_in_place(place, found),
         ExpressionKind::Negate(inner)
         | ExpressionKind::Not(inner)
         | ExpressionKind::Convert(inner)
-        | ExpressionKind::ConvertTo(inner) => calls_in(inner, found),
+        | ExpressionKind::ConvertTo(inner)
+        | ExpressionKind::Cast(inner) => calls_in(inner, found),
         ExpressionKind::Chain { first, rest } => {
             calls_in(first, found);
             rest.iter().for_each(|link| calls_in(&link.right, found));
@@ -297,6 +304,10 @@ pub enum ExpressionKind {
     Convert(Box<Expression>),
     /// A conversion function such as `DINT_TO_INT`, `Mode_TO_INT`.
     ConvertTo(Box<Expression>),
+    /// The 8-byte interface value pointing to an instance (`AS_BLOCK` + `TO_REF`).
+    Link(Place),
+    /// Runtime interface cast (`h ?= d` is `Assign { to: h, value: Cast(d) }`).
+    Cast(Box<Expression>),
     /// A FUNCTION of the program with a result.
     Call(Box<Call>),
     /// The arguments are in the order of the parameters, whatever the order in the source. They

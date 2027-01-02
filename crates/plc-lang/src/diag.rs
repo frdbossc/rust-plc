@@ -47,6 +47,7 @@ codes! {
     SHARED_TASK_RESOURCE = "E0314", "an output or an instance that two tasks use";
     BAD_MODIFIER = "E0315", "`OVERRIDE`, `FINAL` or `ABSTRACT` is missing, or doesn't fit";
     OVERRIDE_MISMATCH = "E0316", "a method or property that a block must have is missing, or has other parameters";
+    BAD_REFERENCE = "E0317", "a variable that can't have a reference";
     TYPE_MISMATCH = "E0401", "a value of the wrong type";
     NOT_WRITABLE = "E0402", "something that can't be written";
     NOT_CONSTANT = "E0403", "a constant is needed here";

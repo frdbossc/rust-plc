@@ -517,11 +517,14 @@ impl Seen {
         self.ty(e.ty);
         match &e.kind {
             ExpressionKind::Const(_) => {}
-            ExpressionKind::Load(place) => self.place(place, family_count),
+            ExpressionKind::Load(place) | ExpressionKind::Link(place) => {
+                self.place(place, family_count)
+            }
             ExpressionKind::Negate(inner)
             | ExpressionKind::Not(inner)
             | ExpressionKind::Convert(inner)
-            | ExpressionKind::ConvertTo(inner) => self.expression(inner, family_count),
+            | ExpressionKind::ConvertTo(inner)
+            | ExpressionKind::Cast(inner) => self.expression(inner, family_count),
             ExpressionKind::Chain { first, rest } => {
                 self.expression(first, family_count);
                 for link in rest {

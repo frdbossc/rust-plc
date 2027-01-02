@@ -539,6 +539,7 @@ impl<'a, 's> Checker<'a, 's> {
             span: pou.source.span(),
             block: pou.block,
             extends: pou.extends.map(|i| PouId(i as u32)),
+            implements: Vec::new(),
             is_abstract: pou.is_abstract,
             is_final: pou.is_final,
             body_family: pou.body_family,

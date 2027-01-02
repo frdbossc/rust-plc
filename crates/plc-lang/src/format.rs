@@ -575,6 +575,7 @@ impl<'a> Formatter<'a> {
             PouKind::Program => Keyword::EndProgram,
             PouKind::FunctionBlock => Keyword::EndFunctionBlock,
             PouKind::Function => Keyword::EndFunction,
+            PouKind::Interface => Keyword::EndInterface,
         };
         let end_span = self
             .find_keyword(end_kw, prev_end, pou.span.end)

@@ -35,6 +35,7 @@ fn is_allowed(section: SectionKind, source: Option<PouSource<'_>>) -> bool {
         Some(src) => match src.kind() {
             PouKind::Program => matches!(section, Var | Temp | External),
             PouKind::FunctionBlock | PouKind::Function => section != Global,
+            PouKind::Interface => false,
         },
     }
 }

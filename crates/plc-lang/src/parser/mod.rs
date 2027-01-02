@@ -575,6 +575,7 @@ impl<'a> Parser<'a> {
             PouKind::Program => Keyword::EndProgram,
             PouKind::FunctionBlock => Keyword::EndFunctionBlock,
             PouKind::Function => Keyword::EndFunction,
+            PouKind::Interface => Keyword::EndInterface,
         };
         let modifiers = if kind == PouKind::FunctionBlock {
             self.modifiers_before_name()

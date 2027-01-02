@@ -43,11 +43,12 @@ fn any(e: &Expression, found: &mut dyn FnMut(&Expression) -> bool) -> bool {
     }
     match &e.kind {
         ExpressionKind::Const(_) => false,
-        ExpressionKind::Load(place) => any_index(place, found),
+        ExpressionKind::Load(place) | ExpressionKind::Link(place) => any_index(place, found),
         ExpressionKind::Negate(inner)
         | ExpressionKind::Not(inner)
         | ExpressionKind::Convert(inner)
-        | ExpressionKind::ConvertTo(inner) => any(inner, found),
+        | ExpressionKind::ConvertTo(inner)
+        | ExpressionKind::Cast(inner) => any(inner, found),
         ExpressionKind::Chain { first, rest } => {
             any(first, found) || rest.iter().any(|link| any(&link.right, found))
         }
@@ -145,6 +146,7 @@ impl<'a> Emitter<'a> {
                 self.convert(inner.ty, e.ty);
             }
             ExpressionKind::ConvertTo(inner) => self.convert_to(inner, e.ty),
+            ExpressionKind::Link(_) | ExpressionKind::Cast(_) => self.broken(),
             ExpressionKind::Call(call) => match self.call(call) {
                 Some(result) => self.load(result, e.ty),
                 None => self.broken(),

@@ -183,6 +183,8 @@ fn calculate(types: &TypeTable, expression: &Expression, exact: bool) -> Result<
             Ok(left)
         }
         ExpressionKind::Load(_)
+        | ExpressionKind::Link(_)
+        | ExpressionKind::Cast(_)
         | ExpressionKind::ConvertTo(_)
         | ExpressionKind::Call(_)
         | ExpressionKind::Standard { .. } => not_constant,

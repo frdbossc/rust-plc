@@ -137,6 +137,9 @@ impl<'a> Builder<'a> {
         let mut alarms = Vec::new();
         let def = match checked.types.get(ty) {
             Type::Elementary(elementary) => TypeDef::Elementary(*elementary),
+            Type::Interface(iface) => TypeDef::Interface {
+                name: iface.name.clone(),
+            },
             Type::Text(max) => TypeDef::Text { max: *max },
             Type::Enumeration(enumeration) => TypeDef::Enumeration {
                 name: enumeration.name.clone(),

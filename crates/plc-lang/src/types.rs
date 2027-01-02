@@ -55,12 +55,22 @@ pub enum Type {
     Structure(Structure),
     /// A FUNCTION_BLOCK of the program, with its name.
     Block(PouId, String),
+    /// An INTERFACE of the program, with its name and all interfaces that it extends.
+    Interface(InterfaceType),
     StandardBlock(Block),
     Array {
         /// First and last index of each dimension.
         bounds: Vec<(i32, i32)>,
         element: TypeId,
     },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InterfaceType {
+    pub pou: PouId,
+    pub name: String,
+    /// All interfaces that this interface extends (complete transitive closure).
+    pub extends: Vec<TypeId>,
 }
 
 /// Finds a name in a long list, without regard to case.
@@ -118,6 +128,28 @@ pub enum Start {
     /// Position of the member and its value. For a block of the program the position of the
     /// variable, for a standard block of the member. The others are `Default`.
     Members(Arc<[(u32, Start)]>),
+    /// A constant start value of an interface (or reference): points to a variable in `VAR_GLOBAL`
+    /// or a `PROGRAM`, with constant member and index steps (R-18.2.3, R-19.2.4).
+    Link(LinkStart),
+}
+
+/// Target of a constant [`Start::Link`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkStart {
+    /// `None` for `Checked::globals[variable]`; `Some(prog)` for
+    /// `Checked::pous[prog].variables[variable]`.
+    pub program: Option<PouId>,
+    pub variable: u32,
+    pub steps: Arc<[LinkStep]>,
+    /// Concrete block POU of the target instance.
+    pub block: PouId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkStep {
+    Member(u32),
+    /// Constant 0-based element offsets for each dimension.
+    Index(Box<[u32]>),
 }
 
 /// Bytes and alignment of a variable of a type (section 3 of the design).
@@ -288,6 +320,13 @@ impl TypeTable {
         counts.fold(1, u64::saturating_mul)
     }
 
+    /// Sets the transitive extended interfaces of an interface type.
+    pub fn set_interface_extends(&mut self, id: TypeId, extends: Vec<TypeId>) {
+        if let Type::Interface(iface) = &mut self.types[id.index()] {
+            iface.extends = extends;
+        }
+    }
+
     /// Sets the layout of a block of the program, which depends on its variables.
     pub fn set_layout(&mut self, id: TypeId, layout: Layout) {
         self.layouts[id.index()] = Some(layout);
@@ -305,6 +344,11 @@ impl TypeTable {
             Type::Enumeration(_) => Layout {
                 size: 2,
                 align: 2,
+                depth: 0,
+            },
+            Type::Interface(_) => Layout {
+                size: 8,
+                align: 8,
                 depth: 0,
             },
             Type::Array { bounds, element } => {
@@ -339,6 +383,16 @@ impl TypeTable {
         }
     }
 
+    /// Whether the type is or contains an interface (R-19.1.7: constants cannot hold interfaces).
+    pub fn has_interface(&self, id: TypeId) -> bool {
+        match self.get(id) {
+            Type::Interface(_) => true,
+            Type::Array { element, .. } => self.has_interface(*element),
+            Type::Structure(s) => s.members.iter().any(|m| self.has_interface(m.ty)),
+            _ => false,
+        }
+    }
+
     /// How messages call the type.
     pub fn name(&self, id: TypeId) -> String {
         match self.get(id) {
@@ -348,6 +402,7 @@ impl TypeTable {
             Type::Enumeration(enumeration) => enumeration.name.clone(),
             Type::Structure(structure) => structure.name.clone(),
             Type::Block(_, name) => name.clone(),
+            Type::Interface(iface) => iface.name.clone(),
             Type::StandardBlock(block) => block.name().to_string(),
             Type::Array { bounds, element } => {
                 let bounds: Vec<_> = bounds
@@ -365,6 +420,7 @@ impl TypeTable {
             || match (self.get(from), self.get(to)) {
                 (Type::Elementary(from), Type::Elementary(to)) => converts(*from, *to),
                 (Type::Text(_), Type::Text(_)) => true,
+                (Type::Interface(from), Type::Interface(_)) => from.extends.contains(&to),
                 _ => false,
             }
     }

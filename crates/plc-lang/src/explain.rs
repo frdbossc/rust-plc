@@ -404,6 +404,22 @@ const EXPLANATIONS: &[Explanation] = &[
          See docs/language.md: R-17.3.5, R-17.3.6."
     ),
     entry!(
+        codes::BAD_REFERENCE,
+        Error,
+        "a variable that can't have a reference",
+        "An interface assignment, start value, or reference (`REF(...)`) targets a variable\n\
+         that cannot be referenced:\n\
+         - An instance or variable belonging to another PROGRAM (except in `VAR_GLOBAL` start\n\
+           values).\n\
+         - A `VAR_TEMP`, a local variable of a FUNCTION or METHOD, a non-block `VAR_IN_OUT`,\n\
+           a constant, an own `VAR_INPUT`, an output of another instance, a variable with `AT`,\n\
+           a direct I/O address, a bit, or a property.\n\
+         - A start value in a FUNCTION_BLOCK, FUNCTION or METHOD pointing to a PROGRAM variable\n\
+           instead of a `VAR_GLOBAL`.\n\n\
+         Fix: point to a persistent variable in `VAR_GLOBAL` or the current PROGRAM/block.\n\
+         See docs/language.md: R-18.2.2, R-18.2.3, R-19.1.5, R-19.2.4."
+    ),
+    entry!(
         codes::TYPE_MISMATCH,
         Error,
         "a value of the wrong type",

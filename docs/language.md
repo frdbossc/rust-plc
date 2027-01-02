@@ -929,7 +929,7 @@ F0005 is an internal error: the PLC found something that its own checks should h
 - **R-12.1.9** The variables that have a path (R-3.6.4) can have 65,536 types, and 250,000 names together: of types, variables, members and values of enumerations. More is refused (E0601).
 - **R-12.1.10** A compiled program has at most 65,536 of each of these (E0601): POUs, CASE statements, `VAR_IN_OUT`, and kinds of index, where two indexes are of the same kind when their bounds and the size of what they choose are the same. A place with an index that the compiler has to remember, such as in `a[i](...)`, counts as a `VAR_IN_OUT`.
 - **R-12.1.11** A program has at most 5,000 alarms (R-9.10.2), with those in all elements of arrays. More is refused (E0601).
-- **R-12.1.12** The instances of blocks whose methods have more than one version stand in at most 262,144 rows (E0601). An array is one row when each element has one of them. An array of a block with two of them has two rows for each element. With so many rows more than three blocks deep, the limit can come earlier.
+- **R-12.1.12** The instances of blocks whose methods have more than one version or that implement an interface stand in at most 262,144 rows (E0601). An array is one row when each element has one of them. An array of a block with two of them has two rows for each element. With so many rows more than three blocks deep, the limit can come earlier.
 
 Other fixed limits are in their own rules: names (R-1.3.3), strings (R-1.6.4, R-4.2.1), dimensions (R-4.5.2), number of inputs (R-9.5.9).
 
@@ -987,6 +987,7 @@ Codes never change their meaning. A retired code isn't used again.
 | E0314 | an output or an instance that two tasks use |
 | E0315 | `OVERRIDE`, `FINAL` or `ABSTRACT` is missing, or doesn't fit |
 | E0316 | a method or property that a block must have is missing, or has other parameters |
+| E0317 | a variable that can't have a reference |
 | E0401 | a value of the wrong type |
 | E0402 | something that can't be written |
 | E0403 | a constant is needed here |
@@ -1220,6 +1221,7 @@ Mine := LastStroke; FOR i := 1 TO 200 DO Sum := Sum + Mine.Force[i]; END_FOR;   
 | E0314 | an output or an instance that two tasks use |
 | E0315 | `OVERRIDE`, `FINAL` or `ABSTRACT` is missing, or doesn't fit |
 | E0316 | a method or property that a block must have is missing, or has other parameters |
+| E0317 | a variable that can't have a reference |
 | W0106 | a variable that two tasks write |
 | W0107 | parts of a variable are read one after the other, while a faster task can replace it |
 | F0008 | a run of a task took ten times its time, and at least 100 ms |
@@ -1381,6 +1383,7 @@ END_FUNCTION_BLOCK
 |---|---|
 | E0315 | `OVERRIDE`, `FINAL` or `ABSTRACT` is missing, or doesn't fit |
 | E0316 | a method or property that a block must have is missing, or has other parameters |
+| E0317 | a variable that can't have a reference |
 | W0104 | the body of the block behind `EXTENDS` is never run |
 | W0105 | a name in a method hides one of the block |
 | F0007 | too many calls are open |

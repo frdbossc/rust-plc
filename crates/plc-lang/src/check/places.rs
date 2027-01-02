@@ -812,6 +812,11 @@ impl<'a> Checker<'a, '_> {
                         format!("'{}' is a PROGRAM, not a variable", name.text),
                         format!("read one of its variables: {}.Name", name.text),
                     ),
+                    PouKind::Interface => (
+                        codes::TYPE_MISMATCH,
+                        format!("'{}' is an INTERFACE, not a variable", name.text),
+                        format!("declare a variable: x : {};", name.text),
+                    ),
                 };
                 Some((code, message, help))
             }

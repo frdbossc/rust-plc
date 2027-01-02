@@ -250,13 +250,14 @@ fn collect_expr_in_out_writes(
 ) {
     match &expr.kind {
         ExpressionKind::Const(_) => {}
-        ExpressionKind::Load(place) => {
+        ExpressionKind::Load(place) | ExpressionKind::Link(place) => {
             collect_place_expr_in_out_writes(place, pou_idx, checked, callee_written, out);
         }
         ExpressionKind::Negate(inner)
         | ExpressionKind::Not(inner)
         | ExpressionKind::Convert(inner)
-        | ExpressionKind::ConvertTo(inner) => {
+        | ExpressionKind::ConvertTo(inner)
+        | ExpressionKind::Cast(inner) => {
             collect_expr_in_out_writes(inner, pou_idx, checked, callee_written, out);
         }
         ExpressionKind::Chain { first, rest } => {
@@ -534,7 +535,7 @@ fn walk_expr(
 ) {
     match &expr.kind {
         ExpressionKind::Const(_) => {}
-        ExpressionKind::Load(place) => {
+        ExpressionKind::Load(place) | ExpressionKind::Link(place) => {
             walk_place_exprs(
                 place,
                 pou_idx,
@@ -547,7 +548,8 @@ fn walk_expr(
         ExpressionKind::Negate(inner)
         | ExpressionKind::Not(inner)
         | ExpressionKind::Convert(inner)
-        | ExpressionKind::ConvertTo(inner) => {
+        | ExpressionKind::ConvertTo(inner)
+        | ExpressionKind::Cast(inner) => {
             walk_expr(
                 inner,
                 pou_idx,
@@ -1407,10 +1409,14 @@ fn scan_expr_part_reads(
             }
             scan_place_indexes(place, pou_idx, var, checked, pou_reads, direct, calls);
         }
+        ExpressionKind::Link(place) => {
+            scan_place_indexes(place, pou_idx, var, checked, pou_reads, direct, calls);
+        }
         ExpressionKind::Negate(inner)
         | ExpressionKind::Not(inner)
         | ExpressionKind::Convert(inner)
-        | ExpressionKind::ConvertTo(inner) => {
+        | ExpressionKind::ConvertTo(inner)
+        | ExpressionKind::Cast(inner) => {
             scan_expr_part_reads(inner, pou_idx, var, checked, pou_reads, direct, calls);
         }
         ExpressionKind::Chain { first, rest } => {

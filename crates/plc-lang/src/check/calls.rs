@@ -464,6 +464,10 @@ impl<'a> Checker<'a, '_> {
                     ),
                     format!("declare x : {}; and call x(...)", name.text),
                 ),
+                PouKind::Interface => (
+                    format!("'{}' is an INTERFACE and can't be called", name.text),
+                    format!("declare x : {}; and call a method on x", name.text),
+                ),
             };
             let reported = self.report(codes::NOT_CALLABLE, name.span, message);
             self.help(help);

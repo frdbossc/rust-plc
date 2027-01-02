@@ -99,6 +99,7 @@ pub enum PouKind {
     Program,
     FunctionBlock,
     Function,
+    Interface,
 }
 
 impl PouKind {
@@ -108,6 +109,7 @@ impl PouKind {
             Self::Program => "PROGRAM",
             Self::FunctionBlock => "FUNCTION_BLOCK",
             Self::Function => "FUNCTION",
+            Self::Interface => "INTERFACE",
         }
     }
 }

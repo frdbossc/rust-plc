@@ -156,6 +156,7 @@ fn start_value(checked: &Checked, ty: TypeId, start: &Start) -> V {
             list.resize_with(count, || start_value(checked, *element, &Start::Default));
             V::List(list)
         }
+        (Type::Interface(_), _) => V::Int(0),
         (Type::Unknown, _) => panic!("type with an error"),
     }
 }
@@ -793,6 +794,9 @@ impl<'a> TaskWorker<'a> {
         Ok(match &e.kind {
             ExpressionKind::Const(v) => single_value(v),
             ExpressionKind::Load(place) => self.read(place)?,
+            ExpressionKind::Link(_) | ExpressionKind::Cast(_) => {
+                todo!("interface values in compare task interpreter")
+            }
             ExpressionKind::Negate(inner) => match self.value(inner)? {
                 V::Real(v) => V::Real(-v),
                 V::Lreal(v) => V::Lreal(-v),
