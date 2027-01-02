@@ -1,0 +1,490 @@
+//! References and interfaces outside the program: what tools show, that nobody can write one, and
+//! what an online change and the file with retained values make of them.
+
+use plc_runtime::desk::{Desk, Result, Scan};
+use plc_runtime::host::Command;
+use plc_runtime::program::{Acknowledge, Outcome, ProgramFrame, Write};
+use plc_runtime::retain::{check_bytes, Occasion, RetainFile};
+use plc_runtime::service::ServiceError;
+use plc_runtime::state::State;
+use plc_vm::{crc32, link, Artifact, Elementary, Kind, Machine, MemType, Op, TypeDef};
+use serde_json::{json, Value as Json};
+use std::time::Instant;
+
+use crate::bench::{artifact, at, change_program, machine, Bench};
+use crate::vm::names::{Names, NONE, RETAIN};
+
+/// `Main.List` has three interfaces and `Main.r` is a `REF_TO DINT`. The first scan lets
+/// `List[1]` point to `Main.Pumps[2]`, `List[2]` to `Main.Belt` and `r` to `Main.Belt.Speed`.
+/// `extra` moves everything, and `has_belt` leaves one of them out.
+fn line(extra: u32, has_belt: bool) -> Artifact {
+    let mut n = Names::new();
+    let dint = n.elementary(Elementary::Dint);
+    let device = n.add(TypeDef::Interface {
+        name: "Device".to_string(),
+    });
+    let to_dint = n.add(TypeDef::Reference { to: dint });
+    let pump = n.structure("Pump", Kind::Block, &[("Speed", dint, NONE)]);
+    let belt = n.structure(
+        "Belt",
+        Kind::Block,
+        &[("Speed", dint, NONE), ("Long", dint, NONE)],
+    );
+    let pumps = n.array(&[(1, 2)], pump);
+    let list = n.array(&[(1, 3)], device);
+    let record = n.structure(
+        "Record",
+        Kind::Structure,
+        &[("d", device, NONE), ("n", dint, NONE)],
+    );
+    for i in 0..extra {
+        n.var(&format!("Extra{i}"), dint, NONE);
+    }
+    n.var("List", list, RETAIN);
+    n.var("Pumps", pumps, NONE);
+    if has_belt {
+        n.var("Belt", belt, NONE);
+    }
+    n.var("Record", record, NONE);
+    n.var("r", to_dint, RETAIN);
+    n.var("Started", dint, RETAIN);
+    n.number(dint, &[]);
+    n.number(pump, &[device]);
+    n.number(belt, &[device]);
+    artifact(n, "src/line.st", |b, s| {
+        for numbered in &s.numbered {
+            let is: Vec<u16> = numbered.is.iter().map(|ty| ty.0 as u16).collect();
+            b.block_info(s.size(numbered.ty), &is);
+        }
+        let started = at(s, "Main.Started");
+        let end = b.label();
+        b.op(Op::Load {
+            ty: MemType::I32,
+            at: started,
+        })
+        .op(Op::IToB)
+        .op(Op::JumpT { to: end });
+        let mut assign = |to: &str, target: &str, block: u16| {
+            b.op(Op::Addr { at: at(s, target) })
+                .op(Op::AsBlock { block })
+                .op(Op::ToRef);
+            b.op(Op::Store {
+                ty: MemType::I64,
+                at: at(s, to),
+            });
+        };
+        assign("Main.List[1]", "Main.Pumps[2]", 1);
+        if has_belt {
+            assign("Main.List[2]", "Main.Belt", 2);
+            assign("Main.r", "Main.Belt.Speed", 0);
+        }
+        b.op(Op::PushI { value: 1 }).op(Op::Store {
+            ty: MemType::I32,
+            at: started,
+        });
+        b.place(end);
+        b.op(Op::Ret);
+    })
+}
+
+fn shown(desk: &Desk, bench: &Bench) -> Vec<(String, String, Json)> {
+    let page = desk.variables(bench, "", 0, 100).unwrap();
+    let all = page
+        .variables
+        .into_iter()
+        .filter(|v| v.ty.starts_with("REF_TO") || v.ty == "Device");
+    all.map(|v| (v.name, v.ty, v.value)).collect()
+}
+
+fn values(all: Vec<(String, String, Json)>) -> Vec<Json> {
+    all.into_iter().map(|(_, _, value)| value).collect()
+}
+
+// R-19.3.2
+#[test]
+fn tools_show_a_path_or_nothing() {
+    let (desk, bench) = Bench::new(&line(0, true), State::Run);
+    bench.turn();
+    let device = |name: &str, value: Json| (name.to_string(), "Device".to_string(), value);
+    let expected = [
+        device("Main.List[1]", json!("Main.Pumps[2]")),
+        device("Main.List[2]", json!("Main.Belt")),
+        device("Main.List[3]", Json::Null),
+        device("Main.Record.d", Json::Null),
+        (
+            "Main.r".to_string(),
+            "REF_TO DINT".to_string(),
+            json!("Main.Belt.Speed"),
+        ),
+    ];
+    assert_eq!(shown(&desk, &bench), expected);
+    assert_eq!(
+        desk.variable(&bench, "main.R").unwrap().value,
+        json!("Main.Belt.Speed")
+    );
+}
+
+// R-19.3.1
+#[test]
+fn nobody_can_write_one() {
+    let (desk, bench) = Bench::new(&line(0, true), State::Run);
+    bench.turn();
+    let before = shown(&desk, &bench);
+    let forms = [
+        json!(null),
+        json!(0),
+        json!(4_294_967_500u64),
+        json!("Main.Belt"),
+        json!(""),
+        json!("0"),
+        json!(true),
+        json!([1, 2]),
+        json!({ "d": "Main.Belt" }),
+        json!({ "value": 0 }),
+    ];
+    for path in ["Main.r", "Main.List[1]", "Main.Record.d"] {
+        for form in &forms {
+            let error = desk.write(&bench, path, form).unwrap_err();
+            let ServiceError::Conflict(text) = error else {
+                panic!("{path} {form}: {error:?}")
+            };
+            assert!(
+                text.contains(path) && text.contains("only the program can write it"),
+                "{text}"
+            );
+        }
+    }
+    // Nor with what is around it.
+    for path in ["Main.List", "Main.Record"] {
+        for form in &forms {
+            let error = desk.write(&bench, path, form).unwrap_err();
+            assert!(
+                matches!(error, ServiceError::Invalid(_)),
+                "{path} {form}: {error:?}"
+            );
+        }
+    }
+    assert_eq!(shown(&desk, &bench), before);
+    // What stands next to them can be written, and doesn't touch them.
+    desk.write(&bench, "Main.Record.n", &json!(-1)).unwrap();
+    desk.write(&bench, "Main.Pumps[2].Speed", &json!(-1))
+        .unwrap();
+    assert_eq!(shown(&desk, &bench), before);
+}
+
+// R-19.4.1
+#[test]
+fn a_change_reports_what_is_null_now() {
+    let (desk, bench) = Bench::new(&line(0, true), State::Run);
+    bench.turn();
+    let report = desk.change(&bench, &line(7, true)).unwrap();
+    assert_eq!(report.cleared, [""; 0]);
+    let all = [
+        json!("Main.Pumps[2]"),
+        json!("Main.Belt"),
+        Json::Null,
+        Json::Null,
+        json!("Main.Belt.Speed"),
+    ];
+    assert_eq!(values(shown(&desk, &bench)), all);
+
+    let report = desk.change(&bench, &line(3, false)).unwrap();
+    let gone = ["Main.List[2]", "Main.r"];
+    assert_eq!(report.cleared, gone);
+    assert_eq!(
+        report.lost,
+        [
+            "Main.Extra3",
+            "Main.Extra4",
+            "Main.Extra5",
+            "Main.Extra6",
+            "Main.Belt"
+        ]
+    );
+    // The events get the same.
+    let told: Vec<_> = desk
+        .take_changes()
+        .into_iter()
+        .map(|(_, report)| report.cleared)
+        .collect();
+    assert_eq!(told, [vec![], gone.map(str::to_string).to_vec()]);
+    let all = [
+        json!("Main.Pumps[2]"),
+        Json::Null,
+        Json::Null,
+        Json::Null,
+        Json::Null,
+    ];
+    assert_eq!(values(shown(&desk, &bench)), all);
+}
+
+/// The service takes the finished changes for its events, maybe before the one who asked for the
+/// change looks at it.
+struct Hurried<'a>(&'a Desk, &'a Bench);
+
+impl Scan for Hurried<'_> {
+    fn now(&self) -> ProgramFrame {
+        self.1.now()
+    }
+
+    fn wait(&self, done: &dyn Fn(&ProgramFrame) -> bool) -> Result<ProgramFrame> {
+        let frame = self.1.wait(done);
+        self.0.update_alarms();
+        assert!(self.0.take_changes().len() <= 1);
+        frame
+    }
+
+    fn write(&self, write: Write) -> Result<Outcome> {
+        self.1.write(write)
+    }
+
+    fn acknowledge(&self, what: Acknowledge) -> Result<(Outcome, usize)> {
+        self.1.acknowledge(what)
+    }
+
+    fn has_ended(&self) -> bool {
+        self.1.has_ended()
+    }
+}
+
+#[test]
+fn a_change_has_its_report_also_when_the_events_were_first() {
+    let (desk, bench) = Bench::new(&line(0, true), State::Run);
+    bench.turn();
+    let hurried = Hurried(&desk, &bench);
+    let report = desk.change(&hurried, &line(3, false)).unwrap();
+    assert_eq!(report.cleared, ["Main.List[2]", "Main.r"]);
+    let report = desk.change(&hurried, &line(0, true)).unwrap();
+    assert_eq!(report.cleared, [""; 0]);
+    assert!(desk.take_changes().is_empty());
+}
+
+// R-19.4.3
+#[test]
+fn a_restart_leads_to_the_same_variables() {
+    let folder = std::env::temp_dir().join(format!("plc-links-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("retain.bin");
+    let file = || RetainFile::new(path.clone(), "Test".to_string());
+    let (desk, bench) = Bench::new(&line(0, true), State::Run);
+    bench.turn();
+    file().save(
+        &desk.values(&bench).unwrap(),
+        Occasion::Last,
+        Instant::now(),
+    );
+
+    for (extra, has_belt) in [(0, true), (5, true), (5, false)] {
+        let program = line(extra, has_belt);
+        let mut started = machine(&program);
+        let (report, told) = file().restore(&program, &mut started);
+        let (desk, bench) = Bench::starting(&program, started, State::Stop);
+        let belt = |path: &str| if has_belt { json!(path) } else { Json::Null };
+        let all = [
+            json!("Main.Pumps[2]"),
+            belt("Main.Belt"),
+            Json::Null,
+            Json::Null,
+            belt("Main.Belt.Speed"),
+        ];
+        assert_eq!(values(shown(&desk, &bench)), all, "{extra} {has_belt}");
+        let gone: &[&str] = if has_belt {
+            &[]
+        } else {
+            &["Main.List[2]", "Main.r"]
+        };
+        assert_eq!(report.unwrap().cleared, gone);
+        let text = &told.events[0].1;
+        assert_eq!(
+            text.contains("2 NULL now (Main.List[2], Main.r)"),
+            !has_belt,
+            "{text}"
+        );
+    }
+
+    // A file with other bits in it: each of them ends at a variable of the right type or at NULL.
+    let good = std::fs::read(&path).unwrap();
+    let program = line(5, true);
+    let value = link(at(&line(0, true).symbols, "Main.Pumps[2]"), 1).to_le_bytes();
+    let place = good.windows(8).position(|bytes| bytes == value).unwrap();
+    let mut seed = 5u64;
+    let mut found = 0;
+    for round in 0..1_000u64 {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let bits = match round % 4 {
+            0 => seed,
+            1 => (seed >> 40) & 0x7_0000_0000 | (seed >> 50) & 0x3FF,
+            _ => (1 + (seed >> 60) % 4) << 32 | (192 + (seed >> 40) % 24 * 4),
+        };
+        let mut file = good.clone();
+        file[place..place + 8].copy_from_slice(&bits.to_le_bytes());
+        let end = file.len() - 4;
+        let crc = crc32(&file[..end]);
+        file[end..].copy_from_slice(&crc.to_le_bytes());
+        check_bytes(&file).unwrap();
+        std::fs::write(&path, &file).unwrap();
+        let mut started = Machine::new(program.program.clone());
+        RetainFile::new(path.clone(), "Test".to_string()).restore(&program, &mut started);
+        let leaf = program.symbols.find("Main.List[1]").unwrap();
+        let value = program.symbols.read(&leaf, started.data()).unwrap();
+        let plc_vm::Value::Path(to) = value else {
+            panic!("{value:?}")
+        };
+        let is_right = |to: &str| ["Main.Pumps[1]", "Main.Pumps[2]", "Main.Belt"].contains(&to);
+        assert!(to.as_deref().is_none_or(is_right), "{bits:#x}: {to:?}");
+        found += usize::from(to.is_some());
+    }
+    assert!((10..900).contains(&found), "{found}");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The file of a PLC without references is still read.
+#[test]
+fn a_file_of_version_3_is_read() {
+    use crate::bench::counting;
+    let folder = std::env::temp_dir().join(format!("plc-links-old-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("retain.bin");
+    let program = counting(1, 0);
+    let (desk, bench) = Bench::new(&program, State::Run);
+    for _ in 0..5 {
+        bench.turn();
+    }
+    let values = desk.values(&bench).unwrap();
+    RetainFile::new(path.clone(), "Test".to_string()).save(&values, Occasion::Last, Instant::now());
+    let new = std::fs::read(&path).unwrap();
+    // Version 3 had no list of numbers at the end of the symbols: 4 bytes less.
+    let symbols = program.symbols.encode();
+    let start = new
+        .windows(symbols.len())
+        .position(|bytes| bytes == symbols)
+        .unwrap();
+    let len = (symbols.len() as u32 - 4).to_le_bytes();
+    let mut old = [
+        &new[..start - 4],
+        &len[..],
+        &symbols[..symbols.len() - 4],
+        &new[start + symbols.len()..new.len() - 4],
+    ]
+    .concat();
+    old[4..6].copy_from_slice(&3u16.to_le_bytes());
+    old.extend(crc32(&old).to_le_bytes());
+    std::fs::write(&path, &old).unwrap();
+    let mut started = machine(&program);
+    let (report, _) = RetainFile::new(path, "Test".to_string()).restore(&program, &mut started);
+    assert!(report.is_some_and(|report| report.lost.is_empty() && report.kept > 2));
+    let count = program.symbols.find("Main.Count").unwrap();
+    assert_eq!(
+        program.symbols.read(&count, started.data()),
+        program.symbols.read(&count, &values.data)
+    );
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A slow task takes the address out of `Main.r`, and a copy of `Main.r` into its frame. It works
+/// for many scans, writes 77 through the address, and then 1 through the copy. A task is only put
+/// aside between two statements, so there is never one of them on its stack (R-16.3.1).
+fn slow(extra: u32) -> Artifact {
+    let mut n = Names::new();
+    let dint = n.elementary(Elementary::Dint);
+    let to_dint = n.add(TypeDef::Reference { to: dint });
+    for i in 0..extra {
+        n.var(&format!("Extra{i}"), dint, NONE);
+    }
+    n.var("x", dint, NONE);
+    n.var("r", to_dint, NONE);
+    n.var("n", dint, NONE);
+    n.number(dint, &[]);
+    let made = artifact(n, "src/slow.st", |b, s| {
+        b.block_info(4, &[0]);
+        b.op(Op::Ret);
+        b.function("Fast", 0);
+        let (x, r, n) = (at(s, "Main.x"), at(s, "Main.r"), at(s, "Main.n"));
+        let (link, dint) = (MemType::I64, MemType::I32);
+        b.op(Op::Addr { at: x })
+            .op(Op::AsBlock { block: 0 })
+            .op(Op::ToRef);
+        b.op(Op::Store { ty: link, at: r });
+        b.op(Op::Load { ty: link, at: r })
+            .op(Op::Deref { kind: 0, len: 4 });
+        b.op(Op::RefSet { slot: 0 });
+        b.reference(4);
+        b.op(Op::Load { ty: link, at: r });
+        b.op(Op::StoreFrame {
+            ty: link,
+            offset: 8,
+        });
+        for _ in 0..40 {
+            b.mark()
+                .op(Op::Load { ty: dint, at: n })
+                .op(Op::PushI { value: 1 });
+            b.op(Op::Add {
+                ty: plc_vm::IntType::I32,
+            })
+            .op(Op::Store { ty: dint, at: n });
+        }
+        b.op(Op::PushI { value: 77 })
+            .op(Op::RefGet { slot: 0 })
+            .op(Op::StoreAt { ty: dint });
+        // And once more, through the value that was in the frame all the time.
+        b.op(Op::PushI { value: 1 }).op(Op::LoadFrame {
+            ty: link,
+            offset: 8,
+        });
+        b.op(Op::Deref { kind: 0, len: 4 });
+        b.op(Op::StoreAt { ty: dint });
+        b.op(Op::Ret);
+    });
+    change_program(&made, |p| {
+        let mut fast = p.tasks[0].clone();
+        fast.name = "fast".to_string();
+        fast.programs = Box::new([0]);
+        fast.written = [0; 80];
+        fast.frames = 64;
+        let mut slow = p.tasks[0].clone();
+        slow.name = "slow".to_string();
+        slow.every = 100;
+        slow.frames -= 64;
+        p.tasks = Box::new([fast, slow]);
+        p.steps_per_slice = 20;
+    })
+}
+
+/// An online change waits for a slow task, so no address of the old program is left in a frame,
+/// in a reference of an open call or on the stack. A STOP drops the run first.
+// R-16.7.1, R-19.4.1
+#[test]
+fn a_change_waits_for_a_run_that_holds_an_address() {
+    for is_stopped in [false, true] {
+        let old = slow(0);
+        let (desk, bench) = Bench::new(&old, State::Run);
+        let frame = bench.turn();
+        assert!(frame.program.tasks[1].open_scans > 0);
+        let number = |name: &str| desk.variable(&bench, name).unwrap().value;
+        assert_eq!(
+            (number("Main.r"), number("Main.x")),
+            (json!("Main.x"), json!(0))
+        );
+        if is_stopped {
+            bench.command(Command::Stop);
+        }
+        let report = desk.change(&bench, &slow(9)).unwrap();
+        assert_eq!(report.cleared, [""; 0]);
+        // The run has written through its address before the change, or never.
+        let (x, n) = if is_stopped { (0, 1..40) } else { (1, 40..41) };
+        assert_eq!(
+            (number("Main.r"), number("Main.x")),
+            (json!("Main.x"), json!(x))
+        );
+        assert!(
+            n.contains(&number("Main.n").as_i64().unwrap()),
+            "{}",
+            number("Main.n")
+        );
+        for i in 0..9 {
+            assert_eq!(number(&format!("Main.Extra{i}")), 0);
+        }
+    }
+}

@@ -348,7 +348,7 @@ fn a_file_of_another_version_gets_its_own_message() {
     for (version, expected) in [
         (1, "older version"),
         (2, "older version"),
-        (4, "has version 4"),
+        (5, "has version 5"),
     ] {
         old[4] = version;
         fs::write(folder.path(), &old).unwrap();
@@ -614,8 +614,8 @@ END_PROGRAM
     assert_eq!(read(&restored, "Main.Watch.ET"), Value::Time(40_000_000));
     assert_eq!(restored.now_ns(), 40_000_000);
 
-    // 2. Write a retain file with this version for the same state: it is byte-for-byte identical,
-    // so the pre-frame version reads it back cleanly too.
+    // 2. Write a retain file with this version for the same state. It differs in the version, the
+    // length of the symbols and their empty list of types with a number, and in nothing else.
     let values = Values {
         generation: 1,
         artifact: program.clone(),
@@ -630,7 +630,17 @@ END_PROGRAM
         out_file.save(&values, Occasion::Last, Instant::now()),
         Told::default()
     );
-    assert_eq!(fs::read(&written_path).unwrap(), PRE_FRAME_RETAIN);
+    let written = fs::read(&written_path).unwrap();
+    let symbols = program.symbols.encode();
+    let found = written.windows(symbols.len()).position(|w| w == symbols);
+    let (start, end) = (found.unwrap(), found.unwrap() + symbols.len());
+    let mut old = written[..start - 4].to_vec();
+    old[4] = 3;
+    old.extend((symbols.len() as u32 - 4).to_le_bytes());
+    old.extend(&symbols[..symbols.len() - 4]);
+    old.extend(&written[end..written.len() - 4]);
+    old.extend(crc32(&old).to_le_bytes());
+    assert_eq!(old, PRE_FRAME_RETAIN);
 
     // Restored timer continues cleanly across further scans.
     let mut io = plc_vm::IoBytes::default();

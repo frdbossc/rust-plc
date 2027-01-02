@@ -531,9 +531,9 @@ fn only_retained_alarms_are_there_after_a_new_start() {
     // As `RetainFile::restore` does it.
     let start = unix_ms();
     let symbols = &program.symbols;
-    let (plan, _) = plc_vm::plan(symbols, symbols, plc_vm::Filter::Retained).unwrap();
+    let (mut plan, _) = plc_vm::plan(symbols, symbols, plc_vm::Filter::Retained).unwrap();
     let mut machine = Machine::new(Arc::clone(&program.program));
-    machine.restore(&old.data, old.now_ns, &plan);
+    machine.restore(&old.data, old.now_ns, &mut plan);
     let (desk, bench) = Bench::starting(&program, machine, State::Stop);
     assert_eq!(list(&desk, &bench), ["Main.a AW", "Main.g -W"]);
     let (a, g) = (view(&desk, &bench, "Main.a"), view(&desk, &bench, "Main.g"));

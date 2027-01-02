@@ -42,7 +42,8 @@ Phase 1 (steps 1.1–1.4: frames, tasks in VM/compiler/runtime/testing/`plcctl`,
 - **Proven in 2.2:** the checker of chapter 17. A test for each rule that needs no running program, each block followed with its own versions for recursion and for tasks, one program with everything of the chapter in 150 orders of parts and files and with each word left out, doubled and exchanged, habits from TwinCAT, projects at the limit of a file, and deliberate mistakes.
 - **Proven in 2.3:** methods run. 40,000 random programs with blocks that extend each other do the same in the second interpreter, which looks for versions by name; 20,000 do the same when a slow task runs them in slices; 5,000 from a generator with classes of Python have its results; a table by hand. 675 older programs have the same instructions as before, and the scan is as fast (section 19 of the design).
 - **Proven in 2.4:** online change and RETAIN go by name, so they needed no new code. 600 random pairs of programs in which members move between the blocks of a row, come and go, while bases are added, removed and exchanged, with timers and alarms, for an online change and a start with retained values. A table by hand, and a change over HTTP while a slow task is in a method. The trace has only inputs, outputs and tasks, so nothing of a block. `examples/device-line/` with a base block: nine scenarios, and 2,000,000 scans with random inputs against a model of its own.
-- **Next:** step 3.1 (references and interfaces in memory).
+- **Proven in 3.1**, with programs and values made by hand, because the checker knows neither yet: each address with each number, and 240,000 random values, in an interface or reference reach a whole variable of the right type, or stop with F0005 or F0006 and change nothing. 6,000 random pairs of programs with about 25,000 references, half as an online change and half as a start with retained values, against a model that goes by paths; some had bits that no program makes. A slow task that holds an address and a copy of a reference in its frame while a change waits, and a STOP. Each form of a value from HTTP, MCP and in scenarios, also for what is around it, and a retain file with 1,000 other values in it. Twenty deliberate mistakes: three weren't seen at first, and now each one is.
+- **Next:** step 3.2 (the checker and emitter for interfaces). The VM checks a value with a table of the places of its type, and section 17 of the design tells why. The instructions `TO_REF`, `DEREF` and `CAST` and the file need no change for it, nor for step 4.
 
 ## 4. The steps
 
@@ -112,7 +113,7 @@ This is the most dangerous step: here a value in memory decides which code runs 
 - Made-up files and made-up values: whatever bits stand in an interface or a reference, the program can only reach variables of the right type, never an output, a frame or another block. Test it with random bits.
 - Nobody can write them from outside: the API, MCP, OPC UA, a scenario and the retain file.
 - An online change that adds, moves and removes what they point to. What is gone becomes `NULL`, and the report says so.
-- Measure the translation. The limit of 4,096 (R-19.4.4) rests on a guess of 0.2 microseconds for each.
+- Measure the translation. The limit of 4,096 (R-19.4.4) rested on a guess of 0.2 microseconds for each. Measured: 0.02 in a normal program, and about 0.4 in the worst one that the limits allow, so it stays.
 - The line of fifty devices as an example, with alarms, and with random inputs.
 
 ### 4.1 and 4.2 References

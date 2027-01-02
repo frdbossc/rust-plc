@@ -10,6 +10,7 @@ use super::num::{
     cmp32, cmp64, f32_to_int, f64_to_int, math1_32, math1_64, math2_32, math2_64, math3_32,
     math3_64, trunc32, trunc64,
 };
+use super::refs::{link, parts};
 use super::text::{self, Buffer, Text};
 use super::verify::FunctionNeeds;
 use super::{blocks, int, CaseTable, Function, MemType, Op, Program, NO_FUNCTION};
@@ -466,13 +467,14 @@ fn call_v(
     return_pc: u32,
 ) -> Result<usize, VmError> {
     let raw_addr = tagged as u32;
-    let block_id = (tagged >> 32) as u32;
     if raw_addr == 0 {
         return Err(VmError::NullRef);
     }
+    let (_, number) = parts(tagged).ok_or(VmError::Internal)?;
+    let block_id = u32::from(number);
     let block = program
         .blocks
-        .get(block_id as usize)
+        .get(usize::from(number))
         .ok_or(VmError::Internal)?;
     let data_end = program.data_end.min(memory_len);
     if raw_addr < DATA_START || u64::from(raw_addr) + u64::from(block.size) > u64::from(data_end) {
@@ -521,6 +523,18 @@ fn call_v(
         refs_end: next_refs_end,
     };
     Ok(callee.start as usize)
+}
+
+/// The instructions for references and interfaces. A value and an address with its number have the
+/// same bits.
+#[inline(never)]
+fn with_link(program: &Program, op: Op, value: u64) -> Result<u64, VmError> {
+    match op {
+        Op::ToRef => program.to_link(value).map(|()| value),
+        Op::Deref { kind, len } => program.deref(value, kind, len).map(|()| value),
+        Op::Cast { kind } => program.cast(value, kind),
+        _ => Err(VmError::Internal),
+    }
 }
 
 /// Runs instructions from `regs` with at most `budget` steps, notifying `hook` before each
@@ -749,7 +763,22 @@ pub(super) fn run<H: Hook>(
             }
             Op::AsBlock { block } => {
                 let raw = stack.pop_address();
-                stack.push(u64::from(raw) | (u64::from(block) << 32));
+                stack.push(link(raw, block));
+            }
+            Op::ToRef | Op::Deref { .. } | Op::Cast { .. } => {
+                let value = stack.pop();
+                match with_link(program, op, value) {
+                    Ok(value) => stack.push(value),
+                    Err(error) => {
+                        return Err(VmFault {
+                            error,
+                            pc: pc as u32,
+                            this: call.this as u32,
+                            value: 0,
+                            task: 0,
+                        });
+                    }
+                }
             }
             Op::Drop => {
                 stack.pop();

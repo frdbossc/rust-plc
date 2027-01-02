@@ -4,7 +4,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 
 use super::memory::{INPUT_BYTES, OUTPUT_BYTES};
-use super::Op;
+use super::{Op, Run};
 
 /// A task: when it starts, which PROGRAMs it runs, which outputs it writes, and how much frame
 /// memory and reference space its open calls need.
@@ -53,7 +53,8 @@ pub struct Program {
     pub numbers: Box<[u64]>,
     pub indexes: Box<[IndexTable]>,
     pub cases: Box<[CaseTable]>,
-    /// Block types for dynamic dispatch and type tests (`AS_BLOCK`, `CALL_V`).
+    /// The types that `AS_BLOCK`, `CALL_V` and references know, by number. The symbols have the
+    /// same ones in [`Symbols::numbered`](super::Symbols::numbered).
     pub blocks: Box<[BlockInfo]>,
     /// Virtual dispatch families (`CALL_V`).
     pub families: Box<[Family]>,
@@ -160,12 +161,16 @@ pub struct CaseRange {
 /// Sentinel in [`Family::functions`] meaning a block has no function in this family.
 pub const NO_FUNCTION: u16 = u16::MAX;
 
-/// One block type: its instance size and the sorted list of block/interface IDs that it is.
+/// A type that something can point to: a block, or another type that has a `REF_TO`. With its
+/// size, and the blocks and interfaces that it can be used as.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockInfo {
     pub size: u32,
-    /// Sorted strictly ascending, no duplicates.
+    /// Sorted strictly ascending, no duplicates: types of the symbols.
     pub is: Box<[u16]>,
+    /// Where each variable of this type stands, sorted. Not in the file:
+    /// [`Program::set_places`] works it out from the symbols.
+    pub at: Box<[Run]>,
 }
 
 /// A virtual dispatch family: one for each method, GET, SET, or body that can have versions.

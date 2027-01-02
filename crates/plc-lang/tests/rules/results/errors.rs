@@ -309,6 +309,33 @@ fn too_many_of_one_kind() {
     });
 }
 
+// R-12.1.12
+#[test]
+fn too_many_rows_of_instances() {
+    let text = |elements: u32, ty: &str| {
+        format!(
+            "FUNCTION_BLOCK A VAR n : BYTE; END_VAR METHOD M n := 1; END_METHOD END_FUNCTION_BLOCK
+            FUNCTION_BLOCK B EXTENDS A METHOD OVERRIDE M n := 2; END_METHOD END_FUNCTION_BLOCK
+            FUNCTION_BLOCK Pair VAR x, y : A; END_VAR END_FUNCTION_BLOCK
+            FUNCTION F VAR_IN_OUT a : A; END_VAR a.M(); END_FUNCTION
+            PROGRAM Main VAR b : B; list : ARRAY[1..{elements}] OF {ty}; END_VAR
+            F(b); END_PROGRAM"
+        )
+    };
+    let codes = |text: &str| {
+        let output = compile(&[source("src/a.st", text)], &Limits::default());
+        if let Some(artifact) = output.artifact {
+            assert_eq!(Artifact::decode(&artifact.encode()).map(drop), Ok(()));
+        }
+        let codes = output.diagnostics.iter().map(|d| d.code);
+        codes.filter(|code| *code != "W0102").collect::<Vec<_>>()
+    };
+    // Two for each element, and one for `b`.
+    assert_eq!(codes(&text(131_071, "Pair")), [""; 0]);
+    assert_eq!(codes(&text(131_072, "Pair")), ["E0601"]);
+    assert_eq!(codes(&text(600_000, "A")), [""; 0]);
+}
+
 // R-12.1.8
 #[test]
 fn what_is_not_called_is_not_in_the_program() {

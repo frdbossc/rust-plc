@@ -318,9 +318,9 @@ fn saved_bytes_go_into_a_new_machine_with_their_time() {
     b.var(&vec![9; (end - DATA_START) as usize]);
     b.op(Op::Ret);
     let mut machine = Machine::new(Arc::new(b.build()));
-    let (there, _) = plan(&symbols, &symbols, Filter::Retained).unwrap();
+    let (mut there, _) = plan(&symbols, &symbols, Filter::Retained).unwrap();
     let saved = vec![5; end as usize];
-    machine.restore(&saved, 1_234, &there);
+    machine.restore(&saved, 1_234, &mut there);
     assert_eq!(machine.now_ns(), 1_234);
     let mut expected = vec![9; end as usize];
     expected[..DATA_START as usize].fill(0);
@@ -331,7 +331,7 @@ fn saved_bytes_go_into_a_new_machine_with_their_time() {
     expected[200..232].fill(5);
     assert_eq!(machine.data(), expected);
     // Bytes that are missing change nothing.
-    machine.restore(&[], 0, &there);
+    machine.restore(&[], 0, &mut there);
     assert_eq!(machine.data(), expected);
 }
 

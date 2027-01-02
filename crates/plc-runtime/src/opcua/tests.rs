@@ -205,3 +205,16 @@ fn a_server_ends_with_its_program() {
         });
     });
 }
+
+/// A reference is a String from the first value on, also when it is `NULL`.
+// R-19.3.2
+#[test]
+fn a_reference_is_a_string() {
+    let ty = TypeDef::Interface {
+        name: "Device".to_string(),
+    };
+    let text = |path: Option<&str>| scalar(&ty, Value::Path(path.map(str::to_string)));
+    assert_eq!(text(None), Scalar::Text(String::new()));
+    let path = "Main.Pumps[1]";
+    assert_eq!(text(Some(path)), Scalar::Text(path.to_string()));
+}

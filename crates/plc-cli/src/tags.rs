@@ -87,6 +87,12 @@ fn wrong_variable(tag: &Tag, symbols: &Symbols) -> Option<(String, Option<String
     let holds = match ty {
         TypeDef::Elementary(elementary) => elementary.name(),
         TypeDef::Text { .. } | TypeDef::Enumeration { .. } => "STRING",
+        TypeDef::Reference { .. } | TypeDef::Interface { .. } => {
+            let ty = symbols.type_name(leaf.ty);
+            let text = format!("tag \"{name}\" shows a variable of type {ty}");
+            let help = "a tag can't show what something points to; show the variable itself";
+            return Some((text, Some(help.to_string())));
+        }
         TypeDef::Structure { .. } | TypeDef::Array { .. } => {
             let ty = symbols.type_name(leaf.ty);
             let text = format!("tag \"{name}\" shows a variable of type {ty}");

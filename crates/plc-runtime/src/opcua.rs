@@ -208,6 +208,8 @@ fn scalar(ty: &TypeDef, value: Value) -> Scalar {
         Value::Lreal(v) => Scalar::Lreal(v),
         // The type `Duration` of OPC UA: milliseconds.
         Value::Time(ns) => Scalar::Lreal(ns as f64 / 1e6),
+        // A text that can't be written, as every variable here. Empty for `NULL`.
+        Value::Path(path) => Scalar::Text(path.unwrap_or_default()),
         Value::Text(bytes) => Scalar::Text(bytes.into_iter().map(char::from).collect()),
         Value::Enumeration(v) => Scalar::Int32(v.into()),
         Value::Int(v) => match elementary {

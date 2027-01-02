@@ -6,8 +6,8 @@ use allocation_counter::measure;
 use plc_vm::memory::DATA_START;
 use plc_vm::{
     plan, verify, AlarmClass, Alarms, Artifact, ArtifactError, Block, Elementary, Filter, Flags,
-    IntType, IoBytes, Kind, LineEntry, Lines, Machine, MemType, Op, Place, Symbols, TypeDef,
-    VmError, VmFault,
+    IntType, IoBytes, Kind, LineEntry, Lines, Machine, MemType, Numbered, Op, Place, Symbols,
+    TypeDef, TypeId, VmError, VmFault,
 };
 
 use crate::alarms::text;
@@ -56,11 +56,24 @@ fn entry(pc: u32, file: u16, line: u32) -> LineEntry {
 
 /// A random program with room for the symbols.
 fn artifact(rng: &mut Rng) -> Artifact {
-    let (symbols, alarms, end) = symbols();
+    let (mut symbols, alarms, end) = symbols();
     let mut program = random_program(rng);
     while program.data_end < end {
         program = random_program(rng);
     }
+    // The same numbers in both, for types that no variable has.
+    for (n, block) in program.blocks.iter_mut().enumerate() {
+        let ty = TypeId(symbols.types.len() as u32);
+        symbols.types.push(TypeDef::Structure {
+            name: format!("Numbered{n}"),
+            kind: Kind::Block,
+            size: block.size,
+            members: Vec::new(),
+        });
+        symbols.numbered.push(Numbered { ty, is: vec![ty] });
+        block.is = Box::new([ty.0 as u16]);
+    }
+    program.set_places(&symbols).unwrap();
     let last = program.code.len() as u32 - 1;
     let mut source_hash = [0; 32];
     rng.fill(&mut source_hash);
@@ -117,13 +130,13 @@ fn a_file_goes_out_and_in_unchanged() {
 }
 
 /// A file of which one list has `count` times these bytes. The lists have the order of the file:
-/// code, marks, functions, tasks, numbers, indexes, cases, blocks, families, extends, image, types, roots,
+/// code, marks, functions, tasks, numbers, indexes, cases, blocks, families, extends, image, types, roots, numbered,
 /// files, lines and alarms.
 fn file_with(list: usize, count: usize, item: &[u8]) -> Vec<u8> {
-    let mut file = b"PLCB\x07\x00".to_vec();
+    let mut file = b"PLCB\x08\x00".to_vec();
     // The hash of the source, scan_us, steps_per_scan, steps_per_slice, memory_len, data_end, frames.
     file.extend([0; 32 + 6 * 4]);
-    for i in 0..16 {
+    for i in 0..17 {
         if i == 11 {
             file.extend([0; 80]);
         }
@@ -159,7 +172,7 @@ fn the_memory_for_a_file_is_a_few_times_its_length() {
     let mut big_family_funcs = vec![0; 6];
     big_family_funcs.extend((LEN as u32 / 2).to_le_bytes());
     big_family_funcs.resize(LEN + 10, 0);
-    let cases: [(usize, &[u8], bool); 22] = [
+    let cases: [(usize, &[u8], bool); 23] = [
         (0, &[0], false),
         (1, &[0], false),
         (2, &[0; 28], false),
@@ -179,9 +192,10 @@ fn the_memory_for_a_file_is_a_few_times_its_length() {
         (11, &many, false),
         (11, &one, false),
         (12, &[0; 14], false),
-        (13, &[0; 4], false),
-        (14, &[0; 10], true),
-        (15, &[0; 10], false),
+        (13, &[0; 8], false),
+        (14, &[0; 4], false),
+        (15, &[0; 10], true),
+        (16, &[0; 10], false),
     ];
     for (list, item, is_read) in cases {
         let file = file_with(list, (LEN / item.len()).max(1), item);
@@ -206,7 +220,7 @@ fn the_memory_for_a_file_is_a_few_times_its_length() {
     // A global variable, of class 0, with a text of 254 characters.
     let mut alarm = vec![0, 0, 0, 0, 0, 0, 254, 0, 0, 0];
     alarm.extend([b'a'; 254]);
-    let most: [(usize, usize, &[u8]); 10] = [
+    let most: [(usize, usize, &[u8]); 11] = [
         (0, 1_000_000, &[0]),
         (2, 65_536, &[0; 28]),
         (6, 65_536, &[0; 9]),
@@ -216,7 +230,8 @@ fn the_memory_for_a_file_is_a_few_times_its_length() {
         (11, 65_536, &[0, 0]),
         (11, 1, &enumeration(249_999)),
         (12, 250_000, &[0; 14]),
-        (15, 5_000, &alarm),
+        (13, 65_536, &[0; 8]),
+        (16, 5_000, &alarm),
     ];
     for (list, count, item) in most {
         let file = file_with(list, count, item);
@@ -228,7 +243,7 @@ fn the_memory_for_a_file_is_a_few_times_its_length() {
         );
     }
     // A number of items that aren't there.
-    for list in 0..16 {
+    for list in 0..17 {
         let mut file = without_crc(&file_with(list, 0, &[]));
         let at = 6 + 32 + 6 * 4 + 4 * list + if list >= 11 { 80 } else { 0 };
         file[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -258,7 +273,7 @@ fn the_bytes_of_a_small_file() {
         }),
         source_hash: [5; 32],
     };
-    let mut expected = b"PLCB\x07\x00".to_vec();
+    let mut expected = b"PLCB\x08\x00".to_vec();
     expected.extend([5; 32]);
     let name = [4, 0, 0, 0, b'M', b'a', b'i', b'n'];
     // scan_us, steps_per_scan, steps_per_slice, memory_len, data_end, frames, code.len
@@ -285,6 +300,7 @@ fn the_bytes_of_a_small_file() {
     expected.extend([1, 0, 0, 0]);
     expected.extend(name);
     expected.extend([0; 4 + 5 + 1]);
+    expected.extend([0; 4]); // no types with a number
     expected.extend([1, 0, 0, 0, 1, 0, 0, 0, b'a']);
     expected.extend([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0]);
     expected.extend([0; 4]); // no alarms
@@ -303,21 +319,31 @@ fn round_trip_with_blocks_and_families() {
         })
         .op(Op::Ret);
     let m = b.function("Method", 16);
-    let blk = b.block_info(16, &[0, 7]);
+    // The types of the symbols below.
+    let blk = b.block_info(16, &[1, 2]);
     let fam = b.family(&[], 0, &[m]);
     b.op(Op::Addr { at: inst })
         .op(Op::AsBlock { block: blk })
         .op(Op::CallV { family: fam, by: 0 })
         .op(Op::Ret);
-    let program = b.build();
-    verify(&program).unwrap();
     let mut n = Names::new();
     let dint = n.elementary(Elementary::Dint);
-    n.var("x", dint, Flags::NONE);
+    let device = n.add(TypeDef::Interface {
+        name: "Device".to_string(),
+    });
+    let members = ["a", "b", "c", "d"].map(|name| (name, dint, Flags::NONE));
+    let block = n.structure("Block", Kind::Block, &members);
+    assert_eq!(n.var("x", block, Flags::NONE), inst);
+    n.number(block, &[device]);
+    let symbols = n.build();
+    let mut program = b.build();
+    program.set_places(&symbols).unwrap();
+    assert_eq!(program.blocks[0].at.len(), 1);
+    verify(&program).unwrap();
     let artifact = Artifact {
         alarms: Arc::default(),
         program: Arc::new(program),
-        symbols: Arc::new(n.build()),
+        symbols: Arc::new(symbols),
         lines: Arc::new(Lines {
             files: vec!["src/a.st".to_string()],
             entries: vec![entry(0, 0, 1)],
@@ -348,11 +374,11 @@ fn other_files_are_refused() {
     assert_eq!(error(b""), ArtifactError::NotPlcb);
     assert_eq!(error(b"PK\x03\x04 and so on"), ArtifactError::NotPlcb);
     let mut old = file.clone();
-    for version in [1, 2, 3, 4, 5, 6, 8] {
+    for version in [1, 2, 3, 4, 5, 6, 7, 9] {
         old[4] = version;
         assert_eq!(error(&old), ArtifactError::Version(version.into()));
         let text = format!(
-            "the file has format {version} and this PLC needs 7: build the project again with the \
+            "the file has format {version} and this PLC needs 8: build the project again with the \
              plcctl of this PLC"
         );
         assert_eq!(error(&old).to_string(), text);
@@ -463,7 +489,15 @@ fn changed_files_are_refused_or_run() {
                 for fault in ends.into_iter().flatten() {
                     if fault.error == VmError::Internal {
                         assert!(
-                            matches!(program.code.get(fault.pc as usize), Some(Op::CallV { .. })),
+                            matches!(
+                                program.code.get(fault.pc as usize),
+                                Some(
+                                    Op::CallV { .. }
+                                        | Op::ToRef
+                                        | Op::Deref { .. }
+                                        | Op::Cast { .. }
+                                )
+                            ),
                             "unexpected F0005 at pc {}:\n{program}",
                             fault.pc
                         );
@@ -488,8 +522,8 @@ fn use_symbols(changed: &Artifact, original: &Artifact) {
     let mut machine = Machine::new(changed.program.clone());
     let old = Machine::new(original.program.clone());
     for only in [Filter::All, Filter::Retained] {
-        let (there, _) = plan(&original.symbols, &changed.symbols, only).unwrap();
-        machine.take_over(&old, &there);
+        let (mut there, _) = plan(&original.symbols, &changed.symbols, only).unwrap();
+        machine.take_over(&old, &mut there);
         let ends = there.ranges.iter().map(|range| range.to + range.len);
         assert!(ends.max().unwrap_or(0) <= changed.program.data_end);
         plan(&changed.symbols, &original.symbols, only).unwrap();
@@ -514,7 +548,7 @@ fn use_symbols(changed: &Artifact, original: &Artifact) {
 fn random_bytes_are_refused() {
     let mut rng = Rng(6);
     for _ in 0..20_000 {
-        let mut bytes = b"PLCB\x07\x00".to_vec();
+        let mut bytes = b"PLCB\x08\x00".to_vec();
         bytes.resize(6 + 32 + rng.below(300), 0);
         rng.fill(&mut bytes[6..]);
         if rng.one_in(2) {

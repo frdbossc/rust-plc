@@ -27,7 +27,7 @@ use plc_vm::memory::{
     DATA_START, MAX_ALARMS, MAX_MEMORY, MAX_SCAN_US, MAX_STEPS_PER_SCAN, MAX_TABLE, MIN_SCAN_US,
     OUTPUT_BYTES,
 };
-use plc_vm::{Artifact, Elementary, Function, Lines, Op, Program, TaskInfo};
+use plc_vm::{Artifact, BlockInfo, Elementary, Function, Lines, Op, Program, TaskInfo};
 
 use code::{Code, Label, Line};
 use places::Spot;
@@ -417,7 +417,7 @@ pub fn emit(
     if let Some(problem) = needs(memory_len - u64::from(DATA_START)) {
         return Err(vec![problem]);
     }
-    let (symbols, alarms) = symbols::symbols(checked, &layouts, &homes);
+    let (symbols, alarms) = symbols::symbols(checked, &layouts, &homes, &tables.numbered());
     if symbols.is_too_large() {
         let message = "the program is too large: more than 65,536 types, or more than 250,000 \
                        names of types, variables, members and values";
@@ -436,32 +436,52 @@ pub fn emit(
         );
         return Err(vec![at_main(codes::PROGRAM_TOO_LARGE, message, None)]);
     }
-    let (blocks, families) = tables.build(checked, &layouts, &homes, &is_used, &emitter.numbers);
+    let families = tables.build(checked, &homes, &is_used, &emitter.numbers);
+    let blocks = symbols.numbered.iter().map(|numbered| BlockInfo {
+        size: symbols.size(numbered.ty),
+        is: numbered.is.iter().map(|ty| ty.0 as u16).collect(),
+        at: Box::default(),
+    });
+    let blocks = blocks.collect();
     let code = emitter.code;
     let marks = code.marks_bytes();
-    Ok(Artifact {
-        program: Program {
-            id: 0,
-            scan_us: limits.scan_us.clamp(MIN_SCAN_US, MAX_SCAN_US),
-            steps_per_scan: limits.steps_per_scan.clamp(1, MAX_STEPS_PER_SCAN),
-            steps_per_slice: limits.steps_per_slice.clamp(1, MAX_STEPS_PER_SCAN),
-            memory_len: memory_len as u32,
-            data_end,
-            frames,
-            code: code.ops.into(),
-            marks,
-            functions: functions.into(),
-            tasks: task_infos.into_boxed_slice(),
-            numbers: code.numbers.into(),
-            indexes: code.indexes.into(),
-            cases: code.cases.into(),
-            blocks,
-            families,
-            extends: extends(checked),
-            image: image.into(),
-            written: all_written,
+    let mut program = Program {
+        id: 0,
+        scan_us: limits.scan_us.clamp(MIN_SCAN_US, MAX_SCAN_US),
+        steps_per_scan: limits.steps_per_scan.clamp(1, MAX_STEPS_PER_SCAN),
+        steps_per_slice: limits.steps_per_slice.clamp(1, MAX_STEPS_PER_SCAN),
+        memory_len: memory_len as u32,
+        data_end,
+        frames,
+        code: code.ops.into(),
+        marks,
+        functions: functions.into(),
+        tasks: task_infos.into_boxed_slice(),
+        numbers: code.numbers.into(),
+        indexes: code.indexes.into(),
+        cases: code.cases.into(),
+        blocks,
+        families,
+        extends: extends(checked),
+        image: image.into(),
+        written: all_written,
+    };
+    if let Err(why) = program.set_places(&symbols) {
+        if symbols.places().is_some() {
+            return Err(vec![internal(Some(main), why)]);
         }
-        .into(),
+        let message = "the program is too large: instances of blocks whose methods have more than \
+                       one version stand in more than 262,144 rows";
+        let help = "an array is one row when each element has one such instance; use fewer \
+                    elements, or an array of the block itself";
+        return Err(vec![at_main(
+            codes::PROGRAM_TOO_LARGE,
+            message.to_string(),
+            Some(help.to_string()),
+        )]);
+    }
+    Ok(Artifact {
+        program: program.into(),
         symbols: symbols.into(),
         alarms: alarms.into(),
         lines: Lines {

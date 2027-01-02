@@ -131,8 +131,8 @@ impl Plc<'_> {
         );
         let symbols = &self.artifact.symbols;
         // The plan for a start has no limit, so it is never too large.
-        if let Ok((plan, _)) = plan(symbols, symbols, Filter::Retained) {
-            self.machine.restore(old.data(), old.now_ns(), &plan);
+        if let Ok((mut plan, _)) = plan(symbols, symbols, Filter::Retained) {
+            self.machine.restore(old.data(), old.now_ns(), &mut plan);
         }
     }
 

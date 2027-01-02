@@ -199,10 +199,12 @@ pub fn check(seen: &Seen) {
         .filter(|what| count(what) < LEAST)
         .collect();
     assert!(missing.is_empty(), "seldom or never done: {missing:#?}");
-    // Every instruction that the compiler emits is in some program.
+    // Every instruction that the compiler emits is in some program. It doesn't emit these yet: step
+    // 3.2 of docs/design/full-language-plan.md.
+    let later = ["TO_REF", "DEREF", "CAST"];
     let missing: Vec<_> = OPS
         .iter()
-        .filter(|op| !seen.ops.contains(op.name))
+        .filter(|op| !seen.ops.contains(op.name) && !later.contains(&op.name))
         .map(|op| op.name)
         .collect();
     assert!(

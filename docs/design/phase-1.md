@@ -275,7 +275,7 @@ To read variables, the scan makes a copy of all of them. All readers share it. W
 | `PUT /api/forces/{address}` | body `{"value": ...}`; address without `%`, such as `IX0.0`. 404 and 400 as for inputs |
 | `DELETE /api/forces/{address}`, `DELETE /api/forces` | remove one, remove all |
 | `POST /api/command` | body `{"command": "start" / "stop" / "reset"}`; 409 when the state doesn't allow it |
-| `PUT /api/program` | body: the raw `.plcb` file. Online change. The answer is the report: `{crc, kept, new: [path], lost: [path], retyped: [{name, old, new}], left_out}`. `kept` counts values. The lists name whole structures and instances, and ranges of elements; `left_out` counts names that didn't fit in the lists. 422 when it doesn't pass `decode`. 409 when there is too much to rearrange in one scan, when the scan has not taken an earlier change yet, or when the program needs more memory than `memory_kib`. 503 at once while the PLC takes another program |
+| `PUT /api/program` | body: the raw `.plcb` file. Online change. The answer is the report: `{crc, kept, new: [path], lost: [path], retyped: [{name, old, new}], cleared: [path], left_out}`. `kept` counts values. `cleared` has the references and interfaces that are `NULL` now, because what they pointed to is gone; `POST /api/program/plan` can't know them. The lists name whole structures and instances, and ranges of elements; `left_out` counts names that didn't fit in the lists. 422 when it doesn't pass `decode`. 409 when there is too much to rearrange in one scan, when the scan has not taken an earlier change yet, or when the program needs more memory than `memory_kib`. 503 at once while the PLC takes another program |
 | `POST /api/program/plan` | the same body and answer, but nothing changes: what `PUT` would do now |
 | `GET /api/alarms?all=false&offset=0&limit=1000`, `POST /api/alarms/{path}/ack`, `POST /api/alarms/ack`, `GET /api/alarms/history?limit=100` | the alarms of the program, see section 4 of [alarms.md](alarms.md). The history compares the ends of two scans: an acknowledgement in the scan in which the alarm comes again is not in it, only `came` |
 | `GET /api/trace` | `{frozen, trigger_cycle, samples: [...]}`: the last 256 scans. When a fault appears it records 64 scans more and freezes, or freezes at once when the scan has ended |
@@ -364,7 +364,7 @@ For clients of before phase 3. Everything that isn't here is as it was.
 
    ```json
    {"crc": 2836419004, "kept": 17, "new": ["Main.Speed"], "lost": ["Main.Old"],
-    "retyped": [{"name": "Main.Level", "old": "INT", "new": "REAL"}], "left_out": 0}
+    "retyped": [{"name": "Main.Level", "old": "INT", "new": "REAL"}], "cleared": [], "left_out": 0}
    ```
 
 7. Addresses count bytes. In forces, simulated inputs and tags `%IW0` to `%IW7` are now `%IW64`, `%IW66` to `%IW78`, the same for `%QW`, and `%ENC0` to `%ENC3` are `%ID80`, `%ID84`, `%ID88` and `%ID92`. The old ones give 404 with the new address in the text. The arrays of `/api/io` and the trace stay as they are.

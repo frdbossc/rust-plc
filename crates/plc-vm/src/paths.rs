@@ -118,6 +118,7 @@ impl Symbols {
             Some(TypeDef::Enumeration { .. }) => 2,
             Some(TypeDef::Structure { size, .. }) => *size,
             Some(TypeDef::Array { bounds, stride, .. }) => count(bounds).wrapping_mul(*stride),
+            Some(TypeDef::Reference { .. } | TypeDef::Interface { .. }) => 8,
             None => 0,
         }
     }
@@ -137,6 +138,8 @@ impl Symbols {
                 let element = self.type_name(*element);
                 format!("ARRAY[{}] OF {element}", bounds.join(", "))
             }
+            // That is a structure, which has a name, or a type before this one.
+            Some(TypeDef::Reference { to }) => format!("REF_TO {}", self.type_name(*to)),
             Some(other) => other.declared_name().unwrap_or_default().to_string(),
             None => String::new(),
         }
@@ -146,6 +149,11 @@ impl Symbols {
     /// Ignores case.
     pub fn find(&self, path: &str) -> Option<Leaf> {
         self.locate(path).map(|(_, leaf)| leaf)
+    }
+
+    /// The path with the names as they are declared.
+    pub fn declared(&self, path: &str) -> Option<String> {
+        self.locate(path).map(|(declared, _)| declared)
     }
 
     /// For a message about a path that doesn't exist: the one that somebody may have meant,
@@ -267,6 +275,15 @@ impl Symbols {
 
     /// The path of the instance at this address of a block for which `is_block` says true.
     pub(super) fn instance(&self, address: u32, is_block: &dyn Fn(&str) -> bool) -> Option<String> {
+        self.path_at(address, &|ty| match self.get(ty) {
+            Some(TypeDef::Structure { name, kind, .. }) => *kind == Kind::Block && is_block(name),
+            _ => false,
+        })
+    }
+
+    /// The path of the variable at this address of a type for which `is_it` says true. The first
+    /// member of something has the same address, so the address alone isn't enough.
+    pub(super) fn path_at(&self, address: u32, is_it: &dyn Fn(TypeId) -> bool) -> Option<String> {
         for root in &self.roots {
             let size = self.size(root.ty);
             let may_hold = match root.place {
@@ -274,7 +291,7 @@ impl Symbols {
                 Place::Bit(..) => false,
             };
             if may_hold {
-                if let Some(found) = self.instance_in(root, address, is_block) {
+                if let Some(found) = self.path_in(root, address, is_it) {
                     return Some(found);
                 }
             }
@@ -282,11 +299,11 @@ impl Symbols {
         None
     }
 
-    fn instance_in(
+    fn path_in(
         &self,
         root: &Symbol,
         address: u32,
-        is_block: &dyn Fn(&str) -> bool,
+        is_it: &dyn Fn(TypeId) -> bool,
     ) -> Option<String> {
         let mut path = root.name.clone();
         let mut around = Leaf::ALL.member(root);
@@ -296,25 +313,20 @@ impl Symbols {
                 let Place::Byte(at) = around.place else {
                     return None;
                 };
+                if at == address && is_it(around.ty) {
+                    return Some(path);
+                }
                 match self.get(around.ty)? {
-                    TypeDef::Structure {
-                        name,
-                        kind,
-                        members,
-                        ..
-                    } => {
-                        // The first member has the same address, but its type has another name.
-                        if at == address && *kind == Kind::Block && is_block(name) {
-                            return Some(path);
-                        }
-                        break members;
-                    }
+                    TypeDef::Structure { members, .. } => break members,
                     TypeDef::Array {
                         bounds,
                         element,
                         stride,
                     } => {
                         let number = address.checked_sub(at)?.checked_div(*stride)?;
+                        if number >= count(bounds) {
+                            return None;
+                        }
                         path.push_str(&index_text(bounds, number));
                         around = around.part(*element, number.wrapping_mul(*stride));
                     }
@@ -328,7 +340,7 @@ impl Symbols {
                 }
                 Place::Bit(..) => false,
             };
-            let symbol = members.iter().find(holds)?;
+            let symbol = members.iter().find(holds).filter(|s| !s.flags.hidden)?;
             path.push('.');
             path.push_str(&symbol.name);
             around = around.member(symbol);

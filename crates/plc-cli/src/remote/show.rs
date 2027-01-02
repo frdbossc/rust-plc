@@ -156,6 +156,12 @@ pub fn change(start: &str, change: &Value) -> String {
             word(&v["name"])
         ));
     }
+    for v in items(&change["cleared"]) {
+        lines.push(format!(
+            "  NULL     {}: what it pointed to is gone",
+            word(v)
+        ));
+    }
     if let Some(more @ 1..) = change["left_out"].as_u64() {
         lines.push(format!("  and {more} more"));
     }

@@ -637,7 +637,8 @@ fn a_new_program_takes_over_the_values_and_the_time() {
         to: DATA_START + to,
         len,
     };
-    let plan = CopyPlan {
+    let mut plan = CopyPlan {
+        links: LinkPlan::default(),
         ranges: Box::new([
             range(0, 4, 2),
             range(3, 0, 1),
@@ -647,7 +648,7 @@ fn a_new_program_takes_over_the_values_and_the_time() {
             range(u32::MAX - DATA_START, 0, 1),
         ]),
     };
-    let work = measure(|| new.take_over(&old, &plan));
+    let work = measure(|| new.take_over(&old, &mut plan));
     assert_eq!(work.count_total, 0, "the scan must not allocate");
     assert_eq!(variables(&new), [4, 20, 30, 40, 1, 2]);
     assert_eq!(new.now_ns(), 5_000);

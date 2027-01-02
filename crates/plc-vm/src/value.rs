@@ -23,6 +23,9 @@ pub enum Value {
     Text(Vec<u8>),
     /// The number. The name is in the type.
     Enumeration(i16),
+    /// What a reference or interface points to, as a path. `None` for `NULL`. Only
+    /// [`Symbols::read`] gives it, and nobody can write it.
+    Path(Option<String>),
 }
 
 impl Value {
@@ -38,7 +41,9 @@ impl Value {
             TypeDef::Enumeration { .. } => {
                 return Some(Self::Enumeration(i16::from_le_bytes(first(bytes)?)));
             }
-            _ => return None,
+            // These need the symbols.
+            TypeDef::Reference { .. } | TypeDef::Interface { .. } => return None,
+            TypeDef::Structure { .. } | TypeDef::Array { .. } => return None,
         };
         Some(match elementary {
             Elementary::Bool => Self::Bool(first(bytes)? != [0]),
@@ -149,6 +154,7 @@ impl Value {
             Self::Real(value) => real(format!("{value}").parse().unwrap_or(f64::NAN)),
             Self::Lreal(value) => real(*value),
             Self::Time(value) => Plain::Text(time::to_text(*value)),
+            Self::Path(path) => path.clone().map_or(Plain::Nothing, Plain::Text),
             Self::Text(bytes) => Plain::Text(bytes.iter().copied().map(char::from).collect()),
             Self::Enumeration(number) => {
                 let values = match ty {
@@ -223,6 +229,9 @@ impl TypeDef {
                 return format!("one of {}", names.join(", "));
             }
             Self::Structure { .. } | Self::Array { .. } => return "one of its parts".to_string(),
+            Self::Reference { .. } | Self::Interface { .. } => {
+                return "nothing from outside: only the program can write it".to_string();
+            }
         };
         match (ty, ty.int_type()) {
             (Elementary::Bool, _) => "true or false".to_string(),
@@ -250,7 +259,16 @@ impl Symbols {
     /// array.
     pub fn read(&self, leaf: &Leaf, data: &[u8]) -> Option<Value> {
         match leaf.place {
-            Place::Byte(at) => Value::read(self.get(leaf.ty)?, data.get(at as usize..)?),
+            Place::Byte(at) => {
+                let (ty, bytes) = (self.get(leaf.ty)?, data.get(at as usize..)?);
+                match ty.is_link() {
+                    true => {
+                        let link = u64::from_le_bytes(first(bytes)?);
+                        Some(Value::Path(self.linked_path(link)))
+                    }
+                    false => Value::read(ty, bytes),
+                }
+            }
             Place::Bit(at, bit) => {
                 let byte = data.get(at as usize)?;
                 Some(Value::Bool(byte.checked_shr(bit.into())? & 1 == 1))

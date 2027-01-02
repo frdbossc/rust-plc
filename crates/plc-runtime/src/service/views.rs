@@ -385,6 +385,9 @@ pub struct ChangeView {
     pub lost: Vec<String>,
     /// These have another type now, and their start value.
     pub retyped: Vec<RetypedView>,
+    /// References and interfaces that are `NULL` now, because what they pointed to is gone. A
+    /// plan can't know them.
+    pub cleared: Vec<String>,
     /// Names that are not in these lists, because there are too many.
     pub left_out: usize,
 }
@@ -413,6 +416,7 @@ impl ChangeView {
         };
         let lost = names(report.lost, &mut fits);
         let new = names(report.new, &mut fits);
+        let cleared = names(report.cleared, &mut fits);
         let retyped = report.retyped.into_iter();
         let retyped = retyped
             .filter(|v| fits(v.path.len() + v.old.len() + v.new.len()))
@@ -428,6 +432,7 @@ impl ChangeView {
             new,
             lost,
             retyped,
+            cleared,
             left_out,
         }
     }

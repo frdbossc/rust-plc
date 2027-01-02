@@ -543,7 +543,8 @@ impl ScanProgram {
     fn apply_change(&mut self, mut change: Box<Change>, cycle: u64) {
         self.active.machine.hold(false);
         let new = &mut change.program;
-        new.machine.take_over(&self.active.machine, &change.plan);
+        new.machine
+            .take_over(&self.active.machine, &mut change.plan);
         // The numbers of removed alarms are those of the old program.
         let report = self.report(cycle, 0);
         let (alarms, old) = (&mut new.alarms, &self.active.alarms);

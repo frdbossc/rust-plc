@@ -113,6 +113,9 @@ struct State {
     /// What the scan has taken and nobody has told about yet: the numbers of the programs, and
     /// what became of the variables.
     changes: Vec<(u32, ChangeReport)>,
+    /// The newest exchange, by generation. The one who sent it asks for it here, because somebody
+    /// else may have taken it out of `changes` already.
+    last_change: Option<(u32, ChangeReport)>,
     last_generation: u32,
 }
 
@@ -161,6 +164,7 @@ impl Desk {
                 },
                 sent: None,
                 changes: Vec::new(),
+                last_change: None,
                 last_generation: FIRST_GENERATION,
             }),
             changing: Mutex::new(()),
@@ -176,10 +180,13 @@ impl Desk {
         let mut state = lock(&self.state);
         while let Some(returned) = state.lines.returned.try_pop() {
             // There is one change at a time, so this is the one that was sent.
-            let Some((version, report)) = state.sent.take() else {
+            let Some((version, mut report)) = state.sent.take() else {
                 continue;
             };
             let old = if returned.accepted {
+                // Only the scan knows what the references pointed to.
+                report.cleared = returned.change.plan.links.cleared_paths();
+                state.last_change = Some((version.generation, report.clone()));
                 state.changes.push((version.artifact.program.id, report));
                 std::mem::replace(&mut state.active, version)
             } else {
@@ -340,6 +347,13 @@ impl Desk {
             let write = self.active(scan, |version| {
                 let symbols = &version.artifact.symbols;
                 let (leaf, ty) = find(symbols, path)?;
+                if ty.is_link() {
+                    return Err(ServiceError::Conflict(format!(
+                        "{path} is {} and takes {}",
+                        symbols.type_name(leaf.ty),
+                        ty.wanted()
+                    )));
+                }
                 let refused = || {
                     let (name, wanted) = (symbols.type_name(leaf.ty), ty.wanted());
                     let text = format!("{path} is {name} and takes {wanted}, not {value}");
@@ -444,7 +458,9 @@ impl Desk {
         // After an error the change may still happen. `sent` waits for that.
         scan.wait_change(generation)?;
         self.collect();
-        Ok(report)
+        let done = lock(&self.state).last_change.take();
+        let done = done.filter(|(changed, _)| *changed == generation);
+        Ok(done.map_or(report, |(_, report)| report))
     }
 
     /// The program belonging to `generation`, so callers pairing a [`ProgramFrame`] with its

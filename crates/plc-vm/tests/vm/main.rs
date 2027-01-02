@@ -10,6 +10,7 @@ mod paths;
 mod plan;
 mod random;
 mod reals_and_texts;
+mod refs;
 mod run;
 mod tasks;
 mod values;

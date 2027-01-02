@@ -419,7 +419,7 @@ fn hold_stops_slowest_first_without_left_out_and_take_over_keeps_tick() {
     // Scan 7 (tick 6): fast and med run (6 % 2 == 0, 6 % 4 != 0)!
     // Scan 9 (tick 8): slow runs (8 % 4 == 0)!
     let mut new_machine = Machine::new(program);
-    new_machine.take_over(&machine, &plc_vm::CopyPlan::default());
+    new_machine.take_over(&machine, &mut plc_vm::CopyPlan::default());
     new_machine.scan(1_000_000, &mut io).unwrap(); // tick 5
     assert_eq!(new_machine.tasks()[0].starts, 1);
     assert_eq!(new_machine.tasks()[1].starts, 0);
@@ -1112,7 +1112,7 @@ fn reset_task_stats_drop_runs_and_take_over() {
         machine.scan(1_000_000, &mut io).unwrap();
     }
     let mut next = start(program);
-    let alloc = measure(|| next.take_over(&machine, &plc_vm::CopyPlan::default()));
+    let alloc = measure(|| next.take_over(&machine, &mut plc_vm::CopyPlan::default()));
     assert_eq!(alloc.count_total, 0);
     assert_eq!(next.tasks()[0], plc_vm::TaskState::default());
     assert_eq!(next.tasks()[1], plc_vm::TaskState::default());

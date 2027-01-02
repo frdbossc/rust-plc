@@ -1,7 +1,7 @@
 //! Makes symbols by hand, with the layout that the compiler gives them.
 
 use plc_vm::memory::{align_up, DATA_START};
-use plc_vm::{Block, Elementary, Flags, Kind, Place, Symbol, Symbols, TypeDef, TypeId};
+use plc_vm::{Block, Elementary, Flags, Kind, Numbered, Place, Symbol, Symbols, TypeDef, TypeId};
 
 pub const NONE: Flags = Flags::NONE;
 pub const RETAIN: Flags = Flags {
@@ -14,6 +14,7 @@ pub struct Names {
     types: Vec<TypeDef>,
     globals: Vec<Symbol>,
     members: Vec<Symbol>,
+    numbered: Vec<Numbered>,
     /// The first byte after all variables.
     pub end: u32,
 }
@@ -24,6 +25,7 @@ impl Names {
             types: Vec::new(),
             globals: Vec::new(),
             members: Vec::new(),
+            numbered: Vec::new(),
             end: DATA_START,
         }
     }
@@ -97,6 +99,14 @@ impl Names {
         })
     }
 
+    /// Gives the type a number. `is` has the other types that it can be used as.
+    pub fn number(&mut self, ty: TypeId, is: &[TypeId]) -> u16 {
+        let mut is = [is, &[ty]].concat();
+        is.sort_unstable();
+        self.numbered.push(Numbered { ty, is });
+        self.numbered.len() as u16 - 1
+    }
+
     fn place(&mut self, name: &str, ty: TypeId, flags: Flags) -> Symbol {
         let at = align_up(self.end, self.align(ty));
         self.end = at + self.size(ty);
@@ -138,6 +148,7 @@ impl Names {
         Symbols {
             types: self.types,
             roots: self.globals,
+            numbered: self.numbered,
         }
     }
 
@@ -146,6 +157,7 @@ impl Names {
             TypeDef::Elementary(ty) => ty.size(),
             TypeDef::Text { max } => u32::from(*max) + 1,
             TypeDef::Enumeration { .. } => 2,
+            TypeDef::Reference { .. } | TypeDef::Interface { .. } => 8,
             TypeDef::Structure { size, .. } => *size,
             TypeDef::Array { bounds, stride, .. } => {
                 let counts = bounds.iter().map(|(low, high)| high.abs_diff(*low) + 1);
@@ -159,6 +171,7 @@ impl Names {
             TypeDef::Elementary(ty) => ty.size(),
             TypeDef::Text { .. } => 1,
             TypeDef::Enumeration { .. } => 2,
+            TypeDef::Reference { .. } | TypeDef::Interface { .. } => 8,
             TypeDef::Structure { members, .. } => {
                 let aligns = members.iter().map(|member| self.align(member.ty));
                 aligns.max().unwrap_or(1)

@@ -19,8 +19,8 @@ use super::memory::{
 };
 use super::{
     op, verify, AlarmClass, AlarmText, Alarms, BlockInfo, CaseRange, CaseTable, Elementary, Family,
-    Flags, Function, IndexTable, Kind, LineEntry, Lines, Op, Place, Program, Symbol, Symbols,
-    TaskInfo, TypeDef, TypeId, VerifyError,
+    Flags, Function, IndexTable, Kind, LineEntry, Lines, Numbered, Op, Place, Program, Symbol,
+    Symbols, TaskInfo, TypeDef, TypeId, VerifyError,
 };
 
 /// What the compiler makes and the runtime needs. Copies are cheap.
@@ -54,7 +54,7 @@ pub fn source_hash(files: &[(String, Vec<u8>)]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-pub const FORMAT_VERSION: u16 = 7;
+pub const FORMAT_VERSION: u16 = 8;
 const MAGIC: [u8; 4] = *b"PLCB";
 
 /// Why a file is refused.
@@ -132,6 +132,9 @@ impl Artifact {
         verify(&program).map_err(ArtifactError::Program)?;
         let checked = symbols.check(program.data_end);
         checked.map_err(ArtifactError::Symbols)?;
+        program
+            .set_places(&symbols)
+            .map_err(|reason| ArtifactError::Symbols(SymbolError::of(reason)))?;
         let names = symbols.check_standard_names();
         names.map_err(ArtifactError::Symbols)?;
         if !lines.check(program.code.len()) {
@@ -171,7 +174,11 @@ impl Symbols {
     /// Whether [`Symbols::decode`] accepts so many (R-12.1.9).
     pub fn is_too_large(&self) -> bool {
         let names = self.types.iter().map(|ty| match ty {
-            TypeDef::Elementary(_) | TypeDef::Text { .. } | TypeDef::Array { .. } => 0,
+            TypeDef::Elementary(_)
+            | TypeDef::Text { .. }
+            | TypeDef::Array { .. }
+            | TypeDef::Reference { .. } => 0,
+            TypeDef::Interface { .. } => 1,
             TypeDef::Enumeration { values, .. } => 1 + values.len(),
             TypeDef::Structure { members, .. } => 1 + members.len(),
         });
@@ -416,6 +423,7 @@ impl Part for BlockInfo {
         Some(Self {
             size: Part::take(from)?,
             is: take_bounded(from, MAX_TABLE)?,
+            at: Box::default(),
         })
     }
 }
@@ -471,6 +479,7 @@ fields! {
     CaseRange { low: i64, high: i64, to: u32 }
     Symbol { name: String, ty: TypeId, place: Place, flags: Flags }
     TypeId { 0: u32 }
+    Numbered [MAX_TABLE] { ty: TypeId, is: Vec<TypeId> }
     Lines { files: Vec<String>, entries: Vec<LineEntry> }
     LineEntry { pc: u32, file: u16, line: u32 }
     AlarmText [MAX_ALARMS as usize] {
@@ -480,16 +489,18 @@ fields! {
 }
 
 impl Part for Symbols {
-    const MIN: usize = Vec::<TypeDef>::MIN + Vec::<Symbol>::MIN;
+    const MIN: usize = Vec::<TypeDef>::MIN + Vec::<Symbol>::MIN + Vec::<Numbered>::MIN;
     fn put(&self, out: &mut Vec<u8>) {
         self.types.put(out);
         self.roots.put(out);
+        self.numbered.put(out);
     }
     fn take(from: &mut Reader) -> Option<Self> {
         from.texts = MAX_NAMES;
         let symbols = Self {
             types: Part::take(from)?,
             roots: Part::take(from)?,
+            numbered: Part::take(from)?,
         };
         from.texts = 4 * MAX_TABLE;
         Some(symbols)
@@ -594,6 +605,14 @@ impl Part for TypeDef {
                 element.put(out);
                 stride.put(out);
             }
+            Self::Reference { to } => {
+                5u8.put(out);
+                to.put(out);
+            }
+            Self::Interface { name } => {
+                6u8.put(out);
+                name.put(out);
+            }
         }
     }
     fn take(from: &mut Reader) -> Option<Self> {
@@ -616,6 +635,12 @@ impl Part for TypeDef {
                 bounds: Part::take(from)?,
                 element: Part::take(from)?,
                 stride: Part::take(from)?,
+            },
+            5 => Self::Reference {
+                to: Part::take(from)?,
+            },
+            6 => Self::Interface {
+                name: Part::take(from)?,
             },
             _ => return None,
         })

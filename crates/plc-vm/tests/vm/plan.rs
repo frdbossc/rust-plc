@@ -56,9 +56,9 @@ impl Running {
 
     /// What the scan does at an online change.
     fn change_to(&mut self, new: Running) -> ChangeReport {
-        let (plan, report) = plan(&self.symbols, &new.symbols, Filter::All).unwrap();
+        let (mut plan, report) = plan(&self.symbols, &new.symbols, Filter::All).unwrap();
         let old = std::mem::replace(self, new);
-        let work = measure(|| self.machine.take_over(&old.machine, &plan));
+        let work = measure(|| self.machine.take_over(&old.machine, &mut plan));
         assert_eq!(work.count_total, 0, "the scan must not allocate");
         report
     }
@@ -312,6 +312,7 @@ fn values_stay_unless_the_variable_is_new_or_another_one() {
             retyped("Main.m", "INT", "DINT"),
             retyped("Main.s", "STRING[20]", "STRING[40]"),
         ],
+        cleared: Vec::new(),
         left_out: 0,
     };
     assert_eq!(report, expected);

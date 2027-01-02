@@ -71,10 +71,12 @@ fn program(tested: &[Op], in_block: bool) -> Program {
         BlockInfo {
             size: 16,
             is: Box::new([0]),
+            at: Box::default(),
         },
         BlockInfo {
             size: 24,
             is: Box::new([0, 1]),
+            at: Box::default(),
         },
     ]);
     program.families = Box::new([
@@ -149,6 +151,7 @@ const EFFECTS: &[(&str, &str)] = &[
     ("ADDR_FRAME", ">frame-1"),
     ("REF_ARG", "A1>"),
     ("AS_BLOCK", "Ablock>same"),
+    ("TO_REF", "A1>I"),
     ("LOAD", ">I"),
     ("LOAD_THIS", ">I"),
     ("LOAD_AT", "A1>I"),
@@ -159,6 +162,8 @@ const EFFECTS: &[(&str, &str)] = &[
     ("ZERO", "A1>"),
     ("LOAD_FRAME", ">I"),
     ("STORE_FRAME", "I>"),
+    ("DEREF", "I>bytes-1"),
+    ("CAST", "I>I"),
     ("ADD", "I I>I"),
     ("SUB", "I I>I"),
     ("MUL", "I I>I"),
@@ -238,6 +243,7 @@ fn example(code: u8, next: u32) -> Op {
     let operands: [u8; 5] = match code {
         0x01..=0x05 => [to[0], to[1], to[2], to[3], 0],
         0x06 | 0x07 | 0x1D => [0; 5],
+        0x2A => [1, 0, 1, 0, 0],
         0x71 => [3, 0, 0, 0, 0],
         0x81 => [0, 2, 3, 0, 0],
         0x80..=0x8A => [2, 3, 4, 0, 0],
@@ -271,6 +277,7 @@ fn the_effect_of_every_instruction() {
         Give::Address(Reach::Element(_)) => "element".to_string(),
         Give::Address(Reach::Ref(_)) => "ref".to_string(),
         Give::Address(Reach::Same) => "same".to_string(),
+        Give::Address(Reach::Bytes(len)) => format!("bytes-{len}"),
     };
     assert_eq!(EFFECTS.len(), OPS.len());
     for (info, (name, expected)) in OPS.iter().zip(EFFECTS) {
@@ -512,6 +519,7 @@ fn the_memory_behind_an_address() {
         (vec![address(32), I, Op::Index { table: 0 }], false, 8),
         (vec![Op::RefGet { slot: 0 }], false, 8),
         (vec![address(20), Op::AsBlock { block: 0 }], false, 20),
+        (vec![I, Op::Deref { kind: 9, len: 12 }], false, 12),
     ] {
         for (len, ok) in [(len, true), (len + 1, false)] {
             let ops = [&make[..], &[Op::Zero { len }, RET]].concat();
@@ -1005,10 +1013,12 @@ fn tables() {
                 BlockInfo {
                     size: 16,
                     is: Box::new([]),
+                    at: Box::default(),
                 },
                 BlockInfo {
                     size: memory,
                     is: Box::new([0, 5, u16::MAX]),
+                    at: Box::default(),
                 },
             ]);
             p.families = Box::new([

@@ -340,9 +340,9 @@ fn simulate_seed(
                     handles.read_udint(artifact, &machine, handles.strokes_rejected);
                 let old =
                     std::mem::replace(&mut machine, Machine::new(Arc::clone(&artifact.program)));
-                let (restore_plan, _) =
+                let (mut restore_plan, _) =
                     plan(&artifact.symbols, &artifact.symbols, Filter::Retained).unwrap();
-                machine.restore(old.data(), old.now_ns(), &restore_plan);
+                machine.restore(old.data(), old.now_ns(), &mut restore_plan);
 
                 assert_eq!(
                     handles.read_udint(artifact, &machine, handles.strokes_total),

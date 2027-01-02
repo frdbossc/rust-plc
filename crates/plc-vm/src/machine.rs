@@ -231,13 +231,14 @@ impl Machine {
 
     /// Takes over values from a file: `data` is the memory of the program that wrote them, from
     /// address 0, and `now_ns` its program time. For a machine that has not run yet.
-    pub fn restore(&mut self, data: &[u8], now_ns: i64, plan: &CopyPlan) {
+    pub fn restore(&mut self, data: &[u8], now_ns: i64, plan: &mut CopyPlan) {
         for range in &plan.ranges {
             let from = data.get(range.from as usize..);
             if let Some(bytes) = from.and_then(|rest| rest.get(..range.len as usize)) {
                 self.write(range.to, bytes);
             }
         }
+        plan.links.apply(&mut self.memory);
         self.now_ns = now_ns;
     }
 
@@ -843,7 +844,10 @@ impl Machine {
     /// Continues where `old` stopped: takes the values in `plan`, the program time, and the scan
     /// tick counter. Runs in the scan and doesn't allocate. A range outside one of the memories is
     /// left out; a plan that was made for these two programs has none.
-    pub fn take_over(&mut self, old: &Machine, plan: &CopyPlan) {
+    ///
+    /// References and interfaces get the new address of their variable. `plan` tells afterwards
+    /// which ones became `NULL`.
+    pub fn take_over(&mut self, old: &Machine, plan: &mut CopyPlan) {
         for range in &plan.ranges {
             let len = range.len as usize;
             let from = old.memory.get(range.from as usize..);
@@ -855,6 +859,7 @@ impl Machine {
                 to.copy_from_slice(from);
             }
         }
+        plan.links.apply(&mut self.memory);
         self.now_ns = old.now_ns;
         self.started = old.started;
         self.tick = old.tick;

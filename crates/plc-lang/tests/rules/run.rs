@@ -72,8 +72,8 @@ impl Plc {
     /// The new program with the values of this one.
     pub fn change_to(self, mut new: Self, only: Filter) -> Self {
         let (old, there) = (&self.artifact.symbols, &new.artifact.symbols);
-        let (plan, _) = plan(old, there, only).expect("a plan");
-        new.machine.take_over(&self.machine, &plan);
+        let (mut plan, _) = plan(old, there, only).expect("a plan");
+        new.machine.take_over(&self.machine, &mut plan);
         new
     }
 
@@ -155,6 +155,7 @@ pub fn text_of(value: &Value) -> String {
             text.iter().map(|b| char::from(*b)).collect::<String>()
         ),
         Value::Enumeration(value) => format!("#{value}"),
+        Value::Path(path) => path.clone().unwrap_or("NULL".to_string()),
     }
 }
 

@@ -221,6 +221,8 @@ pub enum Reach {
     Ref(u16),
     /// Preserves the exact number of bytes behind the address that was taken.
     Same,
+    /// So many, which the VM checks when it runs.
+    Bytes(u32),
 }
 
 /// The most values that one instruction takes: `MUX` with all its inputs.
@@ -394,6 +396,8 @@ ops! {
     0x1C "ADDR_FRAME" AddrFrame { offset: u32 };
     0x1D "REF_ARG" RefArg { slot: u16 };
     0x1E "AS_BLOCK" AsBlock { block: u16 };
+    /// The address on the stack, with its number, becomes a value that a variable can hold.
+    0x1F "TO_REF" ToRef;
 
     0x20 "LOAD" Load { ty: MemType, at: u32 };
     0x21 "LOAD_THIS" LoadThis { ty: MemType, offset: u32 };
@@ -405,6 +409,11 @@ ops! {
     0x27 "ZERO" Zero { len: u32 };
     0x28 "LOAD_FRAME" LoadFrame { ty: MemType, offset: u32 };
     0x29 "STORE_FRAME" StoreFrame { ty: MemType, offset: u32 };
+    /// A reference or interface becomes the address of what it points to. That must be a variable
+    /// that can be used as `kind`, a type of the symbols, and have `len` bytes.
+    0x2A "DEREF" Deref { kind: u16, len: u32 };
+    /// The same reference or interface when it can be used as `kind`, otherwise `NULL`.
+    0x2B "CAST" Cast { kind: u16 };
 
     0x30 "ADD" Add { ty: IntType };
     0x31 "SUB" Sub { ty: IntType };
@@ -537,6 +546,9 @@ impl Op {
                 &[Take::Address(Need::Block(block))],
                 &[Give::Address(Reach::Same)],
             ),
+            Self::ToRef => e(&[bytes(1)], I),
+            Self::Deref { len, .. } => e(&[TI], &[Give::Address(Reach::Bytes(len))]),
+            Self::Cast { .. } => e(&[TI], I),
             Self::Drop => e(&[Take::Any], NONE),
 
             Self::Load { ty, .. } | Self::LoadThis { ty, .. } | Self::LoadFrame { ty, .. } => {
@@ -664,7 +676,7 @@ impl Op {
     pub fn operands_ok(&self) -> bool {
         let text = |max: u8| (1..=MAX_TEXT).contains(&max);
         match *self {
-            Self::Copy { len } | Self::Zero { len } => len > 0,
+            Self::Copy { len } | Self::Zero { len } | Self::Deref { len, .. } => len > 0,
             Self::BitGet { bit } | Self::BitSet { bit } => bit < 64,
             Self::Mux { inputs } => (1..=MAX_INPUTS).contains(&inputs),
             Self::RunBlock { block } => block != Block::Alarm,

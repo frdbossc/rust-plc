@@ -378,9 +378,24 @@ impl Reader<'_> {
             toml::Value::String(v) => Some(Plain::Text(v.clone())),
             _ => None,
         };
+        // What it points to, as a path, or "" for NULL (R-19.3.2).
+        if let (true, Some(Plain::Text(path))) = (ty.is_link(), &plain) {
+            if path.is_empty() {
+                return Some(Value::Path(None));
+            }
+            let declared = self.artifact.symbols.declared(path);
+            if declared.is_none() {
+                let message = self.unknown_variable(path);
+                self.add(value.span().start, message);
+            }
+            return declared.map(|path| Value::Path(Some(path)));
+        }
         let result = plain.and_then(|plain| Value::from_plain(ty, &plain));
         if result.is_none() {
-            let message = format!("{name} takes {}", ty.wanted());
+            let message = match ty.is_link() {
+                true => format!("{name} takes the path of a variable, or \"\" for NULL"),
+                false => format!("{name} takes {}", ty.wanted()),
+            };
             self.add(value.span().start, message);
         }
         result

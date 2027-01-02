@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use super::memory::MAX_NAME;
 use super::op::operand_enum;
-use super::{IntType, MemType};
+use super::{IntType, MemType, Numbered};
 
 operand_enum! {
     /// The elementary types of R-4.1.1.
@@ -102,6 +102,8 @@ pub struct Symbols {
     /// The global variables in the order of the files and declarations, then the PROGRAM as one
     /// structure at address 0.
     pub roots: Vec<Symbol>,
+    /// The types that something can point to, by number.
+    pub numbered: Vec<Numbered>,
 }
 
 /// A variable, or a member of a structure.
@@ -149,6 +151,14 @@ pub enum TypeDef {
         /// Bytes from one element to the next.
         stride: u32,
     },
+    /// `REF_TO`. `to` may stand behind this type when it is a structure or block: it can have a
+    /// reference to itself.
+    Reference {
+        to: TypeId,
+    },
+    Interface {
+        name: String,
+    },
 }
 
 operand_enum! {
@@ -159,9 +169,19 @@ impl TypeDef {
     /// The name of an enumeration, structure or block.
     pub fn declared_name(&self) -> Option<&str> {
         match self {
-            Self::Enumeration { name, .. } | Self::Structure { name, .. } => Some(name),
-            _ => None,
+            Self::Enumeration { name, .. }
+            | Self::Structure { name, .. }
+            | Self::Interface { name } => Some(name),
+            Self::Elementary(_)
+            | Self::Text { .. }
+            | Self::Array { .. }
+            | Self::Reference { .. } => None,
         }
+    }
+
+    /// Whether it points to another variable. Only the program can write such a value.
+    pub fn is_link(&self) -> bool {
+        matches!(self, Self::Reference { .. } | Self::Interface { .. })
     }
 }
 

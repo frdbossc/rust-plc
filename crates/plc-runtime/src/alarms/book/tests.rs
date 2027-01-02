@@ -1,4 +1,4 @@
-use plc_vm::{AlarmClass, CopyPlan, CopyRange};
+use plc_vm::{AlarmClass, CopyPlan, CopyRange, LinkPlan};
 
 use super::super::{queue, Follow, HistoryView, Moment, Reporter, Watch, QUEUE};
 use super::*;
@@ -172,6 +172,7 @@ fn an_alarm_is_followed_only_when_its_values_are_copied() {
     let range = |from, to, len| CopyRange { from, to, len };
     // `Main.b` has the same path, but another block around it.
     let plan = CopyPlan {
+        links: LinkPlan::default(),
         ranges: [range(192, 500, 16), range(396, 206, 8)].into(),
     };
     let follow = Follow::new(&old, &new, &plan);
@@ -192,6 +193,7 @@ fn the_counts_are_right_when_start_values_are_active() {
     let mut after = Watch::new(&new, &[1; 4]);
     assert_eq!(after.counts(), (2, 2));
     let plan = CopyPlan {
+        links: LinkPlan::default(),
         ranges: [CopyRange {
             from: 0,
             to: 0,

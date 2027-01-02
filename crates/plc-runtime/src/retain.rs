@@ -1,4 +1,4 @@
-//! The file with the retained variables, version 3.
+//! The file with the retained variables, version 4.
 //!
 //! Little-endian: `PLCR`, the version (2 bytes), the name of the project with its length in front
 //! (2), `data_end` of the program that wrote it (4), its program time (8), the length of its
@@ -22,7 +22,9 @@ use crate::desk::Values;
 use crate::events::Severity;
 
 const MAGIC: [u8; 4] = *b"PLCR";
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
+/// The last version without references. It has no list of the types with a number.
+const WITHOUT_LINKS: u16 = 3;
 /// The program time changes in every scan. That alone is a reason to write only this often, and
 /// at the end.
 const TIME_INTERVAL: Duration = Duration::from_secs(60);
@@ -68,7 +70,7 @@ fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
     Some(*head)
 }
 
-/// Checks whether `file` is a well-formed, CRC-verified retain snapshot (`PLCR` v3).
+/// Checks whether `file` is a well-formed, CRC-verified retain snapshot (`PLCR` v3 or v4).
 pub fn check_bytes(file: &[u8]) -> Result<(), String> {
     decode(file).map(|_| ())
 }
@@ -82,7 +84,7 @@ fn decode(file: &[u8]) -> Result<Saved, String> {
     }
     // Before the CRC, so that an older file gets the right message.
     match take(&mut head).map(u16::from_le_bytes) {
-        Some(VERSION) => {}
+        Some(VERSION | WITHOUT_LINKS) => {}
         Some(1 | 2) => {
             let text = "is from an older version of the PLC, and can't be used any more";
             return Err(text.to_string());
@@ -98,7 +100,8 @@ fn read(file: &[u8]) -> Option<Saved> {
     if crc32(body) != u32::from_le_bytes(*crc) {
         return None;
     }
-    let mut body = body.get(MAGIC.len() + 2..)?;
+    let mut body = body.get(MAGIC.len()..)?;
+    let version = u16::from_le_bytes(take(&mut body)?);
     let len = u16::from_le_bytes(take(&mut body)?);
     let (project, mut body) = body.split_at_checked(len.into())?;
     let project = String::from_utf8_lossy(project).into_owned();
@@ -106,7 +109,10 @@ fn read(file: &[u8]) -> Option<Saved> {
     let now_ns = i64::from_le_bytes(take(&mut body)?);
     let len = u32::from_le_bytes(take(&mut body)?) as usize;
     let (symbols, mut bytes) = body.split_at_checked(len)?;
-    let symbols = Symbols::decode(symbols)?;
+    let symbols = match version {
+        WITHOUT_LINKS => Symbols::decode(&[symbols, &0u32.to_le_bytes()].concat())?,
+        _ => Symbols::decode(symbols)?,
+    };
     if data_end > MAX_MEMORY_LEN || now_ns < 0 || symbols.check(data_end).is_err() {
         return None;
     }
@@ -336,9 +342,10 @@ impl RetainFile {
             Err(e) => Err(format!("cannot read {shown}: {e}")),
         };
         let result = saved.and_then(|saved| {
-            let (plan, report) = plan(&saved.symbols, &artifact.symbols, Filter::Retained)
+            let (mut plan, mut report) = plan(&saved.symbols, &artifact.symbols, Filter::Retained)
                 .map_err(|e| format!("{shown}: {e}"))?;
-            machine.restore(&saved.data, saved.now_ns, &plan);
+            machine.restore(&saved.data, saved.now_ns, &mut plan);
+            report.cleared = plan.links.cleared_paths();
             Ok((saved, report))
         });
         self.seen = Some(Arc::clone(&artifact.symbols));
@@ -354,7 +361,9 @@ impl RetainFile {
             Ok((saved, report)) => {
                 self.in_file = Some(saved.symbols);
                 let is_other = saved.project != self.project;
-                let is_complete = report.lost.is_empty() && report.retyped.is_empty();
+                let is_complete = report.lost.is_empty()
+                    && report.retyped.is_empty()
+                    && report.cleared.is_empty();
                 self.must_keep = is_other || !is_complete;
                 let mut text = format!("Retained variables: {}", summary(&report));
                 if self.must_keep {
@@ -493,8 +502,13 @@ impl RetainFile {
 pub fn summary(report: &ChangeReport) -> String {
     let retyped = report.retyped.iter().map(|variable| &variable.path);
     let values = if report.kept == 1 { "value" } else { "values" };
+    // Hardly any program has them.
+    let cleared = match report.cleared.len() {
+        0 => String::new(),
+        count => format!(", {}", named(count, "NULL now", report.cleared.iter())),
+    };
     format!(
-        "{} {values} kept, {}, {}, {}",
+        "{} {values} kept, {}, {}, {}{cleared}",
         report.kept,
         named(report.new.len(), "new", report.new.iter()),
         named(report.lost.len(), "lost", report.lost.iter()),

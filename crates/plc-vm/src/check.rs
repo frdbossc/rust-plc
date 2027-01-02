@@ -10,11 +10,11 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use super::memory::{
-    Area, DATA_START, INPUTS_START, INPUT_BYTES, MAX_DIMENSIONS, MAX_MEMORY, MAX_PROGRAMS,
-    MAX_TEXT, MAX_TYPE_DEPTH, OUTPUTS_START, OUTPUT_BYTES,
+    Area, DATA_START, INPUTS_START, INPUT_BYTES, MAX_DIMENSIONS, MAX_LINKS, MAX_MEMORY,
+    MAX_PROGRAMS, MAX_TABLE, MAX_TEXT, MAX_TYPE_DEPTH, OUTPUTS_START, OUTPUT_BYTES,
 };
 use super::symbols::is_name;
-use super::{Block, Elementary, Kind, Place, Symbol, Symbols, TypeDef, TypeId};
+use super::{Block, Elementary, Kind, Numbered, Place, Symbol, Symbols, TypeDef, TypeId};
 
 /// What is wrong, and with which variable or type.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +32,16 @@ impl fmt::Display for SymbolError {
 }
 
 impl core::error::Error for SymbolError {}
+
+impl SymbolError {
+    /// Without a name.
+    pub(super) fn of(reason: &'static str) -> Self {
+        Self {
+            name: String::new(),
+            reason,
+        }
+    }
+}
 
 /// What is known about a type after its check.
 #[derive(Copy, Clone)]
@@ -59,6 +69,8 @@ impl Symbols {
             })?;
             types.push(checked);
         }
+        self.check_links()
+            .map_err(|(name, reason)| SymbolError { name, reason })?;
 
         // 1..=MAX_PROGRAMS PROGRAMs stand at the end of `roots`, each at Place::Byte(0).
         let error = |name: &str, reason| SymbolError {
@@ -108,7 +120,67 @@ impl Symbols {
                 used.extend(place.map_err(|reason| error(&symbol.name, reason))?);
             }
         }
-        apart(used).map_err(|reason| error("", reason))
+        apart(used).map_err(|reason| error("", reason))?;
+        ensure(
+            self.count_links() <= MAX_LINKS,
+            "too many references and interfaces",
+        )
+        .map_err(|reason| error("", reason))
+    }
+
+    /// What a reference can point to, and the types with a number.
+    fn check_links(&self) -> Result<(), (String, &'static str)> {
+        for (position, ty) in self.types.iter().enumerate() {
+            let TypeDef::Reference { to } = ty else {
+                continue;
+            };
+            let is_before = (to.0 as usize) < position;
+            let is_right = match self.get(*to) {
+                Some(TypeDef::Structure { kind, .. }) => *kind != Kind::Program,
+                // So a circle always goes through a name, and nobody walks in one.
+                Some(TypeDef::Reference { .. } | TypeDef::Interface { .. }) | None => false,
+                Some(_) => is_before,
+            };
+            ensure(is_right, "a reference can't point to this type")
+                .map_err(|reason| (String::new(), reason))?;
+        }
+        ensure(
+            self.numbered.len() <= MAX_TABLE,
+            "too many types with a number",
+        )
+        .map_err(|reason| (String::new(), reason))?;
+        let mut known = BTreeSet::new();
+        for Numbered { ty, is } in &self.numbered {
+            let name = || {
+                let def = self.get(*ty).and_then(TypeDef::declared_name);
+                def.unwrap_or_default().to_string()
+            };
+            // All of them have names of their own, or are the type itself.
+            let is_kind = |kind: &TypeId| match self.get(*kind) {
+                Some(TypeDef::Structure { kind, .. }) => *kind == Kind::Block,
+                Some(TypeDef::Interface { .. }) => true,
+                _ => false,
+            };
+            let can_be = match self.get(*ty) {
+                Some(TypeDef::Structure { kind, .. }) => *kind != Kind::Program,
+                Some(TypeDef::Reference { .. } | TypeDef::Interface { .. }) | None => false,
+                Some(_) => true,
+            };
+            ensure(
+                can_be && known.insert(*ty),
+                "this type can't have a number, or has two",
+            )
+            .and_then(|()| {
+                ensure(
+                    is.is_sorted_by(|a, b| a < b)
+                        && is.contains(ty)
+                        && is.iter().all(|kind| kind == ty || is_kind(kind)),
+                    "a type with a number has a wrong list of what it is",
+                )
+            })
+            .map_err(|reason| (name(), reason))?;
+        }
+        Ok(())
     }
 }
 
@@ -149,6 +221,12 @@ fn check_type(ty: &TypeDef, before: &[Checked]) -> Check<Checked> {
         Ok(known)
     };
     let checked = match ty {
+        // `check_links` looks at what it points to.
+        TypeDef::Reference { .. } => Checked { size: 8, depth: 0 },
+        TypeDef::Interface { name } => {
+            ensure(is_name(name), NAME)?;
+            Checked { size: 8, depth: 0 }
+        }
         TypeDef::Elementary(elementary) => Checked {
             size: elementary.size(),
             depth: 0,

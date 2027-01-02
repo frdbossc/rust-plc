@@ -3,12 +3,12 @@
 
 use std::collections::HashMap;
 
-use plc_vm::{AlarmText, Alarms, Flags, Kind, Place, Symbol, Symbols, TypeDef};
+use plc_vm::{AlarmText, Alarms, Flags, Kind, Numbered, Place, Symbol, Symbols, TypeDef};
 
 use crate::ast::PouKind;
 use crate::layout::{is_member, Home, Homes, Layouts};
 use crate::literal::AddressSize;
-use crate::tree::{Alarm, Checked, Class, Variable};
+use crate::tree::{Alarm, Checked, Class, PouId, Variable};
 use crate::types::{Type, TypeId};
 
 struct Builder<'a> {
@@ -20,7 +20,13 @@ struct Builder<'a> {
     ids: HashMap<TypeId, plc_vm::TypeId>,
 }
 
-pub fn symbols(checked: &Checked, layouts: &Layouts, homes: &Homes) -> (Symbols, Alarms) {
+/// `numbered` are the blocks with a number, in that order.
+pub fn symbols(
+    checked: &Checked,
+    layouts: &Layouts,
+    homes: &Homes,
+    numbered: &[PouId],
+) -> (Symbols, Alarms) {
     let mut builder = Builder {
         checked,
         layouts,
@@ -47,6 +53,12 @@ pub fn symbols(checked: &Checked, layouts: &Layouts, homes: &Homes) -> (Symbols,
                 place: Place::Byte(0),
                 flags: Flags::NONE,
             });
+        }
+    }
+    for block in numbered {
+        if let Some(ty) = checked.pous[block.0 as usize].block {
+            let ty = builder.ty(ty);
+            builder.symbols.numbered.push(Numbered { ty, is: vec![ty] });
         }
     }
     let mut alarms = builder.alarms;

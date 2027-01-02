@@ -108,6 +108,7 @@ fn text_of(value: &Value) -> String {
             format!("'{text}'")
         }
         Value::Enumeration(value) => format!("#{value}"),
+        Value::Path(path) => path.clone().unwrap_or("NULL".to_string()),
     }
 }
 
@@ -463,8 +464,8 @@ fn run_program_once(
                 "online change into program {} requires all tasks to finish first (R-16.7.1)",
                 number + 1
             );
-            let (plan, _) = plan(&old.symbols, &artifact.symbols, Filter::All).expect("a plan");
-            machine.take_over(before, &plan);
+            let (mut plan, _) = plan(&old.symbols, &artifact.symbols, Filter::All).expect("a plan");
+            machine.take_over(before, &mut plan);
         }
         for (_, rest) in stage.checks.iter().filter(|(word, _)| *word == "@input") {
             let (byte, value) = split(rest);

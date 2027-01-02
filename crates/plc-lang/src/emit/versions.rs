@@ -8,10 +8,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use plc_vm::memory::{MAX_DYNAMIC_CALLS, MAX_TABLE, OUTPUT_BYTES};
-use plc_vm::{BlockInfo, Family, NO_FUNCTION};
+use plc_vm::{Family, NO_FUNCTION};
 
 use crate::check::graph;
-use crate::layout::{Homes, Layouts};
+use crate::layout::Homes;
 use crate::tree::{each_call, Base, Call, Checked, Class, FamilyId, Place, PouId, Target};
 use crate::types::Type;
 
@@ -189,29 +189,22 @@ impl Tables {
         version.copied().or(callee.known)
     }
 
+    /// The blocks with a number, in that order.
+    pub fn numbered(&self) -> Vec<PouId> {
+        let mut blocks: Vec<(u16, PouId)> = self.blocks.iter().map(|(b, n)| (*n, *b)).collect();
+        blocks.sort_unstable();
+        blocks.into_iter().map(|(_, block)| block).collect()
+    }
+
     /// `numbers` are those of the functions.
     pub fn build(
         &self,
         checked: &Checked,
-        layouts: &Layouts,
         homes: &Homes,
         is_used: &[bool],
         numbers: &[u16],
-    ) -> (Box<[BlockInfo]>, Box<[Family]>) {
-        let mut blocks: Vec<(u16, PouId)> = self.blocks.iter().map(|(b, n)| (*n, *b)).collect();
-        blocks.sort_unstable();
-        let infos = blocks.iter().map(|&(_, block)| {
-            let base = |block: &PouId| checked.pous[block.0 as usize].extends;
-            let all = std::iter::successors(Some(block), base);
-            let mut is: Vec<u16> = all.filter_map(|block| self.block(block)).collect();
-            is.sort_unstable();
-            BlockInfo {
-                size: checked.pous[block.0 as usize]
-                    .block
-                    .map_or(0, |ty| layouts.size(ty)),
-                is: is.into(),
-            }
-        });
+    ) -> Box<[Family]> {
+        let blocks: Vec<(u16, PouId)> = (0..).zip(self.numbered()).collect();
         let families = self.families.iter().map(|(&id, &(_, known))| {
             let root = checked.families[id.0 as usize].root;
             let callee = Callee {
@@ -246,7 +239,7 @@ impl Tables {
                 functions: functions.into(),
             }
         });
-        (infos.collect(), families.collect())
+        families.collect()
     }
 }
 

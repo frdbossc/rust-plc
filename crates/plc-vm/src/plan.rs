@@ -14,8 +14,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
-use super::memory::DATA_START;
+use super::memory::{DATA_START, MAX_RUNS};
 use super::paths::count;
+use super::refs::{LinkPlace, LinkPlan, Move, Run};
 use super::{Kind, Place, Symbol, Symbols, TypeDef, TypeId};
 
 /// Most ranges in a plan for an online change, so that the copy in the scan stays short. At a
@@ -36,6 +37,8 @@ pub struct CopyRange {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CopyPlan {
     pub ranges: Box<[CopyRange]>,
+    /// What the copied references and interfaces point to now.
+    pub links: LinkPlan,
 }
 
 /// Which variables count.
@@ -60,6 +63,9 @@ pub struct ChangeReport {
     pub lost: Vec<String>,
     /// These have another type now, so they get their start value too.
     pub retyped: Vec<Retyped>,
+    /// References and interfaces that were kept and are `NULL` now, because what they pointed to
+    /// isn't there any more. Only known after the change: see [`LinkPlan::cleared_paths`].
+    pub cleared: Vec<String>,
     /// Names that had no place, because a list has at most [`MAX_REPORT`].
     pub left_out: usize,
 }
@@ -101,6 +107,10 @@ pub fn plan(
             Filter::All => MAX_COPY_RANGES,
             Filter::Retained => usize::MAX,
         },
+        max_moves: match only {
+            Filter::All => MAX_RUNS,
+            Filter::Retained => usize::MAX,
+        },
     };
     let mut ranges = Vec::new();
     let around = Part {
@@ -114,8 +124,10 @@ pub fn plan(
         can_be_addresses: true,
     };
     planner.members(around, around, roots, &At::default(), &mut ranges)?;
+    let links = planner.links(&ranges)?;
     let plan = CopyPlan {
         ranges: ranges.into_boxed_slice(),
+        links,
     };
     Ok((plan, planner.report))
 }
@@ -172,6 +184,7 @@ struct Planner<'a> {
     /// And that of `is_same`.
     same: BTreeMap<(TypeId, TypeId), bool>,
     report: ChangeReport,
+    max_moves: usize,
     max_ranges: usize,
 }
 
@@ -283,6 +296,8 @@ impl Planner<'_> {
         if let Some(known) = self.matching.get(&(old, new)) {
             return *known;
         }
+        // A structure can have a reference to itself. Then the answer is the one of the rest.
+        self.matching.insert((old, new), true);
         let matches = self.compare(old, new);
         self.matching.insert((old, new), matches);
         matches
@@ -336,7 +351,20 @@ impl Planner<'_> {
                     ..
                 },
             ) => bounds.len() == new_bounds.len() && self.matches(*element, *new_element),
-            _ => false,
+            (TypeDef::Reference { to }, TypeDef::Reference { to: new }) => self.matches(*to, *new),
+            (TypeDef::Interface { name }, TypeDef::Interface { name: new }) => {
+                name.eq_ignore_ascii_case(new)
+            }
+            (
+                TypeDef::Elementary(_)
+                | TypeDef::Text { .. }
+                | TypeDef::Enumeration { .. }
+                | TypeDef::Structure { .. }
+                | TypeDef::Array { .. }
+                | TypeDef::Reference { .. }
+                | TypeDef::Interface { .. },
+                _,
+            ) => false,
         }
     }
 
@@ -614,6 +642,259 @@ impl Planner<'_> {
             if next.is_none() {
                 return Ok(());
             }
+        }
+    }
+}
+
+/// By the types of both programs: what moves inside them, each with its number in the old program,
+/// and places from the start of the types.
+type Moves = BTreeMap<(TypeId, TypeId), Vec<(u16, Move)>>;
+
+impl Planner<'_> {
+    /// What the references and interfaces in `ranges` point to in the new program.
+    fn links(&mut self, ranges: &[CopyRange]) -> Result<LinkPlan, PlanTooLarge> {
+        let (old, new) = (self.old.symbols, self.new.symbols);
+        if old.count_links() == 0 {
+            return Ok(LinkPlan::default());
+        }
+        // Only what was copied has an old address in it.
+        let mut copied: Vec<(u32, u32)> = ranges.iter().map(|r| (r.to, r.to + r.len)).collect();
+        copied.sort_unstable();
+        let is_copied = |at: u32| {
+            let after = copied.partition_point(|(start, _)| *start <= at);
+            let range = after.checked_sub(1).and_then(|i| copied.get(i));
+            range.is_some_and(|(_, end)| at + 8 <= *end)
+        };
+        let mut links = new.links();
+        links.retain(|(at, ..)| is_copied(*at));
+        if links.is_empty() {
+            return Ok(LinkPlan::default());
+        }
+
+        // Everything that is the same in both, whether it is retained or not.
+        let mut moves: Vec<(u16, Move)> = Vec::new();
+        let mut known = Moves::new();
+        let roots = (old.roots.as_slice(), new.roots.as_slice());
+        self.moves_of_members(roots, true, &mut known, &mut moves)?;
+        moves.sort_unstable_by_key(|(number, found)| (*number, found.from.start));
+        let part = |number: usize| {
+            let start = moves.partition_point(|(n, _)| usize::from(*n) < number);
+            let end = moves.partition_point(|(n, _)| usize::from(*n) <= number);
+            (start as u32, end as u32)
+        };
+        let parts = (0..old.numbered.len()).map(part).collect();
+        let places = links.iter().map(|(at, ty, _)| {
+            let kind = match new.get(*ty) {
+                Some(TypeDef::Reference { to }) => *to,
+                _ => *ty,
+            };
+            LinkPlace { at: *at, kind }
+        });
+        let places: Box<[LinkPlace]> = places.collect();
+        let is = new.numbered.iter().map(|n| n.is.as_slice().into());
+        Ok(LinkPlan {
+            cleared: Vec::with_capacity(places.len()),
+            places,
+            is: is.collect(),
+            parts,
+            moves: moves.into_iter().map(|(_, found)| found).collect(),
+            paths: links.into_iter().map(|(_, _, path)| path).collect(),
+        })
+    }
+
+    /// Of the members with the same names.
+    fn moves_of_members(
+        &mut self,
+        (old, new): (&[Symbol], &[Symbol]),
+        can_be_addresses: bool,
+        known: &mut Moves,
+        moves: &mut Vec<(u16, Move)>,
+    ) -> Result<(), PlanTooLarge> {
+        let place = |member: &Symbol, symbols: &Symbols| match member.place {
+            Place::Byte(at) if !(can_be_addresses && is_address(member, symbols)) => Some(at),
+            _ => None,
+        };
+        let names = by_name(new);
+        for member in old.iter().filter(|member| !member.flags.hidden) {
+            let other = names.get(&member.name.to_ascii_lowercase());
+            let Some(other) = other.filter(|other| !other.flags.hidden) else {
+                continue;
+            };
+            let from = place(member, self.old.symbols);
+            let (Some(from), Some(to)) = (from, place(other, self.new.symbols)) else {
+                continue;
+            };
+            let inside = self.moves(member.ty, other.ty, known)?;
+            for (number, found) in inside {
+                add_move(moves, self.max_moves, number, shifted(found, from, to))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Of two variables of these types with the same path.
+    fn moves(
+        &mut self,
+        old: TypeId,
+        new: TypeId,
+        known: &mut Moves,
+    ) -> Result<Vec<(u16, Move)>, PlanTooLarge> {
+        if let Some(found) = known.get(&(old, new)) {
+            return Ok(found.clone());
+        }
+        let mut moves = Vec::new();
+        if self.matches(old, new) {
+            let (symbols, new_symbols) = (self.old.symbols, self.new.symbols);
+            let number = |symbols: &Symbols, ty: TypeId| {
+                let found = symbols.numbered.iter().position(|n| n.ty == ty);
+                found.and_then(|number| u16::try_from(number).ok())
+            };
+            if let (Some(from), Some(to)) = (number(symbols, old), number(new_symbols, new)) {
+                let run = Run {
+                    start: 0,
+                    stride: symbols.size(old).max(1),
+                    count: 1,
+                };
+                let found = Move {
+                    from: run,
+                    to: 0,
+                    to_stride: new_symbols.size(new).max(1),
+                    number: to,
+                };
+                moves.push((from, found));
+            }
+            match (symbols.get(old), new_symbols.get(new)) {
+                (
+                    Some(TypeDef::Structure { members, kind, .. }),
+                    Some(TypeDef::Structure {
+                        members: others, ..
+                    }),
+                ) => {
+                    let can_be_addresses = *kind == Kind::Program;
+                    let members = (members.as_slice(), others.as_slice());
+                    self.moves_of_members(members, can_be_addresses, known, &mut moves)?;
+                }
+                (
+                    Some(TypeDef::Array {
+                        bounds,
+                        element,
+                        stride,
+                    }),
+                    Some(TypeDef::Array {
+                        bounds: new_bounds,
+                        element: new_element,
+                        stride: new_stride,
+                    }),
+                ) => {
+                    let inside = self.moves(*element, *new_element, known)?;
+                    let old = (bounds.as_slice(), *stride);
+                    let new = (new_bounds.as_slice(), *new_stride);
+                    moves_of_elements(old, new, &inside, self.max_moves, &mut moves)?;
+                }
+                _ => {}
+            }
+        }
+        known.insert((old, new), moves.clone());
+        Ok(moves)
+    }
+}
+
+fn add_move(
+    moves: &mut Vec<(u16, Move)>,
+    most: usize,
+    number: u16,
+    found: Move,
+) -> Result<(), PlanTooLarge> {
+    if moves.len() == most {
+        return Err(PlanTooLarge);
+    }
+    moves.push((number, found));
+    Ok(())
+}
+
+/// The same, so much further in both programs.
+fn shifted(found: Move, from: u32, to: u32) -> Move {
+    Move {
+        from: Run {
+            start: found.from.start + from,
+            ..found.from
+        },
+        to: found.to + to,
+        ..found
+    }
+}
+
+/// What moves in the elements that two arrays both have. `old` and `new` are the bounds and the
+/// bytes from one element to the next.
+fn moves_of_elements(
+    old: (&[(i32, i32)], u32),
+    new: (&[(i32, i32)], u32),
+    inside: &[(u16, Move)],
+    most: usize,
+    moves: &mut Vec<(u16, Move)>,
+) -> Result<(), PlanTooLarge> {
+    let bounds = old.0.iter().zip(new.0);
+    let both: Vec<(i32, i32)> = bounds
+        .map(|(old, new)| (old.0.max(new.0), old.1.min(new.1)))
+        .collect();
+    if inside.is_empty() || both.iter().any(|(low, high)| low > high) {
+        return Ok(());
+    }
+    // Dimensions that are the same in both stand in a row together with the one before them.
+    let mut first = both.len().saturating_sub(1);
+    while first > 0 && old.0.get(first) == new.0.get(first) {
+        first -= 1;
+    }
+    let Some((outer, row)) = both.split_at_checked(first) else {
+        return Ok(());
+    };
+    let times = count(row);
+    // Two in each element would be mixed up with each other in one row, and a search needs an
+    // order.
+    let mut alone = BTreeMap::new();
+    for (n, _) in inside {
+        *alone.entry(*n).or_insert(0) += 1;
+    }
+    let mut index: Vec<i32> = both.iter().map(|(low, _)| *low).collect();
+    loop {
+        let from = number(old.0, &index) * old.1;
+        let to = number(new.0, &index) * new.1;
+        for (n, found) in inside {
+            let found = shifted(*found, from, to);
+            let Run { stride, count, .. } = found.from;
+            let is_full = stride * count == old.1 && found.to_stride * count == new.1;
+            if alone.get(n) != Some(&1) || (count > 1 && !is_full) {
+                for i in 0..times {
+                    add_move(moves, most, *n, shifted(found, i * old.1, i * new.1))?;
+                }
+                continue;
+            }
+            let (stride, to_stride) = match count {
+                1 => (old.1, new.1),
+                _ => (stride, found.to_stride),
+            };
+            let row = Move {
+                from: Run {
+                    stride,
+                    count: count * times,
+                    ..found.from
+                },
+                to_stride,
+                ..found
+            };
+            add_move(moves, most, *n, row)?;
+        }
+        let mut dimensions = index.iter_mut().zip(outer).rev();
+        let next = dimensions.find_map(|(index, (low, high))| {
+            if *index < *high {
+                *index += 1;
+                return Some(());
+            }
+            *index = *low;
+            None
+        });
+        if next.is_none() {
+            return Ok(());
         }
     }
 }

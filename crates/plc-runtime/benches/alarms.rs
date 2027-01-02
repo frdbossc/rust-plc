@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use plc_runtime::alarms::{queue, Event, Follow, Moment, Report, Reporter, Watch};
 use plc_vm::memory::MAX_ALARMS;
-use plc_vm::{Alarm, AlarmClass, CopyPlan, CopyRange};
+use plc_vm::{Alarm, AlarmClass, CopyPlan, CopyRange, LinkPlan};
 
 const ROUNDS: usize = 2_000;
 /// Bytes from one alarm to the next, as in an array of blocks with a few variables.
@@ -90,6 +90,7 @@ fn main() {
     let others = self::alarms(208);
     let len = MAX_ALARMS * STRIDE;
     let all = CopyPlan {
+        links: LinkPlan::default(),
         ranges: [CopyRange {
             from: 200,
             to: 208,

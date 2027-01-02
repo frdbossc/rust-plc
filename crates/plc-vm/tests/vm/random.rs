@@ -7,7 +7,7 @@ use std::sync::Arc;
 use allocation_counter::measure;
 use plc_vm::memory::{DATA_START, MAX_CALLS};
 use plc_vm::op::{Flow, Give, Need, Reach, Slot, Take, OPS};
-use plc_vm::{verify, IoBytes, Machine, Op, Program, VmError, VmFault, NO_FUNCTION};
+use plc_vm::{verify, IoBytes, Machine, Op, Program, Run, VmError, VmFault, NO_FUNCTION};
 
 use crate::builder::{Builder, FRAMES};
 use crate::Rng;
@@ -142,6 +142,15 @@ pub fn random_program(rng: &mut Rng) -> Program {
     let (window, needs) = (generator.window, generator.needs);
     let mut program = generator.b.build_with(window);
     program.tasks[0].refs = program.tasks[0].refs.saturating_add(8);
+    for block in &mut program.blocks {
+        let count = (program.data_end - DATA_START) / block.size;
+        let row = Run {
+            start: DATA_START,
+            stride: block.size,
+            count,
+        };
+        block.at = vec![row; usize::from(count > 0)].into();
+    }
     assert!(needs <= FRAMES && memory_len == program.memory_len);
     program.steps_per_scan = 1 + rng.below(3_000) as u32;
     program
@@ -256,6 +265,24 @@ impl Generator<'_> {
                 let null_op = Op::Addr { at: 0 };
                 self.b.op(null_op);
                 self.apply(&null_op);
+            }
+        } else if let Op::ToRef | Op::Deref { .. } = op {
+            // The first place of a block, as a value for `DEREF`.
+            let fits = |block: &GenBlock| block.size <= self.frames - DATA_START;
+            let Some(block) = self.blocks.iter().position(fits) else {
+                return;
+            };
+            let size = self.blocks[block].size;
+            let block = block as u16;
+            let mut make = vec![Op::Addr { at: DATA_START }, Op::AsBlock { block }];
+            if let Op::Deref { kind, len } = &mut op {
+                *kind = block;
+                *len = 1 + self.rng.below(size as usize) as u32;
+                make.push(Op::ToRef);
+            }
+            for op in make {
+                self.b.op(op);
+                self.apply(&op);
             }
         } else if !(in_outs.is_empty() && self.rng.one_in(2) && self.fits(&op)) {
             let effect = op.effect();
@@ -401,7 +428,9 @@ impl Generator<'_> {
                     }
                     *block = below(self.blocks.len() as u32) as u16;
                 }
-                Op::Copy { len } | Op::Zero { len } => *len = 1 + *len % 100,
+                Op::Copy { len } | Op::Zero { len } | Op::Deref { len, .. } => {
+                    *len = 1 + *len % 100;
+                }
                 Op::BitGet { bit } | Op::BitSet { bit } => *bit %= 64,
                 Op::Mux { inputs } => *inputs = 1 + *inputs % 16,
                 _ => {}
@@ -517,6 +546,7 @@ impl Generator<'_> {
                     }
                     Reach::Ref(slot) => self.refs[usize::from(slot)],
                     Reach::Same => behind,
+                    Reach::Bytes(len) => len,
                 }),
             });
         }
@@ -532,16 +562,16 @@ fn random_values(rng: &mut Rng, machine: &mut Machine, io: &mut IoBytes) {
     rng.fill(&mut io.outputs);
 }
 
-/// Runs 20 scans, each with other inputs. In between the program goes on from its own values, and
-/// now and then from random ones. Gives how each scan ended.
-pub fn run(rng: &mut Rng, program: &Arc<Program>) -> Vec<Option<VmError>> {
-    run_faults(rng, program)
-        .into_iter()
-        .map(|fault| fault.map(|f| f.error))
-        .collect()
+/// Whether the instruction looks at a value or address with a number, which the verifier can't
+/// know. Only such a one may give F0005.
+pub fn looks_at_a_value(program: &Program, fault: VmFault) -> bool {
+    matches!(
+        program.code.get(fault.pc as usize),
+        Some(Op::CallV { .. } | Op::ToRef | Op::Deref { .. } | Op::Cast { .. })
+    )
 }
 
-/// Like [`run`], returning the full [`VmFault`] on error.
+/// How each of some scans ends.
 pub fn run_faults(rng: &mut Rng, program: &Arc<Program>) -> Vec<Option<VmFault>> {
     let mut machine = Machine::new(program.clone());
     let mut io = IoBytes::default();
@@ -611,9 +641,11 @@ fn valid_programs_run() {
                 + 2 * program.functions.len()
         );
         let program = Arc::new(program);
-        for end in run(&mut rng, &program) {
-            assert_ne!(end, Some(VmError::Internal), "{number}\n{program}");
-            *ends.entry(end.map(VmError::code)).or_insert(0) += 1;
+        for end in run_faults(&mut rng, &program) {
+            if let Some(fault) = end.filter(|fault| fault.error == VmError::Internal) {
+                assert!(looks_at_a_value(&program, fault), "{number}\n{program}");
+            }
+            *ends.entry(end.map(|f| f.error.code())).or_insert(0) += 1;
         }
         if number % 4 == 0 {
             let trace = trace(&program, 300);
@@ -789,7 +821,15 @@ fn changed_programs_are_refused_or_run() {
                 for fault in ends.into_iter().flatten() {
                     if fault.error == VmError::Internal {
                         assert!(
-                            matches!(program.code.get(fault.pc as usize), Some(Op::CallV { .. })),
+                            matches!(
+                                program.code.get(fault.pc as usize),
+                                Some(
+                                    Op::CallV { .. }
+                                        | Op::ToRef
+                                        | Op::Deref { .. }
+                                        | Op::Cast { .. }
+                                )
+                            ),
                             "unexpected F0005 at pc {}:\n{program}",
                             fault.pc
                         );
@@ -831,8 +871,11 @@ fn random_instructions_are_refused_or_run() {
         program.steps_per_scan = 500;
         if verify(&program).is_ok() {
             accepted += 1;
-            let ends = run(&mut rng, &Arc::new(program.clone()));
-            assert!(!ends.contains(&Some(VmError::Internal)), "{program}");
+            let ends = run_faults(&mut rng, &Arc::new(program.clone()));
+            let mut wrong = ends.into_iter().flatten();
+            let is_wrong =
+                |f: VmFault| f.error == VmError::Internal && !looks_at_a_value(&program, f);
+            assert!(!wrong.any(is_wrong), "{program}");
         }
     }
     println!("{accepted} accepted");

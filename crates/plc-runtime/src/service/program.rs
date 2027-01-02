@@ -192,7 +192,10 @@ impl Service {
                 symbols.get(leaf.ty).is_some_and(|ty| match ty {
                     TypeDef::Elementary(ty) => tag.data_type == ty.name(),
                     TypeDef::Text { .. } | TypeDef::Enumeration { .. } => tag.data_type == "STRING",
-                    TypeDef::Structure { .. } | TypeDef::Array { .. } => false,
+                    TypeDef::Structure { .. }
+                    | TypeDef::Array { .. }
+                    | TypeDef::Reference { .. }
+                    | TypeDef::Interface { .. } => false,
                 })
             });
             (tag.address.is_empty() && !is_right)

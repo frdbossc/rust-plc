@@ -174,11 +174,11 @@ fn run(programs: &[Artifact; 2], seed: u64, scans: u64, seen: &mut Seen) {
             }
             3 => {
                 let program = &programs[which];
-                let (values, _) =
+                let (mut values, _) =
                     plan(&program.symbols, &program.symbols, Filter::Retained).unwrap();
                 let old =
                     std::mem::replace(&mut machine, Machine::new(Arc::clone(&program.program)));
-                machine.restore(old.data(), old.now_ns(), &values);
+                machine.restore(old.data(), old.now_ns(), &mut values);
                 io.outputs.fill(0);
                 // Only the number of starts is retained.
                 for device in &mut devices {
@@ -193,7 +193,7 @@ fn run(programs: &[Artifact; 2], seed: u64, scans: u64, seen: &mut Seen) {
             }
             4..12 => {
                 let (old, new) = (&programs[which], &programs[1 - which]);
-                let (values, report) = plan(&old.symbols, &new.symbols, Filter::All).unwrap();
+                let (mut values, report) = plan(&old.symbols, &new.symbols, Filter::All).unwrap();
                 // Only what the other program has more.
                 let more: Vec<_> = report.new.iter().chain(&report.lost).collect();
                 assert!(
@@ -202,7 +202,7 @@ fn run(programs: &[Artifact; 2], seed: u64, scans: u64, seen: &mut Seen) {
                     "{more:?}"
                 );
                 let mut next = Machine::new(Arc::clone(&new.program));
-                next.take_over(&machine, &values);
+                next.take_over(&machine, &mut values);
                 machine = next;
                 which = 1 - which;
                 seen.changes += 1;

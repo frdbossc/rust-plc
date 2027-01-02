@@ -679,6 +679,7 @@ impl Checker<'_> {
                     }
                     Reach::Ref(slot) => ref_len(slot),
                     Reach::Same => behind,
+                    Reach::Bytes(len) => len,
                 }),
             };
             stack = self.stacks.push(stack, top)?;

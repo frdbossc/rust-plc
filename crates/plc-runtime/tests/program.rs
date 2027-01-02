@@ -103,6 +103,7 @@ fn an_online_change_keeps_what_is_the_same_and_tells_about_the_rest() {
         "new": ["Main.Before", "Main.After"],
         "lost": ["Main.Enable"],
         "retyped": [{ "name": "Main.Half", "old": "REAL", "new": "LREAL" }],
+        "cleared": [],
         "left_out": 0,
     });
     // The plan tells the same as the change, and changes nothing.

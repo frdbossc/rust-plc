@@ -137,6 +137,7 @@ impl Builder {
         self.blocks.push(BlockInfo {
             size,
             is: is.into(),
+            at: Box::default(),
         });
         self.blocks.len() as u16 - 1
     }

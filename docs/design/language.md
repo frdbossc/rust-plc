@@ -240,7 +240,8 @@ One `Box<[u8]>`. Its size is in the `.plcb` file, and it is allocated once, befo
 | 19 | `REF_GET r` | → A(length of r) | |
 | 1A | `REF_SET r` | A(n) → | |
 | 1D | `REF_ARG r` | A(n) → given(n) | `VAR_IN_OUT` number `r` of the next call |
-| 1E | `AS_BLOCK b` | A(n) → A(n) | sets the upper 32-bit block tag to `b`; requires `n >= blocks[b].size` |
+| 1E | `AS_BLOCK b` | A(n) → A(n) | puts the number `b` + 1 in the upper half; requires `n >= blocks[b].size` |
+| 1F | `TO_REF` | A(1) → I | the address with its number as a value for a variable; F0005 when it isn't a variable of that type |
 | 1B | `DROP` | x → | x is B, I, F or D |
 | 20 | `LOAD t a` | → x | |
 | 21 | `LOAD_THIS t o` | → x | in the current instance |
@@ -249,6 +250,8 @@ One `Box<[u8]>`. Its size is in the `.plcb` file, and it is allocated once, befo
 | 23 | `STORE t a` | x → | |
 | 24 | `STORE_THIS t o` | x → | |
 | 29 | `STORE_FRAME t o` | x → | |
+| 2A | `DEREF k n` | I → A(n) | the address in a reference or interface; F0006 for `NULL`, F0005 when no variable that can be used as `k` stands there, or it is shorter than n |
+| 2B | `CAST k` | I → I | the same when it can be used as `k`, otherwise `NULL` |
 | 25 | `STORE_AT t` | x, A(n) → | |
 | 26 | `COPY len` | A source, A target → | |
 | 27 | `ZERO len` | A → | |
@@ -438,9 +441,9 @@ The properties of an `ALARM` belong to the declaration and not to the instance (
 
 `Lines` has a sorted list of `(first instruction, file, line)`, one entry for each change of line, and the names of the files. A search gives the line of an instruction. The line is that of the operator or the `[` that failed. The function list gives the POU, and `this` with the symbols gives the path of the instance. All of this is done outside the scan; the scan only passes on `VmFault`.
 
-### The `.plcb` file, version 7
+### The `.plcb` file, version 8
 
-Little-endian. `PLCB`, version (2 bytes, currently 7: v5 added multi-task `scan_us`, `steps_per_slice`, `marks`, and `tasks`; v6 added `blocks` and `families` for virtual dispatch; v7 added `extends`, which block extends which, by name), source hash (32), then the parts of `Program`, `Symbols`, `Lines` and `Alarms` in the order above, each list with its number of items (4 bytes) first, and a CRC-32 of everything before it at the end.
+Little-endian. `PLCB`, version (2 bytes, currently 8: v5 added multi-task `scan_us`, `steps_per_slice`, `marks`, and `tasks`; v6 added `blocks` and `families` for virtual dispatch; v7 added `extends`, which block extends which, by name; v8 added references and interfaces to the types, and the list `numbered` to the symbols), source hash (32), then the parts of `Program`, `Symbols`, `Lines` and `Alarms` in the order above, each list with its number of items (4 bytes) first, and a CRC-32 of everything before it at the end.
 
 `decode` first checks the magic, version and CRC. It checks each number of items against the bytes that are left, and a list grows with what is really there. What has few bytes in the file and many in memory has its own limit: 1,000,000 instructions, 65,536 types, 250,000 names in the symbols (R-12.1.9), 5,000 declarations of alarms, and 65,536 entries in each table. So the largest file that the HTTP API takes, 64 MiB, needs a few times its length and not more, whatever is in it. Only the memory of the `Machine` is larger, with its own limit of 16 MiB. It checks everything in section 6 before it returns, and it never panics. Bytes that are left at the end are refused too, so a file has one form. The source hash is the SHA-256 of, for each file in order of path: the length of the path and the path, the length of the text and the text. Lengths have 8 bytes. In the text CR LF counts as LF, so the same commit makes the same file on Windows and Linux. Nothing else in the file depends on line ends: it has line numbers, no positions, and no text can hold a line end (R-1.1.4).
 
@@ -472,7 +475,7 @@ Little-endian. `PLCB`, version (2 bytes, currently 7: v5 added multi-task `scan_
 
 15. What a function needs of the frames is its window, or `by` plus what `f` needs for each of its calls, whichever is the most. For the PROGRAM that is at most `memory_len - frames`. In the same way its references with those of the calls are at most `ref_places`.
 
-**What this proves.** Every type on the stack is right. Every access is inside the memory. The stack needs at most 32 times 64 places, the call list 32, and the frames and references of all open calls fit. So a scan can only end by `RET`, or by F0001 to F0004.
+**What this proves.** Every type on the stack is right. Every access is inside the memory. The stack needs at most 32 times 64 places, the call list 32, and the frames and references of all open calls fit. So a scan can only end by `RET`, or by F0001 to F0004, and by what the VM checks when it runs: F0006 and F0007 (sections 16 and 17).
 
 **What it doesn't prove.** That the compiler chose the right address inside the memory, that an `I` is in the range of its type, or that `written` is complete. A mistake there gives a wrong value in this program, never something outside it. The tests of the rules and the comparison with other compilers (PLAN 3.13) are for that.
 
@@ -480,7 +483,8 @@ The VM is safe Rust. It reads memory with `get`, and the stack with an index tha
 
 Symbols are checked too, by `Symbols::check`. The same function checks the symbols in the retain file:
 
-- Types only refer to types before them and are at most 32 deep. Every type has at least 1 byte, and at most 16 MiB.
+- Types only refer to types before them and are at most 32 deep. Only `REF_TO` can name a structure or block behind it. There are at most 4,096 references and interfaces.
+- `numbered` has each type once, with itself in its list. `decode` also checks that it says the same as `Program.blocks`. Every type has at least 1 byte, and at most 16 MiB.
 - Names are names, and unique without case. A name starts with `$` exactly when the member is hidden.
 - The PROGRAM is the last root, and nothing else is one.
 - Every variable lies in the data area, or is an elementary type at an address that exists. Only a BOOL there is a bit.
@@ -579,7 +583,7 @@ Outside the scan, in `Desk::change`, one at a time:
 In the scan, at its start, after the requests and before the program:
 
 5. Take the `Box`, if there is one. When `from` isn't the active generation, send it back as refused.
-6. `new.take_over(&old, &plan)`: copy each range from the old memory to the new, and with them the program time and `started`. Without `started`, the first scan of the new program would not add its scan time, and every running timer would lose one scan (R-14.2.4).
+6. `new.take_over(&old, &mut plan)`: copy each range from the old memory to the new, and with them the program time and `started`. Without `started`, the first scan of the new program would not add its scan time, and every running timer would lose one scan (R-14.2.4).
 7. Exchange the machine and the buffers for readers in the `Box` with the active ones, and set the active generation.
 8. Send the `Box`, now with the old machine, back.
 9. In RUN, run the new program in this same scan.
@@ -601,8 +605,8 @@ When the scan ends, everything that is left is dropped after the bus has stopped
 ### The plan
 
 ```rust
-pub struct CopyPlan { pub ranges: Box<[CopyRange]> }                  // CopyRange { from: u32, to: u32, len: u32 }
-pub struct ChangeReport { pub kept: usize, pub new: Vec<String>, pub lost: Vec<String>, pub retyped: Vec<Retyped>, pub left_out: usize }
+pub struct CopyPlan { pub ranges: Box<[CopyRange]>, pub links: LinkPlan }   // CopyRange { from: u32, to: u32, len: u32 }; LinkPlan: section 17
+pub struct ChangeReport { pub kept: usize, pub new: Vec<String>, pub lost: Vec<String>, pub retyped: Vec<Retyped>, pub cleared: Vec<String>, pub left_out: usize }
 pub fn plan(old: &Symbols, new: &Symbols, only: Filter) -> Result<(CopyPlan, ChangeReport), PlanTooLarge>;
 ```
 
@@ -629,12 +633,12 @@ Command::Write { generation: u32, offset: u32, len: u8, bytes: [u8; 255] }    //
 
 ### Retained variables
 
-The retain file, version 3, holds the name of the project, the symbols of the program that wrote it, the program time, and the bytes of the retained ranges. At start, `plan` with `Filter::Retained` on both sides gives the ranges to copy into the new machine. So a restart and an online change follow the same rules (R-3.5.3), with one piece of code. The program time and the hidden times in timers change in every scan. So the comparison "did something change since the last save" leaves both out: these members have the flag `clock`. When something else changed, everything is written together, so the times in one file always belong to each other. Other symbols are a reason to write too. When only the times changed, they are written once a minute, on `stop` and at the end. The plan has no limit on its ranges here, because nobody waits for the copy. Files of another version are refused with a `WARN` event, and start values are used. A file with values that would be lost is kept under another name before it is overwritten; [phase-1.md](phase-1.md) says when.
+The retain file, version 4, holds the name of the project, the symbols of the program that wrote it, the program time, and the bytes of the retained ranges. At start, `plan` with `Filter::Retained` on both sides gives the ranges to copy into the new machine. So a restart and an online change follow the same rules (R-3.5.3), with one piece of code. The program time and the hidden times in timers change in every scan. So the comparison "did something change since the last save" leaves both out: these members have the flag `clock`. When something else changed, everything is written together, so the times in one file always belong to each other. Other symbols are a reason to write too. When only the times changed, they are written once a minute, on `stop` and at the end. The plan has no limit on its ranges here, because nobody waits for the copy. Version 3, which had no list of numbers, is still read. Files of another version are refused with a `WARN` event, and start values are used. A file with values that would be lost is kept under another name before it is overwritten; [phase-1.md](phase-1.md) says when.
 
 ## 10. Symbols and values
 
 ```rust
-pub struct Symbols { pub types: Vec<TypeDef>, pub roots: Vec<Symbol> }     // global variables and the PROGRAM
+pub struct Symbols { pub types: Vec<TypeDef>, pub roots: Vec<Symbol>, pub numbered: Vec<Numbered> }     // roots: global variables and the PROGRAM
 pub struct Symbol { pub name: String, pub ty: TypeId, pub place: Place, pub flags: Flags }
 pub enum Place { Byte(u32), Bit(u32, u8) }                                 // Bit only for AT %IX and %QX
 pub enum TypeDef {
@@ -643,6 +647,8 @@ pub enum TypeDef {
     Enumeration { name: String, values: Vec<(String, i16)> },
     Structure { name: String, kind: Kind, size: u32, members: Vec<Symbol> },   // Kind: Structure, Block, Program
     Array { bounds: Vec<(i32, i32)>, element: TypeId, stride: u32 },
+    Reference { to: TypeId },
+    Interface { name: String },
 }
 pub struct Flags { pub retain: bool, pub input: bool, pub output: bool, pub hidden: bool, pub clock: bool }
 impl Symbols {
@@ -650,7 +656,7 @@ impl Symbols {
     pub fn leaves(&self, prefix: &str) -> impl Iterator<Item = (String, Leaf)>;
     pub fn read(&self, leaf: &Leaf, data: &[u8]) -> Option<Value>;
 }
-pub enum Value { Bool(bool), Int(i64), Uint(u64), Real(f32), Lreal(f64), Time(i64), Text(Vec<u8>), Enumeration(i16) }
+pub enum Value { Bool(bool), Int(i64), Uint(u64), Real(f32), Lreal(f64), Time(i64), Text(Vec<u8>), Enumeration(i16), Path(Option<String>) }
 impl Value {
     pub fn read(ty: &TypeDef, bytes: &[u8]) -> Option<Value>;
     pub fn to_bytes(&self, ty: &TypeDef) -> Option<Vec<u8>>;               // None: not a value of this type
@@ -1038,7 +1044,11 @@ An address on the stack has 64 bits already, and uses 32. The upper half gets th
 ### Calling the right version
 
 ```rust
-pub struct BlockInfo { pub size: u32, pub is: Box<[u16]> }      // the blocks and interfaces that it is, sorted
+pub struct BlockInfo {                                          // one for each type with a number
+    pub size: u32,
+    pub is: Box<[u16]>,                                         // the blocks and interfaces that it is, by type in the symbols, sorted
+    pub at: Box<[Run]>,                                         // where its variables stand; not in the file (section 17)
+}
 pub struct Family {                                             // one for each method, GET, SET and body that can have versions
     pub in_outs: Box<[u32]>,                                    // length of each VAR_IN_OUT
     pub first: u16, pub functions: Box<[u16]>,                  // by number of the block; 65535: none
@@ -1069,7 +1079,7 @@ It can't know which block comes. It proves that every one that can come is right
 
 And the VM checks, when it runs:
 
-3. The address isn't 0 (F0006), and the instance with the `size` of its block lies in the variables.
+3. The address isn't 0 (F0006) and has a number. The instance with the `size` of its block lies in the variables.
 4. The block has a function in this family.
 5. The frames, the references and the number of open calls have room for what this function needs with everything that it calls by name (point 15 of section 6). Otherwise F0007.
 
@@ -1079,46 +1089,59 @@ So only a `CALL_V` checks, and never a `CALL` or `CALL_FB`: what they need was c
 
 ### In memory
 
-A reference or interface is 8 bytes in a variable: the address, and the number of the block, or 0 when it isn't one. `NULL` is 0. It is loaded, stored and copied like a LINT, so a task never sees half of one. `d = e` compares all 8 bytes, because the first member of a block has the same address as the block.
+A reference or interface is 8 bytes in a variable. The low half is the address. The high half is the number of the type that stands there, plus 1, so that no number and number 0 are not the same. `NULL` is 0. It is loaded, stored and copied like a LINT, so a task never sees half of one. `d = e` compares all 8 bytes, because the first member of a block has the same address as the block.
+
+Every type that something can point to has a number, also REAL when the program has a `REF_TO REAL`. It is a position in `Program.blocks` and in `Symbols.numbered`, which has the same ones, because the file with retained values has only the symbols. `Numbered { ty, is }` names the type and what it can be used as.
 
 | Choice | For | Against |
 |---|---|---|
 | Prove for every place in memory that only `REF` writes it | nothing to check when it runs | the verifier must know the type of every byte, and everything that copies memory must respect it. It would be the largest part of the verifier |
 | A number in a table of all variables that somebody refers to | an online change only changes the table | the compiler can't know them: `REF(a[i])`; so the table needs an owner and gets full |
-| **An address that is checked each time** | the verifier stays as it is; everything can copy it | two comparisons for each use |
+| An address of which only the range is checked | two comparisons for each use | wrong bits reach the middle of another variable, and a method of one block runs on the memory of another |
+| **An address that is looked up in the places of its type** | whatever bits stand there, it is a whole variable of the right type; the verifier stays as it is; everything can copy it | a search for each use |
 
-So three things together make a wrong one impossible.
+Three things together make a wrong one impossible. The second one holds alone, whatever the others do.
 
 1. **The compiler** only makes them from `REF`, from an instance and from `NULL`, with the right type (chapter 19).
-2. **`DEREF n`** turns the 8 bytes into an address of `n` bytes on the stack. 0 gives F0006. An address that isn't completely in the variables that keep their value gives F0005. Inputs, outputs, constants and frames lie outside, so not even a made-up file reaches a frame or an output with it. It could write any of its own variables anyway.
+2. **`DEREF k n`** turns the 8 bytes into an address on the stack. 0 gives F0006. Otherwise the address must be exactly one of the places in `BlockInfo.at` of its number, and `is` must have `k`. Everything else gives F0005. Inputs, outputs, variables with `AT`, constants, frames and hidden members are in no such list. `TO_REF`, and `r ?= s` as `CAST k`, look in the same way.
 3. **Everything else that writes variables** knows these 8 bytes. The API refuses them. The online change and the start with retained values translate them. `check` for symbols from a file knows them as a type of their own, `TypeDef::Reference` and `TypeDef::Interface`.
 
-`TO_REF` turns an address into the 8 bytes and checks that it is in the variables. `r ?= s` is `CAST k`: it looks for `k` in `is` of the block, and gives the 8 bytes or 0.
+**The places** are rows `Run { start, stride, count }`, sorted. An array of pumps is one row, so a program has few of them, and the search takes a few steps. `Symbols::places` works them out. Nobody has to believe a file: it doesn't have them, and `decode` makes them from the symbols that it has checked. There are at most 262,144 for all types (R-12.1.12), which is 3 MB.
 
 `TypeDef::Reference { to }` is the only place where a type may name one that stands behind it, because `Node` can have a reference to `Node`. Nobody who walks through the memory follows it, so there are no circles.
 
 ### Online change
 
-The address in a reference is wrong after an online change, because its variable stands somewhere else. The plan from outside can't have the answer, because the program changes references until the last scan. So the scan translates them, with a table that is made outside:
+The address in a reference is wrong after an online change, because its variable stands somewhere else. The plan from outside can't have the answer, because the program changes references until the last scan. So the scan translates them, with a table that is made outside: `LinkPlan`.
 
-- For each pair of types that are the same by R-14.1.1, the table has the members in order of their old place, each with its new place and its own pair. For arrays it has the old and new bounds and strides.
-- One reference is then a walk from the top: find the member that holds the old address, go to its pair, and stop at the variable that begins there and has the type of the reference, or the block that stands next to the address. It is at most 32 steps deep, with a search in each. Without such a variable the result is `NULL`.
-- The list of all places with a reference in the new program is made outside too, and has at most 4,096 entries (R-19.4.4). I expect about 0.2 microseconds for each, so less than 1 ms for the most and nothing to notice for a hundred. This has to be measured in step 3.1. When it is too slow, the desk translates the last copy of the data beforehand, and the scan only looks at those that changed since then.
+- **The table** has, for each number of the old program, the rows of variables that are the same by R-14.1.1, sorted by their old place, each with its new place, stride and number. It doesn't depend on what is copied: after a restart a `RETAIN` reference can point to a variable without `RETAIN` (R-19.4.3).
+- **Rows** of both programs are joined as in `places`, so a large array is one entry. At an online change there are at most 262,144, otherwise it is refused like one with too many ranges. At a start there is no limit, because nobody waits for it.
+- **One reference** is then one search. Without a row that has it, or when the new type can't be used as the type of the reference any more, it is `NULL`.
+- **Which ones.** Only those that were copied. A new one has its start value, which is an address of the new program already. This is also needed where a whole part was copied in one range, because what it points to can have moved.
 - At an online change no run is open (section 15), so there is no reference in a frame.
-- The scan counts those that became `NULL`, and notes the first 100 places in a list that is in the `Box` already. The report gets them when the `Box` is back.
+- The scan notes those that became `NULL` in a list in the `Box`, which has room for all of them. The report gets their paths when the `Box` is back (`cleared`). Before the change nobody can know them, so `plan` leaves that list empty.
+
+**Time in the scan**, measured on 2 January 2027 on the laptop of section 8 (`cargo bench -p plc-vm`), for 4,096 references far from each other, the most that a program can have (R-19.4.4):
+
+| Rows of variables | Microseconds in a loop | The same once, with nothing in the cache of the processor |
+|---|---|---|
+| 100 | 50 | 65, at most 190 |
+| 262,144, the most | 330 | 1,500, at most 2,100, with the copy of 2 MiB |
+
+A real change is the last column. So it is about 0.02 microseconds for each reference in a normal program. In the worst one that the limits allow, it is about 0.4, and 0.5 at most. That can cost one scan of 1 ms, which then counts as an overrun like a large copy does, and it needs a program with 262,144 separate rows. So the limit of 4,096 stays.
 
 At the start with retained values the same code runs. The file has all symbols of the program that wrote it, so the old address of a reference leads to a path, also when that variable isn't in the file itself.
 
 ### What tools see
 
-`Symbols::path_of(address, type)` makes the path. The way down is the one that finds the instance of a fault today.
+`Symbols::linked_path` makes the path. The way down is the one that finds the instance of a fault today.
 
 | | Shows |
 |---|---|
 | API | `{"name": "Main.r", "type": "REF_TO REAL", "value": "Main.Values[3]"}`, or `null` |
 | tests of a project | `expect = { "Main.r" = "Main.Values[3]" }`, `""` for `NULL` |
 | OPC UA | a String that can't be written |
-| trace | refused, with the advice to record the variable itself |
+| trace | nothing yet: it records inputs, outputs and tasks, and no variables |
 
 ## 18. The front end, and that nothing gets lost
 
@@ -1191,14 +1214,23 @@ The first version was up to 13% slower. Three things made up for it, and more:
 | a method with one statement, version known | 49.1 | 10 ns |
 | the same through a `VAR_IN_OUT` with more versions | 59.1 | about 13 ns |
 
-**What isn't built yet**, measured before in a copy of the VM:
+**References and interfaces in the VM, as built in step 3.1**, measured in the same way on 2 January 2027, three rounds. Programs without them take 0.3% longer in the mean. 18 of the 19 lines lie between -2.0% and +1.9%. REAL is 4.8% slower, more than the 3% that was the aim, and it was between 4.0% and 4.8% in three forms of the new code. The cause is probably the place of the code inside the loop, which isn't proven: 686 of the 695 pieces of the loop have the same instructions as before, apart from which register they use, and the others that have to do with reals only turn a REAL into an integer. That line has none of these.
+
+A call through an interface looks the address up (`cargo bench -p plc-vm`, lines `link`). With its statement in the method:
+
+| Rows where such an instance stands | ns |
+|---|---|
+| 1 | 16 |
+| 4,096, far from each other | 36 |
+
+**What isn't built yet**, measured before in a copy of the VM, which only checked the range of an address:
 
 | One call or statement | ns |
 |---|---|
 | a method through an interface or a reference, with all checks | 12 |
 | `r^ := r^ + 1;`, where `a := a + 1` takes about 7 | 12 |
 
-Not measured yet: the second loop with the marks, putting a task aside, which I expect to take less than a microsecond, and translating references.
+Not measured yet: the second loop with the marks, putting a task aside, which I expect to take less than a microsecond.
 
 ## 20. The steps
 

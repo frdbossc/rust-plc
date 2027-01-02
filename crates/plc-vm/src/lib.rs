@@ -29,6 +29,7 @@ pub mod op;
 pub mod paths;
 pub mod plan;
 pub mod program;
+mod refs;
 mod retained;
 mod run;
 pub mod symbols;
@@ -51,6 +52,7 @@ pub use program::{
     BlockInfo, CaseRange, CaseTable, Family, Function, IndexTable, IoBytes, Program, TaskInfo,
     NO_FUNCTION,
 };
+pub use refs::{link, LinkPlace, LinkPlan, Move, Numbered, Run};
 pub use retained::Retained;
 pub use symbols::{Elementary, Flags, Kind, Place, Symbol, Symbols, TypeDef, TypeId};
 pub use value::{Plain, Value};

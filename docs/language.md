@@ -929,6 +929,7 @@ F0005 is an internal error: the PLC found something that its own checks should h
 - **R-12.1.9** The variables that have a path (R-3.6.4) can have 65,536 types, and 250,000 names together: of types, variables, members and values of enumerations. More is refused (E0601).
 - **R-12.1.10** A compiled program has at most 65,536 of each of these (E0601): POUs, CASE statements, `VAR_IN_OUT`, and kinds of index, where two indexes are of the same kind when their bounds and the size of what they choose are the same. A place with an index that the compiler has to remember, such as in `a[i](...)`, counts as a `VAR_IN_OUT`.
 - **R-12.1.11** A program has at most 5,000 alarms (R-9.10.2), with those in all elements of arrays. More is refused (E0601).
+- **R-12.1.12** The instances of blocks whose methods have more than one version stand in at most 262,144 rows (E0601). An array is one row when each element has one of them. An array of a block with two of them has two rows for each element. With so many rows more than three blocks deep, the limit can come earlier.
 
 Other fixed limits are in their own rules: names (R-1.3.3), strings (R-1.6.4, R-4.2.1), dimensions (R-4.5.2), number of inputs (R-9.5.9).
 

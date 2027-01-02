@@ -47,6 +47,10 @@ pub const MAX_TYPES: usize = 1 << 16;
 pub const MAX_NAMES: usize = 250_000;
 /// Most alarms of a program (R-12.1.11).
 pub const MAX_ALARMS: u32 = 5_000;
+/// Most references and interfaces in variables that keep their value (R-19.4.4).
+pub const MAX_LINKS: u64 = 4_096;
+/// Most rows of variables that references can point to, for all types together.
+pub const MAX_RUNS: usize = 1 << 18;
 /// Most values on the stack in one function (R-12.1.3).
 pub const MAX_STACK: usize = 64;
 /// Most functions that are active at the same time via static calls, with the PROGRAM (R-12.1.4).
