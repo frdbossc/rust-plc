@@ -89,8 +89,11 @@ fn reserved_words_that_are_not_supported() {
             "IF a AND_THEN b THEN x := 1; END_IF;",
         ],
     );
-    // Chapter 18/19 keywords are parsed, and refused with E0204 by the checker until Steps 3–4.
-    refused_in("x : INT;", "E0204", &["x := NULL;"]);
+    // Chapter 19 REF_TO is parsed, and refused with E0204 by the checker until Step 4.
+    assert_eq!(
+        errors("PROGRAM P\nVAR\nr : REF_TO INT;\nEND_VAR\nEND_PROGRAM"),
+        [("E0204", 3)]
+    );
     let message = &syntax("PROGRAM P\nVAR\nx : LTIME;\nEND_VAR\nEND_PROGRAM")[0].message;
     assert!(message.contains("use TIME"), "{message}");
 }

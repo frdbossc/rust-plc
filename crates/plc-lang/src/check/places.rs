@@ -365,6 +365,32 @@ impl<'a> Checker<'a, '_> {
                 ));
             }
             if let Step::Member(member_name) = &step.value {
+                if let Type::Interface(iface) = self.types.get(found.place.ty) {
+                    let iface_pou = iface.pou.0 as usize;
+                    if let Some(entry) = self.lookup_member(iface_pou, &member_name.text) {
+                        return match entry {
+                            MemberEntry::Property(entry) => {
+                                if let Some(extra) = steps.get(idx + 1) {
+                                    return Err(
+                                        self.property_chaining_error(member_name, extra.span)
+                                    );
+                                }
+                                Ok(ResolvedPlace::Property(PropertyAccess {
+                                    receiver: found.place,
+                                    receiver_block: iface_pou,
+                                    // Accessing a property through an interface variable of
+                                    // another PROGRAM is allowed (reading the variable is).
+                                    receiver_read_only: None,
+                                    prop_name: member_name,
+                                    entry: entry.with_visibility_owner(),
+                                    is_super: false,
+                                }))
+                            }
+                            MemberEntry::Method(_) => Err(self.method_needs_brackets(member_name)),
+                        };
+                    }
+                    return Err(self.no_member(member_name, found.place.ty));
+                }
                 if let Type::Block(pou_id, _) = self.types.get(found.place.ty) {
                     let block_pou = pou_id.0 as usize;
                     let has_var = self.pous[block_pou]
@@ -764,6 +790,13 @@ impl<'a> Checker<'a, '_> {
                 }
                 list
             }
+            Type::Interface(iface) => {
+                let pou = iface.pou.0 as usize;
+                self.block_members
+                    .get(&pou)
+                    .map(|m| m.order.iter().map(|s| (*s).to_string()).collect())
+                    .unwrap_or_default()
+            }
             _ => Vec::new(),
         };
         if let Some(like) = similar(&name.text, names.iter().map(String::as_str)) {
@@ -777,7 +810,7 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// A name that is no variable. Once for each name in a POU.
-    fn undeclared(&mut self, name: &'a ast::Name) -> Reported {
+    pub(super) fn undeclared(&mut self, name: &'a ast::Name) -> Reported {
         let quoted = self.source_text(name.span).starts_with('"');
         let is_no_name = !name.text.is_ascii() || name.text.bytes().all(|b| b == b'_');
         if let (Some(reported), true) = (name.wrong, quoted || is_no_name) {
@@ -882,12 +915,9 @@ impl<'a> Checker<'a, '_> {
                     Err(reported) => Target::Bad(reported),
                 }
             }
-            Expr::Null => Target::Bad(self.report(
-                codes::NOT_SUPPORTED,
-                node.span,
-                "'NULL' is not supported yet",
-            )),
-            Expr::Brackets(_) | Expr::Literal(_) | Expr::EnumValue(..) => Target::NoPlace,
+            Expr::Null | Expr::Brackets(_) | Expr::Literal(_) | Expr::EnumValue(..) => {
+                Target::NoPlace
+            }
             Expr::Unary(..) | Expr::Chain { .. } | Expr::Call(_) => {
                 // It can have errors of its own.
                 match self.expression(node) {

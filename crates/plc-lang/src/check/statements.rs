@@ -1,11 +1,12 @@
 //! Statements (chapter 7).
 
+use super::expressions::Operand;
 use super::oop::{CallSite, InOutTarget};
 use super::places::{Found, PropertyAccess, Reason, Target};
 use super::*;
 use crate::ast::{Expr, Label, Stmt};
 use crate::consts::integer_value;
-use crate::tree::{Argument, Base, Call, CaseBranch, Statement, StatementKind};
+use crate::tree::{Argument, Base, Call, CaseBranch, Expression, ExpressionKind, Statement, StatementKind};
 use crate::types::{is_bits, is_integer, Type};
 
 impl<'a> Checker<'a, '_> {
@@ -14,6 +15,18 @@ impl<'a> Checker<'a, '_> {
     pub(super) fn statements(&mut self) {
         for index in 0..self.pous.len() {
             let pou = &self.pous[index];
+            let in_interface = pou.interface.is_some()
+                || match pou.role {
+                    crate::tree::PouRole::Method { owner, .. }
+                    | crate::tree::PouRole::PropertyGet { owner, .. }
+                    | crate::tree::PouRole::PropertySet { owner, .. } => {
+                        self.pous[owner.0 as usize].interface.is_some()
+                    }
+                    crate::tree::PouRole::TopLevel => false,
+                };
+            if in_interface {
+                continue;
+            }
             (self.file, self.pou) = (pou.file, Some(index));
             let body = self.pous[index].source.body();
             self.pous[index].body = self.block(body);
@@ -41,9 +54,7 @@ impl<'a> Checker<'a, '_> {
             Stmt::Empty => return Ok(None),
             Stmt::Bad(reported) => Err(*reported),
             Stmt::Assign { target, value } => self.assignment(target, value, node.span),
-            Stmt::Cast { .. } => {
-                Err(self.report(codes::NOT_SUPPORTED, node.span, "'?=' is not supported yet"))
-            }
+            Stmt::Cast { target, value } => self.cast_statement(target, value, node.span),
             Stmt::Call(call) => self.call_statement(call, node.span),
             Stmt::If {
                 branches,
@@ -161,6 +172,90 @@ impl<'a> Checker<'a, '_> {
         })
     }
 
+    /// `h ?= d;` (R-18.2.6): narrows an interface value into `h`, or sets `h` to `NULL`.
+    fn cast_statement(
+        &mut self,
+        target: &'a Node<Expr>,
+        value: &'a Node<Expr>,
+        stmt_span: Span,
+    ) -> Outcome<StatementKind> {
+        let found = match self.target(target) {
+            Target::Found(found) => Ok(found),
+            Target::Property(prop) => {
+                let rhs = self.cast_rhs(value);
+                if !matches!(self.types.get(prop.entry.ty), Type::Interface(_)) {
+                    let name = self.types.name(prop.entry.ty);
+                    return Err(self.report(
+                        codes::TYPE_MISMATCH,
+                        target.span,
+                        format!("'?=' needs an interface on the left, got {name}"),
+                    ));
+                }
+                let rhs = rhs?;
+                let cast_val = Expression {
+                    ty: prop.entry.ty,
+                    kind: ExpressionKind::Cast(Box::new(rhs)),
+                    span: value.span,
+                };
+                return self.property_set_value(prop, cast_val, stmt_span);
+            }
+            Target::BareSuper(span) => {
+                return Err(self.report(codes::NOT_WRITABLE, span, "'SUPER' cannot be assigned"));
+            }
+            Target::Bad(reported) => Err(reported),
+            Target::NoPlace => {
+                let message = "the left side of '?=' must be a variable";
+                Err(self.report(codes::NOT_WRITABLE, target.span, message))
+            }
+        };
+        let rhs = self.cast_rhs(value);
+        let found = found?;
+        if found.place.base == Base::This && found.place.steps.is_empty() {
+            return Err(self.report(
+                codes::NOT_WRITABLE,
+                target.span,
+                "'THIS' cannot be assigned",
+            ));
+        }
+        self.check_writable(&found, target.span)?;
+        let h_ty = Self::place_type(&found.place);
+        if !matches!(self.types.get(h_ty), Type::Interface(_)) {
+            let name = self.types.name(h_ty);
+            return Err(self.report(
+                codes::TYPE_MISMATCH,
+                target.span,
+                format!("'?=' needs an interface on the left, got {name}"),
+            ));
+        }
+        let rhs = rhs?;
+        Ok(StatementKind::Assign {
+            to: found.place,
+            value: Expression {
+                ty: h_ty,
+                kind: ExpressionKind::Cast(Box::new(rhs)),
+                span: value.span,
+            },
+        })
+    }
+
+    fn cast_rhs(&mut self, value: &'a Node<Expr>) -> Outcome<Expression> {
+        let operand = self.expression(value);
+        match operand {
+            Operand::Bad(reported) => Err(reported),
+            Operand::Typed(expr) if matches!(self.types.get(expr.ty), Type::Interface(_)) => {
+                Ok(expr)
+            }
+            other => {
+                let got = self.operand_name(&other);
+                Err(self.report(
+                    codes::TYPE_MISMATCH,
+                    value.span,
+                    format!("'?=' needs an interface on the right, got {got}"),
+                ))
+            }
+        }
+    }
+
     fn property_assignment(
         &mut self,
         prop: PropertyAccess<'a>,
@@ -168,6 +263,22 @@ impl<'a> Checker<'a, '_> {
         stmt_span: Span,
     ) -> Outcome<StatementKind> {
         let operand = self.wanting(prop.entry.ty, |c| c.expression(value));
+        let set = self.check_property_set(&prop)?;
+        let val = self.assigned(operand, prop.entry.ty, value.span)?;
+        Ok(self.emit_property_set(prop, set, val, stmt_span))
+    }
+
+    fn property_set_value(
+        &mut self,
+        prop: PropertyAccess<'a>,
+        val: Expression,
+        stmt_span: Span,
+    ) -> Outcome<StatementKind> {
+        let set = self.check_property_set(&prop)?;
+        Ok(self.emit_property_set(prop, set, val, stmt_span))
+    }
+
+    fn check_property_set(&mut self, prop: &PropertyAccess<'a>) -> Outcome<super::oop::AccessorEntry> {
         if prop.receiver_read_only == Some(Reason::OtherProgram) {
             let message = format!(
                 "property '{}' belongs to another PROGRAM; only that PROGRAM can write it",
@@ -207,7 +318,16 @@ impl<'a> Checker<'a, '_> {
             );
             return Err(self.report(codes::NOT_CALLABLE, prop.prop_name.span, message));
         }
-        let val = self.assigned(operand, prop.entry.ty, value.span)?;
+        Ok(set)
+    }
+
+    fn emit_property_set(
+        &mut self,
+        prop: PropertyAccess<'a>,
+        set: super::oop::AccessorEntry,
+        val: Expression,
+        stmt_span: Span,
+    ) -> StatementKind {
         self.mark_used(&prop.receiver);
         let version = self.dispatch_version(
             set.family,
@@ -225,7 +345,7 @@ impl<'a> Checker<'a, '_> {
             prop.is_super,
             prop.prop_name.span,
         );
-        Ok(StatementKind::Call(Call {
+        StatementKind::Call(Call {
             target: tree::Target::Method {
                 family: set.family,
                 version,
@@ -238,7 +358,7 @@ impl<'a> Checker<'a, '_> {
             }],
             outputs: Vec::new(),
             span: stmt_span,
-        }))
+        })
     }
 
     /// `version` is the known one, if there is one.
@@ -265,7 +385,8 @@ impl<'a> Checker<'a, '_> {
                 known,
                 span,
             });
-        } else if self.is_in_out_receiver(receiver) {
+        } else if self.is_in_out_receiver(receiver) || self.pous[receiver_block].interface.is_some()
+        {
             self.record_call_site(CallSite::ViaInOut {
                 target: InOutTarget::Family(family),
                 known,

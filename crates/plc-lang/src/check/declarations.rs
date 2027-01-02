@@ -9,7 +9,7 @@ use super::alarms::ALARM_EXAMPLE;
 use super::*;
 use crate::ast::{Declaration, Part, Section, TypeBody, TypeExpr};
 use crate::stdlib::{is_standard, split_conversion};
-use crate::types::{Enumeration, Layout, Member, Packer, Positions, Structure, Type};
+use crate::types::{Enumeration, InterfaceType, Layout, Member, Packer, Positions, Structure, Type};
 
 /// Names of types that people bring from TIA and TwinCAT.
 const FOREIGN_TYPES: &[(&str, &str)] = &[
@@ -50,21 +50,7 @@ impl<'a> Checker<'a, '_> {
             for part in &file.parts {
                 match part {
                     Part::Pou(pou) => self.declare_pou(pou),
-                    Part::Interface(iface) => {
-                        let reported = self.report(
-                            codes::NOT_SUPPORTED,
-                            iface.name.span,
-                            format!(
-                                "INTERFACE '{}': interfaces are not supported yet",
-                                iface.name.text
-                            ),
-                        );
-                        if !iface.name.text.is_empty() {
-                            self.names
-                                .entry(NoCase(&iface.name.text))
-                                .or_insert(Item::Wrong(reported, self.file, iface.name.span));
-                        }
-                    }
+                    Part::Interface(iface) => self.declare_interface(iface),
                     Part::Types(types) => {
                         for declaration in types {
                             let item = Item::Type(self.type_infos.len());
@@ -185,13 +171,6 @@ impl<'a> Checker<'a, '_> {
 
     fn declare_pou(&mut self, pou: &'a ast::Pou) {
         let (is_abstract, is_final) = self.check_pou_modifiers(pou);
-        if let Some(first) = pou.implements.first() {
-            self.report(
-                codes::NOT_SUPPORTED,
-                first.span,
-                "IMPLEMENTS is not supported yet",
-            );
-        }
         let index = self.pous.len();
         self.declare_name(&pou.name, Item::Pou(index));
         let block = (pou.kind == PouKind::FunctionBlock).then(|| {
@@ -203,8 +182,10 @@ impl<'a> Checker<'a, '_> {
             source: PouSource::TopLevel(pou),
             role: PouRole::TopLevel,
             block,
+            interface: None,
             extends: None,
             extends_error: None,
+            implements: Vec::new(),
             is_abstract,
             is_final,
             body_family: None,
@@ -221,6 +202,39 @@ impl<'a> Checker<'a, '_> {
         if pou.kind == PouKind::FunctionBlock {
             self.declare_block_members(index, pou);
         }
+    }
+
+    fn declare_interface(&mut self, iface: &'a ast::Interface) {
+        let index = self.pous.len();
+        self.declare_name(&iface.name, Item::Pou(index));
+        let ty = self.types.add(Type::Interface(InterfaceType {
+            pou: PouId(index as u32),
+            name: iface.name.text.to_string(),
+            extends: Vec::new(),
+        }));
+        self.pous.push(PouInfo {
+            file: self.file,
+            source: PouSource::Interface(iface),
+            role: PouRole::TopLevel,
+            block: None,
+            interface: Some(ty),
+            extends: None,
+            extends_error: None,
+            implements: Vec::new(),
+            is_abstract: false,
+            is_final: false,
+            body_family: None,
+            inherited_vars: 0,
+            called_super: false,
+            names: HashMap::new(),
+            variables: Vec::new(),
+            in_outs: Vec::new(),
+            inputs: Vec::new(),
+            wrong_parameters: None,
+            call_sites: Vec::new(),
+            body: Vec::new(),
+        });
+        self.declare_interface_members(index, iface);
     }
 
     fn declare_globals(&mut self, section: &'a Section) {
@@ -261,16 +275,33 @@ impl<'a> Checker<'a, '_> {
             value: Lazy::NotYet,
             depth: 0,
             used_in: Vec::new(),
+            used_in_start: false,
             origin: None,
         }
     }
 
-    /// Whether the section may stand here, with these words (R-3.1.1, R-3.1.2, R-17.1.3, R-17.2.4),
-    /// and what counts for all its declarations.
+    /// Whether the section may stand here, with these words (R-3.1.1, R-3.1.2, R-17.1.3, R-17.2.4,
+    /// R-18.1.1), and what counts for all its declarations.
     fn check_section(&mut self, section: &'a Section, source: Option<PouSource<'_>>) {
         use SectionKind::*;
         let keyword = section.kind.text();
-        if !is_allowed(section.kind, source) {
+        let in_interface = self.pou.is_some_and(|p| match self.pous[p].role {
+            PouRole::Method { owner, .. }
+            | PouRole::PropertyGet { owner, .. }
+            | PouRole::PropertySet { owner, .. } => {
+                self.pous[owner.0 as usize].interface.is_some()
+            }
+            PouRole::TopLevel => false,
+        });
+        let allowed = if in_interface {
+            match source {
+                Some(PouSource::Method(_)) => matches!(section.kind, Input | Output | InOut),
+                _ => false,
+            }
+        } else {
+            is_allowed(section.kind, source)
+        };
+        if !allowed {
             match source {
                 None => {
                     let message = format!("{keyword} stands outside a POU; only VAR_GLOBAL can");
@@ -278,6 +309,20 @@ impl<'a> Checker<'a, '_> {
                     self.help(
                         "variables of the program stand between PROGRAM Main and its statements",
                     );
+                }
+                Some(PouSource::PropertyGet(..)) if in_interface => {
+                    let message = format!("{keyword} can't stand in GET of an INTERFACE");
+                    self.report(codes::BAD_SECTION, section.keyword, message);
+                }
+                Some(PouSource::PropertySet(..)) if in_interface => {
+                    let message = format!("{keyword} can't stand in SET of an INTERFACE");
+                    self.report(codes::BAD_SECTION, section.keyword, message);
+                }
+                Some(PouSource::Method(_)) if in_interface => {
+                    let message = format!(
+                        "{keyword} can't stand in a METHOD of an INTERFACE; only VAR_INPUT, VAR_OUTPUT and VAR_IN_OUT can"
+                    );
+                    self.report(codes::BAD_SECTION, section.keyword, message);
                 }
                 Some(PouSource::PropertyGet(..)) => {
                     let message =
@@ -291,6 +336,10 @@ impl<'a> Checker<'a, '_> {
                 }
                 Some(PouSource::Method(_)) => {
                     let message = format!("{keyword} can't stand in a METHOD");
+                    self.report(codes::BAD_SECTION, section.keyword, message);
+                }
+                Some(PouSource::Interface(_)) => {
+                    let message = format!("{keyword} can't stand in an INTERFACE");
                     self.report(codes::BAD_SECTION, section.keyword, message);
                 }
                 Some(PouSource::TopLevel(pou)) => {
@@ -551,6 +600,7 @@ impl<'a> Checker<'a, '_> {
                 value: Lazy::NotYet,
                 depth: 0,
                 used_in: Vec::new(),
+                used_in_start: false,
                 origin: None,
             };
             self.pous[index].variables.push(info);
@@ -714,7 +764,7 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
-    /// R-4.6.3, R-17.1.3, R-17.3.7.
+    /// R-4.6.3, R-17.1.3, R-17.3.7, R-19.1.7.
     fn check_block_place(
         &mut self,
         ty: TypeId,
@@ -722,6 +772,13 @@ impl<'a> Checker<'a, '_> {
         source: Option<PouSource<'_>>,
         span: Span,
     ) -> Outcome<()> {
+        if class == Class::Constant && self.types.has_interface(ty) {
+            return Err(self.report(
+                codes::BAD_TYPE,
+                span,
+                "a constant can't have an interface in it",
+            ));
+        }
         if !self.types.has_block(ty) {
             return Ok(());
         }
@@ -870,6 +927,9 @@ impl<'a> Checker<'a, '_> {
                 if let Some(block) = self.pous[i].block {
                     return Ok(block);
                 }
+                if let Some(iface) = self.pous[i].interface {
+                    return Ok(iface);
+                }
                 format!("'{}' is a {}", name.text, self.pous[i].source.kind().text())
             }
             Some(Item::Global(_)) => format!("'{}' is a variable", name.text),
@@ -895,7 +955,10 @@ impl<'a> Checker<'a, '_> {
         self.suggestions = self.suggestions.checked_sub(1)?;
         let declared = self.names.iter().filter_map(|(name, item)| match item {
             Item::Type(_) => Some(name.0),
-            Item::Pou(i) => self.pous[*i].block.map(|_| name.0),
+            Item::Pou(i) => self.pous[*i]
+                .block
+                .or(self.pous[*i].interface)
+                .map(|_| name.0),
             Item::Global(_) | Item::Wrong(..) => None,
         });
         let elementary = plc_vm::Elementary::ALL.iter().map(|ty| ty.name());
@@ -1222,6 +1285,7 @@ impl<'a> Checker<'a, '_> {
             return;
         };
         let ty = *ty;
+        let prev_in_type = std::mem::replace(&mut self.in_type_decl, true);
         self.elsewhere(file, None, |c| {
             for member in members {
                 let mut start = None;
@@ -1251,6 +1315,7 @@ impl<'a> Checker<'a, '_> {
                 }
             }
         });
+        self.in_type_decl = prev_in_type;
     }
 
     fn variable_start(&mut self, var: VarRef) {
@@ -1396,10 +1461,13 @@ impl<'a> Checker<'a, '_> {
                 Err(reported)
             }),
             (TypeBody::Alias { ty, start }, Ok(id)) => {
-                self.elsewhere(file, None, |c| match start {
+                let prev_in_type = std::mem::replace(&mut self.in_type_decl, true);
+                let res = self.elsewhere(file, None, |c| match start {
                     Some(start) => c.start_value(start, id, ty),
                     None => c.default_start(ty, id),
-                })
+                });
+                self.in_type_decl = prev_in_type;
+                res
             }
             // They have it in the type.
             (TypeBody::Enumeration { .. } | TypeBody::Structure { .. }, Ok(_)) => {

@@ -20,6 +20,20 @@ struct Builder<'a> {
     ids: HashMap<TypeId, plc_vm::TypeId>,
 }
 
+/// The `kind` (position in `Symbols::types`) of every `INTERFACE` in `checked`. All interfaces
+/// are placed first in `Symbols::types`, so their numbers are known before any code is emitted
+/// and also cover interfaces that only appear in call frames.
+pub fn interface_kinds(checked: &Checked) -> HashMap<PouId, u16> {
+    let mut kinds = HashMap::new();
+    for id in checked.types.ids() {
+        if let Type::Interface(iface) = checked.types.get(id) {
+            let kind = kinds.len() as u16;
+            kinds.insert(iface.pou, kind);
+        }
+    }
+    kinds
+}
+
 /// `numbered` are the blocks with a number, in that order.
 pub fn symbols(
     checked: &Checked,
@@ -34,6 +48,16 @@ pub fn symbols(
         alarms: Vec::new(),
         ids: HashMap::new(),
     };
+    let mut interface_ids = HashMap::new();
+    for id in checked.types.ids() {
+        if let Type::Interface(iface) = checked.types.get(id) {
+            let vm_id = builder.add(TypeDef::Interface {
+                name: iface.name.clone(),
+            });
+            builder.ids.insert(id, vm_id);
+            interface_ids.insert(iface.pou, vm_id);
+        }
+    }
     let (roots, alarms) = builder.variables(&checked.globals, &homes.globals);
     builder.symbols.roots = roots;
     builder.add_alarms(None, alarms);
@@ -55,10 +79,29 @@ pub fn symbols(
             });
         }
     }
-    for block in numbered {
-        if let Some(ty) = checked.pous[block.0 as usize].block {
-            let ty = builder.ty(ty);
-            builder.symbols.numbered.push(Numbered { ty, is: vec![ty] });
+    for &block in numbered {
+        let pou = &checked.pous[block.0 as usize];
+        if let Some(block_ty) = pou.block {
+            let ty = builder.ty(block_ty);
+            let mut is = vec![ty];
+            for iface in &pou.implements {
+                if let Some(&id) = interface_ids.get(iface) {
+                    is.push(id);
+                }
+            }
+            let mut base = pou.extends;
+            while let Some(b) = base {
+                let base_pou = &checked.pous[b.0 as usize];
+                if let Some(base_ty) = base_pou.block {
+                    if let Some(&id) = builder.ids.get(&base_ty) {
+                        is.push(id);
+                    }
+                }
+                base = base_pou.extends;
+            }
+            is.sort_unstable();
+            is.dedup();
+            builder.symbols.numbered.push(Numbered { ty, is });
         }
     }
     let mut alarms = builder.alarms;

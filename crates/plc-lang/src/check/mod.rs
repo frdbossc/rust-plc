@@ -130,6 +130,8 @@ struct VarInfo<'a> {
     depth: usize,
     /// The POUs that call this instance or pass it on.
     used_in: Vec<usize>,
+    /// Used as a start value in `VAR_GLOBAL` or `TYPE` (counts for W0102).
+    used_in_start: bool,
     /// For an inherited variable on a derived `FUNCTION_BLOCK`, the original `(block_pou, var_index)`.
     origin: Option<(usize, usize)>,
 }
@@ -139,8 +141,11 @@ struct PouInfo<'a> {
     source: PouSource<'a>,
     role: PouRole,
     block: Option<TypeId>,
+    interface: Option<TypeId>,
     extends: Option<usize>,
     extends_error: Option<Reported>,
+    /// All interfaces implemented by this FUNCTION_BLOCK (or extended by this INTERFACE).
+    implements: Vec<usize>,
     is_abstract: bool,
     is_final: bool,
     body_family: Option<FamilyId>,
@@ -174,8 +179,12 @@ struct Checker<'a, 's> {
     type_infos: Vec<TypeInfo<'a>>,
     globals: Vec<VarInfo<'a>>,
     pous: Vec<PouInfo<'a>>,
-    /// Effective method & property tables per `FUNCTION_BLOCK` POU index.
+    /// Effective method & property tables per `FUNCTION_BLOCK` or `INTERFACE` POU index.
     block_members: HashMap<usize, BlockMembers<'a>>,
+    /// Direct `EXTENDS` edges for each `INTERFACE` POU index.
+    iface_extends: HashMap<usize, Vec<usize>>,
+    /// All `INTERFACE` POU indices in base-before-derived topological order.
+    iface_order: Vec<usize>,
     /// All `FUNCTION_BLOCK` POU indices in base-before-derived topological order.
     fb_order: Vec<usize>,
     /// Virtual dispatch families (methods, property accessors, polymorphic bodies).
@@ -191,6 +200,8 @@ struct Checker<'a, 's> {
     pou: Option<usize>,
     /// Only constants are allowed here.
     in_constant: bool,
+    /// Inside a `TYPE` declaration (for R-19.2.4: only global instances as interface start values).
+    in_type_decl: bool,
     /// Types and constants that are being worked out inside each other.
     depth: usize,
     /// The highest depth of the types and constants that the current one has met.
@@ -223,6 +234,8 @@ impl<'a, 's> Checker<'a, 's> {
             globals: Vec::new(),
             pous: Vec::new(),
             block_members: HashMap::new(),
+            iface_extends: HashMap::new(),
+            iface_order: Vec::new(),
             fb_order: Vec::new(),
             families: Vec::new(),
             has_dynamic_recursion: false,
@@ -232,6 +245,7 @@ impl<'a, 's> Checker<'a, 's> {
             file: FileId(0),
             pou: None,
             in_constant: false,
+            in_type_decl: false,
             depth: 0,
             met: 0,
             loop_variables: Vec::new(),
@@ -539,7 +553,7 @@ impl<'a, 's> Checker<'a, 's> {
             span: pou.source.span(),
             block: pou.block,
             extends: pou.extends.map(|i| PouId(i as u32)),
-            implements: Vec::new(),
+            implements: pou.implements.into_iter().map(|i| PouId(i as u32)).collect(),
             is_abstract: pou.is_abstract,
             is_final: pou.is_final,
             body_family: pou.body_family,
@@ -611,13 +625,16 @@ impl<'a, 's> Checker<'a, 's> {
                 next = self.pous[block].extends;
             }
         }
-        let locals = locals.filter(|(pou, v)| match is_alive[*pou] {
-            true => !v.used_in.iter().any(|user| runs[*user]),
-            false => v.used_in.is_empty(),
+        let locals = locals.filter(|(pou, v)| {
+            !v.used_in_start
+                && match is_alive[*pou] {
+                    true => !v.used_in.iter().any(|user| runs[*user]),
+                    false => v.used_in.is_empty(),
+                }
         });
         let locals = locals.map(|(_, v)| v);
         let globals = self.globals.iter();
-        let globals = globals.filter(|v| !v.used_in.iter().any(|pou| runs[*pou]));
+        let globals = globals.filter(|v| !v.used_in_start && !v.used_in.iter().any(|pou| runs[*pou]));
         let unused: Vec<_> = globals
             .chain(locals)
             .filter(|v| {

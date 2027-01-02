@@ -4,11 +4,11 @@
 //! [`reported`](super::reported) already makes sure that nothing is left out without an error.
 //! This finds what that can't see, and it knows nothing of how the checker works: it counts.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use plc_vm::Block;
 
-use super::ast::{self, AccessorKind, Modifier, Node, Part, SectionKind, Stmt};
+use super::ast::{self, AccessorKind, Modifier, Node, Part, PouKind, SectionKind, Stmt};
 use super::source::{FileId, Span};
 use super::tree::{
     Argument, Call, Checked, Expression, ExpressionKind, FamilyId, Place, Pou, PouId, PouRole,
@@ -35,25 +35,132 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
         .iter()
         .flat_map(|file| file.parts.iter().map(|part| (file.file, part)));
     let mut globals = 0;
-    let mut pous = checked.pous.iter();
+    let mut pous = checked.pous.iter().enumerate();
     let mut private_families: HashSet<FamilyId> = HashSet::new();
+    // Independently track AST names and EXTENDS/IMPLEMENTS so `complete.rs` verifies
+    // `checked.pous[i].implements` and interface family coverage from source (Trap 11).
+    let mut pou_index_by_name: HashMap<String, usize> = HashMap::new();
+    let mut ast_iface_extends: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut ast_fb_extends: HashMap<usize, String> = HashMap::new();
+    let mut ast_fb_implements: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut top_locations: Vec<(usize, FileId, Span, String)> = Vec::new();
     for (file, part) in parts {
         match part {
             Part::Section(section) => globals += names(section),
             Part::Types(_) => {}
             Part::Interface(iface) => {
-                return Some((file, iface.name.span, "an INTERFACE is missing".to_string()));
-            }
-            Part::Pou(pou) => {
-                if !pou.implements.is_empty() {
+                let Some((iface_idx, made)) = pous.next() else {
+                    return Some((file, iface.name.span, "an INTERFACE is missing".to_string()));
+                };
+                if made.role != PouRole::TopLevel
+                    || made.kind != PouKind::Interface
+                    || made.block.is_some()
+                {
                     return Some((
                         file,
-                        pou.name.span,
-                        format!("IMPLEMENTS of '{}' is missing", pou.name.text),
+                        iface.name.span,
+                        format!("INTERFACE '{}' has the wrong role or kind", iface.name.text),
                     ));
                 }
+                pou_index_by_name.insert(iface.name.text.to_ascii_uppercase(), iface_idx);
+                ast_iface_extends.insert(
+                    iface_idx,
+                    iface
+                        .extends
+                        .iter()
+                        .map(|n| n.text.to_ascii_uppercase())
+                        .collect(),
+                );
+                top_locations.push((iface_idx, file, iface.name.span, iface.name.text.to_string()));
+                for method in &iface.methods {
+                    let Some((_, made_m)) = pous.next() else {
+                        return Some((
+                            file,
+                            method.name.span,
+                            format!("METHOD '{}' of INTERFACE '{}' is missing", method.name.text, iface.name.text),
+                        ));
+                    };
+                    let PouRole::Method { owner, .. } = made_m.role else {
+                        return Some((
+                            file,
+                            method.name.span,
+                            format!("METHOD '{}' has the wrong role", method.name.text),
+                        ));
+                    };
+                    if owner != PouId(iface_idx as u32) || !made_m.is_abstract {
+                        return Some((
+                            file,
+                            method.name.span,
+                            format!("METHOD '{}' of INTERFACE '{}' is malformed", method.name.text, iface.name.text),
+                        ));
+                    }
+                    if let Some(err) = check_pou(
+                        file,
+                        method.name.span,
+                        &method.name.text,
+                        in_method(method),
+                        made_m,
+                        checked,
+                    ) {
+                        return Some(err);
+                    }
+                }
+                for prop in &iface.properties {
+                    for acc in &prop.accessors {
+                        let Some((_, made_a)) = pous.next() else {
+                            return Some((
+                                file,
+                                acc.keyword,
+                                format!(
+                                    "{} of PROPERTY '{}' is missing",
+                                    acc.kind.text(),
+                                    prop.name.text
+                                ),
+                            ));
+                        };
+                        let owner = match (acc.kind, made_a.role) {
+                            (AccessorKind::Get, PouRole::PropertyGet { owner, .. })
+                            | (AccessorKind::Set, PouRole::PropertySet { owner, .. }) => owner,
+                            _ => {
+                                return Some((
+                                    file,
+                                    acc.keyword,
+                                    format!(
+                                        "{} of PROPERTY '{}' has the wrong role",
+                                        acc.kind.text(),
+                                        prop.name.text
+                                    ),
+                                ));
+                            }
+                        };
+                        if owner != PouId(iface_idx as u32) || !made_a.is_abstract {
+                            return Some((
+                                file,
+                                acc.keyword,
+                                format!(
+                                    "{} of PROPERTY '{}' of INTERFACE '{}' is malformed",
+                                    acc.kind.text(),
+                                    prop.name.text,
+                                    iface.name.text
+                                ),
+                            ));
+                        }
+                        if let Some(err) = check_pou(
+                            file,
+                            acc.keyword,
+                            &prop.name.text,
+                            in_accessor(acc),
+                            made_a,
+                            checked,
+                        ) {
+                            return Some(err);
+                        }
+                    }
+                }
+            }
+            Part::Pou(pou) => {
                 let source = in_source(pou);
-                let Some(made) = pous.next() else {
+                let Some((pou_idx, made)) = pous.next() else {
                     return Some((file, pou.name.span, "a POU is missing".to_string()));
                 };
                 if made.role != PouRole::TopLevel {
@@ -62,6 +169,20 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
                         pou.name.span,
                         format!("POU '{}' has the wrong role", pou.name.text),
                     ));
+                }
+                if pou.kind == PouKind::FunctionBlock {
+                    pou_index_by_name.insert(pou.name.text.to_ascii_uppercase(), pou_idx);
+                    if let Some(ext) = &pou.extends {
+                        ast_fb_extends.insert(pou_idx, ext.text.to_ascii_uppercase());
+                    }
+                    ast_fb_implements.insert(
+                        pou_idx,
+                        pou.implements
+                            .iter()
+                            .map(|n| n.text.to_ascii_uppercase())
+                            .collect(),
+                    );
+                    top_locations.push((pou_idx, file, pou.name.span, pou.name.text.to_string()));
                 }
                 if pou.extends.is_some() != made.extends.is_some() {
                     return Some((
@@ -82,7 +203,7 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
                     return Some(err);
                 }
                 for method in &pou.methods {
-                    let Some(made_m) = pous.next() else {
+                    let Some((_, made_m)) = pous.next() else {
                         return Some((
                             file,
                             method.name.span,
@@ -121,7 +242,7 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
                 for prop in &pou.properties {
                     let prop_private = prop.modifiers.iter().any(|m| m.value == Modifier::Private);
                     for acc in &prop.accessors {
-                        let Some(made_a) = pous.next() else {
+                        let Some((_, made_a)) = pous.next() else {
                             return Some((
                                 file,
                                 acc.keyword,
@@ -178,12 +299,73 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
             }
         }
     }
-    if let Some(extra) = pous.next() {
+    if let Some((_, extra)) = pous.next() {
         return Some((
             extra.file,
             extra.span,
             format!("unexpected extra POU '{}'", extra.name),
         ));
+    }
+    // Independently compute transitive `implements` from the AST (Trap 11).
+    let mut source_implements: HashMap<usize, HashSet<usize>> = HashMap::new();
+    for &(idx, file, span, ref name) in &top_locations {
+        let mut expected: HashSet<usize> = HashSet::new();
+        let mut queue: Vec<usize> = Vec::new();
+        if checked.pous[idx].kind == PouKind::Interface {
+            if let Some(bases) = ast_iface_extends.get(&idx) {
+                for b in bases {
+                    if let Some(&b_idx) = pou_index_by_name.get(b) {
+                        if expected.insert(b_idx) {
+                            queue.push(b_idx);
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut cur = Some(idx);
+            let mut seen_blocks: HashSet<usize> = HashSet::new();
+            while let Some(b) = cur {
+                if !seen_blocks.insert(b) {
+                    break;
+                }
+                if let Some(ifaces) = ast_fb_implements.get(&b) {
+                    for iface_name in ifaces {
+                        if let Some(&i_idx) = pou_index_by_name.get(iface_name) {
+                            if expected.insert(i_idx) {
+                                queue.push(i_idx);
+                            }
+                        }
+                    }
+                }
+                cur = ast_fb_extends
+                    .get(&b)
+                    .and_then(|parent| pou_index_by_name.get(parent).copied());
+            }
+        }
+        while let Some(iface) = queue.pop() {
+            if let Some(bases) = ast_iface_extends.get(&iface) {
+                for b in bases {
+                    if let Some(&b_idx) = pou_index_by_name.get(b) {
+                        if expected.insert(b_idx) {
+                            queue.push(b_idx);
+                        }
+                    }
+                }
+            }
+        }
+        let actual: HashSet<usize> = checked.pous[idx]
+            .implements
+            .iter()
+            .map(|id| id.0 as usize)
+            .collect();
+        if actual != expected {
+            return Some((
+                file,
+                span,
+                format!("IMPLEMENTS of '{name}' does not match source"),
+            ));
+        }
+        source_implements.insert(idx, expected);
     }
     let all = checked.pous.iter().enumerate();
     let concrete: Vec<(usize, &Pou)> = all
@@ -218,11 +400,16 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
             }
             covered.insert(block);
         }
-        // Every concrete block that is or extends `family.root` must have a function in the
-        // family (for a PRIVATE family, only `root` itself when concrete).
+        // Every concrete block that is, extends, or implements `family.root` must have a function
+        // in the family (for a PRIVATE family, only `root` itself when concrete).
         let is_private = private_families.contains(&fam_id);
+        let is_interface = checked.pous[root].kind == PouKind::Interface;
         for &(idx, pou) in &concrete {
-            let fits = if is_private {
+            let fits = if is_interface {
+                source_implements
+                    .get(&idx)
+                    .is_some_and(|set| set.contains(&root))
+            } else if is_private {
                 idx == root
             } else {
                 block_extends(checked, idx, root)

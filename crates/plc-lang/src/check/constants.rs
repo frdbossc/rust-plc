@@ -7,10 +7,10 @@ use plc_vm::Block;
 
 use super::expressions::Operand;
 use super::*;
-use crate::ast::{Expr, StartItem, TypeExpr};
+use crate::ast::{Expr, StartItem, TypeExpr, VarBase};
 use crate::consts::{evaluate, Failure, Why};
 use crate::tree::Expression;
-use crate::types::Type;
+use crate::types::{LinkStart, LinkStep, Type};
 
 impl<'a> Checker<'a, '_> {
     /// The value of a constant. Reports its errors when it is needed for the first time.
@@ -61,7 +61,7 @@ impl<'a> Checker<'a, '_> {
     /// Works out the type and the value of a constant, at its own place.
     fn constant_value(&mut self, var: VarRef, span: Span) -> Outcome<Constant> {
         let ty = self.variable_type(var, span)?;
-        if self.types.has_block(ty) {
+        if self.types.has_block(ty) || self.types.has_interface(ty) {
             // That it can't be a constant is an error of its declaration.
             return Ok(Constant::Whole);
         }
@@ -183,6 +183,9 @@ impl<'a> Checker<'a, '_> {
                     Type::Elementary(_) | Type::Text(_) | Type::Enumeration(_) => {
                         return self.single_start(value, start.span, ty);
                     }
+                    Type::Interface(_) => {
+                        return self.interface_start(value, start.span, ty);
+                    }
                     Type::Array { .. } => "an array has a list of values: [1, 2, 3(0)]",
                     Type::Structure(_) => "a structure has names and values: (A := 1, B := 2)",
                     Type::StandardBlock(Block::Alarm) => {
@@ -209,6 +212,277 @@ impl<'a> Checker<'a, '_> {
         match evaluate(&self.types, &value) {
             Ok(value) => Ok(Start::Value(value)),
             Err(failure) => Err(self.report_constant(failure, span)),
+        }
+    }
+
+    /// A start value for an interface variable: `NULL` or a constant instance path
+    /// (R-18.2.3, R-18.2.7, R-19.2.4).
+    fn interface_start(&mut self, mut value: &'a Expr, span: Span, ty: TypeId) -> Outcome<Start> {
+        while let Expr::Brackets(inner) = value {
+            value = &inner.value;
+        }
+        let Type::Interface(iface) = self.types.get(ty) else {
+            return Err(self.bug(span, "interface_start for a non-interface type"));
+        };
+        let (iface_pou, iface_name) = (iface.pou.0 as usize, iface.name.clone());
+        match value {
+            Expr::Bad(reported) => Err(*reported),
+            Expr::Null => Ok(Start::Default),
+            Expr::Variable(variable) => {
+                let VarBase::Name(name) = &variable.base else {
+                    return Err(self.report(
+                        codes::NOT_CONSTANT,
+                        span,
+                        "a start value of an interface must be NULL or an instance in VAR_GLOBAL or a PROGRAM",
+                    ));
+                };
+                if let Some(deref) = variable
+                    .steps
+                    .iter()
+                    .find(|s| matches!(s.value, ast::Step::Deref))
+                {
+                    return Err(self.report(
+                        codes::NOT_SUPPORTED,
+                        deref.span,
+                        "^ is not supported: there are no pointers; use VAR_IN_OUT",
+                    ));
+                }
+                let (program, var_idx, mut cur_ty, rest) =
+                    if let Some(var) = self.find_local_or_block_variable(&name.text)? {
+                        match var {
+                            VarRef::Global(g) => {
+                                if self.globals[g].class != Class::Var {
+                                    return Err(self.report(
+                                        codes::BAD_REFERENCE,
+                                        name.span,
+                                        format!("'{}' cannot be used as an interface start value", name.text),
+                                    ));
+                                }
+                                let vty = self.variable_type(VarRef::Global(g), name.span)?;
+                                (None, g, vty, &variable.steps[..])
+                            }
+                            VarRef::Local(var_pou, pos) => {
+                                let is_own_prog = self.pou == Some(var_pou)
+                                    && self.pous[var_pou].source.is_top_level()
+                                    && self.pous[var_pou].source.kind() == PouKind::Program;
+                                if !is_own_prog {
+                                    return Err(self.report(
+                                        codes::BAD_REFERENCE,
+                                        name.span,
+                                        "a start value here can only point to a global instance",
+                                    ));
+                                }
+                                if self.pous[var_pou].variables[pos].class != Class::Var {
+                                    return Err(self.report(
+                                        codes::BAD_REFERENCE,
+                                        name.span,
+                                        format!(
+                                            "'{}' is not a VAR instance and cannot be used as a start value",
+                                            name.text
+                                        ),
+                                    ));
+                                }
+                                let vty =
+                                    self.variable_type(VarRef::Local(var_pou, pos), name.span)?;
+                                (Some(PouId(var_pou as u32)), pos, vty, &variable.steps[..])
+                            }
+                        }
+                    } else {
+                        match self.item(&name.text)? {
+                            Some(Item::Global(g)) => {
+                                if self.globals[g].class != Class::Var {
+                                    return Err(self.report(
+                                        codes::BAD_REFERENCE,
+                                        name.span,
+                                        format!("'{}' cannot be used as an interface start value", name.text),
+                                    ));
+                                }
+                                let vty = self.variable_type(VarRef::Global(g), name.span)?;
+                                (None, g, vty, &variable.steps[..])
+                            }
+                            Some(Item::Pou(prog))
+                                if self.pous[prog].source.is_top_level()
+                                    && self.pous[prog].source.kind() == PouKind::Program =>
+                            {
+                                let Some((first, rest)) = variable.steps.split_first() else {
+                                    return Err(self.report(
+                                        codes::NOT_CONSTANT,
+                                        span,
+                                        format!(
+                                            "PROGRAM '{}' is not an instance; write {}.Instance",
+                                            name.text, name.text
+                                        ),
+                                    ));
+                                };
+                                let ast::Step::Member(member) = &first.value else {
+                                    return Err(self.report(
+                                        codes::NO_SUCH_MEMBER,
+                                        first.span,
+                                        format!(
+                                            "PROGRAM '{}' expects a variable name after '.'",
+                                            name.text
+                                        ),
+                                    ));
+                                };
+                                if self.in_type_decl {
+                                    return Err(self.report(
+                                        codes::BAD_REFERENCE,
+                                        span,
+                                        "in a TYPE, a start value can only point to a global instance",
+                                    ));
+                                }
+                                if self.pou.is_some() && self.pou != Some(prog) {
+                                    return Err(self.report(
+                                        codes::BAD_REFERENCE,
+                                        span,
+                                        "a start value here cannot point to an instance of another PROGRAM",
+                                    ));
+                                }
+                                let pos = match self.pous[prog].names.get(&NoCase(&member.text)) {
+                                    Some(Local::Variable(pos)) => *pos,
+                                    Some(Local::Wrong(reported, _)) => return Err(*reported),
+                                    _ => {
+                                        let owner = self.pous[prog].name().text.clone();
+                                        return Err(self.report(
+                                            codes::NO_SUCH_MEMBER,
+                                            member.span,
+                                            format!(
+                                                "PROGRAM '{owner}' has no variable '{}'",
+                                                member.text
+                                            ),
+                                        ));
+                                    }
+                                };
+                                if self.pous[prog].variables[pos].class != Class::Var {
+                                    return Err(self.report(
+                                        codes::BAD_REFERENCE,
+                                        member.span,
+                                        format!(
+                                            "'{}' is not a VAR instance and cannot be used as a start value",
+                                            member.text
+                                        ),
+                                    ));
+                                }
+                                let vty =
+                                    self.variable_type(VarRef::Local(prog, pos), member.span)?;
+                                (Some(PouId(prog as u32)), pos, vty, rest)
+                            }
+                            _ => return Err(self.undeclared(name)),
+                        }
+                    };
+
+                let mut link_steps: Vec<LinkStep> = Vec::new();
+                for step in rest {
+                    cur_ty.known()?;
+                    match &step.value {
+                        ast::Step::Index(indexes) => {
+                            let Type::Array { bounds, element } = self.types.get(cur_ty) else {
+                                let type_name = self.types.name(cur_ty);
+                                return Err(self.report(
+                                    codes::BAD_INDEX,
+                                    step.span,
+                                    format!("{type_name} is not an array, so it has no index"),
+                                ));
+                            };
+                            let (bounds, element) = (bounds.clone(), *element);
+                            if bounds.len() != indexes.len() {
+                                return Err(self.report(
+                                    codes::BAD_INDEX,
+                                    step.span,
+                                    format!(
+                                        "this array needs {} index{}, not {}",
+                                        bounds.len(),
+                                        if bounds.len() == 1 { "" } else { "es" },
+                                        indexes.len()
+                                    ),
+                                ));
+                            }
+                            let mut offsets = Vec::with_capacity(indexes.len());
+                            for (idx_expr, (low, high)) in indexes.iter().zip(bounds) {
+                                let val = self.constant_integer(idx_expr)?;
+                                if !(i128::from(low)..=i128::from(high)).contains(&val) {
+                                    return Err(self.report(
+                                        codes::OUT_OF_RANGE,
+                                        idx_expr.span,
+                                        format!(
+                                            "the index {val} is outside the array, which goes from {low} to {high}"
+                                        ),
+                                    ));
+                                }
+                                offsets.push((val - i128::from(low)) as u32);
+                            }
+                            link_steps.push(LinkStep::Index(offsets.into_boxed_slice()));
+                            cur_ty = element;
+                        }
+                        ast::Step::Member(member) => match self.types.get(cur_ty) {
+                            Type::Structure(structure) => {
+                                let Some(pos) = structure.positions.find(&member.text) else {
+                                    return Err(self.no_member(member, cur_ty));
+                                };
+                                let mty = structure.members[pos].ty;
+                                link_steps.push(LinkStep::Member(pos as u32));
+                                cur_ty = mty;
+                            }
+                            _ => return Err(self.no_member(member, cur_ty)),
+                        },
+                        ast::Step::Bit(_) => {
+                            return Err(self.report(
+                                codes::NOT_CONSTANT,
+                                step.span,
+                                "a bit is not an instance",
+                            ));
+                        }
+                        ast::Step::Deref => {
+                            return Err(self.report(
+                                codes::NOT_SUPPORTED,
+                                step.span,
+                                "^ is not supported: there are no pointers; use VAR_IN_OUT",
+                            ));
+                        }
+                    }
+                }
+                cur_ty.known()?;
+                let Type::Block(block_pou, block_name) = self.types.get(cur_ty) else {
+                    let got = self.types.name(cur_ty);
+                    return Err(self.report(
+                        codes::TYPE_MISMATCH,
+                        span,
+                        format!("expected an instance implementing {iface_name}, got {got}"),
+                    ));
+                };
+                let (block_pou, block_name) = (*block_pou, block_name.clone());
+                if !self.is_subtype(block_pou.0 as usize, iface_pou) {
+                    return Err(self.report(
+                        codes::TYPE_MISMATCH,
+                        span,
+                        format!("'{block_name}' does not implement interface '{iface_name}'"),
+                    ));
+                }
+                // R-18.2.7: giving an instance as a start value counts for W0102.
+                let target_var = match program {
+                    None => VarRef::Global(var_idx),
+                    Some(prog) => VarRef::Local(prog.0 as usize, var_idx),
+                };
+                if let Some(caller) = self.pou {
+                    let used_in = &mut self.variable_mut(target_var).used_in;
+                    if used_in.last() != Some(&caller) {
+                        used_in.push(caller);
+                    }
+                } else {
+                    self.variable_mut(target_var).used_in_start = true;
+                }
+                Ok(Start::Link(LinkStart {
+                    program,
+                    variable: var_idx as u32,
+                    steps: link_steps.into(),
+                    block: block_pou,
+                }))
+            }
+            _ => Err(self.report(
+                codes::NOT_CONSTANT,
+                span,
+                "a start value of an interface must be NULL or an instance in VAR_GLOBAL or a PROGRAM",
+            )),
         }
     }
 

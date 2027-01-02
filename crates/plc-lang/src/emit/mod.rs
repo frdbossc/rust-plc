@@ -24,8 +24,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
 use plc_vm::memory::{
-    DATA_START, MAX_ALARMS, MAX_MEMORY, MAX_SCAN_US, MAX_STEPS_PER_SCAN, MAX_TABLE, MIN_SCAN_US,
-    OUTPUT_BYTES,
+    DATA_START, MAX_ALARMS, MAX_LINKS, MAX_MEMORY, MAX_SCAN_US, MAX_STEPS_PER_SCAN, MAX_TABLE,
+    MIN_SCAN_US, OUTPUT_BYTES,
 };
 use plc_vm::{Artifact, BlockInfo, Elementary, Function, Lines, Op, Program, TaskInfo};
 
@@ -135,6 +135,8 @@ struct Emitter<'a> {
     /// What each POU needs itself, and what it calls.
     costs: Vec<Cost>,
     tables: &'a Tables,
+    /// `kind` (index in `Symbols::types`) of every `INTERFACE` POU.
+    interface_kinds: HashMap<PouId, u16>,
     problems: Vec<Problem>,
     /// Something that the checker should have refused.
     is_broken: bool,
@@ -212,7 +214,10 @@ pub fn emit(
     let starts = Starts {
         checked,
         layouts: &layouts,
+        homes: &homes,
+        blocks: tables.blocks(),
     };
+    let interface_kinds = symbols::interface_kinds(checked);
     let data_end = DATA_START + homes.data as u32;
     let mut numbers = vec![0; checked.pous.len()];
     for (number, pou) in order.iter().enumerate() {
@@ -247,6 +252,7 @@ pub fn emit(
         written_by_pou: vec![[0; OUTPUT_BYTES]; checked.pous.len()],
         costs: vec![Cost::default(); checked.pous.len()],
         tables: &tables,
+        interface_kinds,
         problems: Vec::new(),
         is_broken: false,
     };
@@ -436,6 +442,14 @@ pub fn emit(
         );
         return Err(vec![at_main(codes::PROGRAM_TOO_LARGE, message, None)]);
     }
+    let links = symbols.count_links();
+    if links > MAX_LINKS {
+        let message = format!(
+            "the program has {links} references and interfaces and {MAX_LINKS} is the limit; \
+             each instance of a block or element of an array counts with all of them inside"
+        );
+        return Err(vec![at_main(codes::PROGRAM_TOO_LARGE, message, None)]);
+    }
     let families = tables.build(checked, &homes, &is_used, &emitter.numbers);
     let blocks = symbols.numbered.iter().map(|numbered| BlockInfo {
         size: symbols.size(numbered.ty),
@@ -470,8 +484,8 @@ pub fn emit(
         if symbols.places().is_some() {
             return Err(vec![internal(Some(main), why)]);
         }
-        let message = "the program is too large: instances of blocks whose methods have more than \
-                       one version stand in more than 262,144 rows";
+        let message = "the program is too large: instances of blocks that implement an interface \
+                       or whose methods have more than one version stand in more than 262,144 rows";
         let help = "an array is one row when each element has one such instance; use fewer \
                     elements, or an array of the block itself";
         return Err(vec![at_main(
@@ -745,7 +759,12 @@ impl<'a> Emitter<'a> {
             StartSource::Single => {
                 let value = match (&variable.start, self.checked.types.get(ty)) {
                     (Start::Value(value), _) => value.clone(),
+                    (Start::Link(link), _) => match self.starts.link_value(link) {
+                        Some(bits) => Value::Int(bits as i128),
+                        None => return self.broken(),
+                    },
                     (_, Type::Enumeration(enumeration)) => Value::Int(enumeration.start.into()),
+                    (_, Type::Interface(_)) => Value::Int(0),
                     (_, Type::Elementary(Elementary::Bool)) => Value::Bool(false),
                     (_, Type::Elementary(Elementary::Real)) => Value::Real(0.0),
                     (_, Type::Elementary(Elementary::Lreal)) => Value::Lreal(0.0),

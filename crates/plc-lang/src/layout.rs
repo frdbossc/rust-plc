@@ -7,8 +7,8 @@ use plc_vm::memory::DATA_START;
 
 use super::ast::PouKind;
 use super::literal::{Address, Value};
-use super::tree::{Checked, Class, Variable};
-use super::types::{Layout, Packer, Start, Type, TypeId, TypeTable};
+use super::tree::{Checked, Class, PouId, Variable};
+use super::types::{Layout, LinkStart, LinkStep, Packer, Start, Type, TypeId, TypeTable};
 
 /// Where a variable is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -223,9 +223,61 @@ impl Homes {
 pub struct Starts<'a> {
     pub checked: &'a Checked,
     pub layouts: &'a Layouts,
+    pub homes: &'a Homes,
+    pub blocks: &'a HashMap<PouId, u16>,
 }
 
 impl Starts<'_> {
+    /// The 8-byte link value for a constant [`LinkStart`], or `None` when the target isn't in
+    /// memory or has no block number.
+    pub fn link_value(&self, link: &LinkStart) -> Option<u64> {
+        let (home, mut ty) = match link.program {
+            None => {
+                let i = link.variable as usize;
+                (self.homes.globals.get(i)?, self.checked.globals.get(i)?.ty)
+            }
+            Some(pou) => {
+                let (p, i) = (pou.0 as usize, link.variable as usize);
+                (
+                    self.homes.pous.get(p)?.get(i)?,
+                    self.checked.pous.get(p)?.variables.get(i)?.ty,
+                )
+            }
+        };
+        let Home::Memory(mut address) = *home else {
+            return None;
+        };
+        let types = &self.checked.types;
+        for step in link.steps.iter() {
+            match (step, types.get(ty)) {
+                (LinkStep::Member(member), of) => {
+                    let member = *member as usize;
+                    address = address.saturating_add(self.layouts.offset(ty, member));
+                    ty = match of {
+                        Type::Structure(structure) => structure.members.get(member)?.ty,
+                        Type::Block(pou, _) => {
+                            self.checked.pous.get(pou.0 as usize)?.variables.get(member)?.ty
+                        }
+                        Type::StandardBlock(block) => TypeId::of(block.members().get(member)?.ty),
+                        _ => return None,
+                    };
+                }
+                (LinkStep::Index(offsets), Type::Array { bounds, element }) => {
+                    ty = *element;
+                    let mut stride = u64::from(self.layouts.size(ty)) * TypeTable::elements(bounds);
+                    for (&offset, &(low, high)) in offsets.iter().zip(bounds) {
+                        let count = TypeTable::elements(&[(low, high)]);
+                        stride /= count;
+                        address = address.saturating_add(offset.saturating_mul(stride as u32));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let number = *self.blocks.get(&link.block)?;
+        Some(plc_vm::link(address, number))
+    }
+
     /// The bytes of a variable with this start value.
     pub fn bytes(&self, ty: TypeId, start: &Start) -> Vec<u8> {
         let mut bytes = vec![0; self.layouts.size(ty) as usize];
@@ -238,6 +290,11 @@ impl Starts<'_> {
         let types = &self.checked.types;
         match (types.get(ty), start) {
             (_, Start::Value(value)) => write_value(types, ty, value, out),
+            (_, Start::Link(link)) => {
+                if let Some(bits) = self.link_value(link) {
+                    out.copy_from_slice(&bits.to_le_bytes());
+                }
+            }
             (Type::Enumeration(enumeration), _) => {
                 write_value(types, ty, &Value::Int(enumeration.start.into()), out);
             }

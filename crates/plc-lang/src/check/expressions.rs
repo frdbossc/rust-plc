@@ -20,6 +20,10 @@ pub(super) enum Operand {
     /// A call of a standard function that takes its type in the same way (R-6.2.8).
     Open(Box<OpenCall>),
     Typed(Expression),
+    /// A `FUNCTION_BLOCK` instance (or `THIS`) that can become an interface value (`Link(place)`).
+    Instance(Found, Span),
+    /// The `NULL` literal, which takes its interface type from context.
+    Null(Span),
     Bad(Reported),
 }
 
@@ -34,7 +38,7 @@ impl Operand {
         match self {
             Self::Untyped(number) => Some(matches!(number, Number::Real(_))),
             Self::Open(call) => Some(call.is_real()),
-            Self::Typed(_) | Self::Bad(_) => None,
+            Self::Typed(_) | Self::Instance(..) | Self::Null(_) | Self::Bad(_) => None,
         }
     }
 }
@@ -64,9 +68,7 @@ impl<'a> Checker<'a, '_> {
         match value {
             Expr::Bad(reported) => Operand::Bad(*reported),
             Expr::Literal(literal) => self.literal(literal, span),
-            Expr::Null => {
-                Operand::Bad(self.report(codes::NOT_SUPPORTED, span, "'NULL' is not supported yet"))
-            }
+            Expr::Null => Operand::Null(span),
             Expr::Brackets(inner) => self.expression(inner),
             Expr::Unary(op, operand) => {
                 let operand = self.expression(operand);
@@ -251,10 +253,19 @@ impl<'a> Checker<'a, '_> {
                 ));
             }
         };
-        if self.types.has_block(found.place.ty) && found.place.bit.is_none() {
-            let name = self.types.name(found.place.ty);
-            let message = format!("an instance of {name} is not a value; use one of its outputs");
-            return Operand::Bad(self.report(codes::TYPE_MISMATCH, span, message));
+        if found.place.bit.is_none() {
+            if matches!(self.types.get(found.place.ty), Type::Block(..)) {
+                if self.in_constant {
+                    return self.not_constant(span, "an instance cannot be used here");
+                }
+                return Operand::Instance(found, span);
+            }
+            if self.types.has_block(found.place.ty) {
+                let name = self.types.name(found.place.ty);
+                let message =
+                    format!("an instance of {name} is not a value; use one of its outputs");
+                return Operand::Bad(self.report(codes::TYPE_MISMATCH, span, message));
+            }
         }
         let (var, is_direct) = match found.place.base {
             Base::Global(i) => (VarRef::Global(i as usize), found.place.steps.is_empty()),
@@ -456,13 +467,74 @@ impl<'a> Checker<'a, '_> {
         Operand::Bad(reported)
     }
 
+    /// Converts a `FUNCTION_BLOCK` instance (or `THIS`) into an interface value `Link(place)`
+    /// (R-18.2.2, R-18.2.7, E0317).
+    fn link_instance(&mut self, found: Found, iface_ty: TypeId, span: Span) -> Outcome<Expression> {
+        let Type::Interface(iface) = self.types.get(iface_ty) else {
+            return Err(self.bug(span, "link_instance for a non-interface type"));
+        };
+        let (iface_pou, iface_name) = (iface.pou.0 as usize, iface.name.clone());
+        let Type::Block(block_pou, block_name) = self.types.get(found.place.ty) else {
+            return Err(self.bug(span, "link_instance for a non-block place"));
+        };
+        let (block_pou, block_name) = (block_pou.0 as usize, block_name.clone());
+        if !self.is_subtype(block_pou, iface_pou) {
+            return Err(self.report(
+                codes::TYPE_MISMATCH,
+                span,
+                format!("'{block_name}' does not implement interface '{iface_name}'"),
+            ));
+        }
+        if matches!(found.place.base, Base::Program(..))
+            || found.read_only == Some(Reason::OtherProgram)
+        {
+            return Err(self.report(
+                codes::BAD_REFERENCE,
+                span,
+                "an instance in another PROGRAM cannot be assigned to an interface",
+            ));
+        }
+        if found.read_only.is_some() || matches!(found.place.base, Base::Io(_)) {
+            return Err(self.report(
+                codes::BAD_REFERENCE,
+                span,
+                "this variable cannot be referenced by an interface",
+            ));
+        }
+        self.mark_used(&found.place);
+        Ok(Expression {
+            ty: iface_ty,
+            kind: ExpressionKind::Link(found.place),
+            span,
+        })
+    }
+
+    /// Turns an `Instance` or `Null` operand into an error when used where only values are allowed.
+    fn reject_non_value(&mut self, operand: Operand) -> Operand {
+        match operand {
+            Operand::Instance(found, span) => {
+                let name = self.types.name(found.place.ty);
+                let message =
+                    format!("an instance of {name} is not a value; use one of its outputs");
+                Operand::Bad(self.report(codes::TYPE_MISMATCH, span, message))
+            }
+            Operand::Null(span) => Operand::Bad(self.report(
+                codes::TYPE_MISMATCH,
+                span,
+                "'NULL' can only be used with an interface",
+            )),
+            other => other,
+        }
+    }
+
     // Operators
 
     fn unary(&mut self, op: &Node<UnaryOp>, operand: Operand, span: Span) -> Operand {
+        let operand = self.reject_non_value(operand);
         let sign = op.value.text();
         let value = match (self.closed(operand), op.value) {
             (Operand::Bad(reported), _) => return Operand::Bad(reported),
-            (Operand::Open(_), _) => {
+            (Operand::Open(_), _) | (Operand::Instance(..), _) | (Operand::Null(_), _) => {
                 return Operand::Bad(self.bug(span, "a call without a type"));
             }
             (Operand::Untyped(number), UnaryOp::Not) => {
@@ -532,6 +604,12 @@ impl<'a> Checker<'a, '_> {
         right: Operand,
         right_span: Span,
     ) -> Operand {
+        let equality = matches!(op.value, BinaryOp::Equal | BinaryOp::NotEqual);
+        let (left, right) = if equality {
+            (left, right)
+        } else {
+            (self.reject_non_value(left), self.reject_non_value(right))
+        };
         let has_type = |operand: &Operand| matches!(operand, Operand::Typed(_));
         let (left, right) = if has_type(&left) || has_type(&right) {
             (left, right)
@@ -675,6 +753,86 @@ impl<'a> Checker<'a, '_> {
                 self.help("write a < b AND b < c");
                 return Operand::Bad(reported);
             }
+        }
+        let is_iface = |operand: &Operand| {
+            matches!(operand, Operand::Typed(v) if matches!(self.types.get(v.ty), Type::Interface(_)))
+        };
+        let is_special = |operand: &Operand| {
+            is_iface(operand) || matches!(operand, Operand::Null(_) | Operand::Instance(..))
+        };
+        if is_special(&left) || is_special(&right) {
+            if !equality {
+                let (x, y) = (self.operand_name(&left), self.operand_name(&right));
+                let message = if is_iface(&left) && is_iface(&right) {
+                    format!("values of {x} can only be compared with = and <>")
+                } else {
+                    format!("{x} can't be compared with {y} using {}", op.value.text())
+                };
+                return Operand::Bad(self.report(codes::TYPE_MISMATCH, op.span, message));
+            }
+            return match (left, right) {
+                (Operand::Typed(a), Operand::Typed(b))
+                    if matches!(
+                        (self.types.get(a.ty), self.types.get(b.ty)),
+                        (Type::Interface(_), Type::Interface(_))
+                    ) =>
+                {
+                    if a.ty == b.ty {
+                        self.link(Operand::Typed(a), op, Operand::Typed(b), TypeId::BOOL)
+                    } else if self.types.converts(a.ty, b.ty) {
+                        let a = self.converted(a, b.ty);
+                        self.link(Operand::Typed(a), op, Operand::Typed(b), TypeId::BOOL)
+                    } else if self.types.converts(b.ty, a.ty) {
+                        let b = self.converted(b, a.ty);
+                        self.link(Operand::Typed(a), op, Operand::Typed(b), TypeId::BOOL)
+                    } else {
+                        let (x, y) = (self.types.name(a.ty), self.types.name(b.ty));
+                        let sign = op.value.text();
+                        Operand::Bad(self.report(
+                            codes::TYPE_MISMATCH,
+                            op.span,
+                            format!("{x} can't be compared with {y} using {sign}"),
+                        ))
+                    }
+                }
+                (Operand::Typed(a), Operand::Null(nspan))
+                    if matches!(self.types.get(a.ty), Type::Interface(_)) =>
+                {
+                    let b = constant(Value::Int(0), a.ty, nspan);
+                    self.link(Operand::Typed(a), op, Operand::Typed(b), TypeId::BOOL)
+                }
+                (Operand::Null(nspan), Operand::Typed(b))
+                    if matches!(self.types.get(b.ty), Type::Interface(_)) =>
+                {
+                    let a = constant(Value::Int(0), b.ty, nspan);
+                    self.link(Operand::Typed(a), op, Operand::Typed(b), TypeId::BOOL)
+                }
+                (Operand::Typed(a), Operand::Instance(found, ispan))
+                    if matches!(self.types.get(a.ty), Type::Interface(_)) =>
+                {
+                    match self.link_instance(found, a.ty, ispan) {
+                        Ok(b) => self.link(Operand::Typed(a), op, Operand::Typed(b), TypeId::BOOL),
+                        Err(reported) => Operand::Bad(reported),
+                    }
+                }
+                (Operand::Instance(found, ispan), Operand::Typed(b))
+                    if matches!(self.types.get(b.ty), Type::Interface(_)) =>
+                {
+                    match self.link_instance(found, b.ty, ispan) {
+                        Ok(a) => self.link(Operand::Typed(a), op, Operand::Typed(b), TypeId::BOOL),
+                        Err(reported) => Operand::Bad(reported),
+                    }
+                }
+                (left, right) => {
+                    let (x, y) = (self.operand_name(&left), self.operand_name(&right));
+                    let sign = op.value.text();
+                    Operand::Bad(self.report(
+                        codes::TYPE_MISMATCH,
+                        op.span,
+                        format!("{x} can't be compared with {y} using {sign}"),
+                    ))
+                }
+            };
         }
         if let (Operand::Typed(a), Operand::Typed(b)) = (&left, &right) {
             let same = a.ty == b.ty;
@@ -988,7 +1146,9 @@ impl<'a> Checker<'a, '_> {
             Operand::Untyped(number) => self.fitted(number, ty, span),
             Operand::Open(call) => self.close(*call, TypeId::of(ty)),
             Operand::Bad(reported) => Err(reported),
-            Operand::Typed(_) => Err(self.bug(span, "a value that has a type already")),
+            Operand::Typed(_) | Operand::Instance(..) | Operand::Null(_) => {
+                Err(self.bug(span, "a value that has a type already"))
+            }
         }
     }
 
@@ -1106,6 +1266,10 @@ impl<'a> Checker<'a, '_> {
             Operand::Typed(value) => self.types.name(value.ty),
             Operand::Untyped(number) => format!("the number {}", untyped_text(*number)),
             Operand::Open(call) => format!("a number from {}", call.name()),
+            Operand::Instance(found, _) => {
+                format!("an instance of {}", self.types.name(found.place.ty))
+            }
+            Operand::Null(_) => "NULL".to_string(),
             Operand::Bad(_) => "a value with an error".to_string(),
         }
     }
@@ -1123,6 +1287,26 @@ impl<'a> Checker<'a, '_> {
         let elementary = self.types.elementary(ty);
         match operand {
             Operand::Bad(reported) => Err(reported),
+            Operand::Null(nspan) => {
+                if matches!(self.types.get(ty), Type::Interface(_)) {
+                    return Ok(constant(Value::Int(0), ty, nspan));
+                }
+                let name = self.types.name(ty);
+                Err(self.report(
+                    codes::TYPE_MISMATCH,
+                    span,
+                    format!("expected {name}, got NULL"),
+                ))
+            }
+            Operand::Instance(found, ispan) => {
+                if matches!(self.types.get(ty), Type::Interface(_)) {
+                    return self.link_instance(found, ty, ispan);
+                }
+                let name = self.types.name(found.place.ty);
+                let message =
+                    format!("an instance of {name} is not a value; use one of its outputs");
+                Err(self.report(codes::TYPE_MISMATCH, ispan, message))
+            }
             Operand::Untyped(_) | Operand::Open(_) => {
                 let is_real_number = operand.is_untyped_real() == Some(true);
                 let fits = elementary.is_some_and(|e| {
@@ -1231,6 +1415,17 @@ impl<'a> Checker<'a, '_> {
         match operand {
             Operand::Bad(reported) => Err(reported),
             Operand::Typed(value) => Ok(value),
+            Operand::Instance(found, ispan) => {
+                let name = self.types.name(found.place.ty);
+                let message =
+                    format!("an instance of {name} is not a value; use one of its outputs");
+                Err(self.report(codes::TYPE_MISMATCH, ispan, message))
+            }
+            Operand::Null(nspan) => Err(self.report(
+                codes::TYPE_MISMATCH,
+                nspan,
+                "'NULL' can only be used with an interface",
+            )),
             Operand::Open(call) => self.close_alone(*call),
             Operand::Untyped(Number::Real(value)) => {
                 Ok(constant(Value::Lreal(value), TypeId::LREAL, span))

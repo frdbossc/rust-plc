@@ -76,6 +76,7 @@ pub fn mem_type(types: &TypeTable, ty: TypeId) -> Option<MemType> {
     match types.get(ty) {
         Type::Elementary(elementary) => Some(elementary.mem_type()),
         Type::Enumeration(_) => Some(MemType::I16),
+        Type::Interface(_) => Some(MemType::I64),
         _ => None,
     }
 }

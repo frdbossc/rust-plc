@@ -59,7 +59,7 @@ impl OpenCall {
         let is_real = |operand: &Operand| match operand {
             Operand::Untyped(number) => matches!(number, Number::Real(_)),
             Operand::Open(call) => call.is_real(),
-            Operand::Typed(_) | Operand::Bad(_) => false,
+            Operand::Typed(_) | Operand::Instance(..) | Operand::Null(_) | Operand::Bad(_) => false,
         };
         self.signature.allowed == Allowed::AsReal
             || self.commons.iter().any(|(_, operand, _)| is_real(operand))
@@ -544,6 +544,47 @@ impl<'a> Checker<'a, '_> {
                                 Type::StandardBlock(block) => {
                                     let block = *block;
                                     return Err(self.no_method_on_block(call, block, member_name));
+                                }
+                                Type::Interface(iface) => {
+                                    let iface_pou = iface.pou.0 as usize;
+                                    if let Some(entry) =
+                                        self.lookup_member(iface_pou, &member_name.text)
+                                    {
+                                        return match entry {
+                                            MemberEntry::Method(m) => {
+                                                let version = self.dispatch_version(
+                                                    m.family,
+                                                    m.pou,
+                                                    iface_pou,
+                                                    &prefix_found.place,
+                                                    false,
+                                                );
+                                                Ok(Callee::Method {
+                                                    family: m.family,
+                                                    version,
+                                                    pou: m.pou,
+                                                    place: prefix_found.place,
+                                                    receiver_block: iface_pou,
+                                                    is_super: false,
+                                                    name: member_name,
+                                                })
+                                            }
+                                            MemberEntry::Property(_) => {
+                                                let message = format!(
+                                                    "'{}' is a PROPERTY, not a METHOD",
+                                                    member_name.text
+                                                );
+                                                Err(self.report(
+                                                    codes::NOT_CALLABLE,
+                                                    member_name.span,
+                                                    message,
+                                                ))
+                                            }
+                                        };
+                                    }
+                                    return Err(
+                                        self.no_member(member_name, prefix_found.place.ty)
+                                    );
                                 }
                                 Type::Block(pou_id, _) => {
                                     let block_pou = pou_id.0 as usize;

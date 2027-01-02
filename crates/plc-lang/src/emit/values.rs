@@ -95,10 +95,12 @@ impl<'a> Emitter<'a> {
         let is_constant = |e: &Expression| integer_value(types, e).is_some_and(|v| v != 0);
         !any(e, &mut |e| match &e.kind {
             ExpressionKind::Call(_) => true,
-            ExpressionKind::Load(place) => place.steps.iter().any(|step| match step {
-                Step::Member(_) => false,
-                Step::Index(indexes) => indexes.iter().any(|i| integer_value(types, i).is_none()),
-            }),
+            ExpressionKind::Load(place) | ExpressionKind::Link(place) => {
+                place.steps.iter().any(|step| match step {
+                    Step::Member(_) => false,
+                    Step::Index(indexes) => indexes.iter().any(|i| integer_value(types, i).is_none()),
+                })
+            }
             ExpressionKind::Chain { rest, .. } => rest.iter().any(|link| {
                 matches!(link.op, Operation::Divide | Operation::Mod)
                     && self.int_type(link.right.ty).is_some()
@@ -146,7 +148,21 @@ impl<'a> Emitter<'a> {
                 self.convert(inner.ty, e.ty);
             }
             ExpressionKind::ConvertTo(inner) => self.convert_to(inner, e.ty),
-            ExpressionKind::Link(_) | ExpressionKind::Cast(_) => self.broken(),
+            ExpressionKind::Link(place) => {
+                let spot = self.spot(place);
+                self.push_instance(spot, place);
+                self.code.op(Op::ToRef);
+            }
+            ExpressionKind::Cast(inner) => {
+                self.value(inner);
+                let Type::Interface(iface) = self.checked.types.get(e.ty) else {
+                    return self.broken();
+                };
+                let Some(&kind) = self.interface_kinds.get(&iface.pou) else {
+                    return self.broken();
+                };
+                self.code.op(Op::Cast { kind });
+            }
             ExpressionKind::Call(call) => match self.call(call) {
                 Some(result) => self.load(result, e.ty),
                 None => self.broken(),

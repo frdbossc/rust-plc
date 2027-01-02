@@ -11,8 +11,11 @@ use crate::literal::Value;
 use crate::tree::{FamilyId, FamilyInfo, PouId, PouRole};
 use crate::types::{Start, Type, TypeId};
 
-/// Maximum number of blocks in an `EXTENDS` chain (R-17.3.1).
+/// Maximum number of blocks/interfaces in an `EXTENDS` chain (R-17.3.1, R-18.1.2).
 const MAX_EXTENDS_DEPTH: usize = 16;
+
+/// Maximum number of interfaces a `FUNCTION_BLOCK` can implement (R-18.1.6).
+const MAX_IMPLEMENTS: usize = 32;
 
 /// Access visibility on a method, property, accessor, or top-level POU (R-17.1.6).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -57,6 +60,7 @@ pub(super) struct Modifiers {
 #[derive(Copy, Clone)]
 pub(super) enum PouSource<'a> {
     TopLevel(&'a ast::Pou),
+    Interface(&'a ast::Interface),
     Method(&'a Method),
     PropertyGet(&'a Property, &'a Accessor),
     PropertySet(&'a Property, &'a Accessor),
@@ -66,6 +70,7 @@ impl<'a> PouSource<'a> {
     pub fn kind(&self) -> PouKind {
         match self {
             Self::TopLevel(pou) => pou.kind,
+            Self::Interface(_) => PouKind::Interface,
             Self::Method(_) | Self::PropertyGet(..) | Self::PropertySet(..) => PouKind::Function,
         }
     }
@@ -73,6 +78,7 @@ impl<'a> PouSource<'a> {
     pub fn name(&self) -> &'a ast::Name {
         match self {
             Self::TopLevel(pou) => &pou.name,
+            Self::Interface(iface) => &iface.name,
             Self::Method(method) => &method.name,
             Self::PropertyGet(prop, _) | Self::PropertySet(prop, _) => &prop.name,
         }
@@ -81,6 +87,7 @@ impl<'a> PouSource<'a> {
     pub fn span(&self) -> Span {
         match self {
             Self::TopLevel(pou) => pou.name.span,
+            Self::Interface(iface) => iface.name.span,
             Self::Method(method) => method.name.span,
             Self::PropertyGet(_, acc) | Self::PropertySet(_, acc) => acc.keyword,
         }
@@ -89,6 +96,7 @@ impl<'a> PouSource<'a> {
     pub fn result_type_expr(&self) -> Option<&'a Node<ast::TypeExpr>> {
         match self {
             Self::TopLevel(pou) => pou.result.as_ref(),
+            Self::Interface(_) => None,
             Self::Method(method) => method.result.as_ref(),
             Self::PropertyGet(prop, _) | Self::PropertySet(prop, _) => Some(&prop.ty),
         }
@@ -97,6 +105,7 @@ impl<'a> PouSource<'a> {
     pub fn sections(&self) -> &'a [ast::Section] {
         match self {
             Self::TopLevel(pou) => &pou.sections,
+            Self::Interface(_) => &[],
             Self::Method(method) => &method.sections,
             Self::PropertyGet(_, acc) | Self::PropertySet(_, acc) => &acc.sections,
         }
@@ -105,6 +114,7 @@ impl<'a> PouSource<'a> {
     pub fn body(&self) -> &'a [Node<Stmt>] {
         match self {
             Self::TopLevel(pou) => &pou.body,
+            Self::Interface(_) => &[],
             Self::Method(method) => &method.body,
             Self::PropertyGet(_, acc) | Self::PropertySet(_, acc) => &acc.body,
         }
@@ -117,12 +127,19 @@ impl<'a> PouSource<'a> {
         }
     }
 
+    pub fn ast_interface(&self) -> Option<&'a ast::Interface> {
+        match self {
+            Self::Interface(iface) => Some(iface),
+            _ => None,
+        }
+    }
+
     pub fn is_accessor(&self) -> bool {
         matches!(self, Self::PropertyGet(..) | Self::PropertySet(..))
     }
 
     pub fn is_top_level(&self) -> bool {
-        matches!(self, Self::TopLevel(_))
+        matches!(self, Self::TopLevel(_) | Self::Interface(_))
     }
 }
 
@@ -511,8 +528,10 @@ impl<'a> Checker<'a, '_> {
                     family: placeholder,
                 },
                 block: None,
+                interface: None,
                 extends: None,
                 extends_error: None,
+                implements: Vec::new(),
                 is_abstract: mods.is_abstract.is_some(),
                 is_final: mods.is_final.is_some(),
                 body_family: None,
@@ -621,8 +640,10 @@ impl<'a> Checker<'a, '_> {
                                 family: placeholder,
                             },
                             block: None,
+                            interface: None,
                             extends: None,
                             extends_error: None,
+                            implements: Vec::new(),
                             is_abstract: mods.is_abstract.is_some(),
                             is_final: mods.is_final.is_some(),
                             body_family: None,
@@ -662,8 +683,10 @@ impl<'a> Checker<'a, '_> {
                                 family: placeholder,
                             },
                             block: None,
+                            interface: None,
                             extends: None,
                             extends_error: None,
+                            implements: Vec::new(),
                             is_abstract: mods.is_abstract.is_some(),
                             is_final: mods.is_final.is_some(),
                             body_family: None,
@@ -711,11 +734,303 @@ impl<'a> Checker<'a, '_> {
         );
     }
 
-    // Step 2: EXTENDS hierarchy
+    /// Validates modifiers on a `METHOD`, `PROPERTY`, `GET`, or `SET` inside an `INTERFACE`
+    /// (R-18.1.1: everything in an interface is public and abstract; `PRIVATE`, `PROTECTED`,
+    /// `INTERNAL`, `OVERRIDE`, `FINAL`, `ABSTRACT` are refused with E0315).
+    fn check_interface_member_modifiers(&mut self, kind_word: &str, list: &[Node<Modifier>]) {
+        let mods = self.parse_modifiers(list);
+        if let Some((vis, span)) = mods.visibility {
+            if vis != Visibility::Public {
+                self.report(
+                    codes::BAD_MODIFIER,
+                    span,
+                    format!(
+                        "'{}' is not allowed on a {kind_word} of an INTERFACE; everything in an INTERFACE is PUBLIC",
+                        vis.text()
+                    ),
+                );
+            }
+        }
+        if let Some(span) = mods.is_override {
+            self.report(
+                codes::BAD_MODIFIER,
+                span,
+                format!("'OVERRIDE' is not allowed on a {kind_word} of an INTERFACE"),
+            );
+        }
+        if let Some(span) = mods.is_final {
+            self.report(
+                codes::BAD_MODIFIER,
+                span,
+                format!("'FINAL' is not allowed on a {kind_word} of an INTERFACE"),
+            );
+        }
+        if let Some(span) = mods.is_abstract {
+            self.report(
+                codes::BAD_MODIFIER,
+                span,
+                format!("'ABSTRACT' is not allowed on a {kind_word} of an INTERFACE"),
+            );
+        }
+    }
 
-    /// Resolves `EXTENDS`, checks standard/non-FB/FINAL/cycles/depth > 16, and computes
-    /// `self.fb_order` (base before derived).
+    /// Registers `METHOD`s and `PROPERTY` `GET`/`SET` accessors of `owner_iface` as abstract `PouInfo`s.
+    pub(super) fn declare_interface_members(
+        &mut self,
+        owner_iface: usize,
+        iface: &'a ast::Interface,
+    ) {
+        let mut seen: HashMap<NoCase<'a>, Span> = HashMap::new();
+        let mut declared = Vec::new();
+        let placeholder = FamilyId(u32::MAX);
+
+        for method in &iface.methods {
+            self.check_interface_member_modifiers("METHOD", &method.modifiers);
+            if has_non_empty_statements(&method.body) {
+                let span = method
+                    .body
+                    .iter()
+                    .find(|s| !matches!(s.value, Stmt::Empty | Stmt::Bad(_)))
+                    .map_or(method.name.span, |s| s.span);
+                self.report(
+                    codes::SYNTAX,
+                    span,
+                    format!(
+                        "method '{}' of an INTERFACE cannot have statements",
+                        method.name.text
+                    ),
+                );
+            }
+            let mut duplicate = false;
+            if !method.name.text.is_empty() {
+                if method.name.text.eq_ignore_ascii_case(&iface.name.text) {
+                    self.report(
+                        codes::DUPLICATE_NAME,
+                        method.name.span,
+                        format!(
+                            "a method can't have the name of its INTERFACE '{}'",
+                            iface.name.text
+                        ),
+                    );
+                    duplicate = true;
+                } else if let Some(&first) = seen.get(&NoCase(&method.name.text)) {
+                    let place = self.place_text(self.file, first);
+                    let message = format!(
+                        "'{}' is already declared on {place} (upper and lower case are the same)",
+                        method.name.text
+                    );
+                    self.report(codes::DUPLICATE_NAME, method.name.span, message);
+                    duplicate = true;
+                } else {
+                    seen.insert(NoCase(&method.name.text), method.name.span);
+                }
+            }
+            let method_pou = self.pous.len();
+            self.pous.push(PouInfo {
+                file: self.file,
+                source: PouSource::Method(method),
+                role: PouRole::Method {
+                    owner: PouId(owner_iface as u32),
+                    family: placeholder,
+                },
+                block: None,
+                interface: None,
+                extends: None,
+                extends_error: None,
+                implements: Vec::new(),
+                is_abstract: true,
+                is_final: false,
+                body_family: None,
+                inherited_vars: 0,
+                called_super: false,
+                names: HashMap::new(),
+                variables: Vec::new(),
+                in_outs: Vec::new(),
+                inputs: Vec::new(),
+                wrong_parameters: None,
+                call_sites: Vec::new(),
+                body: Vec::new(),
+            });
+            declared.push(DeclaredMember::Method {
+                ast: method,
+                pou: method_pou,
+                modifiers: Modifiers::default(),
+                duplicate,
+            });
+        }
+
+        for prop in &iface.properties {
+            self.check_interface_member_modifiers("PROPERTY", &prop.modifiers);
+            let mut duplicate = false;
+            if !prop.name.text.is_empty() {
+                if prop.name.text.eq_ignore_ascii_case(&iface.name.text) {
+                    self.report(
+                        codes::DUPLICATE_NAME,
+                        prop.name.span,
+                        format!(
+                            "a property can't have the name of its INTERFACE '{}'",
+                            iface.name.text
+                        ),
+                    );
+                    duplicate = true;
+                } else if let Some(&first) = seen.get(&NoCase(&prop.name.text)) {
+                    let place = self.place_text(self.file, first);
+                    let message = format!(
+                        "'{}' is already declared on {place} (upper and lower case are the same)",
+                        prop.name.text
+                    );
+                    self.report(codes::DUPLICATE_NAME, prop.name.span, message);
+                    duplicate = true;
+                } else {
+                    seen.insert(NoCase(&prop.name.text), prop.name.span);
+                }
+            }
+            let mut get_pou = None;
+            let mut set_pou = None;
+            let mut first_get: Option<Span> = None;
+            let mut first_set: Option<Span> = None;
+
+            for accessor in &prop.accessors {
+                self.check_interface_member_modifiers(accessor.kind.text(), &accessor.modifiers);
+                if has_non_empty_statements(&accessor.body) {
+                    let span = accessor
+                        .body
+                        .iter()
+                        .find(|s| !matches!(s.value, Stmt::Empty | Stmt::Bad(_)))
+                        .map_or(accessor.keyword, |s| s.span);
+                    self.report(
+                        codes::SYNTAX,
+                        span,
+                        format!(
+                            "{} of property '{}' in an INTERFACE cannot have statements",
+                            accessor.kind.text(),
+                            prop.name.text
+                        ),
+                    );
+                }
+                match accessor.kind {
+                    AccessorKind::Get => {
+                        if let Some(first) = first_get {
+                            let place = self.place_text(self.file, first);
+                            self.report(
+                                codes::DUPLICATE_NAME,
+                                accessor.keyword,
+                                format!(
+                                    "duplicate GET in property '{}' (first on {place})",
+                                    prop.name.text
+                                ),
+                            );
+                            continue;
+                        }
+                        first_get = Some(accessor.keyword);
+                        let acc_pou = self.pous.len();
+                        self.pous.push(PouInfo {
+                            file: self.file,
+                            source: PouSource::PropertyGet(prop, accessor),
+                            role: PouRole::PropertyGet {
+                                owner: PouId(owner_iface as u32),
+                                family: placeholder,
+                            },
+                            block: None,
+                            interface: None,
+                            extends: None,
+                            extends_error: None,
+                            implements: Vec::new(),
+                            is_abstract: true,
+                            is_final: false,
+                            body_family: None,
+                            inherited_vars: 0,
+                            called_super: false,
+                            names: HashMap::new(),
+                            variables: Vec::new(),
+                            in_outs: Vec::new(),
+                            inputs: Vec::new(),
+                            wrong_parameters: None,
+                            call_sites: Vec::new(),
+                            body: Vec::new(),
+                        });
+                        get_pou = Some(acc_pou);
+                    }
+                    AccessorKind::Set => {
+                        if let Some(first) = first_set {
+                            let place = self.place_text(self.file, first);
+                            self.report(
+                                codes::DUPLICATE_NAME,
+                                accessor.keyword,
+                                format!(
+                                    "duplicate SET in property '{}' (first on {place})",
+                                    prop.name.text
+                                ),
+                            );
+                            continue;
+                        }
+                        first_set = Some(accessor.keyword);
+                        let acc_pou = self.pous.len();
+                        self.pous.push(PouInfo {
+                            file: self.file,
+                            source: PouSource::PropertySet(prop, accessor),
+                            role: PouRole::PropertySet {
+                                owner: PouId(owner_iface as u32),
+                                family: placeholder,
+                            },
+                            block: None,
+                            interface: None,
+                            extends: None,
+                            extends_error: None,
+                            implements: Vec::new(),
+                            is_abstract: true,
+                            is_final: false,
+                            body_family: None,
+                            inherited_vars: 0,
+                            called_super: false,
+                            names: HashMap::new(),
+                            variables: Vec::new(),
+                            in_outs: Vec::new(),
+                            inputs: Vec::new(),
+                            wrong_parameters: None,
+                            call_sites: Vec::new(),
+                            body: Vec::new(),
+                        });
+                        set_pou = Some(acc_pou);
+                    }
+                }
+            }
+
+            declared.push(DeclaredMember::Property {
+                ast: prop,
+                modifiers: Modifiers::default(),
+                get_pou,
+                get_vis: None,
+                set_pou,
+                set_vis: None,
+                ty: TypeId::BOOL,
+                duplicate,
+            });
+        }
+
+        let mut at = HashMap::new();
+        for (i, member) in declared.iter().enumerate() {
+            let member: &DeclaredMember<'a> = member;
+            at.entry(NoCase(&member.name().text)).or_insert(i);
+        }
+        self.block_members.insert(
+            owner_iface,
+            BlockMembers {
+                at,
+                declared,
+                by_name: HashMap::new(),
+                order: Vec::new(),
+            },
+        );
+    }
+
+    // Step 2: EXTENDS and IMPLEMENTS hierarchy
+
+    /// Resolves `INTERFACE ... EXTENDS`, `FUNCTION_BLOCK ... EXTENDS`, and `IMPLEMENTS`,
+    /// checks cycles/depth/limits, and computes `self.iface_order` and `self.fb_order`.
     pub(super) fn resolve_extends(&mut self) {
+        self.resolve_interface_extends();
+
         let fb_indices: Vec<usize> = (0..self.pous.len())
             .filter(|&i| self.pous[i].block.is_some())
             .collect();
@@ -871,6 +1186,255 @@ impl<'a> Checker<'a, '_> {
             }
         }
         self.fb_order = order;
+
+        // 5. Resolve `FUNCTION_BLOCK ... IMPLEMENTS` in base-before-derived order (R-18.1.4, R-18.1.6).
+        let fb_order = self.fb_order.clone();
+        for fb in fb_order {
+            let mut all_ifaces: Vec<usize> = Vec::new();
+            let add_iface = |iface: usize, list: &mut Vec<usize>| {
+                if !list.contains(&iface) {
+                    list.push(iface);
+                }
+            };
+            if let Some(base) = self.pous[fb].extends {
+                for &iface in &self.pous[base].implements {
+                    add_iface(iface, &mut all_ifaces);
+                }
+            }
+            let impl_names: Vec<&'a ast::Name> = self.pous[fb]
+                .source
+                .ast_pou()
+                .map(|p| p.implements.iter().collect())
+                .unwrap_or_default();
+            self.file = self.pous[fb].file;
+            for iface_name in impl_names {
+                if iface_name.text.is_empty() {
+                    continue;
+                }
+                if Block::from_name(&iface_name.text).is_some() {
+                    let message = format!(
+                        "standard block '{}' is not an INTERFACE",
+                        iface_name.text
+                    );
+                    self.report(codes::BAD_TYPE, iface_name.span, message);
+                    continue;
+                }
+                match self.item(&iface_name.text) {
+                    Err(_) | Ok(Some(Item::Wrong(..))) => {}
+                    Ok(Some(Item::Pou(ip))) if self.pous[ip].interface.is_some() => {
+                        add_iface(ip, &mut all_ifaces);
+                        let transitive = self.pous[ip].implements.clone();
+                        for base_ip in transitive {
+                            add_iface(base_ip, &mut all_ifaces);
+                        }
+                    }
+                    Ok(Some(Item::Pou(other))) => {
+                        let message = format!(
+                            "'{}' is a {}, not an INTERFACE",
+                            iface_name.text,
+                            self.pous[other].source.kind().text()
+                        );
+                        self.report(codes::BAD_TYPE, iface_name.span, message);
+                    }
+                    Ok(Some(Item::Type(_))) => {
+                        let message = format!("'{}' is a TYPE, not an INTERFACE", iface_name.text);
+                        self.report(codes::BAD_TYPE, iface_name.span, message);
+                    }
+                    Ok(Some(Item::Global(_))) => {
+                        let message =
+                            format!("'{}' is a variable, not an INTERFACE", iface_name.text);
+                        self.report(codes::BAD_TYPE, iface_name.span, message);
+                    }
+                    Ok(None) => {
+                        let message = format!("there is no INTERFACE '{}'", iface_name.text);
+                        self.report(codes::BAD_TYPE, iface_name.span, message);
+                    }
+                }
+            }
+            if all_ifaces.len() > MAX_IMPLEMENTS {
+                let name = self.pous[fb].name().text.clone();
+                let span = self.pous[fb].name().span;
+                self.report(
+                    codes::PROGRAM_TOO_LARGE,
+                    span,
+                    format!(
+                        "FUNCTION_BLOCK '{name}' implements {} interfaces; at most {MAX_IMPLEMENTS} are allowed",
+                        all_ifaces.len()
+                    ),
+                );
+            }
+            self.pous[fb].implements = all_ifaces;
+        }
+    }
+
+    /// Resolves `INTERFACE ... EXTENDS`, breaks cycles (E0308), checks depth <= 16 (E0203),
+    /// computes `self.iface_order` (bases before derived), and populates `PouInfo::implements`
+    /// and `InterfaceType::extends` with the complete transitive closure.
+    fn resolve_interface_extends(&mut self) {
+        let iface_indices: Vec<usize> = (0..self.pous.len())
+            .filter(|&i| self.pous[i].interface.is_some())
+            .collect();
+
+        // 1. Resolve direct base interfaces.
+        let mut direct: HashMap<usize, Vec<(usize, Span)>> = HashMap::new();
+        for &iface in &iface_indices {
+            let Some(ast_iface) = self.pous[iface].source.ast_interface() else {
+                continue;
+            };
+            self.file = self.pous[iface].file;
+            let mut bases: Vec<(usize, Span)> = Vec::new();
+            for base_name in &ast_iface.extends {
+                if base_name.text.is_empty() {
+                    continue;
+                }
+                if Block::from_name(&base_name.text).is_some() {
+                    let message =
+                        format!("standard block '{}' is not an INTERFACE", base_name.text);
+                    self.report(codes::BAD_TYPE, base_name.span, message);
+                    continue;
+                }
+                match self.item(&base_name.text) {
+                    Err(_) | Ok(Some(Item::Wrong(..))) => {}
+                    Ok(Some(Item::Pou(base_pou))) if self.pous[base_pou].interface.is_some() => {
+                        if !bases.iter().any(|&(b, _)| b == base_pou) {
+                            bases.push((base_pou, base_name.span));
+                        }
+                    }
+                    Ok(Some(Item::Pou(other))) => {
+                        let message = format!(
+                            "'{}' is a {}, not an INTERFACE",
+                            base_name.text,
+                            self.pous[other].source.kind().text()
+                        );
+                        self.report(codes::BAD_TYPE, base_name.span, message);
+                    }
+                    Ok(Some(Item::Type(_))) => {
+                        let message = format!("'{}' is a TYPE, not an INTERFACE", base_name.text);
+                        self.report(codes::BAD_TYPE, base_name.span, message);
+                    }
+                    Ok(Some(Item::Global(_))) => {
+                        let message =
+                            format!("'{}' is a variable, not an INTERFACE", base_name.text);
+                        self.report(codes::BAD_TYPE, base_name.span, message);
+                    }
+                    Ok(None) => {
+                        let message = format!("there is no INTERFACE '{}'", base_name.text);
+                        self.report(codes::BAD_TYPE, base_name.span, message);
+                    }
+                }
+            }
+            direct.insert(iface, bases);
+        }
+
+        // 2. Detect and break cycles (E0308) and build base-before-derived topological order.
+        let mut state: HashMap<usize, u8> = HashMap::new();
+        let mut order: Vec<usize> = Vec::with_capacity(iface_indices.len());
+        let mut clean_direct: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut cycle_reported: HashSet<(usize, usize)> = HashSet::new();
+
+        #[allow(clippy::too_many_arguments)]
+        fn dfs_iface(
+            u: usize,
+            direct: &HashMap<usize, Vec<(usize, Span)>>,
+            state: &mut HashMap<usize, u8>,
+            order: &mut Vec<usize>,
+            clean_direct: &mut HashMap<usize, Vec<usize>>,
+            cycle_reported: &mut HashSet<(usize, usize)>,
+            checker: &mut Checker<'_, '_>,
+        ) {
+            state.insert(u, 1);
+            let edges = direct.get(&u).cloned().unwrap_or_default();
+            let mut kept = Vec::new();
+            for (v, span) in edges {
+                match state.get(&v).copied().unwrap_or(0) {
+                    0 => {
+                        kept.push(v);
+                        dfs_iface(v, direct, state, order, clean_direct, cycle_reported, checker);
+                    }
+                    1 => {
+                        if cycle_reported.insert((u, v)) {
+                            checker.file = checker.pous[u].file;
+                            let name = checker.pous[u].name().text.clone();
+                            let message = format!(
+                                "INTERFACE '{name}' cannot extend itself, directly or through other interfaces"
+                            );
+                            checker.report(codes::NEEDS_ITSELF, span, message);
+                        }
+                    }
+                    _ => {
+                        kept.push(v);
+                    }
+                }
+            }
+            clean_direct.insert(u, kept);
+            state.insert(u, 2);
+            order.push(u);
+        }
+
+        for &iface in &iface_indices {
+            if state.get(&iface).copied().unwrap_or(0) == 0 {
+                dfs_iface(
+                    iface,
+                    &direct,
+                    &mut state,
+                    &mut order,
+                    &mut clean_direct,
+                    &mut cycle_reported,
+                    self,
+                );
+            }
+        }
+
+        // 3. Check chain depth <= MAX_EXTENDS_DEPTH (16 interfaces, R-18.1.2 -> E0203)
+        // and compute transitive extended interfaces in topological order.
+        let mut depths: HashMap<usize, usize> = HashMap::new();
+        for &iface in &order {
+            let bases = clean_direct.get(&iface).cloned().unwrap_or_default();
+            let max_base_depth = bases
+                .iter()
+                .map(|b| depths.get(b).copied().unwrap_or(1))
+                .max()
+                .unwrap_or(0);
+            let depth = max_base_depth + 1;
+            if depth > MAX_EXTENDS_DEPTH {
+                self.file = self.pous[iface].file;
+                let span = self.pous[iface]
+                    .source
+                    .ast_interface()
+                    .and_then(|i| i.extends.first())
+                    .map_or(self.pous[iface].name().span, |n| n.span);
+                let message = format!(
+                    "interface inheritance chain has {depth} interfaces; at most {MAX_EXTENDS_DEPTH} are allowed"
+                );
+                self.report(codes::NESTED_TOO_DEEP, span, message);
+                clean_direct.insert(iface, Vec::new());
+                depths.insert(iface, 1);
+                continue;
+            }
+            depths.insert(iface, depth);
+            let mut all_bases: Vec<usize> = Vec::new();
+            for &b in &bases {
+                if !all_bases.contains(&b) {
+                    all_bases.push(b);
+                }
+                for &anc in &self.pous[b].implements {
+                    if !all_bases.contains(&anc) {
+                        all_bases.push(anc);
+                    }
+                }
+            }
+            let base_types: Vec<TypeId> = all_bases
+                .iter()
+                .filter_map(|&b| self.pous[b].interface)
+                .collect();
+            if let Some(iface_ty) = self.pous[iface].interface {
+                self.types.set_interface_extends(iface_ty, base_types);
+            }
+            self.pous[iface].implements = all_bases;
+        }
+
+        self.iface_extends = clean_direct;
+        self.iface_order = order;
     }
 
     // Inheritance of variables & collision checks
@@ -899,6 +1463,7 @@ impl<'a> Checker<'a, '_> {
                 value: Lazy::NotYet,   // delegated via origin in constant()
                 depth: v.depth,
                 used_in: Vec::new(),
+                used_in_start: false,
                 origin: Some(origin),
             });
         }
@@ -1042,10 +1607,16 @@ impl<'a> Checker<'a, '_> {
         false
     }
 
-    /// Resolves the type of every `PROPERTY` on every `FUNCTION_BLOCK` once, checking R-17.2.5.
+    /// Resolves the type of every `PROPERTY` on every `INTERFACE` and `FUNCTION_BLOCK` once,
+    /// checking R-17.2.5.
     pub(super) fn declare_property_types(&mut self) {
-        let fb_order = self.fb_order.clone();
-        for fb in fb_order {
+        let owners: Vec<usize> = self
+            .iface_order
+            .iter()
+            .chain(&self.fb_order)
+            .copied()
+            .collect();
+        for fb in owners {
             let count = self.block_members.get(&fb).map_or(0, |m| m.declared.len());
             for idx in 0..count {
                 let Some(DeclaredMember::Property {
@@ -1107,6 +1678,7 @@ impl<'a> Checker<'a, '_> {
             value: Lazy::NotYet,
             depth: 0,
             used_in: Vec::new(),
+            used_in_start: false,
             origin: None,
         });
         if !prop.name.text.is_empty() {
@@ -1121,9 +1693,12 @@ impl<'a> Checker<'a, '_> {
 
     // Step 5: Overrides, visibility inheritance, families, and abstract completeness
 
-    /// Builds effective member tables in base-before-derived order, validates overrides (R-17.3.5)
-    /// and abstract completeness (R-17.3.6), and populates `self.families`.
+    /// Builds effective member tables in base-before-derived order for interfaces and blocks,
+    /// validates overrides (R-17.3.5), abstract completeness (R-17.3.6), and `IMPLEMENTS`
+    /// conformance (R-18.1.3), and populates `self.families`.
     pub(super) fn resolve_members_and_families(&mut self) {
+        self.resolve_interface_members_and_families();
+
         let fb_order = self.fb_order.clone();
         for fb in fb_order {
             self.file = self.pous[fb].file;
@@ -1541,7 +2116,10 @@ impl<'a> Checker<'a, '_> {
                 }
             }
 
-            // 4. Register concrete block's effective callables into `self.families`.
+            // 4. Check IMPLEMENTS conformance (R-18.1.3) and register concrete block's effective
+            // callables into both its own families and every implemented interface's families.
+            self.check_implements_and_register(fb, &by_name);
+
             if !self.pous[fb].is_abstract {
                 let block_id = PouId(fb as u32);
                 for &name in &order {
@@ -1571,6 +2149,498 @@ impl<'a> Checker<'a, '_> {
             if let Some(bm) = self.block_members.get_mut(&fb) {
                 bm.by_name = by_name;
                 bm.order = order;
+            }
+        }
+    }
+
+    /// Builds effective member tables and families for all `INTERFACE`s in base-before-derived order.
+    fn resolve_interface_members_and_families(&mut self) {
+        let iface_order = self.iface_order.clone();
+        for iface in iface_order {
+            self.file = self.pous[iface].file;
+            let iface_span = self.pous[iface].name().span;
+            let mut by_name: HashMap<NoCase<'a>, MemberEntry> = HashMap::new();
+            let mut order: Vec<&'a str> = Vec::new();
+
+            // 1. Merge inherited members from direct base interfaces (R-18.1.2).
+            let direct_bases = self.iface_extends.get(&iface).cloned().unwrap_or_default();
+            for base in direct_bases {
+                let base_entries: Vec<(&'a str, MemberEntry)> = self
+                    .block_members
+                    .get(&base)
+                    .map(|m| {
+                        m.order
+                            .iter()
+                            .filter_map(|&name| m.by_name.get(&NoCase(name)).map(|&e| (name, e)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (name, entry) in base_entries {
+                    let key = NoCase(name);
+                    match (by_name.get(&key).copied(), entry) {
+                        (None, e) => {
+                            by_name.insert(key, e);
+                            order.push(name);
+                        }
+                        (Some(MemberEntry::Method(prev)), MemberEntry::Method(next)) => {
+                            if prev.family != next.family {
+                                let prev_owner =
+                                    self.pous[prev.declaring_block].name().text.clone();
+                                self.check_method_signature_match(
+                                    next.pou,
+                                    prev.pou,
+                                    iface_span,
+                                    &prev_owner,
+                                );
+                            }
+                        }
+                        (Some(MemberEntry::Property(mut prev)), MemberEntry::Property(next)) => {
+                            if !prev.ty.is_unknown() && !next.ty.is_unknown() && prev.ty != next.ty
+                            {
+                                let prev_owner =
+                                    self.pous[prev.declaring_block].name().text.clone();
+                                self.report(
+                                    codes::OVERRIDE_MISMATCH,
+                                    iface_span,
+                                    format!(
+                                        "property '{name}' has conflicting types {} and {} from '{prev_owner}'",
+                                        self.types.name(next.ty),
+                                        self.types.name(prev.ty)
+                                    ),
+                                );
+                            }
+                            if prev.get.is_none() {
+                                prev.get = next.get;
+                            }
+                            if prev.set.is_none() {
+                                prev.set = next.set;
+                            }
+                            by_name.insert(key, MemberEntry::Property(prev));
+                        }
+                        (Some(_), _) => {
+                            self.report(
+                                codes::OVERRIDE_MISMATCH,
+                                iface_span,
+                                format!(
+                                    "extended interfaces disagree on whether '{name}' is a method or a property"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 2. Process own declared methods & properties of `iface`.
+            let declared = self
+                .block_members
+                .get(&iface)
+                .map(|m| m.declared.clone())
+                .unwrap_or_default();
+            for decl in declared {
+                match decl {
+                    DeclaredMember::Method {
+                        ast: method,
+                        pou: method_pou,
+                        duplicate,
+                        ..
+                    } => {
+                        let fam = self.new_family(iface, method.name.text.to_string());
+                        self.set_pou_family(method_pou, fam);
+                        if duplicate || method.name.text.is_empty() {
+                            continue;
+                        }
+                        let key = NoCase(&method.name.text);
+                        match by_name.get(&key).copied() {
+                            Some(MemberEntry::Property(prev)) => {
+                                let prev_owner =
+                                    self.pous[prev.declaring_block].name().text.clone();
+                                self.report(
+                                    codes::OVERRIDE_MISMATCH,
+                                    method.name.span,
+                                    format!(
+                                        "method '{}' conflicts with property '{}' of '{prev_owner}'",
+                                        method.name.text, method.name.text
+                                    ),
+                                );
+                                continue;
+                            }
+                            Some(MemberEntry::Method(prev)) => {
+                                let prev_owner =
+                                    self.pous[prev.declaring_block].name().text.clone();
+                                self.check_method_signature_match(
+                                    method_pou,
+                                    prev.pou,
+                                    method.name.span,
+                                    &prev_owner,
+                                );
+                            }
+                            None => {
+                                order.push(&method.name.text);
+                            }
+                        }
+                        by_name.insert(
+                            key,
+                            MemberEntry::Method(MethodEntry {
+                                pou: method_pou,
+                                family: fam,
+                                declaring_block: iface,
+                                visibility_block: iface,
+                                visibility: Visibility::Public,
+                                is_final: false,
+                                is_abstract: true,
+                            }),
+                        );
+                    }
+                    DeclaredMember::Property {
+                        ast: prop,
+                        get_pou,
+                        set_pou,
+                        ty,
+                        duplicate,
+                        ..
+                    } => {
+                        let get = get_pou.map(|gp| {
+                            let fam = self.new_family(iface, format!("{}.GET", prop.name.text));
+                            self.set_pou_family(gp, fam);
+                            AccessorEntry {
+                                pou: gp,
+                                family: fam,
+                                declaring_block: iface,
+                                visibility_block: iface,
+                                visibility: Visibility::Public,
+                                is_abstract: true,
+                            }
+                        });
+                        let set = set_pou.map(|sp| {
+                            let fam = self.new_family(iface, format!("{}.SET", prop.name.text));
+                            self.set_pou_family(sp, fam);
+                            AccessorEntry {
+                                pou: sp,
+                                family: fam,
+                                declaring_block: iface,
+                                visibility_block: iface,
+                                visibility: Visibility::Public,
+                                is_abstract: true,
+                            }
+                        });
+                        if duplicate || prop.name.text.is_empty() {
+                            continue;
+                        }
+                        let key = NoCase(&prop.name.text);
+                        let merged = match by_name.get(&key).copied() {
+                            Some(MemberEntry::Method(prev)) => {
+                                let prev_owner =
+                                    self.pous[prev.declaring_block].name().text.clone();
+                                self.report(
+                                    codes::OVERRIDE_MISMATCH,
+                                    prop.name.span,
+                                    format!(
+                                        "property '{}' conflicts with method '{}' of '{prev_owner}'",
+                                        prop.name.text, prop.name.text
+                                    ),
+                                );
+                                continue;
+                            }
+                            Some(MemberEntry::Property(prev)) => {
+                                if !ty.is_unknown() && !prev.ty.is_unknown() && ty != prev.ty {
+                                    let prev_owner =
+                                        self.pous[prev.declaring_block].name().text.clone();
+                                    self.report(
+                                        codes::OVERRIDE_MISMATCH,
+                                        prop.ty.span,
+                                        format!(
+                                            "property '{}' has type {}, but '{}' in '{prev_owner}' has type {}",
+                                            prop.name.text,
+                                            self.types.name(ty),
+                                            prop.name.text,
+                                            self.types.name(prev.ty)
+                                        ),
+                                    );
+                                }
+                                PropertyEntry {
+                                    ty,
+                                    declaring_block: iface,
+                                    visibility_block: iface,
+                                    visibility: Visibility::Public,
+                                    is_final: false,
+                                    get: get.or(prev.get),
+                                    set: set.or(prev.set),
+                                }
+                            }
+                            None => {
+                                order.push(&prop.name.text);
+                                PropertyEntry {
+                                    ty,
+                                    declaring_block: iface,
+                                    visibility_block: iface,
+                                    visibility: Visibility::Public,
+                                    is_final: false,
+                                    get,
+                                    set,
+                                }
+                            }
+                        };
+                        by_name.insert(key, MemberEntry::Property(merged));
+                    }
+                }
+            }
+
+            if let Some(bm) = self.block_members.get_mut(&iface) {
+                bm.by_name = by_name;
+                bm.order = order;
+            }
+        }
+    }
+
+    /// Checks R-18.1.3 for `fb` against every interface in `self.pous[fb].implements`, and
+    /// registers concrete `fb` into every implemented interface's method/accessor families.
+    fn check_implements_and_register(
+        &mut self,
+        fb: usize,
+        by_name: &HashMap<NoCase<'a>, MemberEntry>,
+    ) {
+        let ifaces = self.pous[fb].implements.clone();
+        if ifaces.is_empty() {
+            return;
+        }
+        let fb_is_abstract = self.pous[fb].is_abstract;
+        let fb_name = self.pous[fb].name().text.clone();
+        let fb_span = self.pous[fb].name().span;
+        let block_id = PouId(fb as u32);
+        self.file = self.pous[fb].file;
+
+        for iface in ifaces {
+            let iface_name = self.pous[iface].name().text.clone();
+            let declared = self
+                .block_members
+                .get(&iface)
+                .map(|m| m.declared.clone())
+                .unwrap_or_default();
+            for decl in declared {
+                match decl {
+                    DeclaredMember::Method {
+                        ast: method,
+                        pou: iface_pou,
+                        duplicate,
+                        ..
+                    } => {
+                        if duplicate || method.name.text.is_empty() {
+                            continue;
+                        }
+                        let PouRole::Method { family: iface_fam, .. } = self.pous[iface_pou].role
+                        else {
+                            continue;
+                        };
+                        let key = NoCase(&method.name.text);
+                        match by_name.get(&key).copied() {
+                            None => {
+                                if !fb_is_abstract {
+                                    self.report(
+                                        codes::OVERRIDE_MISMATCH,
+                                        fb_span,
+                                        format!(
+                                            "FUNCTION_BLOCK '{fb_name}' implements '{iface_name}' and must have method '{}'",
+                                            method.name.text
+                                        ),
+                                    );
+                                }
+                            }
+                            Some(MemberEntry::Property(_)) => {
+                                self.report(
+                                    codes::OVERRIDE_MISMATCH,
+                                    fb_span,
+                                    format!(
+                                        "FUNCTION_BLOCK '{fb_name}' implements '{iface_name}': '{}' must be a METHOD, not a PROPERTY",
+                                        method.name.text
+                                    ),
+                                );
+                            }
+                            Some(MemberEntry::Method(m)) => {
+                                if m.visibility != Visibility::Public {
+                                    let span = if m.declaring_block == fb {
+                                        self.pous[m.pou].source.span()
+                                    } else {
+                                        fb_span
+                                    };
+                                    self.report(
+                                        codes::OVERRIDE_MISMATCH,
+                                        span,
+                                        format!(
+                                            "method '{}' must be PUBLIC to implement '{iface_name}'",
+                                            method.name.text
+                                        ),
+                                    );
+                                }
+                                let span = if m.declaring_block == fb {
+                                    self.pous[m.pou].source.span()
+                                } else {
+                                    fb_span
+                                };
+                                self.check_method_signature_match(
+                                    m.pou,
+                                    iface_pou,
+                                    span,
+                                    &iface_name,
+                                );
+                                if !fb_is_abstract && !m.is_abstract {
+                                    let versions = &mut self.families[iface_fam.0 as usize].versions;
+                                    if !versions.iter().any(|&(b, _)| b == block_id) {
+                                        versions.push((block_id, PouId(m.pou as u32)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    DeclaredMember::Property {
+                        ast: prop,
+                        get_pou: iface_get,
+                        set_pou: iface_set,
+                        ty: iface_ty,
+                        duplicate,
+                        ..
+                    } => {
+                        if duplicate || prop.name.text.is_empty() {
+                            continue;
+                        }
+                        let key = NoCase(&prop.name.text);
+                        match by_name.get(&key).copied() {
+                            None => {
+                                if !fb_is_abstract {
+                                    self.report(
+                                        codes::OVERRIDE_MISMATCH,
+                                        fb_span,
+                                        format!(
+                                            "FUNCTION_BLOCK '{fb_name}' implements '{iface_name}' and must have property '{}'",
+                                            prop.name.text
+                                        ),
+                                    );
+                                }
+                            }
+                            Some(MemberEntry::Method(_)) => {
+                                self.report(
+                                    codes::OVERRIDE_MISMATCH,
+                                    fb_span,
+                                    format!(
+                                        "FUNCTION_BLOCK '{fb_name}' implements '{iface_name}': '{}' must be a PROPERTY, not a METHOD",
+                                        prop.name.text
+                                    ),
+                                );
+                            }
+                            Some(MemberEntry::Property(p)) => {
+                                if p.visibility != Visibility::Public {
+                                    self.report(
+                                        codes::OVERRIDE_MISMATCH,
+                                        fb_span,
+                                        format!(
+                                            "property '{}' must be PUBLIC to implement '{iface_name}'",
+                                            prop.name.text
+                                        ),
+                                    );
+                                }
+                                if !p.ty.is_unknown() && !iface_ty.is_unknown() && p.ty != iface_ty
+                                {
+                                    self.report(
+                                        codes::OVERRIDE_MISMATCH,
+                                        fb_span,
+                                        format!(
+                                            "property '{}' has type {}, but '{iface_name}.{}' has type {}",
+                                            prop.name.text,
+                                            self.types.name(p.ty),
+                                            prop.name.text,
+                                            self.types.name(iface_ty)
+                                        ),
+                                    );
+                                }
+                                if let Some(igp) = iface_get {
+                                    if let PouRole::PropertyGet {
+                                        family: iface_fam, ..
+                                    } = self.pous[igp].role
+                                    {
+                                        match p.get {
+                                            None => {
+                                                if !fb_is_abstract {
+                                                    self.report(
+                                                        codes::OVERRIDE_MISMATCH,
+                                                        fb_span,
+                                                        format!(
+                                                            "property '{}' of '{fb_name}' must have GET to implement '{iface_name}'",
+                                                            prop.name.text
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                            Some(g) => {
+                                                if g.visibility != Visibility::Public {
+                                                    self.report(
+                                                        codes::OVERRIDE_MISMATCH,
+                                                        fb_span,
+                                                        format!(
+                                                            "GET of property '{}' must be PUBLIC to implement '{iface_name}'",
+                                                            prop.name.text
+                                                        ),
+                                                    );
+                                                }
+                                                if !fb_is_abstract && !g.is_abstract {
+                                                    let versions =
+                                                        &mut self.families[iface_fam.0 as usize]
+                                                            .versions;
+                                                    if !versions.iter().any(|&(b, _)| b == block_id)
+                                                    {
+                                                        versions
+                                                            .push((block_id, PouId(g.pou as u32)));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(isp) = iface_set {
+                                    if let PouRole::PropertySet {
+                                        family: iface_fam, ..
+                                    } = self.pous[isp].role
+                                    {
+                                        match p.set {
+                                            None => {
+                                                if !fb_is_abstract {
+                                                    self.report(
+                                                        codes::OVERRIDE_MISMATCH,
+                                                        fb_span,
+                                                        format!(
+                                                            "property '{}' of '{fb_name}' must have SET to implement '{iface_name}'",
+                                                            prop.name.text
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                            Some(s) => {
+                                                if s.visibility != Visibility::Public {
+                                                    self.report(
+                                                        codes::OVERRIDE_MISMATCH,
+                                                        fb_span,
+                                                        format!(
+                                                            "SET of property '{}' must be PUBLIC to implement '{iface_name}'",
+                                                            prop.name.text
+                                                        ),
+                                                    );
+                                                }
+                                                if !fb_is_abstract && !s.is_abstract {
+                                                    let versions =
+                                                        &mut self.families[iface_fam.0 as usize]
+                                                            .versions;
+                                                    if !versions.iter().any(|&(b, _)| b == block_id)
+                                                    {
+                                                        versions
+                                                            .push((block_id, PouId(s.pou as u32)));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1939,6 +3009,7 @@ impl<'a> Checker<'a, '_> {
             (Type::Elementary(_), Value::Int(v)) => *v == 0,
             (Type::Text(_), Value::Text(bytes)) => bytes.is_empty(),
             (Type::Enumeration(e), Value::Int(v)) => *v == i128::from(e.start),
+            (Type::Interface(_), Value::Int(v)) => *v == 0,
             _ => false,
         }
     }
@@ -1957,8 +3028,11 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
-    /// Whether `derived` is `base` or extends `base` directly or transitively.
+    /// Whether `derived` is `base`, extends `base`, or implements `base` (directly or transitively).
     pub(super) fn is_subtype(&self, derived: usize, base: usize) -> bool {
+        if self.pous[derived].implements.contains(&base) {
+            return true;
+        }
         let mut cur = Some(derived);
         while let Some(b) = cur {
             if b == base {
@@ -2107,6 +3181,9 @@ impl<'a> Checker<'a, '_> {
         place: &tree::Place,
         is_super: bool,
     ) -> Option<PouId> {
+        if self.pous[receiver_block].interface.is_some() {
+            return None;
+        }
         if is_super || !self.is_polymorphic_receiver(place) {
             return Some(PouId(static_pou as u32));
         }
@@ -2200,6 +3277,14 @@ impl<'a> Checker<'a, '_> {
         if self.pous[root].body_family == Some(family) {
             return Some(block);
         }
+        if self.pous[root].interface.is_some() {
+            let block_id = PouId(block as u32);
+            return self.families[family.0 as usize]
+                .versions
+                .iter()
+                .find(|&&(b, _)| b == block_id)
+                .map(|&(_, callable)| callable.0 as usize);
+        }
         // `Name`, or `Name.GET` and `Name.SET` of a property.
         let name = self.families[family.0 as usize].name.split('.').next();
         let found = match self.lookup_member(block, name.unwrap_or_default()) {
@@ -2279,7 +3364,7 @@ impl<'a> Checker<'a, '_> {
         };
 
         for (i, pou) in self.pous.iter().enumerate() {
-            if pou.source.is_top_level() && pou.block.is_none() {
+            if pou.source.is_top_level() && pou.block.is_none() && pou.interface.is_none() {
                 add_node((None, i));
             }
         }

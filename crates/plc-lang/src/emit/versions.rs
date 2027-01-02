@@ -38,17 +38,18 @@ pub struct Callee {
 
 /// `None` for a standard block.
 pub fn callee(checked: &Checked, pou: usize, call: &Call) -> Option<Callee> {
-    let who = |place: &Place| {
-        let Type::Block(block, _) = checked.types.get(place.ty) else {
-            return Who::Nobody;
-        };
-        let is_in_out = |i: u32| checked.pous[pou].variables[i as usize].class == Class::InOut;
-        match place.base {
-            _ if !place.steps.is_empty() => Who::Instance(*block),
-            Base::This => Who::This,
-            Base::Local(i) if is_in_out(i) => Who::InOut(*block),
-            _ => Who::Instance(*block),
+    let who = |place: &Place| match checked.types.get(place.ty) {
+        Type::Interface(iface) => Who::InOut(iface.pou),
+        Type::Block(block, _) => {
+            let is_in_out = |i: u32| checked.pous[pou].variables[i as usize].class == Class::InOut;
+            match place.base {
+                _ if !place.steps.is_empty() => Who::Instance(*block),
+                Base::This => Who::This,
+                Base::Local(i) if is_in_out(i) => Who::InOut(*block),
+                _ => Who::Instance(*block),
+            }
         }
+        _ => Who::Nobody,
     };
     Some(match &call.target {
         Target::Function(known) => Callee {
@@ -85,13 +86,20 @@ pub fn callee(checked: &Checked, pou: usize, call: &Call) -> Option<Callee> {
     })
 }
 
+#[derive(Default)]
+struct FamilyEntry {
+    number: u16,
+    known: Option<PouId>,
+    declared: Option<PouId>,
+}
+
 /// The tables of the calls of which the version isn't known, or that can come back.
 #[derive(Default)]
 pub struct Tables {
     /// Position of each POU in the order of the functions.
     positions: Vec<usize>,
-    families: BTreeMap<FamilyId, (u16, Option<PouId>)>,
-    /// The blocks with a version in one of them.
+    families: BTreeMap<FamilyId, FamilyEntry>,
+    /// The blocks with a version in one of them, or that implement an interface.
     blocks: HashMap<PouId, u16>,
     /// Position of a version by family and block.
     versions: HashMap<(FamilyId, PouId), PouId>,
@@ -115,7 +123,11 @@ impl Tables {
             versions: versions.collect(),
             ..Self::default()
         };
-        if checked.families.is_empty() {
+        let has_implements = checked
+            .instances
+            .iter()
+            .any(|b| !checked.pous[b.0 as usize].implements.is_empty());
+        if checked.families.is_empty() && !has_implements {
             return tables;
         }
         for pou in (0..checked.pous.len()).filter(|pou| is_used[*pou]) {
@@ -124,14 +136,21 @@ impl Tables {
                     return;
                 };
                 if let (true, Some(family)) = (tables.needs_table(callee, pou), callee.family) {
-                    let entry = tables.families.entry(family).or_insert((0, None));
-                    entry.1 = entry.1.or(callee.known);
+                    let declared = match &call.target {
+                        Target::Method { declared, .. } => Some(*declared),
+                        Target::VirtualBlock { block, .. } => Some(*block),
+                        Target::Block(known, _) => Some(*known),
+                        _ => None,
+                    };
+                    let entry = tables.families.entry(family).or_default();
+                    entry.known = entry.known.or(callee.known);
+                    entry.declared = entry.declared.or(declared);
                 }
             });
         }
         tables.is_too_large = tables.families.len() > MAX_TABLE;
         for (number, entry) in tables.families.values_mut().enumerate() {
-            entry.0 = number as u16;
+            entry.number = number as u16;
         }
         // Blocks that extend the same one stand next to each other, so that the tables of their
         // methods have no large gaps.
@@ -147,8 +166,13 @@ impl Tables {
             way
         };
         let mut blocks: Vec<Vec<PouId>> = checked.instances.iter().map(|b| way(*b)).collect();
-        let roots: std::collections::HashSet<PouId> = roots.into_iter().collect();
-        blocks.retain(|way| way.iter().any(|block| roots.contains(block)));
+        blocks.retain(|way| {
+            let Some(&block) = way.last() else {
+                return false;
+            };
+            !checked.pous[block.0 as usize].implements.is_empty()
+                || roots.iter().any(|&root| checked.is_a(block, root))
+        });
         blocks.sort_unstable();
         tables.is_too_large |= blocks.len() > MAX_TABLE;
         let last = blocks.iter().filter_map(|way| way.last().copied());
@@ -174,12 +198,17 @@ impl Tables {
             return Ok(None);
         }
         let family = callee.family.and_then(|family| self.families.get(&family));
-        family.map(|(number, _)| Some(*number)).ok_or(())
+        family.map(|entry| Some(entry.number)).ok_or(())
     }
 
-    /// The number of a block, when a call through a table can need it.
+    /// The number of a block, when a call through a table or an interface can need it.
     pub fn block(&self, block: PouId) -> Option<u16> {
         self.blocks.get(&block).copied()
+    }
+
+    /// Map from numbered block POU to its runtime block number.
+    pub fn blocks(&self) -> &HashMap<PouId, u16> {
+        &self.blocks
     }
 
     /// The version for an instance of `block`.
@@ -205,12 +234,12 @@ impl Tables {
         numbers: &[u16],
     ) -> Box<[Family]> {
         let blocks: Vec<(u16, PouId)> = (0..).zip(self.numbered()).collect();
-        let families = self.families.iter().map(|(&id, &(_, known))| {
+        let families = self.families.iter().map(|(&id, entry)| {
             let root = checked.families[id.0 as usize].root;
             let callee = Callee {
                 who: Who::This,
                 family: Some(id),
-                known,
+                known: entry.known,
             };
             let mut found: Vec<(u16, PouId)> = Vec::new();
             let fitting = blocks.iter().filter(|(_, b)| checked.is_a(*b, root));
@@ -230,7 +259,10 @@ impl Tables {
             for &(number, version) in &found {
                 functions[usize::from(number - first)] = numbers[version.0 as usize];
             }
-            let any = found.first().map(|(_, version)| version.0 as usize);
+            let any = found
+                .first()
+                .map(|(_, version)| version.0 as usize)
+                .or_else(|| entry.declared.map(|pou| pou.0 as usize));
             Family {
                 in_outs: any.map_or(Box::default(), |any| {
                     homes.frames[any].in_outs.clone().into()

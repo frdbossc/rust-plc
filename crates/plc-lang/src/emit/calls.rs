@@ -60,7 +60,7 @@ impl<'a> Emitter<'a> {
                 // An assignment to a property has its value first (R-17.2.1).
                 let is_set = matches!(self.checked.pous[pou].role, PouRole::PropertySet { .. });
                 if !is_set {
-                    method = Some(self.instance(place));
+                    method = Some(self.method_instance(place, true));
                 }
                 let start = self.frame_start(self.homes.frames[pou].parameters);
                 (Callee::Function(pou, start), None)
@@ -84,7 +84,7 @@ impl<'a> Emitter<'a> {
         };
         let in_outs = self.arguments_of(&call.arguments, callee, instance);
         if let (Target::Method { place, .. }, None) = (&call.target, method) {
-            method = Some(self.instance(place));
+            method = Some(self.method_instance(place, false));
         }
         match (callee, &call.target) {
             (Callee::Function(pou, by), _) => {
@@ -187,7 +187,7 @@ impl<'a> Emitter<'a> {
 
     /// The address of an instance, with the number of its block when a call through a table can
     /// need it.
-    fn push_instance(&mut self, spot: Spot, place: &Place) {
+    pub fn push_instance(&mut self, spot: Spot, place: &Place) {
         self.push(spot);
         if let Some(block) = self.block_number(place) {
             self.code.op(Op::AsBlock { block });
@@ -230,6 +230,32 @@ impl<'a> Emitter<'a> {
                 self.code.op(Op::AsBlock { block });
             }
             self.code.op(Op::RefArg { slot });
+        }
+    }
+
+    /// The instance of a method or property call. For an interface, loads the 8-byte value and
+    /// emits `DEREF kind 1`; when `save` is true (before arguments run), stores the dereferenced
+    /// address in a hidden reference of length 1 so F0006 fires first and argument side effects
+    /// cannot change the target instance.
+    fn method_instance(&mut self, place: &'a Place, save: bool) -> Spot {
+        let Type::Interface(iface) = self.checked.types.get(place.ty) else {
+            return self.instance(place);
+        };
+        let spot = self.spot(place);
+        self.load(spot, place.ty);
+        let Some(&kind) = self.interface_kinds.get(&iface.pou) else {
+            self.broken();
+            return Spot::at(0);
+        };
+        self.code.op(Op::Deref { kind, len: 1 });
+        let on_stack = Spot {
+            location: super::places::Location::Stack(0),
+            bit: None,
+        };
+        if save {
+            self.off_stack(on_stack, 1)
+        } else {
+            on_stack
         }
     }
 

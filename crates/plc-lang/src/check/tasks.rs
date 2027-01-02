@@ -600,6 +600,18 @@ fn walk_call(
 ) {
     match &call.target {
         Target::Function(_) | Target::SuperBody(_) => {}
+        Target::Method { place, .. }
+            if matches!(checked.types.get(place.ty), Type::Interface(_)) =>
+        {
+            walk_place_exprs(
+                place,
+                pou_idx,
+                checked,
+                in_out_writes,
+                on_write,
+                on_instance,
+            );
+        }
         Target::Block(_, place)
         | Target::Standard(_, place)
         | Target::VirtualBlock { place, .. }
