@@ -6,7 +6,9 @@ use super::places::{Found, PropertyAccess, Reason, Target};
 use super::*;
 use crate::ast::{Expr, Label, Stmt};
 use crate::consts::integer_value;
-use crate::tree::{Argument, Base, Call, CaseBranch, Expression, ExpressionKind, Statement, StatementKind};
+use crate::tree::{
+    Argument, Base, Call, CaseBranch, Expression, ExpressionKind, Statement, StatementKind,
+};
 use crate::types::{is_bits, is_integer, Type};
 
 impl<'a> Checker<'a, '_> {
@@ -278,7 +280,10 @@ impl<'a> Checker<'a, '_> {
         Ok(self.emit_property_set(prop, set, val, stmt_span))
     }
 
-    fn check_property_set(&mut self, prop: &PropertyAccess<'a>) -> Outcome<super::oop::AccessorEntry> {
+    fn check_property_set(
+        &mut self,
+        prop: &PropertyAccess<'a>,
+    ) -> Outcome<super::oop::AccessorEntry> {
         if prop.receiver_read_only == Some(Reason::OtherProgram) {
             let message = format!(
                 "property '{}' belongs to another PROGRAM; only that PROGRAM can write it",

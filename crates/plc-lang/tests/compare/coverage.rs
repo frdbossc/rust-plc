@@ -56,6 +56,15 @@ fn wanted() -> Vec<String> {
         "F0001",
         "F0002",
         "F0003",
+        "F0006",
+        "NULL",
+        "interface link",
+        "interface cast",
+        "interface cast succeeded",
+        "interface cast gave NULL",
+        "call through an interface",
+        "Equal of interface",
+        "NotEqual of interface",
         "Time",
         "enumeration_TO_INT",
         "convert STRING to STRING",
@@ -99,7 +108,7 @@ fn wanted() -> Vec<String> {
     add("read Input of a FunctionBlock".to_string());
     add("read Input of a Function".to_string());
 
-    let others = ["STRING", "enumeration", "structure", "array"];
+    let others = ["STRING", "enumeration", "structure", "array", "interface"];
     let elementary = Elementary::ALL.iter().map(|ty| ty.name());
     for ty in elementary.chain(others) {
         for way in ["read type", "write type", "input", "output", "in_out"] {
@@ -199,12 +208,10 @@ pub fn check(seen: &Seen) {
         .filter(|what| count(what) < LEAST)
         .collect();
     assert!(missing.is_empty(), "seldom or never done: {missing:#?}");
-    // Every instruction that the compiler emits is in some program. It doesn't emit these yet: step
-    // 3.2 of docs/design/full-language-plan.md.
-    let later = ["TO_REF", "DEREF", "CAST"];
+    // Every instruction that the compiler emits is in some program.
     let missing: Vec<_> = OPS
         .iter()
-        .filter(|op| !seen.ops.contains(op.name) && !later.contains(&op.name))
+        .filter(|op| !seen.ops.contains(op.name))
         .map(|op| op.name)
         .collect();
     assert!(

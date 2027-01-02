@@ -15,7 +15,36 @@ pub fn difference(files: &[SourceFile]) -> Option<String> {
     for file in Sources::new(files).parse() {
         for part in &file.parts {
             let different = match part {
-                Part::Types(_) | Part::Interface(_) => None,
+                Part::Types(_) => None,
+                Part::Interface(iface) => {
+                    let mut in_pou = |name: &str, first: Option<Class>, sections: &[Section]| {
+                        let made = pous.next()?;
+                        let mut variables = made.variables[made.inherited_vars..].iter();
+                        let has_first = first
+                            .is_none_or(|class| variables.next().is_some_and(|v| v.class == class));
+                        let sections = sections.iter();
+                        let mut all = sections
+                            .map(|section| in_section(section, &mut variables, &checked.types));
+                        let different = all.find_map(|different| different);
+                        different.or((!has_first).then(|| format!("{name}: no result")))
+                    };
+                    let result = |ty: bool| ty.then_some(Class::Result);
+                    let mut all = vec![in_pou(&iface.name.text, None, &[])];
+                    for method in &iface.methods {
+                        let first = result(method.result.is_some());
+                        all.push(in_pou(&method.name.text, first, &method.sections));
+                    }
+                    for property in &iface.properties {
+                        for part in &property.accessors {
+                            let first = match part.kind {
+                                AccessorKind::Get => Class::Result,
+                                AccessorKind::Set => Class::Input,
+                            };
+                            all.push(in_pou(&property.name.text, Some(first), &part.sections));
+                        }
+                    }
+                    all.into_iter().flatten().next()
+                }
                 Part::Section(section) => in_section(section, &mut globals, &checked.types),
                 Part::Pou(pou) => {
                     let mut in_pou = |name: &str, first: Option<Class>, sections: &[Section]| {
@@ -89,9 +118,15 @@ fn in_section<'v>(
                 TypeExpr::Name(_) => true,
                 TypeExpr::Bad(_) => false,
             };
+            let is_null_start = matches!(
+                declaration.start.as_ref().map(|s| &s.value),
+                Some(ast::Start::Value(Expr::Null))
+            );
             let has_start = match &variable.alarm {
                 Some(alarm) => is_alarm(alarm, declaration),
-                None => declaration.start.is_none() || variable.start != Start::Default,
+                None => {
+                    declaration.start.is_none() || variable.start != Start::Default || is_null_start
+                }
             };
             let is_right = variable.name == *name.text
                 && variable.class == class

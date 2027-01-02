@@ -754,9 +754,7 @@ impl<'a> Checker<'a, '_> {
                 return Operand::Bad(reported);
             }
         }
-        let is_iface = |operand: &Operand| {
-            matches!(operand, Operand::Typed(v) if matches!(self.types.get(v.ty), Type::Interface(_)))
-        };
+        let is_iface = |operand: &Operand| matches!(operand, Operand::Typed(v) if matches!(self.types.get(v.ty), Type::Interface(_)));
         let is_special = |operand: &Operand| {
             is_iface(operand) || matches!(operand, Operand::Null(_) | Operand::Instance(..))
         };

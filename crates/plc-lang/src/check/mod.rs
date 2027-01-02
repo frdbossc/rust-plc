@@ -553,7 +553,11 @@ impl<'a, 's> Checker<'a, 's> {
             span: pou.source.span(),
             block: pou.block,
             extends: pou.extends.map(|i| PouId(i as u32)),
-            implements: pou.implements.into_iter().map(|i| PouId(i as u32)).collect(),
+            implements: pou
+                .implements
+                .into_iter()
+                .map(|i| PouId(i as u32))
+                .collect(),
             is_abstract: pou.is_abstract,
             is_final: pou.is_final,
             body_family: pou.body_family,
@@ -634,7 +638,8 @@ impl<'a, 's> Checker<'a, 's> {
         });
         let locals = locals.map(|(_, v)| v);
         let globals = self.globals.iter();
-        let globals = globals.filter(|v| !v.used_in_start && !v.used_in.iter().any(|pou| runs[*pou]));
+        let globals =
+            globals.filter(|v| !v.used_in_start && !v.used_in.iter().any(|pou| runs[*pou]));
         let unused: Vec<_> = globals
             .chain(locals)
             .filter(|v| {

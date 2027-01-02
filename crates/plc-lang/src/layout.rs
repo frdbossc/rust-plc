@@ -256,7 +256,12 @@ impl Starts<'_> {
                     ty = match of {
                         Type::Structure(structure) => structure.members.get(member)?.ty,
                         Type::Block(pou, _) => {
-                            self.checked.pous.get(pou.0 as usize)?.variables.get(member)?.ty
+                            self.checked
+                                .pous
+                                .get(pou.0 as usize)?
+                                .variables
+                                .get(member)?
+                                .ty
                         }
                         Type::StandardBlock(block) => TypeId::of(block.members().get(member)?.ty),
                         _ => return None,

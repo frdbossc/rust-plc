@@ -10,7 +10,7 @@ use plc_lang::literal::{Address, AddressSize, Value};
 use plc_lang::source::Span;
 use plc_lang::stdlib::{Allowed, Function, FUNCTIONS};
 use plc_lang::tree::*;
-use plc_lang::types::{Start, Type, TypeId};
+use plc_lang::types::{LinkStart, LinkStep, Start, Type, TypeId};
 use plc_lang::LineIndex;
 use plc_vm::memory::Area;
 use plc_vm::{Block, Elementary};
@@ -18,6 +18,91 @@ use plc_vm::{Block, Elementary};
 use crate::blocks;
 use crate::numbers::*;
 use crate::standard;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LinkRoot {
+    Global(usize),
+    /// A persistent `VAR` of a `PROGRAM`: `(pou_index, variable_index)`.
+    Program(usize, usize),
+    /// A variable of an active call: `(frame_index, variable_index)`.
+    Local(usize, usize),
+}
+
+/// Canonical path to a target block instance (never a VM memory address).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkPath {
+    pub root: LinkRoot,
+    pub path: Vec<usize>,
+    /// Symbol path (e.g. `"Main.fb1"`, `"Main.fbs1[0,3]"`).
+    pub name: String,
+    /// Dynamic `PouId` (as `usize`) of the target instance.
+    pub block: usize,
+}
+
+pub fn link_from_start(checked: &Checked, link: &LinkStart) -> LinkPath {
+    let (root, mut ty, mut name) = match link.program {
+        None => {
+            let v = &checked.globals[link.variable as usize];
+            (
+                LinkRoot::Global(link.variable as usize),
+                v.ty,
+                v.name.clone(),
+            )
+        }
+        Some(prog) => {
+            let p = &checked.pous[prog.0 as usize];
+            let v = &p.variables[link.variable as usize];
+            (
+                LinkRoot::Program(prog.0 as usize, link.variable as usize),
+                v.ty,
+                format!("{}.{}", p.name, v.name),
+            )
+        }
+    };
+    let mut path = Vec::new();
+    for step in link.steps.iter() {
+        match step {
+            LinkStep::Member(i) => {
+                let i = *i as usize;
+                let (member_name, next_ty) = match checked.types.get(ty) {
+                    Type::Block(pou, _) => {
+                        let v = &checked.pous[pou.0 as usize].variables[i];
+                        (v.name.as_str(), v.ty)
+                    }
+                    Type::Structure(s) => (s.members[i].name.as_str(), s.members[i].ty),
+                    Type::StandardBlock(block) => {
+                        let m = &block.members()[i];
+                        (m.name, TypeId::of(m.ty))
+                    }
+                    _ => panic!("member step in Start::Link on non-composite"),
+                };
+                path.push(i);
+                name += &format!(".{member_name}");
+                ty = next_ty;
+            }
+            LinkStep::Index(offsets) => {
+                let Type::Array { bounds, element } = checked.types.get(ty) else {
+                    panic!("index step in Start::Link on non-array");
+                };
+                let mut number = 0usize;
+                let mut names = Vec::new();
+                for (offset, (low, high)) in offsets.iter().zip(bounds) {
+                    number = number * (high - low + 1) as usize + *offset as usize;
+                    names.push((low + *offset as i32).to_string());
+                }
+                path.push(number);
+                name += &format!("[{}]", names.join(","));
+                ty = *element;
+            }
+        }
+    }
+    LinkPath {
+        root,
+        path,
+        name,
+        block: link.block.0 as usize,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum V {
@@ -27,6 +112,8 @@ pub enum V {
     Real(f32),
     Lreal(f64),
     Text(Vec<u8>),
+    /// An interface value: `None` for `NULL`, or the canonical path to its target instance.
+    Link(Option<LinkPath>),
     /// Members of a structure, variables of an instance, or elements of an array.
     List(Vec<V>),
 }
@@ -134,6 +221,7 @@ impl<'a> Interpreter<'a> {
             Type::Enumeration(_) => "enumeration".to_string(),
             Type::Structure(_) => "structure".to_string(),
             Type::Array { .. } => "array".to_string(),
+            Type::Interface(_) => "interface".to_string(),
             _ => self.checked.types.name(ty),
         }
     }
@@ -159,6 +247,10 @@ impl<'a> Interpreter<'a> {
             V::List(list)
         };
         match (self.checked.types.get(ty), start) {
+            (Type::Interface(_), Start::Link(link)) => {
+                V::Link(Some(link_from_start(self.checked, link)))
+            }
+            (Type::Interface(_), _) => V::Link(None),
             (_, Start::Value(value)) => single(value),
             (Type::Elementary(Elementary::Bool), _) => V::Bool(false),
             (Type::Elementary(Elementary::Real), _) => V::Real(0.0),
@@ -192,7 +284,6 @@ impl<'a> Interpreter<'a> {
                 list.resize_with(count, || self.start(*element, &Start::Default));
                 V::List(list)
             }
-            (Type::Interface(_), _) => V::Int(0),
             (Type::Unknown, _) => panic!("a type with an error"),
         }
     }
@@ -781,6 +872,29 @@ impl<'a> Interpreter<'a> {
         variable.alarm.as_ref().expect("its properties").needs_ack
     }
 
+    /// Resolves the target instance of a method or property call. For an interface, reads the
+    /// link and faults with F0006 if it is `NULL`.
+    fn method_instance(&mut self, place: &'a Place, span: Span) -> Result<Ref> {
+        if matches!(self.checked.types.get(place.ty), Type::Interface(_)) {
+            self.saw("call through an interface");
+            return match self.read(place)? {
+                V::Link(Some(link)) => Ok(Ref {
+                    root: match link.root {
+                        LinkRoot::Global(i) => Root::Global(i),
+                        LinkRoot::Program(_, i) => Root::Main(i),
+                        LinkRoot::Local(f, i) => Root::Local(f, i),
+                    },
+                    path: link.path,
+                    name: link.name,
+                    block: Some(link.block),
+                }),
+                V::Link(None) => self.stop("F0006: a reference or interface is NULL", span),
+                other => panic!("{other:?} as an interface"),
+            };
+        }
+        self.place(place)
+    }
+
     /// Runs a call, and gives the result of a FUNCTION or method.
     fn call(&mut self, call: &'a Call) -> Result<Option<V>> {
         // An assignment to a property: first the value and then the instance (R-17.2.1).
@@ -793,7 +907,7 @@ impl<'a> Interpreter<'a> {
                 (role, call.arguments.as_slice())
             {
                 let value = self.value(value)?;
-                let this = self.place(place)?;
+                let this = self.method_instance(place, call.span)?;
                 let real = this.block.expect("an instance");
                 let pou = match call.target {
                     Target::Method {
@@ -829,8 +943,10 @@ impl<'a> Interpreter<'a> {
             }
             Target::Block(_, place)
             | Target::Standard(_, place)
-            | Target::VirtualBlock { place, .. }
-            | Target::Method { place, .. } => Some((self.place(place)?, place.ty)),
+            | Target::VirtualBlock { place, .. } => Some((self.place(place)?, place.ty)),
+            Target::Method { place, .. } => {
+                Some((self.method_instance(place, call.span)?, place.ty))
+            }
         };
         let mut inputs = Vec::new();
         let mut in_outs = BTreeMap::new();
@@ -1008,11 +1124,50 @@ impl<'a> Interpreter<'a> {
         Ok(match &e.kind {
             ExpressionKind::Const(value) => {
                 self.saw("constant");
-                single(value)
+                if matches!(self.checked.types.get(e.ty), Type::Interface(_)) {
+                    self.saw("NULL");
+                    V::Link(None)
+                } else {
+                    single(value)
+                }
             }
             ExpressionKind::Load(place) => self.read(place)?,
-            ExpressionKind::Link(_) | ExpressionKind::Cast(_) => {
-                todo!("interface values in compare interpreter")
+            ExpressionKind::Link(place) => {
+                self.saw("interface link");
+                let target = self.place(place)?;
+                let block = target.block.expect("an instance for interface link");
+                let root = match target.root {
+                    Root::Global(i) => LinkRoot::Global(i),
+                    Root::Main(i) => LinkRoot::Program(self.main_pou(), i),
+                    Root::Local(f, i) => LinkRoot::Local(f, i),
+                    Root::Io(_) => panic!("interface link to IO address"),
+                };
+                V::Link(Some(LinkPath {
+                    root,
+                    path: target.path,
+                    name: target.name,
+                    block,
+                }))
+            }
+            ExpressionKind::Cast(inner) => {
+                self.saw("interface cast");
+                let value = self.value(inner)?;
+                let Type::Interface(target) = self.checked.types.get(e.ty) else {
+                    panic!("cast to non-interface");
+                };
+                match value {
+                    V::Link(Some(link))
+                        if self.checked.is_a(PouId(link.block as u32), target.pou) =>
+                    {
+                        self.saw("interface cast succeeded");
+                        V::Link(Some(link))
+                    }
+                    V::Link(_) => {
+                        self.saw("interface cast gave NULL");
+                        V::Link(None)
+                    }
+                    other => panic!("cast of {other:?}"),
+                }
             }
             ExpressionKind::Negate(inner) => {
                 let value = self.value(inner)?;
@@ -1147,6 +1302,8 @@ impl<'a> Interpreter<'a> {
             (V::Text(a), op, V::Text(b)) => V::Bool(compares(op, Some(a.cmp(&b)))),
             (V::Real(a), op, V::Real(b)) => V::Bool(compares(op, a.partial_cmp(&b))),
             (V::Lreal(a), op, V::Lreal(b)) => V::Bool(compares(op, a.partial_cmp(&b))),
+            (V::Link(a), Equal, V::Link(b)) => V::Bool(a == b),
+            (V::Link(a), NotEqual, V::Link(b)) => V::Bool(a != b),
             (a, op, b) => panic!("{a:?} {op:?} {b:?}"),
         })
     }

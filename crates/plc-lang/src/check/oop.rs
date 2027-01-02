@@ -1212,10 +1212,8 @@ impl<'a> Checker<'a, '_> {
                     continue;
                 }
                 if Block::from_name(&iface_name.text).is_some() {
-                    let message = format!(
-                        "standard block '{}' is not an INTERFACE",
-                        iface_name.text
-                    );
+                    let message =
+                        format!("standard block '{}' is not an INTERFACE", iface_name.text);
                     self.report(codes::BAD_TYPE, iface_name.span, message);
                     continue;
                 }
@@ -1349,7 +1347,15 @@ impl<'a> Checker<'a, '_> {
                 match state.get(&v).copied().unwrap_or(0) {
                     0 => {
                         kept.push(v);
-                        dfs_iface(v, direct, state, order, clean_direct, cycle_reported, checker);
+                        dfs_iface(
+                            v,
+                            direct,
+                            state,
+                            order,
+                            clean_direct,
+                            cycle_reported,
+                            checker,
+                        );
                     }
                     1 => {
                         if cycle_reported.insert((u, v)) {
@@ -2427,7 +2433,9 @@ impl<'a> Checker<'a, '_> {
                         if duplicate || method.name.text.is_empty() {
                             continue;
                         }
-                        let PouRole::Method { family: iface_fam, .. } = self.pous[iface_pou].role
+                        let PouRole::Method {
+                            family: iface_fam, ..
+                        } = self.pous[iface_pou].role
                         else {
                             continue;
                         };
@@ -2483,7 +2491,8 @@ impl<'a> Checker<'a, '_> {
                                     &iface_name,
                                 );
                                 if !fb_is_abstract && !m.is_abstract {
-                                    let versions = &mut self.families[iface_fam.0 as usize].versions;
+                                    let versions =
+                                        &mut self.families[iface_fam.0 as usize].versions;
                                     if !versions.iter().any(|&(b, _)| b == block_id) {
                                         versions.push((block_id, PouId(m.pou as u32)));
                                     }
@@ -2581,9 +2590,9 @@ impl<'a> Checker<'a, '_> {
                                                     );
                                                 }
                                                 if !fb_is_abstract && !g.is_abstract {
-                                                    let versions =
-                                                        &mut self.families[iface_fam.0 as usize]
-                                                            .versions;
+                                                    let versions = &mut self.families
+                                                        [iface_fam.0 as usize]
+                                                        .versions;
                                                     if !versions.iter().any(|&(b, _)| b == block_id)
                                                     {
                                                         versions
@@ -2624,9 +2633,9 @@ impl<'a> Checker<'a, '_> {
                                                     );
                                                 }
                                                 if !fb_is_abstract && !s.is_abstract {
-                                                    let versions =
-                                                        &mut self.families[iface_fam.0 as usize]
-                                                            .versions;
+                                                    let versions = &mut self.families
+                                                        [iface_fam.0 as usize]
+                                                        .versions;
                                                     if !versions.iter().any(|&(b, _)| b == block_id)
                                                     {
                                                         versions

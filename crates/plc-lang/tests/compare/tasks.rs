@@ -22,7 +22,7 @@ use plc_vm::{Artifact, Block, Elementary, IoBytes, Machine, TaskState, Value as 
 
 use crate::blocks;
 use crate::generator::Rng;
-use crate::interpreter::V;
+use crate::interpreter::{link_from_start, LinkPath, LinkRoot, V};
 use crate::numbers::{compares, nearest, power, power32, wrap};
 use crate::{file, is_same, standard, SCAN_NS};
 
@@ -50,6 +50,8 @@ enum Root {
 struct PlaceRef {
     root: Root,
     path: Vec<usize>,
+    name: String,
+    block: Option<usize>,
 }
 
 struct Frame {
@@ -123,6 +125,8 @@ fn start_value(checked: &Checked, ty: TypeId, start: &Start) -> V {
         V::List(list)
     };
     match (checked.types.get(ty), start) {
+        (Type::Interface(_), Start::Link(link)) => V::Link(Some(link_from_start(checked, link))),
+        (Type::Interface(_), _) => V::Link(None),
         (_, Start::Value(value)) => single_value(value),
         (Type::Elementary(Elementary::Bool), _) => V::Bool(false),
         (Type::Elementary(Elementary::Real), _) => V::Real(0.0),
@@ -156,7 +160,6 @@ fn start_value(checked: &Checked, ty: TypeId, start: &Start) -> V {
             list.resize_with(count, || start_value(checked, *element, &Start::Default));
             V::List(list)
         }
-        (Type::Interface(_), _) => V::Int(0),
         (Type::Unknown, _) => panic!("type with an error"),
     }
 }
@@ -389,12 +392,21 @@ impl<'a> TaskWorker<'a> {
         }
     }
 
-    fn part(of: &PlaceRef, position: usize) -> PlaceRef {
+    fn block_of(&self, ty: TypeId) -> Option<usize> {
+        match self.checked.types.get(ty) {
+            Type::Block(pou, _) => Some(pou.0 as usize),
+            _ => None,
+        }
+    }
+
+    fn part(of: &PlaceRef, position: usize, name: &str, block: Option<usize>) -> PlaceRef {
         let mut path = of.path.clone();
         path.push(position);
         PlaceRef {
             root: of.root,
             path,
+            name: format!("{}{name}", of.name),
+            block,
         }
     }
 
@@ -407,22 +419,29 @@ impl<'a> TaskWorker<'a> {
             return PlaceRef {
                 root: Root::Io(address),
                 path: Vec::new(),
+                name: variable.name.clone(),
+                block: None,
             };
         }
+        let block = self.block_of(variable.ty);
         let keeps = matches!(variable.class, Class::Var | Class::Input | Class::Output);
         match (&pou.kind, variable.class) {
             (_, Class::InOut) => frame.in_outs[&i].clone(),
             (PouKind::FunctionBlock, _) if keeps => {
                 let this = frame.this.as_ref().expect("FB instance");
-                Self::part(this, i)
+                Self::part(this, i, &format!(".{}", variable.name), block)
             }
             (PouKind::Program, Class::Var) => PlaceRef {
                 root: Root::Program(frame.pou, i),
                 path: Vec::new(),
+                name: format!("{}.{}", pou.name, variable.name),
+                block,
             },
             _ => PlaceRef {
                 root: Root::Local(current, i),
                 path: Vec::new(),
+                name: String::new(),
+                block,
             },
         }
     }
@@ -437,6 +456,8 @@ impl<'a> TaskWorker<'a> {
                     PlaceRef {
                         root,
                         path: Vec::new(),
+                        name: variable.name.clone(),
+                        block: self.block_of(variable.ty),
                     },
                     variable.ty,
                 )
@@ -456,6 +477,8 @@ impl<'a> TaskWorker<'a> {
                     PlaceRef {
                         root,
                         path: Vec::new(),
+                        name: format!("{}.{}", p.name, variable.name),
+                        block: self.block_of(variable.ty),
                     },
                     variable.ty,
                 )
@@ -464,6 +487,8 @@ impl<'a> TaskWorker<'a> {
                 PlaceRef {
                     root: Root::Io(address),
                     path: Vec::new(),
+                    name: String::new(),
+                    block: None,
                 },
                 place.ty,
             ),
@@ -473,16 +498,24 @@ impl<'a> TaskWorker<'a> {
             match (step, types.get(ty)) {
                 (Step::Member(i), of) => {
                     let i = *i as usize;
-                    ty = match of {
-                        Type::Structure(s) => s.members[i].ty,
-                        Type::Block(pou, _) => self.checked.pous[pou.0 as usize].variables[i].ty,
-                        Type::StandardBlock(block) => TypeId::of(block.members()[i].ty),
+                    let (member_name, next_ty) = match of {
+                        Type::Structure(s) => (s.members[i].name.as_str(), s.members[i].ty),
+                        Type::Block(pou, _) => {
+                            let v = &self.checked.pous[pou.0 as usize].variables[i];
+                            (v.name.as_str(), v.ty)
+                        }
+                        Type::StandardBlock(block) => {
+                            let m = &block.members()[i];
+                            (m.name, TypeId::of(m.ty))
+                        }
                         _ => panic!("member of non-composite"),
                     };
-                    found = Self::part(&found, i);
+                    ty = next_ty;
+                    found = Self::part(&found, i, &format!(".{member_name}"), self.block_of(ty));
                 }
                 (Step::Index(indexes), Type::Array { bounds, element }) => {
                     let mut number = 0usize;
+                    let mut names = Vec::new();
                     for (index, (low, high)) in indexes.iter().zip(bounds) {
                         let V::Int(value) = self.value(index)? else {
                             panic!("non-integer index");
@@ -493,9 +526,15 @@ impl<'a> TaskWorker<'a> {
                             )));
                         }
                         number = number * (high - low + 1) as usize + (value as i32 - low) as usize;
+                        names.push(value.to_string());
                     }
-                    found = Self::part(&found, number);
                     ty = *element;
+                    found = Self::part(
+                        &found,
+                        number,
+                        &format!("[{}]", names.join(",")),
+                        self.block_of(ty),
+                    );
                 }
                 _ => panic!("index on non-array"),
             }
@@ -727,7 +766,7 @@ impl<'a> TaskWorker<'a> {
             (Target::Function(pou), _) => self.run_pou(pou.0 as usize, None, in_outs, inputs)?,
             (Target::Block(..) | Target::Standard(..), Some((this, ty))) => {
                 for (i, value) in inputs {
-                    self.set(&Self::part(&this, i), value);
+                    self.set(&Self::part(&this, i, "", None), value);
                 }
                 if let Target::Block(pou, _) = &call.target {
                     self.run_pou(pou.0 as usize, Some(this.clone()), in_outs, Vec::new())?;
@@ -792,10 +831,44 @@ impl<'a> TaskWorker<'a> {
 
     fn value(&mut self, e: &'a Expression) -> WorkerResult<V> {
         Ok(match &e.kind {
-            ExpressionKind::Const(v) => single_value(v),
+            ExpressionKind::Const(v) => {
+                if matches!(self.checked.types.get(e.ty), Type::Interface(_)) {
+                    V::Link(None)
+                } else {
+                    single_value(v)
+                }
+            }
             ExpressionKind::Load(place) => self.read(place)?,
-            ExpressionKind::Link(_) | ExpressionKind::Cast(_) => {
-                todo!("interface values in compare task interpreter")
+            ExpressionKind::Link(place) => {
+                let target = self.place(place)?;
+                let block = target.block.expect("an instance for interface link");
+                let root = match target.root {
+                    Root::Global(i) => LinkRoot::Global(i),
+                    Root::Program(p, i) => LinkRoot::Program(p, i),
+                    Root::Local(f, i) => LinkRoot::Local(f, i),
+                    Root::Io(_) => panic!("interface link to IO address"),
+                };
+                V::Link(Some(LinkPath {
+                    root,
+                    path: target.path,
+                    name: target.name,
+                    block,
+                }))
+            }
+            ExpressionKind::Cast(inner) => {
+                let value = self.value(inner)?;
+                let Type::Interface(target) = self.checked.types.get(e.ty) else {
+                    panic!("cast to non-interface");
+                };
+                match value {
+                    V::Link(Some(link))
+                        if self.checked.is_a(PouId(link.block as u32), target.pou) =>
+                    {
+                        V::Link(Some(link))
+                    }
+                    V::Link(_) => V::Link(None),
+                    other => panic!("cast of {other:?}"),
+                }
             }
             ExpressionKind::Negate(inner) => match self.value(inner)? {
                 V::Real(v) => V::Real(-v),
@@ -896,6 +969,8 @@ impl<'a> TaskWorker<'a> {
             (V::Text(a), op, V::Text(b)) => V::Bool(compares(op, Some(a.cmp(&b)))),
             (V::Real(a), op, V::Real(b)) => V::Bool(compares(op, a.partial_cmp(&b))),
             (V::Lreal(a), op, V::Lreal(b)) => V::Bool(compares(op, a.partial_cmp(&b))),
+            (V::Link(a), Equal, V::Link(b)) => V::Bool(a == b),
+            (V::Link(a), NotEqual, V::Link(b)) => V::Bool(a != b),
             (a, op, b) => panic!("{a:?} {op:?} {b:?}"),
         })
     }

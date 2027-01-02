@@ -1,5 +1,5 @@
 (* A line of eight devices: a drive at the infeed, three belts, a drive on an incline, and three
-   belts more. Two kinds of devices, and one loop for what they have in common.
+   belts more. Two kinds of devices, an ARRAY OF Device, and one loop for all of them.
 
    Build, then run on the simulator:
      plcctl build examples/device-line
@@ -31,6 +31,9 @@ VAR
     RunLine : BOOL;
     Infeed, Incline : Drive;
     Belts : ARRAY[1..6] OF Belt; // in the direction of the parts
+    Line : ARRAY[1..8] OF Device := [Main.Infeed, Main.Belts[1], Main.Belts[2], Main.Belts[3], Main.Incline, Main.Belts[4], Main.Belts[5], Main.Belts[6]];
+    SpeedDev : SpeedDevice;
+    RunningDrives : INT;
     NextRuns, AnyFault : BOOL;
     i : INT;
     SafetyAlarm : ALARM := (Text := 'The safety relay is off', Class := AlarmClass#Info);
@@ -64,41 +67,25 @@ END_VAR
     Infeed.Speed := INT_TO_REAL(InfeedSpeed) / 300.0;
     Incline.Speed := INT_TO_REAL(InclineSpeed) / 300.0;
 
-    // From the last to the first. What is behind the last belt always takes the parts.
+    // From the last to the first: one loop for all devices through the Device interface.
+    // What is behind the last belt always takes the parts.
     NextRuns := TRUE;
     AnyFault := FALSE;
-    FOR i := 6 TO 4 BY -1 DO
-        StepDevice(
-            RunLine := RunLine,
-            Reset := ResetPressed,
-            Device := Belts[i],
-            NextRuns := NextRuns,
-            AnyFault := AnyFault
-        );
+    RunningDrives := 0;
+    FOR i := 8 TO 1 BY -1 DO
+        IF RunLine AND NextRuns THEN
+            Line[i].Start();
+        ELSE
+            Line[i].Stop();
+        END_IF;
+        Line[i].Run(Reset := ResetPressed);
+        NextRuns := Line[i].State = DeviceState#Running;
+        AnyFault := AnyFault OR Line[i].State = DeviceState#Faulted;
+        SpeedDev ?= Line[i];
+        IF SpeedDev <> NULL AND SpeedDev.AtSpeed THEN
+            RunningDrives := RunningDrives + 1;
+        END_IF;
     END_FOR;
-    StepDevice(
-        RunLine := RunLine,
-        Reset := ResetPressed,
-        Device := Incline,
-        NextRuns := NextRuns,
-        AnyFault := AnyFault
-    );
-    FOR i := 3 TO 1 BY -1 DO
-        StepDevice(
-            RunLine := RunLine,
-            Reset := ResetPressed,
-            Device := Belts[i],
-            NextRuns := NextRuns,
-            AnyFault := AnyFault
-        );
-    END_FOR;
-    StepDevice(
-        RunLine := RunLine,
-        Reset := ResetPressed,
-        Device := Infeed,
-        NextRuns := NextRuns,
-        AnyFault := AnyFault
-    );
 
     %QX0.0 := Belts[1].On;
     %QX0.1 := Belts[2].On;

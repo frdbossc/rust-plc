@@ -458,7 +458,7 @@ impl<'a> Checker<'a, '_> {
                         format!("'{block_name}' does not implement interface '{iface_name}'"),
                     ));
                 }
-                // R-18.2.7: giving an instance as a start value counts for W0102.
+                // Giving an instance as a start value counts for W0102.
                 let target_var = match program {
                     None => VarRef::Global(var_idx),
                     Some(prog) => VarRef::Local(prog.0 as usize, var_idx),

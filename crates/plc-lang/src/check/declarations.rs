@@ -9,7 +9,9 @@ use super::alarms::ALARM_EXAMPLE;
 use super::*;
 use crate::ast::{Declaration, Part, Section, TypeBody, TypeExpr};
 use crate::stdlib::{is_standard, split_conversion};
-use crate::types::{Enumeration, InterfaceType, Layout, Member, Packer, Positions, Structure, Type};
+use crate::types::{
+    Enumeration, InterfaceType, Layout, Member, Packer, Positions, Structure, Type,
+};
 
 /// Names of types that people bring from TIA and TwinCAT.
 const FOREIGN_TYPES: &[(&str, &str)] = &[
@@ -288,9 +290,7 @@ impl<'a> Checker<'a, '_> {
         let in_interface = self.pou.is_some_and(|p| match self.pous[p].role {
             PouRole::Method { owner, .. }
             | PouRole::PropertyGet { owner, .. }
-            | PouRole::PropertySet { owner, .. } => {
-                self.pous[owner.0 as usize].interface.is_some()
-            }
+            | PouRole::PropertySet { owner, .. } => self.pous[owner.0 as usize].interface.is_some(),
             PouRole::TopLevel => false,
         });
         let allowed = if in_interface {

@@ -582,9 +582,7 @@ impl<'a> Checker<'a, '_> {
                                             }
                                         };
                                     }
-                                    return Err(
-                                        self.no_member(member_name, prefix_found.place.ty)
-                                    );
+                                    return Err(self.no_member(member_name, prefix_found.place.ty));
                                 }
                                 Type::Block(pou_id, _) => {
                                     let block_pou = pou_id.0 as usize;

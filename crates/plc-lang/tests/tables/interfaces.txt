@@ -1,0 +1,342 @@
+# Chapter 18: interfaces. Worked out by hand.
+
+=== interface dispatch through an array of devices
+INTERFACE Device
+METHOD Step : INT VAR_INPUT n : INT; END_VAR END_METHOD
+PROPERTY Value : INT GET END_GET SET END_SET END_PROPERTY
+END_INTERFACE
+FUNCTION_BLOCK Counter IMPLEMENTS Device
+VAR v : INT; END_VAR
+METHOD Step : INT VAR_INPUT n : INT; END_VAR v := v + n; Step := v; END_METHOD
+PROPERTY Value : INT GET Value := v; END_GET SET v := Value; END_SET END_PROPERTY
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Doubler IMPLEMENTS Device
+VAR v : INT; END_VAR
+METHOD Step : INT VAR_INPUT n : INT; END_VAR v := v + 2 * n; Step := v; END_METHOD
+PROPERTY Value : INT GET Value := v; END_GET SET v := Value * 10; END_SET END_PROPERTY
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR
+    a : Counter;
+    b : Doubler;
+    c : Counter;
+    Line : ARRAY[1..3] OF Device := [Main.a, Main.b, Main.c];
+    i, sum : INT;
+END_VAR
+FOR i := 1 TO 3 DO
+    Line[i].Value := i;
+    sum := sum + Line[i].Step(i);
+END_FOR;
+END_PROGRAM
+@then Main.a.v = 2
+@then Main.b.v = 24
+@then Main.c.v = 6
+@then Main.sum = 32
+@then Main.Line[1] = Main.a
+@then Main.Line[2] = Main.b
+@then Main.Line[3] = Main.c
+
+=== diamond inheritance and shared methods across interfaces
+INTERFACE Top
+METHOD Tag : INT END_METHOD
+END_INTERFACE
+INTERFACE BranchA EXTENDS Top
+METHOD L : INT END_METHOD
+END_INTERFACE
+INTERFACE BranchB EXTENDS Top
+METHOD R : INT END_METHOD
+END_INTERFACE
+INTERFACE Both EXTENDS BranchA, BranchB
+METHOD B : INT END_METHOD
+END_INTERFACE
+INTERFACE Unrelated
+METHOD Tag : INT END_METHOD
+END_INTERFACE
+FUNCTION_BLOCK Widget IMPLEMENTS Both, Unrelated
+VAR n : INT := 1; END_VAR
+METHOD Tag : INT n := n + 1; Tag := n; END_METHOD
+METHOD L : INT L := 10; END_METHOD
+METHOD R : INT R := 20; END_METHOD
+METHOD B : INT B := 30; END_METHOD
+END_FUNCTION_BLOCK
+FUNCTION TakeTop : INT VAR_INPUT t : Top; END_VAR TakeTop := t.Tag(); END_FUNCTION
+PROGRAM Main
+VAR
+    w : Widget;
+    b : Both := Main.w;
+    l : BranchA;
+    r : BranchB;
+    t : Top;
+    u : Unrelated;
+    s : INT;
+END_VAR
+l := b;
+r := b;
+t := l;
+u := w;
+s := b.B() + l.L() + r.R() + t.Tag() + u.Tag() + TakeTop(b) + TakeTop(w);
+END_PROGRAM
+@then Main.w.n = 5
+@then Main.s = 74
+@then Main.t = Main.w
+@then Main.u = Main.w
+
+=== base methods, abstract blocks and overrides serving an interface
+INTERFACE Runner
+METHOD Run : INT END_METHOD
+PROPERTY Bonus : INT GET END_GET END_PROPERTY
+END_INTERFACE
+FUNCTION_BLOCK ABSTRACT Base IMPLEMENTS Runner
+METHOD Run : INT Run := Factor() * 10; END_METHOD
+METHOD PROTECTED ABSTRACT Factor : INT END_METHOD
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Sub EXTENDS Base
+METHOD PROTECTED OVERRIDE Factor : INT Factor := 2; END_METHOD
+PROPERTY Bonus : INT GET Bonus := 5; END_GET END_PROPERTY
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Sub2 EXTENDS Sub
+METHOD PROTECTED OVERRIDE Factor : INT Factor := 3; END_METHOD
+PROPERTY OVERRIDE Bonus : INT GET Bonus := SUPER.Bonus + 4; END_GET END_PROPERTY
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR
+    x : Sub;
+    y : Sub2;
+    list : ARRAY[1..2] OF Runner := [Main.x, Main.y];
+    i, total : INT;
+END_VAR
+FOR i := 1 TO 2 DO
+    total := total + list[i].Run() + list[i].Bonus;
+END_FOR;
+END_PROGRAM
+@then Main.total = 64
+
+=== cast with ?= and comparisons = and <>
+INTERFACE Device
+METHOD Id : INT END_METHOD
+END_INTERFACE
+INTERFACE Heated EXTENDS Device
+METHOD Heat : INT END_METHOD
+END_INTERFACE
+INTERFACE Cooled EXTENDS Device
+METHOD Cool : INT END_METHOD
+END_INTERFACE
+FUNCTION_BLOCK Motor IMPLEMENTS Device
+METHOD Id : INT Id := 1; END_METHOD
+METHOD IsMe : BOOL VAR_INPUT d : Device; END_VAR IsMe := d = THIS; END_METHOD
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Oven IMPLEMENTS Heated
+METHOD Id : INT Id := 2; END_METHOD
+METHOD Heat : INT Heat := 20; END_METHOD
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Unit IMPLEMENTS Heated, Cooled
+METHOD Id : INT Id := 3; END_METHOD
+METHOD Heat : INT Heat := 30; END_METHOD
+METHOD Cool : INT Cool := 300; END_METHOD
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR
+    m : Motor;
+    o : Oven;
+    u : Unit;
+    d, e : Device;
+    h : Heated;
+    c : Cooled;
+    r, flags : INT;
+END_VAR
+// Both NULL
+IF d = e AND d = NULL THEN flags := flags + 1; END_IF;
+// Cast NULL -> NULL
+h ?= d;
+IF h = NULL THEN flags := flags + 2; END_IF;
+// Cast Motor -> Heated fails (NULL)
+d := m;
+IF d <> NULL AND d = m AND m.IsMe(d) THEN flags := flags + 4; END_IF;
+h ?= d;
+IF h = NULL THEN flags := flags + 8; END_IF;
+// Cast Oven -> Heated succeeds
+d := o;
+h ?= d;
+IF h <> NULL AND h = d AND h = o THEN
+    flags := flags + 16;
+    r := r + h.Heat();
+END_IF;
+// Cross-cast Unit from Heated to Cooled succeeds
+d := u;
+h ?= d;
+c ?= h;
+IF c <> NULL AND c = d THEN
+    flags := flags + 32;
+    r := r + h.Heat() + c.Cool();
+END_IF;
+END_PROGRAM
+@then Main.flags = 63
+@then Main.r = 350
+@then Main.d = Main.u
+@then Main.h = Main.u
+@then Main.c = Main.u
+@then Main.e = NULL
+
+=== a function in the arguments mutates the interface variable d
+INTERFACE Device
+METHOD Hit : INT VAR_INPUT v : INT; END_VAR END_METHOD
+PROPERTY Val : INT GET END_GET SET END_SET END_PROPERTY
+END_INTERFACE
+FUNCTION_BLOCK Box IMPLEMENTS Device
+VAR_OUTPUT Hits, Last, SetVal : INT; END_VAR
+METHOD Hit : INT VAR_INPUT v : INT; END_VAR Hits := Hits + 1; Last := v; Hit := v * 10; END_METHOD
+PROPERTY Val : INT GET Val := SetVal; END_GET SET SetVal := Val; END_SET END_PROPERTY
+END_FUNCTION_BLOCK
+FUNCTION Swap : INT
+VAR_IN_OUT cur : Device; END_VAR
+VAR_INPUT next : Device; val : INT; END_VAR
+cur := next;
+Swap := val;
+END_FUNCTION
+PROGRAM Main
+VAR
+    a, b : Box;
+    d : Device := Main.a;
+    r : INT;
+END_VAR
+// d is dereferenced once BEFORE Swap(d, b, 7) runs: a.Hit(7) runs, and d becomes b.
+r := d.Hit(Swap(d, b, 7));
+// For property SET, the value runs FIRST (R-17.2.1): Swap(d, a, 9) runs before d is read, so a.Val := 9.
+d.Val := Swap(d, a, 9);
+END_PROGRAM
+@then Main.r = 70
+@then Main.a.Hits = 1
+@then Main.a.Last = 7
+@then Main.b.Hits = 0
+@then Main.a.SetVal = 9
+@then Main.b.SetVal = 0
+@then Main.d = Main.a
+
+=== calling a method on a NULL interface stops with F0006 before arguments run
+INTERFACE Device
+METHOD Hit : INT VAR_INPUT v : INT; END_VAR END_METHOD
+END_INTERFACE
+FUNCTION_BLOCK Box IMPLEMENTS Device
+METHOD Hit : INT VAR_INPUT v : INT; END_VAR Hit := v; END_METHOD
+END_FUNCTION_BLOCK
+FUNCTION Boom : INT
+VAR z : INT; END_VAR
+Boom := 1 / z;
+END_FUNCTION
+PROGRAM Main
+VAR
+    b : Box;
+    d : Device;
+    r : INT;
+END_VAR
+r := d.Hit(Boom());
+END_PROGRAM
+@stops F0006:
+
+=== reading a property on a NULL interface stops with F0006
+INTERFACE Device
+PROPERTY Val : INT GET END_GET END_PROPERTY
+END_INTERFACE
+FUNCTION_BLOCK Box IMPLEMENTS Device
+PROPERTY Val : INT GET Val := 1; END_GET END_PROPERTY
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR
+    b : Box;
+    d : Device;
+    r : INT;
+END_VAR
+r := d.Val;
+END_PROGRAM
+@stops F0006:
+
+=== writing a property on a NULL interface stops with F0006
+INTERFACE Device
+PROPERTY Val : INT GET END_GET SET END_SET END_PROPERTY
+END_INTERFACE
+FUNCTION_BLOCK Box IMPLEMENTS Device
+VAR v : INT; END_VAR
+PROPERTY Val : INT GET Val := v; END_GET SET v := Val; END_SET END_PROPERTY
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR
+    b : Box;
+    d : Device;
+END_VAR
+d.Val := 5;
+END_PROGRAM
+@stops F0006:
+
+=== writing a property on a NULL interface evaluates the value before F0006
+INTERFACE Device
+PROPERTY Val : INT GET END_GET SET END_SET END_PROPERTY
+END_INTERFACE
+FUNCTION_BLOCK Box IMPLEMENTS Device
+VAR v : INT; END_VAR
+PROPERTY Val : INT GET Val := v; END_GET SET v := Val; END_SET END_PROPERTY
+END_FUNCTION_BLOCK
+FUNCTION Boom : INT
+VAR z : INT; END_VAR
+Boom := 1 / z;
+END_FUNCTION
+PROGRAM Main
+VAR
+    b : Box;
+    d : Device;
+END_VAR
+d.Val := Boom();
+END_PROGRAM
+@stops F0002: division by zero
+
+=== online change keeps or clears interface variables
+INTERFACE Device
+METHOD Tick : INT END_METHOD
+END_INTERFACE
+FUNCTION_BLOCK Keep IMPLEMENTS Device
+VAR n : INT; END_VAR
+METHOD Tick : INT n := n + 1; Tick := n; END_METHOD
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Drop IMPLEMENTS Device
+VAR n : INT; END_VAR
+METHOD Tick : INT n := n + 10; Tick := n; END_METHOD
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR
+    k : Keep;
+    x : Drop;
+    a, b : Device;
+    s : INT;
+END_VAR
+IF a = NULL THEN a := k; END_IF;
+IF b = NULL THEN b := x; END_IF;
+s := a.Tick() + b.Tick();
+END_PROGRAM
+@scans 1
+@then Main.s = 11
+@then Main.a = Main.k
+@then Main.b = Main.x
+@change
+INTERFACE Device
+METHOD Tick : INT END_METHOD
+END_INTERFACE
+FUNCTION_BLOCK Keep IMPLEMENTS Device
+VAR pad : DINT; n : INT; END_VAR
+METHOD Tick : INT n := n + 2; Tick := n; END_METHOD
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Drop
+VAR n : INT; END_VAR
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR
+    k : Keep;
+    x : Drop;
+    a, b : Device;
+    s : INT;
+END_VAR
+IF a <> NULL THEN s := a.Tick(); END_IF;
+END_PROGRAM
+@scans 1
+@then Main.s = 3
+@then Main.a = Main.k
+@then Main.b = NULL
+

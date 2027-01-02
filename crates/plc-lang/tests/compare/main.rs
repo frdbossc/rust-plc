@@ -59,6 +59,7 @@ fn is_same(value: &V, other: &Value) -> bool {
         (V::Real(a), Value::Real(b)) => a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
         (V::Lreal(a), Value::Lreal(b)) => a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
         (V::Text(a), Value::Text(b)) => a == b,
+        (V::Link(a), Value::Path(b)) => a.as_ref().map(|p| p.name.as_str()) == b.as_deref(),
         _ => false,
     }
 }

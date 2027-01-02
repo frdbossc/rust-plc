@@ -106,6 +106,8 @@ One pull request for each step. The numbers are those of section 20 of the desig
 
 ### 3.1 and 3.2 Interfaces
 
+**Done** on `feat/step-3`: memory layout, `.plcb` v8, retain v4, online-change translation, API/MCP/OPC UA/scenarios, and the full chapter 18 checker, emitter, `?=`, `F0006`, second interpreter, independent Python generator (`objects.py`), compiled online-change tests, and `examples/device-line/`.
+
 **Build** the form of references and interfaces in memory, their place in `Symbols`, the translation at an online change, and what the API, scenarios, OPC UA and the trace show (a path, or `NULL`). Then the checker and emitter for chapter 18, `?=` and F0006.
 
 This is the most dangerous step: here a value in memory decides which code runs and which memory it changes.

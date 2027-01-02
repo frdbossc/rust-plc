@@ -5,8 +5,36 @@ TYPE
     DeviceState : (Stopped, Starting, Running, Faulted);
 END_TYPE
 
+// What the main loop needs from every device in the line, regardless of its kind.
+INTERFACE Device
+    METHOD Start
+    END_METHOD
+
+    METHOD Stop
+    END_METHOD
+
+    METHOD Run
+    VAR_INPUT
+        Reset : BOOL; // on for one scan
+    END_VAR
+    END_METHOD
+
+    PROPERTY State : DeviceState
+    GET
+    END_GET
+    END_PROPERTY
+END_INTERFACE
+
+// A device with a speed controller, reached from a Device reference with ?=.
+INTERFACE SpeedDevice EXTENDS Device
+    PROPERTY AtSpeed : BOOL
+    GET
+    END_GET
+    END_PROPERTY
+END_INTERFACE
+
 // ABSTRACT: there is no device that is only this. It needs IsRunning from a block that extends it.
-FUNCTION_BLOCK ABSTRACT BaseDevice
+FUNCTION_BLOCK ABSTRACT BaseDevice IMPLEMENTS Device
 VAR_INPUT
     StartTime : TIME := T#3s; // so long it may take to start
     StopTime : TIME := T#2s; // and to stop
@@ -99,7 +127,7 @@ END_METHOD
 END_FUNCTION_BLOCK
 
 // A motor on a drive with a speed.
-FUNCTION_BLOCK Drive EXTENDS BaseDevice
+FUNCTION_BLOCK Drive EXTENDS BaseDevice IMPLEMENTS SpeedDevice
 VAR_INPUT
     Speed : REAL; // measured, in %
     Wanted : REAL := 50.0; // in %
@@ -125,25 +153,10 @@ END_VAR
     SUPER.Run(Reset := Reset);
     Setpoint := SEL(On, 0.0, Wanted);
 END_METHOD
-END_FUNCTION_BLOCK
 
-(* One device of the line, of any kind. It starts when everything behind it runs, and stops when
-   something behind it stops. So nothing runs onto a belt that stands still. *)
-FUNCTION StepDevice
-VAR_INPUT
-    RunLine, Reset : BOOL;
-END_VAR
-VAR_IN_OUT
-    Device : BaseDevice;
-    NextRuns : BOOL; // in: the device behind it. Out: this one
-    AnyFault : BOOL;
-END_VAR
-    IF RunLine AND NextRuns THEN
-        Device.Start();
-    ELSE
-        Device.Stop();
-    END_IF;
-    Device.Run(Reset := Reset);
-    NextRuns := Device.State = DeviceState#Running;
-    AnyFault := AnyFault OR Device.State = DeviceState#Faulted;
-END_FUNCTION
+PROPERTY AtSpeed : BOOL
+GET
+    AtSpeed := State = DeviceState#Running AND Speed > 0.9 * Wanted;
+END_GET
+END_PROPERTY
+END_FUNCTION_BLOCK

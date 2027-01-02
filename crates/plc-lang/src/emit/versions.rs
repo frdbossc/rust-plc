@@ -218,6 +218,14 @@ impl Tables {
         version.copied().or(callee.known)
     }
 
+    /// The declared POU of a family, for when a CALL_V family has no concrete versions.
+    fn declared(&self, callee: Callee) -> Option<PouId> {
+        callee
+            .family
+            .and_then(|id| self.families.get(&id))
+            .and_then(|entry| entry.declared)
+    }
+
     /// The blocks with a number, in that order.
     pub fn numbered(&self) -> Vec<PouId> {
         let mut blocks: Vec<(u16, PouId)> = self.blocks.iter().map(|(b, n)| (*n, *b)).collect();
@@ -307,8 +315,11 @@ pub fn totals(
     let mut known: HashMap<Node, usize> = nodes.iter().copied().zip(0..).collect();
     // For each node its callees, each with what stands behind it in `Cost::calls`.
     let mut calls: Vec<Vec<(usize, u32, bool)>> = Vec::new();
+    // Minimum callee ref slots needed by CALL_V families with zero concrete versions.
+    let mut empty_refs: Vec<usize> = Vec::new();
     while let Some(&(this, pou)) = nodes.get(calls.len()) {
         let mut own = Vec::new();
+        let mut min_refs = 0usize;
         for (&callee, &(by, is_reached)) in &costs[pou].calls {
             let version = |block: PouId| {
                 let version = tables.version(callee, block);
@@ -329,6 +340,16 @@ pub fn totals(
                     fitting.filter_map(version).collect()
                 }
             };
+            if targets.is_empty() {
+                if let Some(declared) = tables.declared(callee) {
+                    let in_outs = checked.pous[declared.0 as usize]
+                        .variables
+                        .iter()
+                        .filter(|v| v.class == crate::tree::Class::InOut)
+                        .count();
+                    min_refs = min_refs.max(in_outs);
+                }
+            }
             for target in targets {
                 let number = *known.entry(target).or_insert_with(|| {
                     nodes.push(target);
@@ -338,6 +359,7 @@ pub fn totals(
             }
         }
         calls.push(own);
+        empty_refs.push(min_refs);
     }
 
     let edges: Vec<Vec<usize>> = calls
@@ -349,7 +371,7 @@ pub fn totals(
     let mut is_ring = vec![false; nodes.len()];
     for &node in &components.order {
         let cost = &costs[nodes[node].1];
-        let (mut bytes, mut refs) = (cost.window, 0);
+        let (mut bytes, mut refs) = (cost.window, empty_refs[node]);
         for &(to, by, _) in &calls[node] {
             if components.of[node] == components.of[to] {
                 is_ring[node] = true;
@@ -380,7 +402,7 @@ pub fn totals(
             seen[node] = (true, before.1 || is_reached);
             let pou = nodes[node].1;
             total.comes_back |= is_ring[node];
-            most_refs = most_refs.max(costs[pou].refs);
+            most_refs = most_refs.max(costs[pou].refs + empty_refs[node]);
             if is_reached {
                 let bits = total.written.iter_mut().zip(&written[pou]);
                 bits.for_each(|(all, bits)| *all |= bits);

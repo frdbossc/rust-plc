@@ -71,13 +71,21 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
                         .map(|n| n.text.to_ascii_uppercase())
                         .collect(),
                 );
-                top_locations.push((iface_idx, file, iface.name.span, iface.name.text.to_string()));
+                top_locations.push((
+                    iface_idx,
+                    file,
+                    iface.name.span,
+                    iface.name.text.to_string(),
+                ));
                 for method in &iface.methods {
                     let Some((_, made_m)) = pous.next() else {
                         return Some((
                             file,
                             method.name.span,
-                            format!("METHOD '{}' of INTERFACE '{}' is missing", method.name.text, iface.name.text),
+                            format!(
+                                "METHOD '{}' of INTERFACE '{}' is missing",
+                                method.name.text, iface.name.text
+                            ),
                         ));
                     };
                     let PouRole::Method { owner, .. } = made_m.role else {
@@ -91,7 +99,10 @@ pub fn missing(parsed: &[Parsed], checked: &Checked) -> Option<Missing> {
                         return Some((
                             file,
                             method.name.span,
-                            format!("METHOD '{}' of INTERFACE '{}' is malformed", method.name.text, iface.name.text),
+                            format!(
+                                "METHOD '{}' of INTERFACE '{}' is malformed",
+                                method.name.text, iface.name.text
+                            ),
                         ));
                     }
                     if let Some(err) = check_pou(

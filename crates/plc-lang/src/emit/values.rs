@@ -98,7 +98,9 @@ impl<'a> Emitter<'a> {
             ExpressionKind::Load(place) | ExpressionKind::Link(place) => {
                 place.steps.iter().any(|step| match step {
                     Step::Member(_) => false,
-                    Step::Index(indexes) => indexes.iter().any(|i| integer_value(types, i).is_none()),
+                    Step::Index(indexes) => {
+                        indexes.iter().any(|i| integer_value(types, i).is_none())
+                    }
                 })
             }
             ExpressionKind::Chain { rest, .. } => rest.iter().any(|link| {

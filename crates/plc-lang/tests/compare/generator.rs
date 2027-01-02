@@ -56,6 +56,8 @@ enum Ty {
     Array(Vec<(i32, i32)>, Box<Ty>),
     /// Position in `Gen::pous`.
     Block(usize),
+    /// Position in `Gen::interfaces`.
+    Interface(usize),
     Std(Block),
 }
 
@@ -134,10 +136,19 @@ struct Method {
     head: String,
 }
 
+/// An INTERFACE with its bases and members.
+#[derive(Clone)]
+struct Interface {
+    name: String,
+    extends: Vec<usize>,
+    methods: Vec<Method>,
+}
+
 /// What a block can have besides its body.
 #[derive(Clone, Default)]
 struct Shape {
     base: Option<usize>,
+    implements: Vec<usize>,
     is_abstract: bool,
     /// Its variables and those of its bases, as its methods see them.
     members: Vec<Access>,
@@ -145,10 +156,13 @@ struct Shape {
 
 struct Gen<'r> {
     rng: &'r mut Rng,
+    interfaces: Vec<Interface>,
     pous: Vec<Pou>,
     scope: Vec<Access>,
     shapes: HashMap<usize, Shape>,
     methods: Vec<Method>,
+    /// Next unique method/property number across interfaces and blocks.
+    next_method: usize,
     /// The block of which this is a method or the body.
     this: Option<usize>,
     /// Only methods with a lower number can be called here.
@@ -215,6 +229,7 @@ impl Gen<'_> {
                 format!("ARRAY[{}] OF {}", bounds.join(", "), self.name(element))
             }
             Ty::Block(i) => self.pous[*i].name.clone(),
+            Ty::Interface(i) => self.interfaces[*i].name.clone(),
             Ty::Std(block) => block.name().to_string(),
         }
     }
@@ -454,12 +469,70 @@ impl Gen<'_> {
                 self.rng.pick(&["#", "."]),
                 self.rng.pick(&COLORS)
             ),
+            Ty::Interface(_) => "NULL".to_string(),
             _ => panic!("no literal of {ty:?}"),
         }
     }
 
+    /// All interfaces that `iface` is or extends (transitive closure).
+    fn iface_all(&self, iface: usize) -> Vec<usize> {
+        let mut all = vec![iface];
+        let mut i = 0;
+        while i < all.len() {
+            for &base in &self.interfaces[all[i]].extends {
+                if !all.contains(&base) {
+                    all.push(base);
+                }
+            }
+            i += 1;
+        }
+        all
+    }
+
+    /// All interfaces implemented by `block` (through `EXTENDS` of blocks and interfaces).
+    fn block_implements(&self, block: usize) -> Vec<usize> {
+        let mut all = Vec::new();
+        for b in self.bases(block) {
+            if let Some(shape) = self.shapes.get(&b) {
+                for &iface in &shape.implements {
+                    for id in self.iface_all(iface) {
+                        if !all.contains(&id) {
+                            all.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        all
+    }
+
+    /// Whether a value of `ty` implicitly converts to `Ty::Interface(wanted)`.
+    fn fits_interface(&self, ty: &Ty, wanted: usize) -> bool {
+        match ty {
+            Ty::Interface(i) => self.iface_all(*i).contains(&wanted),
+            Ty::Block(b) => self.block_implements(*b).contains(&wanted),
+            _ => false,
+        }
+    }
+
+    /// All methods and properties of `iface` and its extended interfaces, below `self.below`.
+    fn iface_methods(&self, iface: usize) -> Vec<Method> {
+        let mut found: Vec<Method> = Vec::new();
+        for id in self.iface_all(iface) {
+            for method in &self.interfaces[id].methods {
+                if method.number < self.below && found.iter().all(|f| f.name != method.name) {
+                    found.push(method.clone());
+                }
+            }
+        }
+        found
+    }
+
     /// An expression whose type converts by itself.
     fn converting(&mut self, ty: &Ty, d: usize) -> String {
+        if let Ty::Interface(wanted) = ty {
+            return self.interface_expr(*wanted, d);
+        }
         let Ty::El(to) = ty else {
             return self.exact(ty, d);
         };
@@ -469,6 +542,51 @@ impl Gen<'_> {
             return self.exact(&Ty::El(from), d);
         }
         self.exact(ty, d)
+    }
+
+    /// An expression convertible to `Iface{wanted}`: a block instance, an interface variable
+    /// (exact or sub-interface), `NULL`, or a call returning one.
+    fn interface_expr(&mut self, wanted: usize, d: usize) -> String {
+        if self.rng.chance(15) {
+            return "NULL".to_string();
+        }
+        if d > 0 && self.rng.chance(20) {
+            if let Some(call) = self.function(&Ty::Interface(wanted), d - 1) {
+                return call;
+            }
+        }
+        // Prefer block instances (TO_REF) and interface variables (exact or widening).
+        let prefer_block = self.rng.chance(45);
+        if prefer_block {
+            let all: Vec<_> = self
+                .scope
+                .iter()
+                .filter(|a| {
+                    matches!(a.ty, Ty::Block(b) if self.block_implements(b).contains(&wanted))
+                        && a.in_out
+                })
+                .cloned()
+                .collect();
+            if !all.is_empty() {
+                let access = self.rng.pick(&all).clone();
+                let depth = usize::from(d > 0 && self.rng.chance(30));
+                return self.render(&access, depth);
+            }
+        }
+        let all: Vec<_> = self
+            .scope
+            .iter()
+            .filter(|a| {
+                self.fits_interface(&a.ty, wanted) && (!matches!(a.ty, Ty::Block(_)) || a.in_out)
+            })
+            .cloned()
+            .collect();
+        if !all.is_empty() {
+            let access = self.rng.pick(&all).clone();
+            let depth = usize::from(d > 0 && self.rng.chance(30));
+            return self.render(&access, depth);
+        }
+        "NULL".to_string()
     }
 
     /// The right side of an operation: a value or an untyped number.
@@ -577,6 +695,9 @@ impl Gen<'_> {
 
     /// An expression with this type. For a STRING, one of any length.
     fn exact(&mut self, ty: &Ty, d: usize) -> String {
+        if let Ty::Interface(wanted) = ty {
+            return self.interface_expr(*wanted, d);
+        }
         if d == 0 || self.rng.chance(25) {
             let variable = match ty {
                 Ty::Text(_) => {
@@ -816,6 +937,21 @@ impl Gen<'_> {
                 format!("({} {sign} {})", self.exact(&ty, d), self.exact(&ty, d))
             }
             7 => {
+                if !self.interfaces.is_empty() && self.rng.chance(45) {
+                    if let Some(left) = self.accesses(|a| matches!(a.ty, Ty::Interface(_))) {
+                        let Ty::Interface(wanted) = left.ty else {
+                            unreachable!()
+                        };
+                        let sign = *self.rng.pick(&compare[..2]);
+                        let a = self.render(&left, usize::from(d > 0));
+                        let b = self.interface_expr(wanted, d);
+                        return if self.rng.chance(50) {
+                            format!("({a} {sign} {b})")
+                        } else {
+                            format!("({b} {sign} {a})")
+                        };
+                    }
+                }
                 let ty = [Ty::Color, this][self.rng.below(2)].clone();
                 let sign = *self.rng.pick(&compare[..2]);
                 format!("({} {sign} {})", self.exact(&ty, d), self.exact(&ty, d))
@@ -917,9 +1053,22 @@ impl Gen<'_> {
         found
     }
 
-    /// A method of any instance that is there, of this one, or of SUPER: one that is called, and
-    /// the text in front of its name.
+    /// A method of any instance or interface that is there, of this one, or of SUPER: one that
+    /// is called, and the text in front of its name.
     fn some_method(&mut self, fits: impl Fn(&Method) -> bool) -> Option<(Method, String)> {
+        if !self.interfaces.is_empty() && self.rng.chance(40) {
+            if let Some(access) = self.accesses(|a| matches!(a.ty, Ty::Interface(_))) {
+                let Ty::Interface(iface) = access.ty else {
+                    unreachable!()
+                };
+                let mut all = self.iface_methods(iface);
+                all.retain(&fits);
+                if !all.is_empty() {
+                    let before = self.render(&access, 1) + ".";
+                    return Some((self.rng.pick(&all).clone(), before));
+                }
+            }
+        }
         let is_instance = |a: &Access| matches!(a.ty, Ty::Block(_)) && a.in_out;
         let (block, before) = match self.this {
             Some(this) if self.rng.chance(50) => match self.shapes[&this].base {
@@ -997,6 +1146,7 @@ impl Gen<'_> {
             let value = match (&ty, old) {
                 (_, Some(old)) => self.render(&old, d.min(1)),
                 (Ty::El(e), _) => self.right(*e, d),
+                (Ty::Interface(_), _) => self.converting(&ty, d),
                 _ => self.exact(&ty, d),
             };
             arguments.push((name, ":=", value));
@@ -1021,12 +1171,24 @@ impl Gen<'_> {
             if self.rng.chance(40) {
                 continue;
             }
-            let fits = |a: &Access| match (&ty, &a.ty) {
-                (Ty::El(from), Ty::El(to)) => from == to || converts(*from, *to),
-                (Ty::Text(_), Ty::Text(_)) => true,
-                (a, b) => a == b,
-            };
-            if let Some(access) = self.accesses(|a| a.write && fits(a)) {
+            let all: Vec<_> = self
+                .scope
+                .iter()
+                .filter(|a| {
+                    a.write
+                        && match (&ty, &a.ty) {
+                            (Ty::El(from), Ty::El(to)) => from == to || converts(*from, *to),
+                            (Ty::Text(_), Ty::Text(_)) => true,
+                            (Ty::Interface(from), Ty::Interface(to)) => {
+                                self.iface_all(*from).contains(to)
+                            }
+                            (a, b) => a == b,
+                        }
+                })
+                .cloned()
+                .collect();
+            if !all.is_empty() {
+                let access = self.rng.pick(&all).clone();
                 arguments.push((name, "=>", self.render(&access, d.min(2))));
             }
         }
@@ -1099,6 +1261,10 @@ impl Gen<'_> {
         types.extend(larger_types());
         types.extend(larger_types());
         types.extend([E::Real, E::Real, E::Lreal, E::Lreal].map(Ty::El));
+        for i in 0..self.interfaces.len() {
+            types.push(Ty::Interface(i));
+            types.push(Ty::Interface(i));
+        }
         let ty = self.rng.pick(&types).clone();
         let Some(to) = self.accesses(|a| a.write && a.ty == ty) else {
             return ";".to_string();
@@ -1111,18 +1277,32 @@ impl Gen<'_> {
         format!("{} := {value};", self.render(&to, 2))
     }
 
+    /// `h ?= d;` where `h` and `d` are interface variables.
+    fn interface_cast(&mut self) -> Option<String> {
+        let to = self.accesses(|a| a.write && matches!(a.ty, Ty::Interface(_)))?;
+        let from = self.accesses(|a| matches!(a.ty, Ty::Interface(_)))?;
+        Some(format!(
+            "{} ?= {};",
+            self.render(&to, 1),
+            self.render(&from, 1)
+        ))
+    }
+
     fn statement(&mut self) -> String {
         let is_deep = self.loops >= 3;
         let bool = Ty::El(E::Bool);
-        match self.rng.below(24) {
-            0..2 if !self.methods.is_empty() => {
+        match self.rng.below(25) {
+            0..2 if !self.methods.is_empty() || !self.interfaces.is_empty() => {
                 let d = self.depth();
                 let call = self.method_call(None, d).map(|call| call + ";");
                 call.unwrap_or_else(|| self.assignment())
             }
-            2 if !self.methods.is_empty() => {
+            2 if !self.methods.is_empty() || !self.interfaces.is_empty() => {
                 let text = self.property_write();
                 text.unwrap_or_else(|| self.assignment())
+            }
+            24 if !self.interfaces.is_empty() => {
+                self.interface_cast().unwrap_or_else(|| self.assignment())
             }
             0..9 => self.assignment(),
             9 => {
@@ -1314,7 +1494,7 @@ impl Gen<'_> {
 
     fn start_value(&mut self, ty: &Ty) -> Option<String> {
         Some(match ty {
-            Ty::El(_) | Ty::Text(_) | Ty::Color => self.literal(ty),
+            Ty::El(_) | Ty::Text(_) | Ty::Color | Ty::Interface(_) => self.literal(ty),
             Ty::Small => format!("(b := TRUE, a := {})", self.small(E::Int)),
             Ty::Big => format!(
                 "(m := [2(7)], s := (c := 1.5), e := {})",
@@ -1384,11 +1564,104 @@ impl Gen<'_> {
     }
 
     fn random_type(&mut self) -> Ty {
+        if !self.interfaces.is_empty() && self.rng.chance(12) {
+            return Ty::Interface(self.rng.below(self.interfaces.len()));
+        }
         if self.rng.chance(60) {
             Ty::El(*self.rng.pick(E::ALL))
         } else {
             self.rng.pick(&larger_types()).clone()
         }
+    }
+
+    /// Declares `INTERFACE`s at the start of the program.
+    fn make_interfaces(&mut self) -> String {
+        let mut text = String::new();
+        for id in 0..3 {
+            let name = format!("Iface{id}");
+            let extends = match id {
+                0 => Vec::new(),
+                1 if self.rng.chance(60) => vec![0],
+                1 => Vec::new(),
+                _ => match self.rng.below(3) {
+                    0 => vec![1],
+                    1 => vec![0, 1],
+                    _ => vec![0],
+                },
+            };
+            let mut iface_methods = Vec::new();
+            let count = if id == 0 { 2 } else { 1 + self.rng.below(2) };
+            for slot in 0..count {
+                let number = self.next_method;
+                self.next_method += 1;
+                let is_property = slot == 1 || (id > 0 && self.rng.chance(40));
+                let mut method = Method {
+                    owner: usize::MAX,
+                    number,
+                    name: format!("{}{number}", if is_property { "IProp" } else { "IMeth" }),
+                    is_property,
+                    is_abstract: false,
+                    result: (is_property || self.rng.chance(70)).then(|| self.random_type()),
+                    inputs: Vec::new(),
+                    in_outs: Vec::new(),
+                    outputs: Vec::new(),
+                    head: String::new(),
+                };
+                if !is_property {
+                    method.inputs = self.parameters("iin", 2);
+                    method.in_outs = self.parameters("iio", 1);
+                    method.outputs = self.parameters("iout", 1);
+                    let mut head = String::new();
+                    for (word, list) in [
+                        ("INPUT", &method.inputs),
+                        ("OUTPUT", &method.outputs),
+                        ("IN_OUT", &method.in_outs),
+                    ] {
+                        if !list.is_empty() {
+                            head += &format!("VAR_{word}\n");
+                            for (pname, pty) in list {
+                                head += &format!("    {pname} : {};\n", self.name(pty));
+                            }
+                            head += "END_VAR\n";
+                        }
+                    }
+                    method.head = head;
+                }
+                iface_methods.push(method);
+            }
+            let ext_str = if extends.is_empty() {
+                String::new()
+            } else {
+                let names: Vec<_> = extends
+                    .iter()
+                    .map(|&e| self.interfaces[e].name.clone())
+                    .collect();
+                format!(" EXTENDS {}", names.join(", "))
+            };
+            text += &format!("INTERFACE {name}{ext_str}\n");
+            for m in &iface_methods {
+                let result = m
+                    .result
+                    .as_ref()
+                    .map(|ty| format!(" : {}", self.name(ty)))
+                    .unwrap_or_default();
+                if m.is_property {
+                    text += &format!(
+                        "PROPERTY {}{result}\nGET\nEND_GET\nSET\nEND_SET\nEND_PROPERTY\n",
+                        m.name
+                    );
+                } else {
+                    text += &format!("METHOD {}{result}\n{}END_METHOD\n", m.name, m.head);
+                }
+            }
+            text += "END_INTERFACE\n";
+            self.interfaces.push(Interface {
+                name,
+                extends,
+                methods: iface_methods,
+            });
+        }
+        text
     }
 
     fn parameters(&mut self, prefix: &str, most: usize) -> Vec<(String, Ty)> {
@@ -1406,6 +1679,9 @@ impl Gen<'_> {
         let mut text = format!(
             "FUNCTION Change{i} : {ty}\nVAR_INPUT\n    in0 : {ty};\nEND_VAR\nVAR_OUTPUT\n    out0 : {ty};\nEND_VAR\n    out0 := g{i};\n    g{i} := in0;\n    Change{i} := in0;\n    gt(IN := NOT gt.IN, PT := gt.PT + T#1ms);\n"
         );
+        if i == 0 && !self.interfaces.is_empty() && self.rng.chance(50) {
+            text += "    gi0 := NULL;\n";
+        }
         // A string and a structure always, and two more.
         let first = Ty::Text(5);
         let texts = types.iter().position(|ty| *ty == first).unwrap_or(0);
@@ -1452,8 +1728,29 @@ impl Gen<'_> {
         let earlier: Vec<_> = (0..i).filter(|i| self.pous[*i].is_block).collect();
         let base = (is_block && !earlier.is_empty() && self.rng.chance(65))
             .then(|| *self.rng.pick(&earlier));
+        let mut implements = Vec::new();
+        if is_block && !self.interfaces.is_empty() && self.rng.chance(75) {
+            let already = base.map_or(Vec::new(), |b| self.block_implements(b));
+            let choices: Vec<_> = (0..self.interfaces.len())
+                .filter(|id| !already.contains(id))
+                .collect();
+            if !choices.is_empty() {
+                let first = *self.rng.pick(&choices);
+                implements.push(first);
+                if choices.len() > 1 && self.rng.chance(35) {
+                    let second = *self.rng.pick(&choices);
+                    if second != first
+                        && !self.iface_all(first).contains(&second)
+                        && !self.iface_all(second).contains(&first)
+                    {
+                        implements.push(second);
+                    }
+                }
+            }
+        }
         let shape = Shape {
             base,
+            implements: implements.clone(),
             is_abstract: is_block && self.rng.chance(20),
             members: base.map_or(Vec::new(), |base| self.shapes[&base].members.clone()),
         };
@@ -1584,9 +1881,18 @@ impl Gen<'_> {
         let extends = base.map_or(String::new(), |base| {
             format!(" EXTENDS {}", self.pous[base].name)
         });
+        let impl_str = if implements.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<_> = implements
+                .iter()
+                .map(|&id| self.interfaces[id].name.clone())
+                .collect();
+            format!(" IMPLEMENTS {}", names.join(", "))
+        };
         let is_abstract = if shape.is_abstract { "ABSTRACT " } else { "" };
         format!(
-            "{word} {is_abstract}{name}{extends}{of}\n{}END_{word}\n",
+            "{word} {is_abstract}{name}{extends}{impl_str}{of}\n{}END_{word}\n",
             text.text
         )
     }
@@ -1606,8 +1912,34 @@ impl Gen<'_> {
                 text += &self.method(new, "OVERRIDE ");
             }
         }
+        // Implement any interface methods/properties not yet inherited from a base block.
+        self.below = usize::MAX;
+        let required_ifaces = self.block_implements(i);
+        let mut required_methods: Vec<Method> = Vec::new();
+        for iface in required_ifaces {
+            for m in &self.interfaces[iface].methods {
+                if required_methods.iter().all(|r| r.name != m.name) {
+                    required_methods.push(m.clone());
+                }
+            }
+        }
+        let existing: Vec<String> = self.methods_of(i).into_iter().map(|m| m.name).collect();
+        for req in required_methods {
+            if existing.iter().any(|n| n == &req.name) {
+                continue;
+            }
+            if !is_abstract || self.rng.chance(50) {
+                let new = Method {
+                    owner: i,
+                    is_abstract: false,
+                    ..req
+                };
+                text += &self.method(new, "");
+            }
+        }
         for _ in 0..self.rng.below(3) {
-            let number = self.methods.len();
+            let number = self.next_method;
+            self.next_method += 1;
             let is_property = self.rng.chance(35);
             let mut method = Method {
                 owner: i,
@@ -1743,23 +2075,40 @@ const LOOP_TYPES: [E; 8] = [
 pub fn program(rng: &mut Rng) -> Program {
     let mut g = Gen {
         rng,
+        interfaces: Vec::new(),
         pous: Vec::new(),
         scope: Vec::new(),
         shapes: HashMap::new(),
         methods: Vec::new(),
+        next_method: 0,
         this: None,
         below: usize::MAX,
         loops: 0,
         is_program: false,
     };
+    let ifaces_text = g.make_interfaces();
     let mut globals = Section {
-        text: format!("{TYPES}VAR_GLOBAL\n"),
+        text: format!("{TYPES}{ifaces_text}VAR_GLOBAL\n"),
     };
     let mut types: Vec<Ty> = E::ALL.iter().map(|e| Ty::El(*e)).collect();
     types.extend(larger_types());
     for (i, ty) in types.iter().enumerate() {
         g.declare(&mut globals, &format!("g{i}"), ty, (true, true));
     }
+    for id in 0..g.interfaces.len() {
+        g.declare(
+            &mut globals,
+            &format!("gi{id}"),
+            &Ty::Interface(id),
+            (true, true),
+        );
+    }
+    g.declare(
+        &mut globals,
+        "gis0",
+        &array(&[(0, 2)], Ty::Interface(0)),
+        (true, true),
+    );
     g.declare(&mut globals, "gt", &Ty::Std(Block::Ton), (true, true));
     globals.text +=
         "    gq AT %QW2 : WORD;\n    gb AT %QX4.3 : BOOL;\n    gr AT %QD64 : REAL;\nEND_VAR\n";
@@ -1821,7 +2170,7 @@ pub fn program(rng: &mut Rng) -> Program {
     );
     let blocks = (0..g.pous.len()).filter(|i| g.pous[*i].is_block);
     let blocks: Vec<_> = blocks.filter(|i| !g.shapes[i].is_abstract).collect();
-    for i in blocks {
+    for &i in &blocks {
         g.declare(&mut main, &format!("fb{i}"), &Ty::Block(i), (true, true));
         g.declare(
             &mut main,
@@ -1829,6 +2178,38 @@ pub fn program(rng: &mut Rng) -> Program {
             &array(&[(0, 1), (3, 4)], Ty::Block(i)),
             (true, true),
         );
+    }
+    for id in 0..g.interfaces.len() {
+        let impls: Vec<_> = blocks
+            .iter()
+            .copied()
+            .filter(|&b| g.block_implements(b).contains(&id))
+            .collect();
+        let start = if !impls.is_empty() && g.rng.chance(70) {
+            let b = *g.rng.pick(&impls);
+            if g.rng.chance(50) {
+                format!(" := fb{b}")
+            } else {
+                format!(" := fbs{b}[0, 3]")
+            }
+        } else if g.rng.chance(50) {
+            " := NULL".to_string()
+        } else {
+            String::new()
+        };
+        let iname = g.interfaces[id].name.clone();
+        main.text += &format!("    d{id} : {iname}{start};\n");
+        g.add(&format!("d{id}"), &Ty::Interface(id), true, true);
+        if id == 0 {
+            let arr_start = if !impls.is_empty() && g.rng.chance(70) {
+                let b = *g.rng.pick(&impls);
+                format!(" := [fb{b}, NULL, fbs{b}[0, 3]]")
+            } else {
+                String::new()
+            };
+            main.text += &format!("    ds0 : ARRAY[0..2] OF {iname}{arr_start};\n");
+            g.add("ds0", &array(&[(0, 2)], Ty::Interface(0)), true, true);
+        }
     }
     main.text += "    level AT %IW64 : INT;\n    pos AT %ID84 : DINT;\n    ok AT %IX1.7 : BOOL;\n    out AT %QB2 : USINT;\nEND_VAR\nVAR_TEMP\n";
     g.add("level", &Ty::El(E::Int), false, false);
