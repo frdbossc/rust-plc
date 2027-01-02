@@ -466,9 +466,9 @@ END_PROGRAM
     let parts = parse_ok(fifty_devices);
     assert_eq!(parts.len(), 6);
     assert_format_idempotent("src/line.st", fifty_devices);
-    // Checker must refuse cleanly with E0204 (and never panic or emit E0901).
+    // Step 3.2: the 50-device interface line compiles cleanly with zero errors.
     let codes = check_codes(fifty_devices);
-    assert!(codes.contains(&"E0204"), "expected E0204, got {codes:?}");
+    assert!(codes.is_empty(), "expected no errors, got {codes:?}");
 }
 
 #[test]
@@ -711,16 +711,13 @@ fn syntax_errors_and_recovery() {
 }
 
 #[test]
-fn checker_refuses_chapters_18_and_19_with_e0204() {
-    // Chapter 18 & 19 constructs are still refused by analyze() with E0204 until steps 3.1 and 4.1.
-    let ch18_19_cases = [
-        "INTERFACE I\nEND_INTERFACE\nPROGRAM P\nEND_PROGRAM\n",
-        "FUNCTION_BLOCK B IMPLEMENTS I\nEND_FUNCTION_BLOCK\nPROGRAM P\nEND_PROGRAM\n",
+fn checker_refuses_chapter_19_with_e0204_and_checks_chapter_18() {
+    // Chapter 19 constructs (REF_TO and ^ on non-THIS/SUPER) are still refused with E0204 until Step 4.
+    let ch19_cases = [
         "PROGRAM P\nVAR p, x : INT; END_VAR\n    x := p^;\nEND_PROGRAM\n",
-        "PROGRAM P\nVAR x : INT; END_VAR\n    x := NULL;\nEND_PROGRAM\n",
-        "PROGRAM P\nVAR a, b : INT; END_VAR\n    a ?= b;\nEND_PROGRAM\n",
+        "PROGRAM P\nVAR r : REF_TO INT; END_VAR\nEND_PROGRAM\n",
     ];
-    for src in ch18_19_cases {
+    for src in ch19_cases {
         let codes = check_codes(src);
         assert!(
             codes.contains(&"E0204"),
@@ -728,7 +725,21 @@ fn checker_refuses_chapters_18_and_19_with_e0204() {
         );
     }
 
-    // THIS and SUPER outside a FUNCTION_BLOCK are now checked as E0301 (R-17.4.1, R-17.4.2).
+    // Chapter 18 constructs are now checked (not E0204).
+    assert_eq!(
+        check_codes("INTERFACE I\nEND_INTERFACE\nPROGRAM P\nEND_PROGRAM\n"),
+        Vec::<&str>::new()
+    );
+    assert_eq!(
+        check_codes("PROGRAM P\nVAR x : INT; END_VAR\n    x := NULL;\nEND_PROGRAM\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        check_codes("PROGRAM P\nVAR a, b : INT; END_VAR\n    a ?= b;\nEND_PROGRAM\n"),
+        ["E0401", "E0401"]
+    );
+
+    // THIS and SUPER outside a FUNCTION_BLOCK are checked as E0301 (R-17.4.1, R-17.4.2).
     assert_eq!(
         check_codes("PROGRAM P\nVAR x : INT; END_VAR\n    x := THIS;\nEND_PROGRAM\n"),
         ["E0301"]
@@ -738,7 +749,7 @@ fn checker_refuses_chapters_18_and_19_with_e0204() {
         ["E0301"]
     );
 
-    // Referencing an unsupported INTERFACE as a type emits only E0204, not a cascading E0305.
+    // Referencing an INTERFACE as a variable type now compiles cleanly.
     let iface_use = "\
 INTERFACE Device
     METHOD Start
@@ -750,7 +761,7 @@ VAR
 END_VAR
 END_PROGRAM
 ";
-    assert_eq!(check_codes(iface_use), ["E0204"]);
+    assert_eq!(check_codes(iface_use), Vec::<&str>::new());
 }
 
 #[test]

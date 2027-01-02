@@ -670,10 +670,13 @@ const EXPLANATIONS: &[Explanation] = &[
          - At most 65,536 types or 250,000 symbol names in the symbol table.\n\
          - At most 65,536 POUs, CASE statements, `VAR_IN_OUT` entries, or array index descriptors.\n\
          - At most 5,000 `ALARM` instances (including those inside arrays of blocks).\n\
-         - At most 262,144 rows of instances of blocks whose methods have more than one version.\n\n\
+         - At most 262,144 rows of instances of blocks whose methods have more than one version\n\
+           or that implement an interface.\n\
+         - At most 32 interfaces implemented by a single function block.\n\
+         - At most 4,096 references and interface variables in a program.\n\n\
          Fix: reduce duplicated code, factor shared logic into function blocks, or trim unused\n\
          structures and alarms.\n\
-         See docs/language.md: R-12.1.5, R-12.1.9, R-12.1.10, R-12.1.11, R-12.1.12."
+         See docs/language.md: R-12.1.5, R-12.1.9, R-12.1.10, R-12.1.11, R-12.1.12, R-18.1.6, R-19.4.4."
     ),
     entry!(
         codes::EXPRESSION_TOO_COMPLEX,
