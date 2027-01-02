@@ -713,3 +713,251 @@ fn messages_of_errors_in_a_program() {
         "F0002: division by zero, at src/mixer.st:31 in Mixer (Quality.m), in task slow"
     );
 }
+
+/// Hostile and damaged `.plcb` v8 files: wrong `numbered`, mismatched `Program::blocks`,
+/// overlapping symbols with references/interfaces, hidden members with links (S1), corrupted
+/// `TO_REF`/`DEREF`/`CAST` operands, and bounded `decode` memory/time on hostile v8 files.
+#[test]
+fn hostile_v8_files_are_refused_in_bounded_memory_and_time() {
+    use plc_vm::{BlockInfo, Symbol};
+    use std::time::Instant;
+
+    // Helper: build a valid minimal v8 artifact with one numbered Block and one Interface.
+    let valid_v8 = || {
+        let mut n = Names::new();
+        let dint = n.elementary(Elementary::Dint);
+        let dev = n.add(TypeDef::Interface {
+            name: "Dev".to_string(),
+        });
+        let blk = n.structure("Blk", Kind::Block, &[("x", dint, Flags::NONE)]);
+        let blk_at = n.var("b", blk, Flags::NONE);
+        let dev_at = n.var("d", dev, Flags::NONE);
+        n.number(blk, &[dev]);
+        let end = n.end;
+        let symbols = n.build();
+
+        let mut b = Builder::new();
+        b.var(&vec![0; (end - DATA_START) as usize]);
+        b.block_info(4, &[dev.0 as u16, blk.0 as u16]);
+        b.op(Op::Addr { at: blk_at })
+            .op(Op::AsBlock { block: 0 })
+            .op(Op::ToRef)
+            .op(Op::Store {
+                ty: MemType::I64,
+                at: dev_at,
+            })
+            .op(Op::Load {
+                ty: MemType::I64,
+                at: dev_at,
+            })
+            .op(Op::Cast { kind: dev.0 as u16 })
+            .op(Op::Deref {
+                kind: dev.0 as u16,
+                len: 4,
+            })
+            .op(Op::Zero { len: 4 })
+            .op(Op::Ret);
+        let mut program = b.build();
+        program.set_places(&symbols).unwrap();
+        Artifact {
+            alarms: Arc::default(),
+            program: Arc::new(program),
+            symbols: Arc::new(symbols),
+            lines: Arc::new(Lines {
+                files: vec!["a.st".to_string()],
+                entries: vec![entry(0, 0, 1)],
+            }),
+            source_hash: [1; 32],
+        }
+    };
+
+    let base = valid_v8();
+    assert!(Artifact::decode(&base.encode()).is_ok());
+
+    // 1. Wrong `numbered` in Symbols: out-of-range TypeId, duplicate ty, unsorted is.
+    for mutate in [
+        Box::new(|a: &mut Artifact| {
+            Arc::make_mut(&mut a.symbols).numbered[0].ty = TypeId(999);
+        }) as Box<dyn FnOnce(&mut Artifact)>,
+        Box::new(|a: &mut Artifact| {
+            let dup = a.symbols.numbered[0].clone();
+            Arc::make_mut(&mut a.symbols).numbered.push(dup);
+        }),
+        Box::new(|a: &mut Artifact| {
+            Arc::make_mut(&mut a.symbols).numbered[0].is.reverse();
+        }),
+    ] {
+        let mut a = valid_v8();
+        mutate(&mut a);
+        let err = Artifact::decode(&a.encode()).unwrap_err();
+        assert!(matches!(err, ArtifactError::Symbols(_)), "{err:?}");
+    }
+
+    // 2. Mismatched `Program::blocks` vs `Symbols::numbered`: extra block, wrong size, wrong is.
+    for mutate in [
+        Box::new(|a: &mut Artifact| {
+            Arc::make_mut(&mut a.program).blocks = Box::new([]);
+        }) as Box<dyn FnOnce(&mut Artifact)>,
+        Box::new(|a: &mut Artifact| {
+            Arc::make_mut(&mut a.program).blocks[0].size = 8;
+        }),
+        Box::new(|a: &mut Artifact| {
+            let mut is = a.program.blocks[0].is.to_vec();
+            is.pop();
+            Arc::make_mut(&mut a.program).blocks[0].is = is.into_boxed_slice();
+        }),
+    ] {
+        let mut a = valid_v8();
+        mutate(&mut a);
+        // Either verifier (AsBlock/Blocks) or set_places (Symbols) refuses it.
+        assert!(Artifact::decode(&a.encode()).is_err());
+    }
+
+    // 3. Overlapping symbols with references/interfaces.
+    {
+        let mut a = valid_v8();
+        let dev_ty = TypeId(1);
+        let s = Arc::make_mut(&mut a.symbols);
+        s.roots.insert(
+            0,
+            Symbol {
+                name: "overlap".to_string(),
+                ty: dev_ty,
+                place: Place::Byte(DATA_START),
+                flags: Flags::NONE,
+            },
+        );
+        let err = Artifact::decode(&a.encode()).unwrap_err();
+        assert!(matches!(err, ArtifactError::Symbols(_)), "{err:?}");
+    }
+
+    // 4. Hidden member with an interface (S1) in a `.plcb` v8 file.
+    {
+        let mut a = valid_v8();
+        let dev_ty = TypeId(1);
+        let s = Arc::make_mut(&mut a.symbols);
+        s.roots.insert(
+            0,
+            Symbol {
+                name: "$sneaky".to_string(),
+                ty: dev_ty,
+                place: Place::Byte(a.program.data_end - 8),
+                flags: Flags {
+                    hidden: true,
+                    ..Flags::NONE
+                },
+            },
+        );
+        let err = Artifact::decode(&a.encode()).unwrap_err();
+        assert!(matches!(err, ArtifactError::Symbols(_)), "{err:?}");
+    }
+
+    // 5. Corrupted TO_REF / DEREF / CAST operands or stack types.
+    for bad_ops in [
+        // DEREF with len = 0
+        vec![
+            Op::Load {
+                ty: MemType::I64,
+                at: DATA_START + 8,
+            },
+            Op::Deref { kind: 1, len: 0 },
+            Op::Drop,
+            Op::Ret,
+        ],
+        // DEREF with len > MAX_MEMORY
+        vec![
+            Op::Load {
+                ty: MemType::I64,
+                at: DATA_START + 8,
+            },
+            Op::Deref {
+                kind: 1,
+                len: plc_vm::memory::MAX_MEMORY + 1,
+            },
+            Op::Drop,
+            Op::Ret,
+        ],
+        // TO_REF with Int instead of Address on stack
+        vec![Op::PushI { value: 0 }, Op::ToRef, Op::Drop, Op::Ret],
+        // CAST with Address instead of Int on stack
+        vec![
+            Op::Addr { at: DATA_START },
+            Op::Cast { kind: 1 },
+            Op::Drop,
+            Op::Ret,
+        ],
+        // DEREF with Address instead of Int on stack
+        vec![
+            Op::Addr { at: DATA_START },
+            Op::Deref { kind: 1, len: 4 },
+            Op::Drop,
+            Op::Ret,
+        ],
+    ] {
+        let mut a = valid_v8();
+        let p = Arc::make_mut(&mut a.program);
+        let n = bad_ops.len();
+        p.code = bad_ops.into_boxed_slice();
+        p.marks = vec![0u8; n.div_ceil(8)].into_boxed_slice();
+        p.functions[0].end = n as u32;
+        let err = Artifact::decode(&a.encode()).unwrap_err();
+        assert!(matches!(err, ArtifactError::Program(_)), "{err:?}");
+    }
+
+    // 6. Hostile v8 file trying to blow up `places()` / `Finder` during `Artifact::decode`
+    // via deeply nested arrays of a struct with two numbered members (2^20 runs).
+    {
+        let mut n = Names::new();
+        let b = n.elementary(Elementary::Bool);
+        let mut cur = n.structure(
+            "Pair",
+            Kind::Structure,
+            &[("a", b, Flags::NONE), ("b", b, Flags::NONE)],
+        );
+        for _ in 0..20 {
+            cur = n.array(&[(1, 2)], cur);
+        }
+        n.global("bomb", cur, Flags::NONE);
+        n.number(b, &[]);
+        let end = n.end;
+        let symbols = n.build();
+
+        let mut builder = Builder::new();
+        builder.var(&vec![0; (end - DATA_START) as usize]);
+        builder.op(Op::Ret);
+        let mut program = builder.build();
+        program.blocks = Box::new([BlockInfo {
+            size: 1,
+            is: Box::new([b.0 as u16]),
+            at: Box::default(),
+        }]);
+        let hostile = Artifact {
+            alarms: Arc::default(),
+            program: Arc::new(program),
+            symbols: Arc::new(symbols),
+            lines: Arc::new(Lines {
+                files: vec!["a.st".to_string()],
+                entries: vec![entry(0, 0, 1)],
+            }),
+            source_hash: [2; 32],
+        };
+        let bytes = hostile.encode();
+        let start = Instant::now();
+        let mut decoded = None;
+        let used = measure(|| decoded = Some(Artifact::decode(&bytes)));
+        assert!(
+            matches!(decoded.unwrap(), Err(ArtifactError::Symbols(_))),
+            "expected too many places error"
+        );
+        assert!(
+            used.bytes_max < 128 * 1024 * 1024,
+            "hostile v8 decode used {} bytes",
+            used.bytes_max
+        );
+        assert!(
+            start.elapsed().as_secs() < 5,
+            "hostile v8 decode took {:?}",
+            start.elapsed()
+        );
+    }
+}

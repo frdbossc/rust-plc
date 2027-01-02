@@ -50,6 +50,8 @@ struct Checked {
     size: u32,
     /// How many structures and arrays are inside each other.
     depth: usize,
+    /// Whether this type is or contains a reference or interface.
+    has_link: bool,
 }
 
 type Check<T> = Result<T, &'static str>;
@@ -222,20 +224,30 @@ fn check_type(ty: &TypeDef, before: &[Checked]) -> Check<Checked> {
     };
     let checked = match ty {
         // `check_links` looks at what it points to.
-        TypeDef::Reference { .. } => Checked { size: 8, depth: 0 },
+        TypeDef::Reference { .. } => Checked {
+            size: 8,
+            depth: 0,
+            has_link: true,
+        },
         TypeDef::Interface { name } => {
             ensure(is_name(name), NAME)?;
-            Checked { size: 8, depth: 0 }
+            Checked {
+                size: 8,
+                depth: 0,
+                has_link: true,
+            }
         }
         TypeDef::Elementary(elementary) => Checked {
             size: elementary.size(),
             depth: 0,
+            has_link: false,
         },
         TypeDef::Text { max } => {
             ensure((1..=MAX_TEXT).contains(max), "wrong length of a STRING")?;
             Checked {
                 size: u32::from(*max) + 1,
                 depth: 0,
+                has_link: false,
             }
         }
         TypeDef::Enumeration { name, values } => {
@@ -251,6 +263,7 @@ fn check_type(ty: &TypeDef, before: &[Checked]) -> Check<Checked> {
             Checked {
                 size: Elementary::Int.size(),
                 depth: 0,
+                has_link: false,
             }
         }
         TypeDef::Structure {
@@ -262,11 +275,17 @@ fn check_type(ty: &TypeDef, before: &[Checked]) -> Check<Checked> {
             ensure(is_name(name), NAME)?;
             unique_names(members)?;
             let mut depth = 0;
+            let mut has_link = false;
             let mut used = Vec::with_capacity(members.len());
             for member in members {
                 check_symbol(member)?;
                 let ty = part(member.ty)?;
+                ensure(
+                    !(member.flags.hidden && ty.has_link),
+                    "a hidden member can't have a reference or interface",
+                )?;
                 depth = depth.max(ty.depth);
+                has_link |= ty.has_link;
                 if *kind == Kind::Program {
                     // `check_variable` looks at the places.
                     continue;
@@ -279,12 +298,17 @@ fn check_type(ty: &TypeDef, before: &[Checked]) -> Check<Checked> {
             }
             if *kind == Kind::Program {
                 ensure(*size == 0, "the PROGRAM has a size of 0")?;
-                return Ok(Checked { size: 0, depth: 0 });
+                return Ok(Checked {
+                    size: 0,
+                    depth: 0,
+                    has_link,
+                });
             }
             apart(used)?;
             Checked {
                 size: *size,
                 depth: depth + 1,
+                has_link,
             }
         }
         TypeDef::Array {
@@ -312,6 +336,7 @@ fn check_type(ty: &TypeDef, before: &[Checked]) -> Check<Checked> {
             Checked {
                 size: size.ok_or("a type is larger than the memory")?,
                 depth: element.depth + 1,
+                has_link: element.has_link,
             }
         }
     };
@@ -364,8 +389,13 @@ fn check_variable(
 ) -> Check<Option<(u32, u32)>> {
     check_symbol(symbol)?;
     let id = symbol.ty.0 as usize;
-    let size = types.get(id).map_or(0, |ty| ty.size);
+    let checked = types.get(id).copied();
+    let size = checked.map_or(0, |ty| ty.size);
     ensure(size > 0, "a variable without a type")?;
+    ensure(
+        !(symbol.flags.hidden && checked.is_some_and(|ty| ty.has_link)),
+        "a hidden member can't have a reference or interface",
+    )?;
     let elementary = match symbols.types.get(id) {
         Some(TypeDef::Elementary(elementary)) => Some(*elementary),
         _ => None,

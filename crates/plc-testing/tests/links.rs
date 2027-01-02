@@ -16,10 +16,12 @@ use plc_testing::scenario::parse;
 use plc_vm::memory::DATA_START;
 use plc_vm::{Artifact, Elementary, Kind, LineEntry, Lines, MemType, Op, TypeDef};
 
-/// `Main.List[2]` points to `Main.Pumps[1]`, and `Main.List[1]` to nothing.
+/// `Main.List[2]` points to `Main.Pumps[1]`, `Main.List[1]` to nothing, `Main.Ref` to
+/// `Main.Pumps[2].Speed`, and `Main.NullRef` to nothing.
 fn project() -> Artifact {
     let mut n = Names::new();
     let int = n.elementary(Elementary::Int);
+    let to_int = n.add(TypeDef::Reference { to: int });
     let device = n.add(TypeDef::Interface {
         name: "Device".to_string(),
     });
@@ -28,17 +30,27 @@ fn project() -> Artifact {
     let list = n.array(&[(1, 2)], device);
     let first = n.var("Pumps", pumps, NONE);
     let links = n.var("List", list, NONE);
+    let r = n.var("Ref", to_int, NONE);
+    let _null_r = n.var("NullRef", to_int, NONE);
     n.number(pump, &[device]);
+    n.number(int, &[]);
     let size = n.end - DATA_START;
     let symbols = n.build();
     let mut b = Builder::new();
     b.var(&vec![0; size as usize]);
     b.block_info(2, &[device.0 as u16, pump.0 as u16]);
+    b.block_info(2, &[int.0 as u16]);
     b.op(Op::Addr { at: first });
     b.op(Op::AsBlock { block: 0 }).op(Op::ToRef);
     b.op(Op::Store {
         ty: MemType::I64,
         at: links + 8,
+    });
+    b.op(Op::Addr { at: first + 2 });
+    b.op(Op::AsBlock { block: 1 }).op(Op::ToRef);
+    b.op(Op::Store {
+        ty: MemType::I64,
+        at: r,
     });
     b.op(Op::Ret);
     let artifact = Artifact {
@@ -75,6 +87,8 @@ fn a_scenario_compares_the_path() {
     for right in [
         "\"Main.List[2]\" = \"Main.Pumps[1]\", \"Main.List[1]\" = \"\"",
         "\"Main.List[2]\" = \"main.PUMPS[1]\"",
+        "\"Main.Ref\" = \"Main.Pumps[2].Speed\", \"Main.NullRef\" = \"\"",
+        "\"Main.Ref\" = \"main.pumps[2].speed\"",
     ] {
         let result = result(right);
         assert!(result.failures.is_empty(), "{right}: {result:?}");
@@ -83,6 +97,9 @@ fn a_scenario_compares_the_path() {
         "\"Main.List[2]\" = \"Main.Pumps[2]\"",
         "\"Main.List[2]\" = \"\"",
         "\"Main.List[1]\" = \"Main.Pumps[1]\"",
+        "\"Main.Ref\" = \"Main.Pumps[1].Speed\"",
+        "\"Main.Ref\" = \"\"",
+        "\"Main.NullRef\" = \"Main.Pumps[2].Speed\"",
     ] {
         let result = result(wrong);
         assert_eq!(result.failures.len(), 1, "{wrong}: {result:?}");
@@ -99,7 +116,16 @@ fn a_scenario_sets_none_and_expects_nothing_else() {
             "set takes inputs only",
         ),
         (
+            "set = { \"Main.Ref\" = \"Main.Pumps[1].Speed\" }",
+            "set takes inputs only",
+        ),
+        ("set = { \"Main.Ref\" = \"\" }", "set takes inputs only"),
+        (
             "expect = { \"Main.List[1]\" = 0 }",
+            "takes the path of a variable",
+        ),
+        (
+            "expect = { \"Main.Ref\" = 0 }",
             "takes the path of a variable",
         ),
         ("expect = { \"Main.List[1]\" = \"Main.Pump\" }", "Main.Pump"),

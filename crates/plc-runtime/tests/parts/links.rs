@@ -1,14 +1,21 @@
 //! References and interfaces outside the program: what tools show, that nobody can write one, and
 //! what an online change and the file with retained values make of them.
 
+use plc_runtime::alarms::{HistoryView, Which, HISTORY};
 use plc_runtime::desk::{Desk, Result, Scan};
+use plc_runtime::events::Severity;
 use plc_runtime::host::Command;
 use plc_runtime::program::{Acknowledge, Outcome, ProgramFrame, Write};
 use plc_runtime::retain::{check_bytes, Occasion, RetainFile};
 use plc_runtime::service::ServiceError;
 use plc_runtime::state::State;
-use plc_vm::{crc32, link, Artifact, Elementary, Kind, Machine, MemType, Op, TypeDef};
+use plc_vm::memory::{DATA_START, MAX_MEMORY_LEN};
+use plc_vm::{
+    crc32, link, AlarmClass, AlarmText, Alarms, Artifact, Block, Elementary, Kind, LineEntry,
+    Lines, Machine, MemType, Op, TypeDef, TypeId,
+};
 use serde_json::{json, Value as Json};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::bench::{artifact, at, change_program, machine, Bench};
@@ -487,4 +494,402 @@ fn a_change_waits_for_a_run_that_holds_an_address() {
             assert_eq!(number(&format!("Main.Extra{i}")), 0);
         }
     }
+}
+
+/// Program with both an `ALARM` (`Main.Fault`) and references/interfaces (`Main.List`, `Main.r`).
+fn line_with_alarm(extra: u32, has_belt: bool) -> Artifact {
+    let mut n = Names::new();
+    let boolean = n.elementary(Elementary::Bool);
+    let dint = n.elementary(Elementary::Dint);
+    let alarm = n.standard(Block::Alarm);
+    let device = n.add(TypeDef::Interface {
+        name: "Device".to_string(),
+    });
+    let to_dint = n.add(TypeDef::Reference { to: dint });
+    let pump = n.structure("Pump", Kind::Block, &[("Speed", dint, NONE)]);
+    let belt = n.structure(
+        "Belt",
+        Kind::Block,
+        &[("Speed", dint, NONE), ("Long", dint, NONE)],
+    );
+    let pumps = n.array(&[(1, 2)], pump);
+    let list = n.array(&[(1, 2)], device);
+    for i in 0..extra {
+        n.var(&format!("Extra{i}"), dint, NONE);
+    }
+    n.var("Trip", boolean, NONE);
+    let fault_member = extra + 1;
+    n.var("Fault", alarm, NONE);
+    n.var("List", list, RETAIN);
+    n.var("Pumps", pumps, NONE);
+    if has_belt {
+        n.var("Belt", belt, NONE);
+    }
+    n.var("r", to_dint, RETAIN);
+    n.var("Started", dint, RETAIN);
+    n.number(dint, &[]);
+    n.number(pump, &[device]);
+    n.number(belt, &[device]);
+    let size = n.end - DATA_START;
+    let symbols = n.build();
+    let mut b = crate::vm::builder::Builder::new();
+    b.var(&vec![0; size as usize]);
+    for numbered in &symbols.numbered {
+        let is: Vec<u16> = numbered.is.iter().map(|ty| ty.0 as u16).collect();
+        b.block_info(symbols.size(numbered.ty), &is);
+    }
+    // Drive Main.Fault(Signal := Main.Trip) every scan.
+    b.op(Op::Load {
+        ty: MemType::Bool,
+        at: at(&symbols, "Main.Trip"),
+    })
+    .op(Op::Store {
+        ty: MemType::Bool,
+        at: at(&symbols, "Main.Fault.Signal"),
+    })
+    .op(Op::Addr {
+        at: at(&symbols, "Main.Fault"),
+    })
+    .op(Op::RunAlarm { needs_ack: true });
+
+    let started = at(&symbols, "Main.Started");
+    let end = b.label();
+    b.op(Op::Load {
+        ty: MemType::I32,
+        at: started,
+    })
+    .op(Op::IToB)
+    .op(Op::JumpT { to: end });
+    let mut assign = |to: &str, target: &str, block: u16| {
+        b.op(Op::Addr {
+            at: at(&symbols, target),
+        })
+        .op(Op::AsBlock { block })
+        .op(Op::ToRef);
+        b.op(Op::Store {
+            ty: MemType::I64,
+            at: at(&symbols, to),
+        });
+    };
+    assign("Main.List[1]", "Main.Pumps[2]", 1);
+    if has_belt {
+        assign("Main.List[2]", "Main.Belt", 2);
+        assign("Main.r", "Main.Belt.Speed", 0);
+    }
+    b.op(Op::PushI { value: 1 }).op(Op::Store {
+        ty: MemType::I32,
+        at: started,
+    });
+    b.place(end);
+    b.op(Op::Ret);
+    let program = b.build();
+    let main_ty = TypeId(symbols.types.len() as u32 - 1);
+    let line = |pc: u32| LineEntry {
+        pc,
+        file: 0,
+        line: pc + 1,
+    };
+    let built = Artifact {
+        lines: Arc::new(Lines {
+            files: vec!["src/line_alarm.st".to_string()],
+            entries: (0..program.code.len() as u32).map(line).collect(),
+        }),
+        program: Arc::new(program),
+        symbols: Arc::new(symbols),
+        alarms: Arc::new(Alarms(vec![AlarmText {
+            owner: Some(main_ty),
+            member: fault_member,
+            class: AlarmClass::Error,
+            text: Arc::from("pump fault"),
+        }])),
+        source_hash: [0; 32],
+    };
+    Artifact::decode(&built.encode()).unwrap()
+}
+
+// A-2.1, R-19.4.1
+#[test]
+fn alarms_and_references_survive_online_change_together() {
+    let (desk, bench) = Bench::new(&line_with_alarm(0, true), State::Run);
+    desk.write(&bench, "Main.Trip", &json!(true)).unwrap();
+    let before = desk
+        .alarms(&bench, Which::Present, 0, 10)
+        .unwrap()
+        .alarms
+        .into_iter()
+        .find(|a| a.name == "Main.Fault")
+        .unwrap();
+    assert!(before.active && before.waiting);
+    assert_eq!(
+        values(shown(&desk, &bench)),
+        [
+            json!("Main.Pumps[2]"),
+            json!("Main.Belt"),
+            json!("Main.Belt.Speed"),
+        ]
+    );
+
+    // Online change moves every variable and removes Main.Belt.
+    let report = desk.change(&bench, &line_with_alarm(5, false)).unwrap();
+    assert_eq!(report.cleared, ["Main.List[2]", "Main.r"]);
+    assert_eq!(
+        values(shown(&desk, &bench)),
+        [json!("Main.Pumps[2]"), Json::Null, Json::Null]
+    );
+
+    // The alarm survived Follow intact with the exact same came_ms and came_cycle.
+    let after = desk
+        .alarms(&bench, Which::Present, 0, 10)
+        .unwrap()
+        .alarms
+        .into_iter()
+        .find(|a| a.name == "Main.Fault")
+        .unwrap();
+    assert!(after.active && after.waiting);
+    assert_eq!(after.came_ms, before.came_ms);
+    assert_eq!(after.came_cycle, before.came_cycle);
+
+    // Acknowledging and clearing the alarm works cleanly without corrupting references.
+    desk.acknowledge(&bench, Some("Main.Fault")).unwrap();
+    desk.write(&bench, "Main.Trip", &json!(false)).unwrap();
+    let changes: Vec<_> = desk
+        .alarm_history(HISTORY)
+        .iter()
+        .map(HistoryView::from)
+        .rev()
+        .map(|e| format!("{} {}", e.change, e.name.unwrap_or_default()))
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            "came Main.Fault",
+            "acknowledged Main.Fault",
+            "gone Main.Fault",
+        ]
+    );
+    assert_eq!(
+        values(shown(&desk, &bench)),
+        [json!("Main.Pumps[2]"), Json::Null, Json::Null]
+    );
+}
+
+/// Converts a valid v4 retain file (for a program with no numbered types) into v3 format.
+fn to_v3_retain(v4: &[u8], symbols: &[u8]) -> Vec<u8> {
+    let start = v4
+        .windows(symbols.len())
+        .position(|bytes| bytes == symbols)
+        .unwrap();
+    let len = (symbols.len() as u32 - 4).to_le_bytes();
+    let mut old = [
+        &v4[..start - 4],
+        &len[..],
+        &symbols[..symbols.len() - 4],
+        &v4[start + symbols.len()..v4.len() - 4],
+    ]
+    .concat();
+    old[4..6].copy_from_slice(&3u16.to_le_bytes());
+    old.extend(crc32(&old).to_le_bytes());
+    old
+}
+
+/// A v3 retain file (from before references existed) restores cleanly into a v4 program that has
+/// retained references and interfaces: old variables come back, new links start as NULL.
+#[test]
+fn a_v3_retain_file_restores_into_a_v4_program_with_links() {
+    let folder = std::env::temp_dir().join(format!("plc-links-v3-to-v4-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("retain.bin");
+
+    // Old program with no references/interfaces, only retained scalars.
+    let mut n = Names::new();
+    let dint = n.elementary(Elementary::Dint);
+    n.var("Extra0", dint, RETAIN);
+    n.var("Started", dint, RETAIN);
+    let old_prog = artifact(n, "src/old.st", |b, _| {
+        b.op(Op::Ret);
+    });
+    let (desk, bench) = Bench::new(&old_prog, State::Run);
+    desk.write(&bench, "Main.Extra0", &json!(42)).unwrap();
+    desk.write(&bench, "Main.Started", &json!(1)).unwrap();
+    let values_old = desk.values(&bench).unwrap();
+    RetainFile::new(path.clone(), "Test".to_string()).save(
+        &values_old,
+        Occasion::Last,
+        Instant::now(),
+    );
+    let v3 = to_v3_retain(&std::fs::read(&path).unwrap(), &old_prog.symbols.encode());
+    check_bytes(&v3).unwrap();
+    std::fs::write(&path, &v3).unwrap();
+
+    // New v4 program adds retained references and interfaces alongside Extra0 and Started.
+    let mut n = Names::new();
+    let dint = n.elementary(Elementary::Dint);
+    let device = n.add(TypeDef::Interface {
+        name: "Device".to_string(),
+    });
+    let to_dint = n.add(TypeDef::Reference { to: dint });
+    let pump = n.structure("Pump", Kind::Block, &[("Speed", dint, NONE)]);
+    n.var("Extra0", dint, RETAIN);
+    n.var("Pump", pump, NONE);
+    n.var("Link", device, RETAIN);
+    n.var("r", to_dint, RETAIN);
+    n.var("Started", dint, RETAIN);
+    n.number(dint, &[]);
+    n.number(pump, &[device]);
+    let new_prog = artifact(n, "src/new.st", |b, s| {
+        for numbered in &s.numbered {
+            let is: Vec<u16> = numbered.is.iter().map(|ty| ty.0 as u16).collect();
+            b.block_info(s.size(numbered.ty), &is);
+        }
+        b.op(Op::Ret);
+    });
+
+    let mut started = machine(&new_prog);
+    let (report, _) = RetainFile::new(path, "Test".to_string()).restore(&new_prog, &mut started);
+    let report = report.unwrap();
+    assert!(report.lost.is_empty(), "{report:?}");
+    assert!(report.cleared.is_empty(), "{report:?}");
+    assert_eq!(report.kept, 2);
+    let (desk, bench) = Bench::starting(&new_prog, started, State::Stop);
+    assert_eq!(desk.variable(&bench, "Main.Extra0").unwrap().value, 42);
+    assert_eq!(desk.variable(&bench, "Main.Started").unwrap().value, 1);
+    assert_eq!(
+        desk.variable(&bench, "Main.Link").unwrap().value,
+        Json::Null
+    );
+    assert_eq!(desk.variable(&bench, "Main.r").unwrap().value, Json::Null);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Hostile and damaged v3 and v4 retain files (truncated, wrong magic/version, huge counts,
+/// corrupted symbols) are refused cleanly without panicking or allocating excessive memory.
+#[test]
+fn hostile_and_damaged_v3_and_v4_retain_files_are_refused_cleanly() {
+    let folder = std::env::temp_dir().join(format!("plc-links-hostile-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("retain.bin");
+
+    let prog_v4 = line(0, true);
+    let (desk, bench) = Bench::new(&prog_v4, State::Run);
+    bench.turn();
+    RetainFile::new(path.clone(), "Test".to_string()).save(
+        &desk.values(&bench).unwrap(),
+        Occasion::Last,
+        Instant::now(),
+    );
+    let good_v4 = std::fs::read(&path).unwrap();
+
+    let prog_v3 = crate::bench::counting(1, 0);
+    let (desk3, bench3) = Bench::new(&prog_v3, State::Run);
+    bench3.turn();
+    RetainFile::new(path.clone(), "Test".to_string()).save(
+        &desk3.values(&bench3).unwrap(),
+        Occasion::Last,
+        Instant::now(),
+    );
+    let good_v3 = to_v3_retain(&std::fs::read(&path).unwrap(), &prog_v3.symbols.encode());
+
+    let sealed = |mut body: Vec<u8>| {
+        body.extend_from_slice(&crc32(&body).to_le_bytes());
+        body
+    };
+    let start_data = machine(&prog_v4).data().to_vec();
+    let assert_refused = |label: &str, bytes: &[u8]| {
+        assert!(check_bytes(bytes).is_err(), "{label}: accepted");
+        std::fs::write(&path, bytes).unwrap();
+        let mut m = machine(&prog_v4);
+        let mut out = None;
+        let work = allocation_counter::measure(|| {
+            out = Some(RetainFile::new(path.clone(), "Test".to_string()).restore(&prog_v4, &mut m));
+        });
+        assert!(work.bytes_max < 20 << 20, "{label}: {}", work.bytes_max);
+        let (report, told) = out.unwrap();
+        assert_eq!(report, None, "{label}: restored");
+        assert!(
+            matches!(told.events.as_slice(), [(Severity::Warn, _)]),
+            "{label}: {told:?}"
+        );
+        assert_eq!(m.data(), &start_data[..], "{label}: modified machine data");
+    };
+
+    // Wrong magic and wrong versions.
+    for magic in [b"XXXX", b"PLCB", b"\0\0\0\0"] {
+        let mut bad = good_v4.clone();
+        bad[..4].copy_from_slice(magic);
+        assert_refused("wrong magic", &bad);
+    }
+    for version in [0u16, 1, 2, 5, u16::MAX] {
+        let mut body = good_v4[..good_v4.len() - 4].to_vec();
+        body[4..6].copy_from_slice(&version.to_le_bytes());
+        assert_refused(&format!("version {version}"), &sealed(body));
+    }
+
+    // Truncations of both v3 and v4.
+    for (label, good) in [("v3", &good_v3), ("v4", &good_v4)] {
+        for cut in [0, 1, 3, 4, 5, 6, 8, 12, 20, good.len() - 5, good.len() - 1] {
+            assert_refused(&format!("{label} trunc {cut}"), &good[..cut]);
+        }
+    }
+
+    // Hostile header fields with valid CRC-32 for both v3 and v4.
+    // Layout after magic(4) + version(2) + project_len(2) + "Test"(4) = offset 12:
+    // data_end(4) at 12..16, now_ns(8) at 16..24, symbols_len(4) at 24..28.
+    for (label, good) in [("v3", &good_v3), ("v4", &good_v4)] {
+        let base = &good[..good.len() - 4];
+
+        // Huge project_len
+        let mut bad = base.to_vec();
+        bad[6..8].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_refused(&format!("{label} huge project_len"), &sealed(bad));
+
+        // data_end > MAX_MEMORY_LEN and u32::MAX
+        for data_end in [MAX_MEMORY_LEN + 1, u32::MAX] {
+            let mut bad = base.to_vec();
+            bad[12..16].copy_from_slice(&data_end.to_le_bytes());
+            assert_refused(&format!("{label} data_end {data_end}"), &sealed(bad));
+        }
+
+        // Negative now_ns
+        for now_ns in [-1i64, i64::MIN] {
+            let mut bad = base.to_vec();
+            bad[16..24].copy_from_slice(&now_ns.to_le_bytes());
+            assert_refused(&format!("{label} now_ns {now_ns}"), &sealed(bad));
+        }
+
+        // Huge symbols_len
+        let mut bad = base.to_vec();
+        bad[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_refused(&format!("{label} huge symbols_len"), &sealed(bad));
+
+        // Corrupted symbols: huge type count at offset 28..32
+        let mut bad = base.to_vec();
+        bad[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_refused(&format!("{label} huge type count"), &sealed(bad));
+    }
+
+    // Corrupted v4 symbols: out-of-bounds `numbered` type index with valid CRC.
+    {
+        let mut bad_syms = prog_v4.symbols.as_ref().clone();
+        bad_syms.numbered[0].ty = TypeId(9999);
+        let encoded = bad_syms.encode();
+        let mut body = good_v4[..24].to_vec();
+        body.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+        body.extend_from_slice(&encoded);
+        // Append retained payload from good_v4.
+        let orig_syms_len = u32::from_le_bytes(good_v4[24..28].try_into().unwrap()) as usize;
+        body.extend_from_slice(&good_v4[28 + orig_syms_len..good_v4.len() - 4]);
+        assert_refused("v4 out-of-bounds numbered", &sealed(body));
+    }
+
+    // Verify peak memory stays bounded across all hostile cases.
+    let mut bad = good_v4[..good_v4.len() - 4].to_vec();
+    bad[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+    std::fs::write(&path, sealed(bad)).unwrap();
+    let mut m = machine(&prog_v4);
+    let work = allocation_counter::measure(|| {
+        let _ = RetainFile::new(path.clone(), "Test".to_string()).restore(&prog_v4, &mut m);
+    });
+    assert!(work.bytes_max < 20 << 20, "{}", work.bytes_max);
+
+    std::fs::remove_dir_all(&folder).unwrap();
 }

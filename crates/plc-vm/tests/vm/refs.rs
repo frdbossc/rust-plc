@@ -1096,3 +1096,163 @@ fn no_value_fits_a_reference() {
     assert_eq!(Value::Path(None).to_plain(&types[0]), Plain::Nothing);
     let _ = Flags::NONE;
 }
+
+/// S1: a hidden member or variable may not have a reference or interface anywhere inside it,
+/// because online change copies hidden state without translating links.
+#[test]
+fn hidden_members_with_references_or_interfaces_are_refused() {
+    let hidden = Flags {
+        hidden: true,
+        ..NONE
+    };
+    // 1. Direct Interface in hidden struct member
+    {
+        let mut n = Names::new();
+        let dev = n.add(TypeDef::Interface {
+            name: "Dev".to_string(),
+        });
+        let s = n.structure("S", Kind::Block, &[("$d", dev, hidden)]);
+        n.var("x", s, NONE);
+        let err = n.build().check(DATA_START + 64).unwrap_err();
+        assert!(err.reason.contains("hidden"), "{err}");
+    }
+    // 2. Direct Reference in hidden struct member
+    {
+        let mut n = Names::new();
+        let dint = n.elementary(Elementary::Dint);
+        let r = n.add(TypeDef::Reference { to: dint });
+        let s = n.structure("S", Kind::Block, &[("$r", r, hidden)]);
+        n.var("x", s, NONE);
+        let err = n.build().check(DATA_START + 64).unwrap_err();
+        assert!(err.reason.contains("hidden"), "{err}");
+    }
+    // 3. Array of Interface in hidden struct member
+    {
+        let mut n = Names::new();
+        let dev = n.add(TypeDef::Interface {
+            name: "Dev".to_string(),
+        });
+        let arr = n.array(&[(1, 3)], dev);
+        let s = n.structure("S", Kind::Block, &[("$a", arr, hidden)]);
+        n.var("x", s, NONE);
+        let err = n.build().check(DATA_START + 64).unwrap_err();
+        assert!(err.reason.contains("hidden"), "{err}");
+    }
+    // 4. Nested Struct containing Reference inside a hidden struct member
+    {
+        let mut n = Names::new();
+        let dint = n.elementary(Elementary::Dint);
+        let r = n.add(TypeDef::Reference { to: dint });
+        let inner = n.structure("Inner", Kind::Structure, &[("r", r, NONE)]);
+        let outer = n.structure("Outer", Kind::Block, &[("$in", inner, hidden)]);
+        n.var("x", outer, NONE);
+        let err = n.build().check(DATA_START + 64).unwrap_err();
+        assert!(err.reason.contains("hidden"), "{err}");
+    }
+    // 5. Hidden global variable with Interface
+    {
+        let mut n = Names::new();
+        let dev = n.add(TypeDef::Interface {
+            name: "Dev".to_string(),
+        });
+        n.global("$g", dev, hidden);
+        let err = n.build().check(DATA_START + 64).unwrap_err();
+        assert!(err.reason.contains("hidden"), "{err}");
+    }
+    // 6. Hidden PROGRAM variable with Reference
+    {
+        let mut n = Names::new();
+        let dint = n.elementary(Elementary::Dint);
+        let r = n.add(TypeDef::Reference { to: dint });
+        n.var("$p", r, hidden);
+        let err = n.build().check(DATA_START + 64).unwrap_err();
+        assert!(err.reason.contains("hidden"), "{err}");
+    }
+    // 7. A hidden non-link member (like a DINT) is still accepted.
+    {
+        let mut n = Names::new();
+        let dint = n.elementary(Elementary::Dint);
+        let s = n.structure("S", Kind::Block, &[("$ok", dint, hidden)]);
+        n.var("x", s, NONE);
+        n.build().check(DATA_START + 64).unwrap();
+    }
+}
+
+/// S2: a hostile crafted retain file with huge or deeply nested arrays/structs cannot amplify
+/// memory or time without bound during `plan(..., Filter::Retained)`.
+#[test]
+fn hostile_retain_file_is_bounded_in_memory_and_time() {
+    use plc_vm::PlanTooLarge;
+    use std::time::Instant;
+
+    // Case 1: 2D array where the inner bound differs between retain file and running program.
+    // Both have only 1 Run in `places()`, and < 200 bytes encoded, yet would emit 5,000,000 Moves
+    // if `Filter::Retained` were unbounded.
+    let make_2d = |inner: i32| {
+        let mut n = Names::new();
+        let b = n.elementary(Elementary::Bool);
+        let r = n.add(TypeDef::Reference { to: b });
+        let arr = n.array(&[(1, 5_000_000), (1, inner)], b);
+        n.global("big", arr, NONE);
+        n.global("ptr", r, RETAIN);
+        n.number(b, &[]);
+        let end = n.end;
+        (n.build(), end)
+    };
+    let (old_2d, old_end) = make_2d(3);
+    let (new_2d, new_end) = make_2d(2);
+    old_2d.check(old_end).unwrap();
+    new_2d.check(new_end).unwrap();
+    assert!(old_2d.encode().len() < 300);
+
+    let start = Instant::now();
+    let mut result = None;
+    let used = measure(|| result = Some(plan(&old_2d, &new_2d, Filter::Retained)));
+    assert_eq!(result.unwrap().unwrap_err(), PlanTooLarge);
+    assert!(
+        used.bytes_max < 128 * 1024 * 1024,
+        "2D hostile retain used {} bytes",
+        used.bytes_max
+    );
+    assert!(
+        start.elapsed().as_secs() < 5,
+        "2D hostile retain took {:?}",
+        start.elapsed()
+    );
+
+    // Case 2: deeply nested arrays of a struct with two numbered members (2^21 = 2,097,152 moves
+    // across 20 levels of caching).
+    let make_nested = || {
+        let mut n = Names::new();
+        let b = n.elementary(Elementary::Bool);
+        let r = n.add(TypeDef::Reference { to: b });
+        let mut cur = n.structure("Pair", Kind::Structure, &[("a", b, NONE), ("b", b, NONE)]);
+        for _ in 0..20 {
+            cur = n.array(&[(1, 2)], cur);
+        }
+        n.global("nest", cur, NONE);
+        n.global("ptr", r, RETAIN);
+        n.number(b, &[]);
+        let end = n.end;
+        (n.build(), end)
+    };
+    let (old_n, old_n_end) = make_nested();
+    let (new_n, new_n_end) = make_nested();
+    old_n.check(old_n_end).unwrap();
+    new_n.check(new_n_end).unwrap();
+
+    let start = Instant::now();
+    let mut result = None;
+    let used = measure(|| result = Some(plan(&old_n, &new_n, Filter::Retained)));
+    assert_eq!(result.unwrap().unwrap_err(), PlanTooLarge);
+    assert!(
+        used.bytes_max < 128 * 1024 * 1024,
+        "nested hostile retain used {} bytes",
+        used.bytes_max
+    );
+    assert!(
+        start.elapsed().as_secs() < 5,
+        "nested hostile retain took {:?}",
+        start.elapsed()
+    );
+}

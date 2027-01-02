@@ -11,6 +11,7 @@ mod plan;
 mod random;
 mod reals_and_texts;
 mod refs;
+mod refs_model;
 mod run;
 mod tasks;
 mod values;
