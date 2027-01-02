@@ -183,7 +183,7 @@ impl Symbols {
                 false => core::slice::from_ref(root),
             });
         all.filter_map(|symbol| match symbol.place {
-            Place::Byte(at) if at >= DATA_START => Some((at, symbol.ty)),
+            Place::Byte(at) if !symbol.flags.hidden && at >= DATA_START => Some((at, symbol.ty)),
             _ => None,
         })
     }
