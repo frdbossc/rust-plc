@@ -10,6 +10,7 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
@@ -20,8 +21,11 @@ use super::refs::{LinkPlace, LinkPlan, Move, Run};
 use super::{Kind, Place, Symbol, Symbols, TypeDef, TypeId};
 
 /// Most ranges in a plan for an online change, so that the copy in the scan stays short. At a
-/// start nobody waits, so [`Filter::Retained`] has no limit.
+/// start nobody waits, so [`Filter::Retained`] has no limit on copy ranges.
 pub const MAX_COPY_RANGES: usize = 16_384;
+/// Most link moves in a plan for [`Filter::Retained`] (and total cached moves across types), so
+/// a crafted retain file cannot amplify memory without bound.
+const MAX_RETAINED_MOVES: usize = 4 * MAX_RUNS;
 /// Most names in each list of a [`ChangeReport`].
 pub const MAX_REPORT: usize = 10_000;
 
@@ -109,7 +113,7 @@ pub fn plan(
         },
         max_moves: match only {
             Filter::All => MAX_RUNS,
-            Filter::Retained => usize::MAX,
+            Filter::Retained => MAX_RETAINED_MOVES,
         },
     };
     let mut ranges = Vec::new();
@@ -646,9 +650,16 @@ impl Planner<'_> {
     }
 }
 
+/// Shared list of moves for a pair of types.
+type MoveList = Rc<[(u16, Move)]>;
+
 /// By the types of both programs: what moves inside them, each with its number in the old program,
 /// and places from the start of the types.
-type Moves = BTreeMap<(TypeId, TypeId), Vec<(u16, Move)>>;
+#[derive(Default)]
+struct Moves {
+    by_pair: BTreeMap<(TypeId, TypeId), MoveList>,
+    total: usize,
+}
 
 impl Planner<'_> {
     /// What the references and interfaces in `ranges` point to in the new program.
@@ -673,7 +684,7 @@ impl Planner<'_> {
 
         // Everything that is the same in both, whether it is retained or not.
         let mut moves: Vec<(u16, Move)> = Vec::new();
-        let mut known = Moves::new();
+        let mut known = Moves::default();
         let roots = (old.roots.as_slice(), new.roots.as_slice());
         self.moves_of_members(roots, true, &mut known, &mut moves)?;
         moves.sort_unstable_by_key(|(number, found)| (*number, found.from.start));
@@ -725,7 +736,7 @@ impl Planner<'_> {
                 continue;
             };
             let inside = self.moves(member.ty, other.ty, known)?;
-            for (number, found) in inside {
+            for &(number, found) in inside.iter() {
                 add_move(moves, self.max_moves, number, shifted(found, from, to))?;
             }
         }
@@ -738,9 +749,9 @@ impl Planner<'_> {
         old: TypeId,
         new: TypeId,
         known: &mut Moves,
-    ) -> Result<Vec<(u16, Move)>, PlanTooLarge> {
-        if let Some(found) = known.get(&(old, new)) {
-            return Ok(found.clone());
+    ) -> Result<MoveList, PlanTooLarge> {
+        if let Some(found) = known.by_pair.get(&(old, new)) {
+            return Ok(Rc::clone(found));
         }
         let mut moves = Vec::new();
         if self.matches(old, new) {
@@ -761,7 +772,7 @@ impl Planner<'_> {
                     to_stride: new_symbols.size(new).max(1),
                     number: to,
                 };
-                moves.push((from, found));
+                add_move(&mut moves, self.max_moves, from, found)?;
             }
             match (symbols.get(old), new_symbols.get(new)) {
                 (
@@ -794,8 +805,13 @@ impl Planner<'_> {
                 _ => {}
             }
         }
-        known.insert((old, new), moves.clone());
-        Ok(moves)
+        known.total = known.total.saturating_add(moves.len());
+        if known.total > MAX_RETAINED_MOVES {
+            return Err(PlanTooLarge);
+        }
+        let shared: Rc<[(u16, Move)]> = Rc::from(moves);
+        known.by_pair.insert((old, new), Rc::clone(&shared));
+        Ok(shared)
     }
 }
 
